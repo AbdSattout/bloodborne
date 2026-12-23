@@ -27,7 +27,7 @@ for f in "${files[@]}"; do
         jobs+=($!)
     fi
 done
-# The graphics and online side: glue of the pieces that are Blood, or the tests' doors into the original.
+# The graphics and online side: glue of the pieces that are Blood and the router, or the tests' doors into the original.
 . host/gpu_flags.sh
 gpu=(host/ported_gpu/*.cpp host/ported_net/*.cpp); python tools/cut.py "$tree" out "${gpu[@]}"
 [[ -z $ref ]] || gpu=(); [[ $ref != gpuref ]] || gpu=(gpu_tests/ref/*.cpp); [[ $ref != netref ]] || gpu=(net_tests/ref/*.cpp)
@@ -40,7 +40,12 @@ for f in "${gpu[@]}"; do
 done
 for j in "${jobs[@]:-}"; do [[ -z $j ]] || wait "$j"; done
 # The libraries of the full build's link (host/build.sh writes them down).
-libs=$(sed -E "s#^gpu/#$built/out/host/gpu/#" "$built/out/host/libs.txt")
+libs=$built/out/host/libs.txt
+if [[ -n $ref ]] && ! grep -q libbbnet.a "$libs"; then
+    # The references have the original's online side too.
+    libs=$built/out/host/libs-refs.txt; [[ -f $libs ]] || { echo "Build the references' libraries first: bash host/build.sh refs, in $built" >&2; exit 1; }
+fi
+libs=$(sed -E "s#^gpu/#$built/out/host/gpu/#" "$libs")
 if [[ $ref == gpuref ]]; then
     clang++ -O2 -g -shared -mwindows -o out/ref/bbgpuref.dll "${objects[@]}" $libs
     echo "Built out/ref/bbgpuref.dll"; exit
