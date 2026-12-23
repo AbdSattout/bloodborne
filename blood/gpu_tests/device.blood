@@ -1,0 +1,163 @@
+/// The device: both sides open one with the real driver, then hundreds with a driver that is not there (ref/device.cpp)
+/// and has other GPUs, extensions, features and queues each time. What they ask it to make, the object's fields and
+/// the log lines must be the same.
+namespace gpu_tests
+
+priv bundle DeviceTest = { Os, std.sys.Fs, std.Unsafe }
+
+struct DeviceDoors { new: u64, delete: u64, compare: u64, mock: u64, made: u64, capture: u64, setting: u64 }
+
+priv fn DeviceDoors.set(d: DeviceDoors, pair: str) needs { DeviceTest } { let _ = Ref.call(d.setting, device_cstr(pair), 0, 0, 0, 0) }
+priv fn device_cstr(text: str) -> u64 needs { DeviceTest } { guest.cstr(text) }
+
+/// The lines of both texts, up to the first that differs.
+priv fn device_same_text(mut t: Test, what: str, blood: str, original: str) needs { DeviceTest } {
+    t.checks += 1
+    let a = blood.replace("\r", "").lines()
+    let b = original.replace("\r", "").lines()
+    for i in 0..std.num.max(a.len(), b.len()) {
+        let x = if i < a.len() { a[i] } else { "(nothing)" }
+        let y = if i < b.len() { b[i] } else { "(nothing)" }
+        if x != y {
+            t.bad += 1
+            if t.bad <= 10 { guest.say("  $what, line $i\n    Blood $x\n    C++   $y") }
+            return
+        }
+    }
+}
+
+priv fn device_read(path: str) -> str needs { DeviceTest } {
+    let b = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn device_made(d: DeviceDoors, at: u64) -> str needs { DeviceTest } {
+    let n = Ref.call(d.made, at, 1 << 20, 0, 0, 0)
+    std.text.from_utf8_lossy(guest.bytes(at, n).view_of())
+}
+
+/// Opens one on each side and compares. Returns both objects.
+priv fn device_pair(mut t: Test, d: DeviceDoors, seed: u64, window: u32, index: u64, validation: bool, crashes: bool, room: u64) -> (u64, u64) needs { DeviceTest } {
+    let what = "device $seed"
+    let a_path = device_cstr("device-blood.txt")
+    let b_path = device_cstr("device-original.txt")
+    let _ = Ref.call(d.mock, seed, 0, 0, 0, 0)
+    let _ = Ref.call(d.capture, b_path, 0, 0, 0, 0)
+    let original = Ref.call(d.new, window.to_u64(), index, if validation { 1 } else { 0 }, if crashes { 1 } else { 0 }, 0)
+    let _ = Ref.call(d.capture, 0, 0, 0, 0, 0)
+    let original_made = device_made(d, room)
+    let _ = Ref.call(d.mock, seed, 0, 0, 0, 0)
+
+    let _ = Ref.call(d.capture, a_path, 0, 0, 0, 0)
+    // As C++'s constructor leaves it: zeros are empty strings and lists, and no handles.
+    let object = guest.Kernel.calloc(1, gpu.INST_BYTES)
+    for f in [gpu.INST_NATIVE_FSR411_STATUS, gpu.INST_FSR_DX12_INTEROP_STATUS, gpu.INST_FSR4VK_STATUS] { guest.w32(object + f, 5) }
+    guest.w32(object + gpu.INST_VK12_FEATURES, 51)
+    guest.w32(object + gpu.INST_VK13_FEATURES, 53)
+    guest.w64(object + gpu.INST_INSTANCE + 16, gpu.platform_instance(window, validation, crashes))
+    gpu.device_list(object)
+    if validation { guest.w64(object + gpu.INST_DEBUG_CALLBACK + 24, gpu.platform_messenger(guest.r64(object + gpu.INST_INSTANCE + 16))) }
+    gpu.device_open(object, window, if index == 0 { 0 } else { -1 })
+    gpu.device_flush()
+    let _ = Ref.call(d.capture, 0, 0, 0, 0, 0)
+    device_same_text(mut t, "$what asks", device_made(d, room), original_made)
+    device_same_text(mut t, "$what says", device_read("device-blood.txt"), device_read("device-original.txt"))
+    let differ = Ref.call(d.compare, object, original, if seed == 0 { 1 } else { 0 }, room, 0) & 0xffff_ffff
+    t.same("$what: ${if differ == 0 { "" } else { guest.text(room) }}", differ, 0)
+    (object, original)
+}
+
+/// Questions about formats.
+priv fn device_formats(mut t: Test, object: u64, original: u64, mut r: Random, room: u64) needs { DeviceTest } {
+    let n = Ref.call(t.original("ref_device_formats"), original, room, 0, 0, 0) & 0xffff_ffff
+    let supports = t.original("ref_device_supports")
+    let format = t.original("ref_device_format")
+    for i in 0..n {
+        let f = guest.r32(room + i * 4)
+        for k in 0u64..4 {
+            let flags = (r.next().to_u64() << 20 ^ r.next().to_u64()) & (r.next().to_u64() << 16) & if k == 0 { 0 } else { 0x7ff_ffff_ffff }
+            t.same("supports $f $flags", if gpu.device_supports(object, f, flags) { 1 } else { 0 }, Ref.call(supports, original, f.to_u64(), flags, 0, 0) & 0xff)
+            t.same("format $f $flags", gpu.device_format(object, f, flags).to_u64(), Ref.call(format, original, f.to_u64(), flags, 0, 0) & 0xffff_ffff)
+        }
+    }
+    t.same("no format", if gpu.device_supports(object, 0, 5) { 1 } else { 0 }, 1)
+}
+
+/// The markers, the crash report and a shader module, on both sides.
+priv fn device_rest(mut t: Test, d: DeviceDoors, object: u64, original: u64, room: u64) needs { DeviceTest } {
+    let wher = device_cstr("submit")
+    let what = device_cstr("draw")
+    let long = device_cstr("a name of a kind of work that is much too long for the description, which has room for hundred and twenty bytes and cuts the rest away")
+    let texts: Vec<str> = []
+    for side in 0u64..2 {
+        let blood = side == 0
+        let _ = Ref.call(d.capture, device_cstr("device-rest.txt"), 0, 0, 0, 0)
+        let note = t.original("ref_checks_note")
+        let mark = t.original("ref_checks_mark")
+        let frame = t.original("ref_checks_frame")
+        let made: Vec<u64> = []
+        for i in 0u64..1300 {
+            let name = if i % 11 == 0 { long } else { what }
+            let id = if blood { gpu.checks_note(name, i * 0x1234_5678_9abc, i, i * i).to_u64() } else { Ref.call(note, name, i * 0x1234_5678_9abc, i, i * i, 0) & 0xffff_ffff }
+            made.push(id)
+            for after in 0u64..2 {
+                if i == 1299 && after == 1 { continue }
+                if blood { gpu.checks_mark(1, id.to_u32(), after != 0) } else { let _ = Ref.call(mark, id, after, 0, 0, 0) }
+            }
+            if blood { gpu.checks_frame() } else { let _ = Ref.call(frame, 0, 0, 0, 0, 0) }
+        }
+        if blood { gpu.checks_dump(1) } else { let _ = Ref.call(t.original("ref_checks_dump"), 0, 0, 0, 0, 0) }
+        if blood { gpu.device_lost(object, "submit"); gpu.device_lost(object, "again") }
+        else { let _ = Ref.call(t.original("ref_device_lost"), original, wher, 0, 0, 0); let _ = Ref.call(t.original("ref_device_lost"), original, wher, 0, 0, 0) }
+        for k in 0u64..3 {
+            if blood { gpu.device_over_budget(k != 1) } else { let _ = Ref.call(t.original("ref_over_budget"), device_cstr(if k != 1 { "image" } else { "buffer" }), 0, 0, 0, 0) }
+        }
+        guest.w64(room + 0x1000, 0x0723_0203)
+        let module = if blood { gpu.device_shader(0x333_3000, room + 0x1000, 7) } else { Ref.call(t.original("ref_device_shader"), room + 0x1000, 7, 0, 0, 0) }
+        gpu.device_flush()
+        let _ = Ref.call(d.capture, 0, 0, 0, 0, 0)
+        texts.push("${device_read("device-rest.txt")}module $module\n${device_made(d, room)}")
+    }
+    device_same_text(mut t, "markers and faults", texts[0], texts[1])
+    t.checks += 1300
+}
+
+pub fn device(mut t: Test) needs { Os, std.Unsafe, std.sys.Fs } {
+    let _ = guest.open()
+    guest.give(gpu.ports())
+    let d = DeviceDoors {
+        new: t.original("ref_device_new"), delete: t.original("ref_device_delete"), compare: t.original("ref_device_compare"),
+        mock: t.original("ref_mock"), made: t.original("ref_made"), capture: t.original("ref_capture"), setting: t.original("ref_setting"),
+    }
+    let room = room(1 << 20)
+    d.set("BB_GPU_LOG=info")
+    // The real one, as the game has it.
+    let real = device_pair(mut t, d, 0, 1, 0xffff_ffff, false, false, room)
+    let r = Random.new(77)
+    device_formats(mut t, real.0, real.1, mut r, room)
+    let used = gpu.device_memory(real.0)
+    let _ = Ref.call(t.original("ref_device_memory"), real.1, room, room + 8, 0, 0)
+    t.same("the budget is there", if used.1 != 0 { 1 } else { 0 }, if guest.r64(room + 8) != 0 { 1 } else { 0 })
+    let n: u32 = 20_000_000
+    let formats = room + 0x1000
+    let _ = Ref.call(t.original("ref_device_formats"), real.1, formats, 0, 0, 0)
+    let start = std.perf.now_ns()
+    let yes: u32 = 0
+    for k in 0u32..n { if gpu.device_supports(real.0, guest.r32(formats + k.to_u64() % 64 * 4), 1) { yes += 1 } }
+    let took = std.perf.now_ns() - start
+    let _ = yes.black_box()
+    guest.say("  a question about a format: Blood ${tenths(took, n.to_u64())} ns, C++ ${tenths(Ref.call(t.original("ref_device_supports_time"), real.1, n.to_u64(), formats, 0, 0), n.to_u64())} ns")
+    gpu.device_close(real.0)
+    let _ = Ref.call(d.delete, real.1, 0, 0, 0, 0)
+
+    for seed in 1u64..400 {
+        d.set("BB_GPU_CHECKPOINTS=${if seed % 3 == 0 { "1" } else { "" }}")
+        d.set("BB_FSR4VK=${if seed % 5 == 0 { "0" } else { "" }}")
+        d.set("BB_FSR411_BACKEND=${if seed % 7 == 0 { "dx12" } else { "" }}")
+        d.set("BB_READBACK_QUEUE=${if seed % 4 == 0 { "0" } else { "" }}")
+        let both = device_pair(mut t, d, seed, if seed % 6 == 0 { 0 } else if seed % 50 == 1 { 2 } else { 1 }, if seed % 3 == 0 { 0 } else { 0xffff_ffff }, seed % 4 == 1, seed % 5 == 2, room)
+        if seed % 10 == 0 { device_formats(mut t, both.0, both.1, mut r, room) }
+        if seed % 3 == 0 && seed > 330 && seed < 350 { device_rest(mut t, d, both.0, both.1, room) }
+    }
+    let _ = Ref.call(d.mock, 0, 0, 0, 0, 0)
+}
