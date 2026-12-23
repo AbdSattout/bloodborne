@@ -310,6 +310,8 @@ Words Translate(std::span<const u32> code, Shader::Info& info, Shader::RuntimeIn
     if (mode == Mode::Both && missing.empty()) {
         std::string differs;
         Compare(name, answer, "out.info", FieldWords(info), differs);
+        // Read twice from the game's memory, which another thread may have written to in between.
+        Compare(name, answer, "out.flat", info.flattened_ud_buf, differs);
         Compare(name, answer, "out.walker", WalkerWords(info.srt_info), differs);
         Compare(name, answer, "out.runtime", RuntimeWords(runtime), differs);
         Compare(name, answer, "out.binding", FieldWords(binding), differs);
