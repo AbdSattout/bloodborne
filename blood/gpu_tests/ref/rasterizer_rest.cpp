@@ -37,7 +37,7 @@ struct Rand {
     u32 operator()(u32 n) { return (*this)() % n; }
     bool once(u32 in) { return (*this)(in) == 0; }
 };
-#define DOORS(X) X(gpu_rast_ask) X(gpu_rast_drain) X(gpu_rast_guard) X(gpu_rast_guard_prepare) X(gpu_rast_in_order) X(gpu_rast_is_mapped) X(gpu_rast_map) X(gpu_rast_mark_pass) X(gpu_rast_marker) X(gpu_rast_note_write) X(gpu_rast_packet) X(gpu_rast_pass) X(gpu_rast_tick) X(gpu_rast_update_state) X(gpu_rast_write_overlaps) X(gpu_sched_begin_rendering) X(gpu_sched_sync) X(gpu_textures_meta) X(profiler)
+#define DOORS(X) X(gpu_rast_ask) X(gpu_rast_drain) X(gpu_rast_guard) X(gpu_rast_guard_prepare) X(gpu_rast_in_order) X(gpu_rast_is_mapped) X(gpu_rast_map) X(gpu_rast_mark_pass) X(gpu_rast_marker) X(gpu_rast_note_write) X(gpu_rast_packet) X(gpu_rast_pass) X(gpu_rast_tick) X(gpu_rast_update_state) X(gpu_rast_write_overlaps) X(gpu_sched_begin_rendering) X(gpu_sched_sync) X(gpu_textures_meta) X(profiler) X(profiler_names)
 #define DOOR(name) void *door_##name;
 DOORS(DOOR)
 template <class R = u32, class... A> R Blood(void *door, A... a) { return reinterpret_cast<R (*)(A...)>(door)(a...); }
@@ -437,9 +437,12 @@ void RunPasses(Side &s, Rand &r, u32 steps) {
         if (r.once(20)) s.Tick(7);
     }
     s.Tick(4);
-    auto *profiler = s.blood ? *static_cast<GpuProfiler **>(door_profiler) : GpuProfiler::Get();
     std::map<u64, std::string> names;
-    if (profiler) names.insert(profiler->described.begin(), profiler->described.end());
+    if (s.blood) {
+        struct Name { u64 key; const char *text; }; // PROF_NAMES in gpu/gpu_profiler.blood
+        const auto *all = reinterpret_cast<const Name *>(*static_cast<const u64 *>(door_profiler) + reinterpret_cast<u64>(door_profiler_names));
+        for (u32 i = 0; i < 0x4000; ++i) if (all[i].text) names.emplace(all[i].key, all[i].text);
+    } else if (auto *profiler = GpuProfiler::Get()) names.insert(profiler->described.begin(), profiler->described.end());
     for (const auto &[key, name] : names) mock_say("%llx %s\n", (ull)key, name.c_str());
     std::free(p);
 }

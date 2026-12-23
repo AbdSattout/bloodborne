@@ -21,9 +21,11 @@ for f in ../src/runtime*.c; do [[ -z $ref && -f host/ported/$(basename "$f") ]] 
 [[ -z $ref && -f host/ported/local_chalice.c ]] || files+=(../src/local_chalice.cpp ../src/lc_desc.cpp ../src/lc_platform.cpp ../src/offline_slot.cpp)
 for f in host/ported/*.c; do [[ -z $ref && -f $f ]] && files+=("$f"); done
 objects=(); jobs=(); old="|$(python tools/old.py "$obj" "${files[@]}" | tr -d '\r' | tr '\n' '|')"
+room() { while (($(jobs -rp | wc -l) >= 6)); do sleep .1; done; }
 for f in "${files[@]}"; do
     o=$obj/$(echo "$f" | tr '/.' '__').o; objects+=("$o")
     if [[ $old == *"|$f|"* ]]; then
+        room
         case $f in *.cpp) clang++ "${flags[@]}" -c "$f" -o "$o" & ;; *) clang -std=gnu11 "${flags[@]}" -c "$f" -o "$o" & ;; esac
         jobs+=($!)
     fi
@@ -39,7 +41,8 @@ for f in "${gpu[@]}"; do
     o=$obj/$(echo "$f" | tr '/.' '__').o; objects+=("$o")
     if [[ $old == *"|$f|"* ]]; then
         gpu_flags "$built" "$f" "$o.flags"
-        clang++ "@$o.flags" -w -Ihost/ported_gpu -Iout -c "$f" -o "$o" & jobs+=($!)
+        room
+        clang++ "@$o.flags" -w -Ihost/ported_gpu -Igpu_tests/glue -Iout -c "$f" -o "$o" & jobs+=($!)
     fi
 done
 for j in "${jobs[@]:-}"; do [[ -z $j ]] || wait "$j"; done

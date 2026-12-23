@@ -155,13 +155,12 @@ using namespace Vulkan;
 static struct {
     u32 (*execute)(const CopyJob *);
     void (*dispatch)(void *, VkCommandBuffer);
-    void *ranges, *batch, *place, *regions;
 } blood;
 
 static FakeRasterizer rasterizer;
 static FakeRasterizer &R(void *r) { return *static_cast<FakeRasterizer *>(r); }
 static const FakeVideoCore::Buffer *B(u64 b) { return reinterpret_cast<const FakeVideoCore::Buffer *>(b); }
-// As ExecuteShaderHLE in host/ported_gpu/shader_hle.cpp.
+// Blood with these for the pieces around it.
 static bool Ported(const Shader::Info &info, const AmdGpu::ComputeProgram &program) {
     static const CopyDoors doors{
         .mapped = [](u64 address, u64 size) { return FakeCore::Memory::Instance()->ClampRangeSize(address, size); },
@@ -192,14 +191,8 @@ static bool Ported(const Shader::Info &info, const AmdGpu::ComputeProgram &progr
         .handle = [](u64 buffer) { return B(buffer)->id; },
         .queue = [](void *r) { return R(r).CsQueue(); },
         .device = SharePipelines().device,
-        .code = BUFFER_MULTI_COPY_COMP,
-        .code_bytes = sizeof(BUFFER_MULTI_COPY_COMP),
         .scheduler = &SharePipelines().scheduler,
         .record = {RecordRoom, RecordRun, blood.dispatch},
-        .ranges = blood.ranges,
-        .batch = blood.batch,
-        .place = blood.place,
-        .regions = blood.regions,
     };
     const CopyJob job = MakeCopyJob(info, program, &rasterizer, &doors);
     return blood.execute(&job) != 0;

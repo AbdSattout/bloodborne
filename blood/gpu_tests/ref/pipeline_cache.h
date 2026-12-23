@@ -26,3 +26,5 @@ void BloodCacheAuxiliary(u32 kind, const Shader::RuntimeInfo &runtime, std::vect
 void PreparedVertex(Vulkan::PreparedDraw &, const Shader::Info *, std::span<const Shader::Gcn::VertexAttribute> attributes);
 /// The device of pipelines.cpp.
 Vulkan::Instance &PipelinesDevice();
+/// Where the object motion's buffers are, for Blood's shaders.
+void BloodCacheMotion(bool storage, u64 params, u64 positions);

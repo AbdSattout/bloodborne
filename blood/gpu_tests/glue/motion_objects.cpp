@@ -26,6 +26,7 @@ BLOOD(void, gpu_camera_open, (CameraMotion *, const void *motion, u64 motion_byt
 BLOOD(void, gpu_camera_close, (CameraMotion *))
 BLOOD(u32, gpu_object_open, (ObjectMotion *, u32 wanted, u32 ssbo, u64 *addresses))
 BLOOD(void, gpu_object_close, (ObjectMotion *))
+BLOOD(void, gpu_pcache_motion, (u32 storage, u64 params, u64 positions))
 BLOOD(void, gpu_scene_open, (SceneTargets *, const SpirV *, u32 stencil_export, VideoCore::TextureCache *, VideoCore::Image *(*lookup)(SceneTargets *, u32 id, u64 uid)))
 BLOOD(void, gpu_scene_close, (SceneTargets *))
 BLOOD(void, gpu_scene_native, (SceneTargets *, VideoCore::Image *, u64 access))
@@ -40,6 +41,7 @@ static u32 OpenObjectMotion(ObjectMotion *motion, u32 ssbo) {
     using Shared = Shader::MotionVectors;
     auto &settings = BbSettings::Get();
     Shared::storage_buffers = false;
+    gpu_pcache_motion(false, Shared::params_address, Shared::positions_address);
     settings.object_motion_unavailable = nullptr;
     u64 addresses[2]{};
     const u32 result = gpu_object_open(motion, settings.object_motion && settings.upscaler != BbSettings::UpscalerOff, ssbo, addresses);
@@ -49,6 +51,7 @@ static u32 OpenObjectMotion(ObjectMotion *motion, u32 ssbo) {
         Shared::storage_buffers = result & 16;
         Shared::params_address = addresses[0];
         Shared::positions_address = addresses[1];
+        gpu_pcache_motion(Shared::storage_buffers, addresses[0], addresses[1]);
     }
     return result;
 }
@@ -87,12 +90,3 @@ void SceneTargets::NativeAccess(VideoCore::Image &image, vk::AccessFlags2 access
 }
 } // namespace Vulkan
 
-using namespace Vulkan;
-extern "C" {
-void host_motion_mark(Runtime *r, void *room, const VideoCore::Image *image, int to_native) {
-    static_assert(sizeof(Runtime::TransferMark) <= 16);
-    new (room) Runtime::TransferMark(*r, to_native ? "scene proxy resolve" : "scene proxy fill", *image);
-}
-void host_motion_unmark(Runtime::TransferMark *mark) { mark->~TransferMark(); }
-void host_motion_format_name(u32 format, char *out, u64 n) { std::snprintf(out, n, "%s", vk::to_string(vk::Format(format)).c_str()); }
-}
