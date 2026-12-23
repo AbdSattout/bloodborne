@@ -2,7 +2,7 @@
 #include "ref.h"
 #include "core/net/p2p_codec.h"
 using namespace Core::Net::P2P;
-static std::shared_ptr<Keyring> keys = std::make_shared<Keyring>();
+std::shared_ptr<Keyring> keys = std::make_shared<Keyring>();
 static FramingCodec codec{keys};
 static Endpoint Player(u64 player) {
     sockaddr_in in{};

@@ -18,9 +18,9 @@ in the launcher, and before it a real evening of two people playing: no test her
 ## Rules on top of the others
 
 - **Never connect to a real server, never make an account.** All tests run against servers of our own on 127.0.0.1.
-- **Bind to 127.0.0.1 only**, or Windows asks the user about the firewall. The original's P2P socket binds to 0.0.0.0
-  (`StartLocked` in `net_p2p.cpp`): do not run that function, nor the game with `BB_ONLINE=1`, before piece 7 has a
-  setting for the address. `Transport::Create` takes the address as an argument and is fine.
+- **Bind to 127.0.0.1 only**, or Windows asks the user about the firewall. The socket between players binds to 0.0.0.0 unless
+  `BB_P2P_ADDRESS=127.0.0.1` is set (`net/transport_p2p.blood`): set it in every test that starts it. The original's
+  `StartLocked` in `net_p2p.cpp` does not know it: never run that. `Transport::Create` takes the address as an argument and is fine.
 - The game's own fallback address (`BB_SERVER_INFO_URL`, unset) is a real server. `0` turns it off.
 - What comes from a server or another player is not to be trusted, sizes above all: Blood traps, and a trap ends the game.
   Look at every length before it is used, also where the C++ does not.
@@ -187,7 +187,7 @@ WinHTTP takes both. What WinHTTP cannot do is `BB_HOST_ROUTES` (connect to anoth
 | HTTP | a loopback server with fixed answers: lengths, chunks, gzip, redirects, silence. `SHADPS4_HTTP_HOST_OVERRIDES_JSON` with `{"*": "http://127.0.0.1:PORT"}` sends everything there. TLS: only that a wrong certificate is refused |
 | rooms, scores | a small shadNet server in `net_tests/`, a few hundred lines: signs anybody in, keeps rooms and scores in memory. It proves that both sides agree, not that the real server would: for that compare the requests' bytes |
 | two players | two processes on 127.0.0.1 with that server: one opens a room, the other finds it, they shake hands and send data |
-| the game | offline `game.sh` for every piece, that nothing broke. Online only when pieces 7, 8 and 10 can be kept on 127.0.0.1: overrides as above, `BB_SHADNET_SERVER=127.0.0.1:PORT`, `BB_SERVER_INFO_URL=0`. What the game wants from its web server is not known here; it may end at its error message |
+| the game | offline `game.sh` for every piece, that nothing broke. Online only when pieces 7, 8 and 10 can be kept on 127.0.0.1: overrides as above, `BB_SHADNET_SERVER=127.0.0.1:PORT`, `BB_SERVER_INFO_URL=0`, `BB_P2P_ADDRESS=127.0.0.1`. What the game wants from its web server is not known here; it may end at its error message |
 
 ## The pieces
 
@@ -258,6 +258,8 @@ IPv6, Linux and macOS branches go. UPnP: decide in piece 5; without it players u
 ## Differences known
 
 - `probe` answers at once when a server refuses the connection; the original waited out its 3 s.
+- `transport` keeps at most 8,192 datagrams for a socket (the original only counts bytes, so empty ones had no end), and 4,096
+  addresses behind the relay. An address in `BB_P2P_ADDRESS` that is none leaves the players' network off.
 - Blood's `proto` refuses a message with a number of more than 64 bits, or a field number of more than 29; protobuf drops the
   upper bits. No encoder writes such.
 
