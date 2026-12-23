@@ -1,0 +1,272 @@
+/// What the motion vectors (camera_motion.blood, object_motion.blood) and the scaled scene (scene_targets.blood)
+/// share: the scheduler, the runtime and the texture cache, which are still C++ (host/ported_gpu/motion.cpp), and
+/// commands for the recording thread.
+namespace gpu
+
+@target(os: "windows")
+pub shareable extern service MotionHost {
+    /// An image in a UniqueImage; false when the memory is full, or the end of the program with `must`.
+    fn image_create(image: u64, info: u64, must: i32) -> i32 = "gpu_motion_image_create";
+    fn image_destroy(image: u64) = "gpu_motion_image_destroy";
+    fn end_rendering(scheduler: u64) = "gpu_motion_end_rendering";
+    /// `site`: who waits, for BB_FRAME_STATS.
+    fn finish(scheduler: u64, site: u32) = "gpu_motion_finish";
+    fn wait(scheduler: u64, tick: u64, site: u32) = "gpu_motion_wait";
+    fn is_free(scheduler: u64, tick: u64) -> i32 = "gpu_motion_is_free";
+    fn tick(scheduler: u64) -> u64 = "gpu_motion_tick";
+    fn command_buffer(scheduler: u64) -> u64 = "gpu_motion_command_buffer";
+    /// Calls `f(command buffer, copy of the data)` in order with the other commands, maybe on the recording thread.
+    fn record(scheduler: u64, f: u64, data: u64, bytes: u64) = "gpu_motion_record";
+    /// Calls `f(a, b, c)` once the GPU is done with the current tick.
+    fn defer(scheduler: u64, f: u64, a: u64, b: u64, c: u64) = "gpu_motion_defer";
+    fn dynamic_state_changed(scheduler: u64) = "gpu_motion_dynamic_state_changed";
+    /// `level`: one mip level's first layer, or -1 for the whole image.
+    fn transit(runtime: u64, image: u64, layout: u32, stages: u64, access: u64, level: i32) = "gpu_motion_transit";
+    fn flush_barriers(runtime: u64) = "gpu_motion_flush_barriers";
+    /// The GPU profiler's mark for a scene proxy's copy.
+    fn mark(runtime: u64, room: u64, image: u64, to_native: i32) = "gpu_motion_mark";
+    fn unmark(room: u64) = "gpu_motion_unmark";
+    fn image(texture_cache: u64, id: u32) -> u64 = "gpu_motion_image";
+    fn lookup(scene: u64, id: u32, uid: u64) -> u64 = "gpu_motion_lookup";
+    fn reclaim(scene: u64, bytes: u64) -> u64 = "gpu_motion_reclaim";
+    /// The images that have proxies; 0 forgets them all.
+    fn track(scene: u64, uid: u64) = "gpu_motion_track";
+    fn ranges_size(object: u64) -> u64 = "gpu_motion_ranges_size";
+    fn ranges_trim(object: u64) = "gpu_motion_ranges_trim";
+    fn format_name(format: u32, @ptr mut out: [u8], n: u64) = "gpu_motion_format_name";
+    fn result_name(result: i32, @ptr mut out: [u8], n: u64) = "gpu_motion_result_name";
+    /// The word with the optimizations that are switched off (bbport_toggles.h).
+    fn toggles() -> u64 = "host_memory_toggles";
+
+    fn fopen(@ptr path: [u8], @ptr mode: [u8]) -> u64 = "fopen";
+    fn fwrite(@ptr data: [u8], bytes: u64, n: u64, file: u64) -> u64 = "fwrite";
+    fn fflush(file: u64) -> i32 = "fflush";
+    /// C's own, so that results stay the same to the last bit.
+    fn atanf(x: f32) -> f32 = "atanf";
+}
+pub bundle MotionSys = { vk.Sys, MotionHost, MotionOwn }
+
+pub const MOTION_SITE_OBJECT_CLOSE: u32 = 0
+pub const MOTION_SITE_FRAME_START: u32 = 1
+pub const MOTION_SITE_RETIRE: u32 = 2
+pub const MOTION_SITE_RETIRE_LARGE: u32 = 3
+pub const MOTION_SITE_RESIZE: u32 = 4
+pub const MOTION_SITE_MEMORY: u32 = 5
+pub const MOTION_SITE_SCENE_CLOSE: u32 = 6
+pub const MOTION_SITE_SCENE_SIZE: u32 = 7
+
+/// Room for the structures of one Vulkan call or one command. Each class has its own, for the thread it is on.
+@derive(Copy)
+pub struct MotionRoom { at: u64 }
+const MOTION_CAMERA_ROOM: u64 = V_CAMERA + 0x1000
+const MOTION_OBJECT_ROOM: u64 = V_CAMERA + 0x2000
+const MOTION_SCENE_ROOM: u64 = V_CAMERA + 0x3000
+
+@inline fn MotionRoom.put<T: std.Copy>(mut r: MotionRoom, move v: T) -> u64 needs { std.Unsafe } {
+    let at = r.at
+    r.at += (std.mem.size_of<T>() + 15) & 0xffff_ffff_ffff_fff0
+    std.ffi.MutPtr.from_raw<T>(at).write(move v)
+    at
+}
+/// One after another, as an array.
+fn MotionRoom.put_all<T: std.Copy>(mut r: MotionRoom, all: [T]) -> u64 needs { std.Unsafe } {
+    let at = r.at
+    r.at += (std.mem.size_of<T>() * all.len() + 15) & 0xffff_ffff_ffff_fff0
+    for i in 0..all.len() { std.ffi.MutPtr.from_raw<T>(at).write_at(i, all[i].clone()) }
+    at
+}
+
+/// Where a vk::UniqueHandle has its handle. Blood makes and destroys what is in one, the C++ destructor finds 0.
+const HANDLE_AT: u64 = 24
+
+@inline fn motion_f32(v: f32) -> f64 { v.to_f64() }
+@inline fn motion_disabled(toggle: u64) -> bool needs { std.Unsafe } { guest.r64(guest.r64(MOTION_TOGGLES)) & toggle != 0 }
+/// The address of the toggles, asked for once when a class is made.
+const MOTION_TOGGLES: u64 = V_CAMERA + 0
+fn motion_open() needs { MotionSys } { guest.w64(MOTION_TOGGLES, MotionHost.toggles()) }
+
+fn motion_name(b: Vec<u8>) -> str { std.text.from_utf8_lossy(b[0..first_zero(b)]) }
+priv fn first_zero(b: [u8]) -> u64 {
+    let n = 0u64
+    while n < b.len() && b[n] != 0 { n += 1 }
+    n
+}
+/// As vk::to_string writes it, for the log's lines.
+fn motion_format_name(format: u32) -> str needs { MotionSys } {
+    let b: Vec<u8> = Vec.zeroed_u8(64)
+    MotionHost.format_name(format, mut b, 64)
+    motion_name(b)
+}
+
+/// Ends the program unless `result` is success, with vk::to_string's name, as the original's ASSERT_MSG.
+fn motion_check(result: i32, what: str) needs { MotionSys } {
+    if result == vk.SUCCESS { return }
+    let b: Vec<u8> = Vec.zeroed_u8(64)
+    MotionHost.result_name(result, mut b, 64)
+    guest.halt("$what: ${motion_name(b)}")
+}
+
+fn motion_module(code: u64, bytes: u64, at: u64) needs { MotionSys } {
+    let r = MotionRoom { at: at }
+    let out = r.put(0u64)
+    motion_check(vk.create_shader_module(device(), r.put(vk.ShaderModuleCreateInfo { code_size: bytes, p_code: code }), 0, out), "Failed to compile SPIR-V shader")
+}
+
+/// A pipeline layout of one set of push descriptors, binding 0 and up of `kinds`, and one range of push constants.
+fn motion_layout(kinds: [u32], stage: u32, push_bytes: u32, set_layout: u64, layout: u64, room: u64) needs { MotionSys } {
+    let r = MotionRoom { at: room }
+    let bindings: Vec<vk.DescriptorSetLayoutBinding> = []
+    for i in 0..kinds.len() { bindings.push(vk.DescriptorSetLayoutBinding { binding: i.to_u32(), descriptor_type: kinds[i], descriptor_count: 1, stage_flags: stage }) }
+    let all = r.put_all(bindings)
+    vk.check(vk.create_descriptor_set_layout(device(), r.put(vk.DescriptorSetLayoutCreateInfo { flags: vk.DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT, binding_count: kinds.len().to_u32(), p_bindings: all }), 0, set_layout), "descriptor set layout")
+    let range = r.put(vk.PushConstantRange { stage_flags: stage, size: push_bytes })
+    vk.check(vk.create_pipeline_layout(device(), r.put(vk.PipelineLayoutCreateInfo { set_layout_count: 1, p_set_layouts: set_layout, push_constant_range_count: 1, p_push_constant_ranges: range }), 0, layout), "pipeline layout")
+}
+
+fn motion_compute_pipeline(code: u64, bytes: u64, layout: u64, out: u64, room: u64) needs { MotionSys } {
+    motion_module(code, bytes, room)
+    let r#module = guest.r64(room)
+    let r = MotionRoom { at: room + 16 }
+    let name = r.put(0x6e_6961_6du64) // "main"
+    let info = r.put(vk.ComputePipelineCreateInfo {
+        stage: vk.PipelineShaderStageCreateInfo { stage: vk.SHADER_STAGE_COMPUTE_BIT, r#module: r#module, p_name: name }
+        layout: guest.r64(layout)
+    })
+    vk.check(vk.create_compute_pipelines(device(), 0, 1, info, 0, out), "compute pipeline")
+    vk.destroy_shader_module(device(), r#module, 0)
+}
+
+fn motion_view(info: vk.ImageViewCreateInfo, room: u64) -> u64 needs { MotionSys } {
+    let r = MotionRoom { at: room }
+    let out = r.put(0u64)
+    vk.check(vk.create_image_view(device(), r.put(info), 0, out), "image view")
+    guest.r64(out)
+}
+
+fn motion_whole(aspect: u32) -> vk.ImageSubresourceRange { vk.ImageSubresourceRange { aspect_mask: aspect, level_count: 1, layer_count: 1 } }
+
+// The handles of a UniqueHandle field are destroyed and forgotten.
+fn motion_drop_view(at: u64) needs { MotionSys } {
+    if guest.r64(at) != 0 { vk.destroy_image_view(device(), guest.r64(at), 0); guest.w64(at, 0) }
+}
+fn motion_drop_pipeline(at: u64) needs { MotionSys } {
+    if guest.r64(at) != 0 { vk.destroy_pipeline(device(), guest.r64(at), 0); guest.w64(at, 0) }
+}
+fn motion_drop_pipeline_layout(at: u64) needs { MotionSys } {
+    if guest.r64(at) != 0 { vk.destroy_pipeline_layout(device(), guest.r64(at), 0); guest.w64(at, 0) }
+}
+fn motion_drop_set_layout(at: u64) needs { MotionSys } {
+    if guest.r64(at) != 0 { vk.destroy_descriptor_set_layout(device(), guest.r64(at), 0); guest.w64(at, 0) }
+}
+fn motion_drop_module(at: u64) needs { MotionSys } {
+    if guest.r64(at) != 0 { vk.destroy_shader_module(device(), guest.r64(at), 0); guest.w64(at, 0) }
+}
+
+/// A barrier for one image, and the room for what vkCmdPipelineBarrier2 gets.
+@repr(C) @derive(Copy)
+struct MotionBarrier { barrier: vk.ImageMemoryBarrier2, info: vk.DependencyInfo = vk.DependencyInfo {} }
+
+@inline fn motion_barrier_now(cmd: u64, at: u64) needs { vk.Sys } {
+    let info = at + std.mem.size_of<vk.ImageMemoryBarrier2>()
+    std.ffi.MutPtr.from_raw<vk.DependencyInfo>(info).write(vk.DependencyInfo { image_memory_barrier_count: 1, p_image_memory_barriers: at })
+    vk.cmd_pipeline_barrier2(cmd, info)
+}
+fn motion_record_barrier(scheduler: u64, barrier: vk.ImageMemoryBarrier2, room: u64) needs { MotionSys } {
+    std.ffi.MutPtr.from_raw<vk.ImageMemoryBarrier2>(room).write(barrier)
+    MotionHost.record(scheduler, MotionOwn.barrier().raw(), room, std.mem.size_of<MotionBarrier>())
+}
+@target(os: "windows")
+@c_fn("bb_gpu_motion_barrier")
+pub fn motion_barrier_c(cmd: u64, data: u64) { provide { std.Unsafe } { provide { vk.Os } { motion_barrier_now(cmd, data) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_motion_drop_views")
+pub fn motion_drop_views_c(a: u64, b: u64, c: u64) {
+    provide { std.Unsafe } { provide { vk.Os } {
+        for view in [a, b, c] { if view != 0 { vk.destroy_image_view(device(), view, 0) } }
+    } }
+}
+
+@target(os: "windows")
+pub shareable extern service MotionOwn {
+    @c_symbol("bb_gpu_motion_barrier") fn barrier() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_motion_drop_views") fn drop_views() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_motion_frame_barrier") fn frame_barrier() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_motion_bind") fn bind() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_scene_blit") fn blit() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_scene_resample") fn resample() -> std.ffi.CFn<u64>;
+
+    @c_symbol("bb_gpu_camera_open") fn camera_open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_camera_close") fn camera_close() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_camera_value") fn camera_value() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_camera_matrices") fn camera_matrices() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_camera_record") fn camera_record() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_camera_constants") fn camera_constants() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_camera_take") fn camera_take() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_camera_display") fn camera_display() -> std.ffi.CFn<u64>;
+
+    @c_symbol("bb_gpu_object_open") fn object_open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_object_close") fn object_close() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_object_frame") fn object_frame() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_object_draw") fn object_draw() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_object_report") fn object_report() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_object_bind") fn object_bind() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_object_attach") fn object_attach() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_object_attached") fn object_attached() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_object_read") fn object_read() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_object_image") fn object_image() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_object_collect") fn object_collect() -> std.ffi.CFn<u64>;
+
+    @c_symbol("bb_gpu_scene_open") fn scene_open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_scene_close") fn scene_close() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_scene_eligible") fn scene_eligible() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_scene_proxy_size") fn scene_proxy_size() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_scene_set_size") fn scene_set_size() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_scene_resolve_all") fn scene_resolve_all() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_scene_native") fn scene_native() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_scene_attachment") fn scene_attachment() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_scene_attached") fn scene_attached() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_scene_read") fn scene_read() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_scene_current") fn scene_current() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_scene_prepare") fn scene_prepare() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_scene_sample") fn scene_sample() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_scene_sampled") fn scene_sampled() -> std.ffi.CFn<u64>;
+}
+
+pub fn motion_ports() -> Vec<guest.Port> needs { MotionOwn } {
+    [
+        guest.Port { name: "gpu_camera_open", at: MotionOwn.camera_open().raw() }
+        guest.Port { name: "gpu_camera_close", at: MotionOwn.camera_close().raw() }
+        guest.Port { name: "gpu_camera_value", at: MotionOwn.camera_value().raw() }
+        guest.Port { name: "gpu_camera_matrices", at: MotionOwn.camera_matrices().raw() }
+        guest.Port { name: "gpu_camera_record", at: MotionOwn.camera_record().raw() }
+        guest.Port { name: "gpu_camera_constants", at: MotionOwn.camera_constants().raw() }
+        guest.Port { name: "gpu_camera_take", at: MotionOwn.camera_take().raw() }
+        guest.Port { name: "gpu_camera_display", at: MotionOwn.camera_display().raw() }
+        guest.Port { name: "gpu_object_open", at: MotionOwn.object_open().raw() }
+        guest.Port { name: "gpu_object_close", at: MotionOwn.object_close().raw() }
+        guest.Port { name: "gpu_object_frame", at: MotionOwn.object_frame().raw() }
+        guest.Port { name: "gpu_object_draw", at: MotionOwn.object_draw().raw() }
+        guest.Port { name: "gpu_object_report", at: MotionOwn.object_report().raw() }
+        guest.Port { name: "gpu_object_bind", at: MotionOwn.object_bind().raw() }
+        guest.Port { name: "gpu_object_attach", at: MotionOwn.object_attach().raw() }
+        guest.Port { name: "gpu_object_attached", at: MotionOwn.object_attached().raw() }
+        guest.Port { name: "gpu_object_read", at: MotionOwn.object_read().raw() }
+        guest.Port { name: "gpu_object_image", at: MotionOwn.object_image().raw() }
+        guest.Port { name: "gpu_object_collect", at: MotionOwn.object_collect().raw() }
+        guest.Port { name: "gpu_scene_open", at: MotionOwn.scene_open().raw() }
+        guest.Port { name: "gpu_scene_close", at: MotionOwn.scene_close().raw() }
+        guest.Port { name: "gpu_scene_eligible", at: MotionOwn.scene_eligible().raw() }
+        guest.Port { name: "gpu_scene_proxy_size", at: MotionOwn.scene_proxy_size().raw() }
+        guest.Port { name: "gpu_scene_set_size", at: MotionOwn.scene_set_size().raw() }
+        guest.Port { name: "gpu_scene_resolve_all", at: MotionOwn.scene_resolve_all().raw() }
+        guest.Port { name: "gpu_scene_native", at: MotionOwn.scene_native().raw() }
+        guest.Port { name: "gpu_scene_attachment", at: MotionOwn.scene_attachment().raw() }
+        guest.Port { name: "gpu_scene_attached", at: MotionOwn.scene_attached().raw() }
+        guest.Port { name: "gpu_scene_read", at: MotionOwn.scene_read().raw() }
+        guest.Port { name: "gpu_scene_current", at: MotionOwn.scene_current().raw() }
+        guest.Port { name: "gpu_scene_prepare", at: MotionOwn.scene_prepare().raw() }
+        guest.Port { name: "gpu_scene_sample", at: MotionOwn.scene_sample().raw() }
+        guest.Port { name: "gpu_scene_sampled", at: MotionOwn.scene_sampled().raw() }
+    ]
+}

@@ -1,0 +1,397 @@
+/// The scene's camera, this frame's and the last one's, and the motion vectors that follow from them for the temporal
+/// upscalers: vk_camera_motion.cpp. BB_DEBUG_MOTION=1 blends the vectors as colours into the frame.
+namespace gpu
+
+const CAMERA_WARNED: u64 = V_CAMERA + 0x10
+const CAMERA_LINES: u64 = V_CAMERA + 0x14
+/// BB_CAMERA_LOG's file; 0 before it was looked for, 1 without one.
+const CAMERA_LOG: u64 = V_CAMERA + 0x18
+/// BB_DEBUG_MOTION: the last two finished frames, each a buffer and its allocation, for the reprojection's check.
+const CAMERA_FRAMES: u64 = V_CAMERA + 0x20
+const CAMERA_FRAME_BYTES: u64 = 3840 * 2160 * 4
+const NO_IMAGE: u32 = 0xffff_ffff
+
+// The shader's push constants: the reprojection (12 floats), the two projections (4 each), the size, the jitters (2
+// each) and the mode.
+const PUSH_PROJ: u64 = 48
+const PUSH_PREV_PROJ: u64 = 64
+const PUSH_SIZE: u64 = 80
+const PUSH_JITTER: u64 = 88
+const PUSH_PREVIOUS_JITTER: u64 = 96
+const PUSH_MODE: u64 = 104
+const PUSH_BYTES: u32 = 108
+
+/// a * b for affine matrices of three rows [R | t].
+@inline fn camera_multiply(out: u64, a: u64, b: u64) needs { std.Unsafe } {
+    for r in 0..3u64 {
+        for c in 0..4u64 {
+            let v: f32 = if c == 3 { guest.rf32(a + r * 16 + 12) } else { 0.0 }
+            for k in 0..3u64 { v += guest.rf32(a + (r * 4 + k) * 4) * guest.rf32(b + (k * 4 + c) * 4) }
+            guest.wf32(out + (r * 4 + c) * 4, v)
+        }
+    }
+}
+
+fn camera_open(this: u64, motion_code: u64, motion_bytes: u64, debug_code: u64, debug_bytes: u64) needs { MotionSys } {
+    motion_open()
+    let overlay = (guest.env("BB_DEBUG_MOTION") ?? "").starts_with("1")
+    guest.w8(this + CAM_DEBUG_OVERLAY, if overlay { 1 } else { 0 })
+    // The upscaler can be switched on in the menu at any time, so the camera is always followed.
+    let upscaler = (guest.env("BB_UPSCALER") ?? "") != "none"
+    guest.w8(this + CAM_FOR_UPSCALER, if upscaler { 1 } else { 0 })
+    if upscaler {
+        motion_layout([vk.DESCRIPTOR_TYPE_SAMPLED_IMAGE, vk.DESCRIPTOR_TYPE_STORAGE_IMAGE, vk.DESCRIPTOR_TYPE_SAMPLED_IMAGE], vk.SHADER_STAGE_COMPUTE_BIT, PUSH_BYTES,
+            this + CAM_MOTION_DESC_LAYOUT + HANDLE_AT, this + CAM_MOTION_PIPELINE_LAYOUT + HANDLE_AT, MOTION_CAMERA_ROOM)
+        motion_compute_pipeline(motion_code, motion_bytes, this + CAM_MOTION_PIPELINE_LAYOUT + HANDLE_AT, this + CAM_MOTION_PIPELINE + HANDLE_AT, MOTION_CAMERA_ROOM)
+    }
+    if !overlay { return }
+    motion_layout([vk.DESCRIPTOR_TYPE_SAMPLED_IMAGE, vk.DESCRIPTOR_TYPE_STORAGE_IMAGE, vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, vk.DESCRIPTOR_TYPE_STORAGE_BUFFER], vk.SHADER_STAGE_COMPUTE_BIT, PUSH_BYTES,
+        this + CAM_DESC_LAYOUT + HANDLE_AT, this + CAM_PIPELINE_LAYOUT + HANDLE_AT, MOTION_CAMERA_ROOM)
+    motion_compute_pipeline(debug_code, debug_bytes, this + CAM_PIPELINE_LAYOUT + HANDLE_AT, this + CAM_OVERLAY_PIPELINE + HANDLE_AT, MOTION_CAMERA_ROOM)
+    for i in 0..2u64 {
+        let r = MotionRoom { at: MOTION_CAMERA_ROOM }
+        let buffer: [u64; 1] = [0]
+        let allocation: [u64; 1] = [0]
+        vk.check(vk.Vma.create_buffer(allocator(), r.put(vk.BufferCreateInfo { size: CAMERA_FRAME_BYTES, usage: vk.BUFFER_USAGE_STORAGE_BUFFER_BIT }),
+            r.put(vk.VmaAllocationCreateInfo { usage: vk.VMA_AUTO_PREFER_DEVICE }), mut buffer, mut allocation, 0), "buffer")
+        guest.w64(CAMERA_FRAMES + i * 16, buffer[0])
+        guest.w64(CAMERA_FRAMES + i * 16 + 8, allocation[0])
+    }
+    guest.say("GPU: camera motion debug overlay on")
+}
+
+fn camera_close(this: u64) needs { MotionSys } {
+    for at in [CAM_MOTION_PIPELINE, CAM_OVERLAY_PIPELINE] { motion_drop_pipeline(this + at + HANDLE_AT) }
+    for at in [CAM_MOTION_PIPELINE_LAYOUT, CAM_PIPELINE_LAYOUT] { motion_drop_pipeline_layout(this + at + HANDLE_AT) }
+    for at in [CAM_MOTION_DESC_LAYOUT, CAM_DESC_LAYOUT] { motion_drop_set_layout(this + at + HANDLE_AT) }
+    for i in 0..2u64 {
+        let frame = CAMERA_FRAMES + i * 16
+        if guest.r64(frame) != 0 { vk.Vma.destroy_buffer(allocator(), guest.r64(frame), guest.r64(frame + 8)); guest.w64(frame, 0) }
+    }
+}
+
+/// depth = z scale + z offset / z is 0 at the near plane.
+fn camera_near(this: u64) -> f32 needs { std.Unsafe } { -guest.rf32(this + CAM_CURRENT_PROJ + 12) / guest.rf32(this + CAM_CURRENT_PROJ + 8) }
+/// It is 1 at the far plane; a z scale of 1 is an infinite one.
+fn camera_far(this: u64, fallback: f32) -> f32 needs { std.Unsafe } {
+    let zs = guest.rf32(this + CAM_CURRENT_PROJ + 8)
+    let zo = guest.rf32(this + CAM_CURRENT_PROJ + 12)
+    let far = if zs < 1.0 { zo / (1.0 - zs) } else { 0.0 }
+    if far > camera_near(this) && far < 1e7 { far } else { fallback }
+}
+fn camera_fov(this: u64) -> f32 needs { MotionSys } { 2.0 * MotionHost.atanf(1.0 / guest.rf32(this + CAM_CURRENT_PROJ + 4)) }
+
+@inline priv fn camera_f(at: u64, i: u64) -> f32 needs { std.Unsafe } { guest.rf32(at + i * 4) }
+
+// Row vectors, v * m: the projection (x scale x, y scale y, z scale z + z offset, z), its inverse, and an affine
+// matrix of three rows.
+priv fn camera_projection(p: u64) -> [f32; 16] needs { std.Unsafe } {
+    [camera_f(p, 0), 0.0, 0.0, 0.0, 0.0, camera_f(p, 1), 0.0, 0.0, 0.0, 0.0, camera_f(p, 2), 1.0, 0.0, 0.0, camera_f(p, 3), 0.0]
+}
+priv fn camera_projection_back(p: u64) -> [f32; 16] needs { std.Unsafe } {
+    [1.0 / camera_f(p, 0), 0.0, 0.0, 0.0, 0.0, 1.0 / camera_f(p, 1), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0 / camera_f(p, 3), 0.0, 0.0, 1.0, -camera_f(p, 2) / camera_f(p, 3)]
+}
+priv fn camera_row_vectors(a: u64) -> [f32; 16] needs { std.Unsafe } {
+    [
+        camera_f(a, 0), camera_f(a, 4), camera_f(a, 8), 0.0, camera_f(a, 1), camera_f(a, 5), camera_f(a, 9), 0.0,
+        camera_f(a, 2), camera_f(a, 6), camera_f(a, 10), 0.0, camera_f(a, 3), camera_f(a, 7), camera_f(a, 11), 1.0,
+    ]
+}
+priv fn camera_multiply4(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    let out: [f32; 16] = [0.0f32; 16]
+    for r in 0..4u64 {
+        for c in 0..4u64 {
+            let v: f32 = 0.0
+            for k in 0..4u64 { v += a[r * 4 + k] * b[k * 4 + c] }
+            out[r * 4 + c] = v
+        }
+    }
+    out
+}
+
+/// For frame generation: the projection, current clip to previous clip, and back; false before there are two cameras.
+fn camera_clip_transforms(this: u64, view_to_clip: u64, forward: u64, back: u64) -> bool needs { std.Unsafe } {
+    let now = this + CAM_CURRENT_PROJ
+    let was = this + CAM_PREVIOUS_PROJ
+    if guest.r8(this + CAM_CURRENT_VALID) == 0 || guest.r8(this + CAM_PREVIOUS_VALID) == 0 { return false }
+    for p in [now, was] { if camera_f(p, 0) == 0.0 || camera_f(p, 1) == 0.0 || camera_f(p, 3) == 0.0 { return false } }
+    let affine = forward // room until the result goes there
+    camera_multiply(affine, this + CAM_PREVIOUS_VIEW, this + CAM_CURRENT_INV_VIEW)
+    let to_was = camera_multiply4(camera_multiply4(camera_projection_back(now), camera_row_vectors(affine)), camera_projection(was))
+    camera_multiply(affine, this + CAM_CURRENT_VIEW, this + CAM_PREVIOUS_INV_VIEW)
+    let to_now = camera_multiply4(camera_multiply4(camera_projection_back(was), camera_row_vectors(affine)), camera_projection(now))
+    std.ffi.MutPtr.from_raw<[f32; 16]>(view_to_clip).write(camera_projection(now))
+    std.ffi.MutPtr.from_raw<[f32; 16]>(forward).write(to_was)
+    std.ffi.MutPtr.from_raw<[f32; 16]>(back).write(to_now)
+    true
+}
+
+fn camera_world(this: u64, inverse_view: u64) -> bool needs { guest.Sys } {
+    if guest.r8(this + CAM_CURRENT_VALID) == 0 { return false }
+    for i in 0..12u64 { if !std.f32.is_finite(camera_f(this + CAM_CURRENT_INV_VIEW, i)) { return false } }
+    let _ = guest.Kernel.copy(inverse_view, this + CAM_CURRENT_INV_VIEW, 48)
+    true
+}
+
+/// The projections, now and before, and row Z of previous view * inverse view.
+fn camera_taa(this: u64, out: u64) needs { guest.Sys } {
+    let m = MOTION_CAMERA_ROOM + 0xf00
+    camera_multiply(m, this + CAM_PREVIOUS_VIEW, this + CAM_CURRENT_INV_VIEW)
+    let _ = guest.Kernel.copy(out, this + CAM_CURRENT_PROJ, 16)
+    let _ = guest.Kernel.copy(out + 16, this + CAM_PREVIOUS_PROJ, 16)
+    let _ = guest.Kernel.copy(out + 32, m + 32, 16)
+}
+
+/// The push constants at `at`.
+priv fn camera_push(this: u64, at: u64, width: u32, height: u32, mode: u32) needs { guest.Sys } {
+    camera_multiply(at, this + CAM_PREVIOUS_VIEW, this + CAM_CURRENT_INV_VIEW)
+    let _ = guest.Kernel.copy(at + PUSH_PROJ, this + CAM_CURRENT_PROJ, 16)
+    let _ = guest.Kernel.copy(at + PUSH_PREV_PROJ, this + CAM_PREVIOUS_PROJ, 16)
+    guest.wf32(at + PUSH_SIZE, width.to_f32())
+    guest.wf32(at + PUSH_SIZE + 4, height.to_f32())
+    guest.w64(at + PUSH_JITTER, guest.r64(this + CAM_JITTER))
+    guest.w64(at + PUSH_PREVIOUS_JITTER, guest.r64(this + CAM_PREVIOUS_JITTER))
+    guest.w32(at + PUSH_MODE, mode)
+}
+
+priv fn camera_write(binding: u32, kind: u32, image: u64, buffer: u64) -> vk.WriteDescriptorSet {
+    vk.WriteDescriptorSet { dst_binding: binding, descriptor_count: 1, descriptor_type: kind, p_image_info: image, p_buffer_info: buffer }
+}
+
+/// The motion vectors of the whole image: from `depth_view` into `motion_view` (both in the general layout), in
+/// pixels, previous minus current; the objects' own where there are some.
+fn camera_record(this: u64, cmd: u64, depth_view: u64, motion_view: u64, width: u32, height: u32) needs { MotionSys } {
+    let object = guest.r64(this + CAM_OBJECT_MOTION)
+    let object_view = depth_view
+    let valid = false
+    if object != 0 && guest.r8(object + OBJECT_ENABLED) != 0 {
+        let read = object_prepare_read(object, cmd, width, height)
+        object_view = read.0
+        valid = read.1
+    }
+    let r = MotionRoom { at: MOTION_CAMERA_ROOM }
+    let push = r.at
+    r.at += 112
+    camera_push(this, push, width, height, if valid { 1 } else { 0 })
+    let depth = r.put(vk.DescriptorImageInfo { image_view: depth_view, image_layout: vk.IMAGE_LAYOUT_GENERAL })
+    let motion = r.put(vk.DescriptorImageInfo { image_view: motion_view, image_layout: vk.IMAGE_LAYOUT_GENERAL })
+    let objects = r.put(vk.DescriptorImageInfo { image_view: object_view, image_layout: vk.IMAGE_LAYOUT_GENERAL })
+    let writes = r.put([
+        camera_write(0, vk.DESCRIPTOR_TYPE_SAMPLED_IMAGE, depth, 0)
+        camera_write(1, vk.DESCRIPTOR_TYPE_STORAGE_IMAGE, motion, 0)
+        camera_write(2, vk.DESCRIPTOR_TYPE_SAMPLED_IMAGE, objects, 0)
+    ])
+    let layout = guest.r64(this + CAM_MOTION_PIPELINE_LAYOUT + HANDLE_AT)
+    vk.cmd_bind_pipeline(cmd, vk.PIPELINE_BIND_POINT_COMPUTE, guest.r64(this + CAM_MOTION_PIPELINE + HANDLE_AT))
+    vk.cmd_push_descriptor_set(cmd, vk.PIPELINE_BIND_POINT_COMPUTE, layout, 0, 3, writes)
+    vk.cmd_push_constants(cmd, layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES, push)
+    vk.cmd_dispatch(cmd, (width + 7) / 8, (height + 7) / 8, 1)
+}
+
+/// BB_CAMERA_LOG=FILE: "seconds x y z" of the main camera each frame, to measure movement against the frame rate.
+@cold priv fn camera_log(this: u64) needs { MotionSys } {
+    if guest.r64(CAMERA_LOG) == 0 {
+        let path = guest.env("BB_CAMERA_LOG") ?? ""
+        let file = if path == "" { 0u64 } else { let b = std.bytes.of_str(path); b.push(0); MotionHost.fopen(b, b"w\0") }
+        guest.w64(CAMERA_LOG, if file == 0 { 1 } else { file })
+    }
+    let file = guest.r64(CAMERA_LOG)
+    if file == 1 { return }
+    let ticks: u64 = 0
+    let per_second: u64 = 1
+    let _ = guest.Kernel.counter(mut ticks)
+    let _ = guest.Kernel.frequency(mut per_second)
+    let ns = ticks / per_second * 1_000_000_000 + ticks % per_second * 1_000_000_000 / per_second
+    let line = std.text.fmt_f64_fixed_ties_even(ns.to_f64() / 1e9, 6)
+    for i in [3u64, 7, 11] {
+        line.push(" ")
+        line.push(std.text.fmt_f64_fixed_ties_even(camera_f(this + CAM_CURRENT_INV_VIEW, i).to_f64(), 4))
+    }
+    line.push("\n")
+    let b = std.bytes.of_str(line)
+    let _ = MotionHost.fwrite(b, 1, b.len(), file)
+    let _ = MotionHost.fflush(file)
+}
+
+/// A bound constant buffer of 864 bytes. The scene's has the far plane 3000, one over it, and the render size.
+/// The first one of a frame is the main camera: true for that, `camera_take` is then to be called.
+fn camera_constants(this: u64, data: u64) -> bool needs { std.Unsafe } {
+    if camera_f(data, 0) != 3000.0 || camera_f(data, 4) < 64.0 || camera_f(data, 5) < 64.0 || std.f32.abs(camera_f(data, 1) * camera_f(data, 0) - 1.0) > 1e-3 { return false }
+    guest.r8(this + CAM_FRAME_HAS_CAMERA) == 0
+}
+fn camera_take(this: u64, data: u64) needs { MotionSys } {
+    let _ = guest.Kernel.copy(this + CAM_PREVIOUS, this + CAM_CURRENT, CAM_PREVIOUS - CAM_CURRENT)
+    let _ = guest.Kernel.copy(this + CAM_CURRENT_VIEW, data + 8 * 4, 48)
+    let _ = guest.Kernel.copy(this + CAM_CURRENT_INV_VIEW, data + 180 * 4, 48)
+    if guest.r64(CAMERA_LOG) != 1 { camera_log(this) }
+    let x = camera_f(data, 52)
+    let y = camera_f(data, 57)
+    guest.wf32(this + CAM_CURRENT_PROJ, x)
+    guest.wf32(this + CAM_CURRENT_PROJ + 4, y)
+    guest.wf32(this + CAM_CURRENT_PROJ + 8, camera_f(data, 62))
+    guest.wf32(this + CAM_CURRENT_PROJ + 12, camera_f(data, 63))
+    guest.w8(this + CAM_CURRENT_VALID, if x != 0.0 && y != 0.0 { 1 } else { 0 })
+    let width = std.f32.to_u32_sat(camera_f(data, 4))
+    let height = std.f32.to_u32_sat(camera_f(data, 5))
+    if width != guest.r32(this + CAM_RENDER_SIZE) || height != guest.r32(this + CAM_RENDER_SIZE + 4) {
+        guest.say("Camera motion: scene render size ${width}x$height")
+        guest.w32(this + CAM_RENDER_SIZE, width)
+        guest.w32(this + CAM_RENDER_SIZE + 4, height)
+    }
+    guest.w8(this + CAM_FRAME_HAS_CAMERA, 1)
+}
+
+/// The pass that copies the finished frame `frame` to the display: its depth and camera are complete.
+fn camera_display(this: u64, frame: u32) needs { MotionSys } {
+    if guest.r8(this + CAM_DEBUG_OVERLAY) != 0 && frame != NO_IMAGE && guest.r32(this + CAM_DEPTH_ID) != NO_IMAGE
+        && guest.r8(this + CAM_CURRENT_VALID) != 0 && guest.r8(this + CAM_PREVIOUS_VALID) != 0 { camera_overlay(this, frame) }
+    if guest.r8(this + CAM_FRAME_HAS_CAMERA) == 0 {
+        guest.w8(this + CAM_CURRENT_VALID, 0)
+        guest.w8(this + CAM_PREVIOUS_VALID, 0)
+    }
+    guest.w8(this + CAM_FRAME_HAS_CAMERA, 0)
+    guest.w32(this + CAM_DEPTH_ID, NO_IMAGE)
+}
+
+/// As printf's %g.
+pub fn motion_g(v: f64) -> str {
+    if v == 0.0 { return if std.f64.to_bits(v) != 0 { "-0" } else { "0" } }
+    if !std.f64.is_finite(v) { return if std.f64.is_nan(v) { "nan" } else if v < 0.0 { "-inf" } else { "inf" } }
+    let sci = std.text.fmt_f64_sci(v, 5)
+    let parts = sci.split("e")
+    let power = std.num.parse_i64(parts[1].replace("+", "")) catch { _ => 0i64 }
+    if power >= -4 && power < 6 { return motion_no_zeros(std.text.fmt_f64_fixed_ties_even(v, (5 - power).to_u64())) }
+    let size = if power < 0 { -power } else { power }
+    "${motion_no_zeros(parts[0].clone())}e${if power < 0 { "-" } else { "+" }}${if size < 10 { "0" } else { "" }}$size"
+}
+priv fn motion_no_zeros(s: str) -> str {
+    if !s.contains(".") { return s.clone() }
+    let n = s.len()
+    while s.byte(n - 1) == '0' { n -= 1 }
+    if s.byte(n - 1) == '.' { n -= 1 }
+    s[0..n].clone()
+}
+
+/// Three rows of four, the last column with `last` places in 9 columns, the others %8.4f.
+priv fn camera_rows(at: u64, last: u64) -> str needs { std.Unsafe } {
+    let line = ""
+    for i in 0..12u64 {
+        if i != 0 { line.push(if i % 4 == 0 { " | " } else { " " }) }
+        let end = i % 4 == 3
+        std.text.push_pad_start(mut line, std.text.fmt_f64_fixed_ties_even(camera_f(at, i).to_f64(), if end { last } else { 4 }), if end { 9 } else { 8 }, std.text.Char(32))
+    }
+    line
+}
+priv fn camera_four(at: u64) -> str needs { std.Unsafe } {
+    "${motion_g(camera_f(at, 0).to_f64())} ${motion_g(camera_f(at, 1).to_f64())} ${motion_g(camera_f(at, 2).to_f64())} ${motion_g(camera_f(at, 3).to_f64())}"
+}
+
+/// BB_DEBUG_MOTION=1: the vectors as colours over the finished frame.
+priv fn camera_overlay(this: u64, frame: u32) needs { MotionSys } {
+    let depth = MotionHost.image(guest.r64(this + CAM_TEXTURE_CACHE), guest.r32(this + CAM_DEPTH_ID))
+    let color = MotionHost.image(guest.r64(this + CAM_TEXTURE_CACHE), frame)
+    let depth_format = guest.r32(depth + IMAGE_INFO + INFO_PIXEL_FORMAT)
+    let color_format = guest.r32(color + IMAGE_INFO + INFO_PIXEL_FORMAT)
+    let width = guest.r32(color + IMAGE_INFO + INFO_SIZE_WIDTH)
+    let height = guest.r32(color + IMAGE_INFO + INFO_SIZE_HEIGHT)
+    let depth_width = guest.r32(depth + IMAGE_INFO + INFO_SIZE_WIDTH)
+    let depth_height = guest.r32(depth + IMAGE_INFO + INFO_SIZE_HEIGHT)
+    if depth_format != vk.FORMAT_D32_SFLOAT && depth_format != vk.FORMAT_D32_SFLOAT_S8_UINT || color_format != vk.FORMAT_R8G8B8A8_UNORM
+        || guest.r32(color + IMAGE_USAGE_FLAGS) & vk.IMAGE_USAGE_STORAGE_BIT == 0 || width != depth_width || height != depth_height {
+        if guest.r32(CAMERA_WARNED) == 0 {
+            guest.w32(CAMERA_WARNED, 1)
+            guest.say("Camera motion: overlay skipped (depth ${motion_format_name(depth_format)}, frame ${motion_format_name(color_format)} ${width}x$height)")
+        }
+        return
+    }
+    let depth_view = motion_view(vk.ImageViewCreateInfo {
+        image: guest.r64(guest.r64(depth + IMAGE_BACKING) + UNIQUE_IMAGE_IMAGE)
+        view_type: vk.IMAGE_VIEW_TYPE_2D, format: depth_format, subresource_range: motion_whole(vk.IMAGE_ASPECT_DEPTH_BIT)
+    }, MOTION_CAMERA_ROOM)
+    let color_view = motion_view(vk.ImageViewCreateInfo {
+        image: guest.r64(guest.r64(color + IMAGE_BACKING) + UNIQUE_IMAGE_IMAGE)
+        view_type: vk.IMAGE_VIEW_TYPE_2D, format: vk.FORMAT_R8G8B8A8_UNORM, subresource_range: motion_whole(vk.IMAGE_ASPECT_COLOR_BIT)
+    }, MOTION_CAMERA_ROOM)
+
+    let scheduler = guest.r64(this + CAM_SCHEDULER)
+    let runtime = guest.r64(this + CAM_RUNTIME)
+    MotionHost.end_rendering(scheduler)
+    MotionHost.transit(runtime, depth, vk.IMAGE_LAYOUT_GENERAL, vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, vk.ACCESS_2_SHADER_READ_BIT, -1)
+    MotionHost.transit(runtime, color, vk.IMAGE_LAYOUT_GENERAL, vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, vk.ACCESS_2_SHADER_READ_BIT | vk.ACCESS_2_SHADER_WRITE_BIT, -1)
+    MotionHost.flush_barriers(runtime)
+
+    let r = MotionRoom { at: MOTION_CAMERA_ROOM }
+    let push = r.at
+    r.at += 112
+    camera_push(this, push, width, height, if motion_disabled(1u64 << 20) { 1 } else if motion_disabled(1u64 << 21) { 2 } else if motion_disabled(1u64 << 22) { 3 } else if motion_disabled(1u64 << 23) { 4 } else { 0 })
+    let lines = (guest.r32(CAMERA_LINES) + 1) % 200
+    guest.w32(CAMERA_LINES, lines)
+    if lines == 0 {
+        guest.say("Camera motion: proj ${camera_four(push + PUSH_PROJ)} prev ${camera_four(push + PUSH_PREV_PROJ)}\n  view  ${camera_rows(this + CAM_CURRENT_VIEW, 3)}\n  reproj ${camera_rows(push, 4)}\n  depth ${motion_format_name(depth_format)} ${depth_width}x$depth_height, frame ${width}x$height")
+    }
+    let index = guest.r32(this + CAM_FRAME_INDEX)
+    guest.w32(this + CAM_FRAME_INDEX, index ^ 1)
+    let before = guest.r64(CAMERA_FRAMES + (index ^ 1).to_u64() * 16)
+    let next = guest.r64(CAMERA_FRAMES + index.to_u64() * 16)
+    let depth_info = r.put(vk.DescriptorImageInfo { image_view: depth_view, image_layout: vk.IMAGE_LAYOUT_GENERAL })
+    let color_info = r.put(vk.DescriptorImageInfo { image_view: color_view, image_layout: vk.IMAGE_LAYOUT_GENERAL })
+    let before_info = r.put(vk.DescriptorBufferInfo { buffer: before, range: CAMERA_FRAME_BYTES })
+    let next_info = r.put(vk.DescriptorBufferInfo { buffer: next, range: CAMERA_FRAME_BYTES })
+    let writes = r.put([
+        camera_write(0, vk.DESCRIPTOR_TYPE_SAMPLED_IMAGE, depth_info, 0)
+        camera_write(1, vk.DESCRIPTOR_TYPE_STORAGE_IMAGE, color_info, 0)
+        camera_write(2, vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, 0, before_info)
+        camera_write(3, vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, 0, next_info)
+    ])
+    let cmd = MotionHost.command_buffer(scheduler)
+    let layout = guest.r64(this + CAM_PIPELINE_LAYOUT + HANDLE_AT)
+    vk.cmd_bind_pipeline(cmd, vk.PIPELINE_BIND_POINT_COMPUTE, guest.r64(this + CAM_OVERLAY_PIPELINE + HANDLE_AT))
+    vk.cmd_push_descriptor_set(cmd, vk.PIPELINE_BIND_POINT_COMPUTE, layout, 0, 4, writes)
+    vk.cmd_push_constants(cmd, layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES, push)
+    // The last dispatch wrote the previous frame's buffer.
+    let shader = vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+    let barrier = r.put(vk.MemoryBarrier2 { src_stage_mask: shader, src_access_mask: vk.ACCESS_2_SHADER_WRITE_BIT, dst_stage_mask: shader, dst_access_mask: vk.ACCESS_2_SHADER_READ_BIT | vk.ACCESS_2_SHADER_WRITE_BIT })
+    vk.cmd_pipeline_barrier2(cmd, r.put(vk.DependencyInfo { memory_barrier_count: 1, p_memory_barriers: barrier }))
+    vk.cmd_dispatch(cmd, (width + 7) / 8, (height + 7) / 8, 1)
+    MotionHost.defer(scheduler, MotionOwn.drop_views().raw(), depth_view, color_view, 0)
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_camera_open")
+pub fn camera_open_c(this: u64, motion_code: u64, motion_bytes: u64, debug_code: u64, debug_bytes: u64) {
+    provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { camera_open(this, motion_code, motion_bytes, debug_code, debug_bytes) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_camera_close")
+pub fn camera_close_c(this: u64) { provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { camera_close(this) } } }
+/// 0: the vertical field of view, 1: the near plane, 2: the far plane or `fallback`.
+@target(os: "windows")
+@c_fn("bb_gpu_camera_value")
+pub fn camera_value_c(this: u64, what: u32, fallback: f32) -> f32 {
+    provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } {
+        match what { 0 => camera_fov(this), 1 => camera_near(this), _ => camera_far(this, fallback) }
+    } }
+}
+/// 0: the world camera into `a`, 1: the clip transforms into `a`, `b` and `c`, 2: what TAA needs into `a`.
+@target(os: "windows")
+@c_fn("bb_gpu_camera_matrices")
+pub fn camera_matrices_c(this: u64, what: u32, a: u64, b: u64, c: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let done = match what { 0 => camera_world(this, a), 1 => camera_clip_transforms(this, a, b, c), _ => { camera_taa(this, a); true } }
+        if done { 1 } else { 0 }
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_camera_record")
+pub fn camera_record_c(this: u64, cmd: u64, depth_view: u64, motion_view: u64, width: u32, height: u32) {
+    provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { camera_record(this, cmd, depth_view, motion_view, width, height) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_camera_constants")
+pub fn camera_constants_c(this: u64, data: u64) -> u32 { provide { std.Unsafe } { if camera_constants(this, data) { 1 } else { 0 } } }
+@target(os: "windows")
+@c_fn("bb_gpu_camera_take")
+pub fn camera_take_c(this: u64, data: u64) { provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { camera_take(this, data) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_camera_display")
+pub fn camera_display_c(this: u64, frame: u32) { provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { camera_display(this, frame) } } }
