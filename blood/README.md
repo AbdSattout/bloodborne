@@ -20,30 +20,29 @@ other installation of the port.
 | Loader: maps the game, links its imports, handles faults, starts and restarts it | Blood |
 | Calls between the PlayStation's and Windows' conventions | Blood, writing the machine code |
 | The system's services: memory, threads, locks, files, saves, sound, pads, small ones | Blood |
-| Graphics | C++, from the original port; the first functions are Blood ([plan](GRAPHICS.md)) |
+| Graphics, with the shader recompiler | Blood, after shadPS4 and the original port ([how](GRAPHICS.md)) |
 | Preparing the game's files, and mods, patches and save backups | Blood |
-| Online play | Blood, after shadPS4 and shadNet; the router (UPnP) is C++. Not in the launcher yet, and not tried with a real server ([how](ONLINE.md)) |
-| Vulkan, SDL, FFmpeg, DLSS and FSR | libraries |
+| Online play | Blood, after shadPS4 and shadNet. Not in the launcher yet, and not tried with a real server ([how](ONLINE.md)) |
+| Vulkan with its memory allocator (VMA), SDL, FFmpeg, FSR, DLSS, LibAtrac9, Dear ImGui, stb_truetype, xxHash, miniupnpc | libraries, called from Blood |
 
 The game itself is the PlayStation 4 program. Its machine code runs as it is.
 
 ## Building
 
-`host/build.sh` builds what is not Blood yet into `bbhost.dll`, in the MSYS2 setup the original port
-describes. `tools/release.sh --pack 0.0.1` then builds and packs the rest.
+`host/build.sh` builds the libraries that have no DLL of their own into `bbhost.dll`, in the MSYS2 setup the original
+port describes. Nothing in it is the port's. `tools/release.sh --pack 0.0.1` then builds and packs the rest.
 
     guest/               raw memory, atomics and locks for the runtime, and the table of the game's imports
     runtime/             the PlayStation's system services, a file for each of the original's src/runtime_*.c
     vk/                  Vulkan for Blood, made from vk.xml; vk_smoke/ tries it without the game
-    gpu/                 the graphics that are Blood already; GRAPHICS.md is the plan for the rest
-    host/ported_gpu/     what is left in C++ of the graphics files Blood has replaced
+    gpu/                 the graphics (GRAPHICS.md); its shaders' SPIR-V is made by tools/shaders.py
+    host/                bbhost.dll: which functions of the libraries it has (bbhost.def), and how it is built
     gpu_tests/           runs graphics pieces in Blood and in the original's C++, and compares
     net/                 online play (ONLINE.md). net_gen/ writes
                          its messages from the .proto file, net_tests/ compares it with the original's C++
-    host/ported_net/     what is left in C++ of online play: the router
-    host/ported/         what is left in C of the services Blood has replaced
     shader/              the shader recompiler (SHADER.md)
     tests/               runs services in Blood and in the original's C, and compares
+    ports/               the runtime's functions by their C names, for the tests
     bridge/              machine code between the two calling conventions, and the memory it lives in
     loader/              bb-blood.exe, which replaces src/probe.c
     prep/                bb-prep.exe, which prepares the game's files and runs the game; see its README

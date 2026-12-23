@@ -36,7 +36,7 @@ shaders of the game" below).
   RuntimeInfo, besides `decode`, `cfg`, `lengths`, `resources`, `resources.9` and `spirv`.
 
 Files are named sections of 32-bit words. The structures are written field by field in the order of
-`host/ported_gpu/bb_shader_words.h`, which `shader/gen_record.blood` reads and writes; the program's form is described in
+`shader/ref/bb_shader_words.h`, which `shader/gen_record.blood` reads and writes; the program's form is described in
 `shader/image.blood`.
 
 More shaders: a build of commit `d1919ad`, the last with the C++ recompiler in the game, and `BB_SHADER_CAPTURE=<folder>` make

@@ -5,8 +5,8 @@ says what of it was needed, how the parts hang together, how they are tested wit
 and what is left. `PORTING.md` has the rules of all ports.
 
 **In short.** Pieces 1 to 19 are done: **all 165 functions the game imports from this side are Blood** (`net/`), and so is what
-is known of the game. One file of `bbnet` is left in `bbhost.dll`: `net_upnp.cpp` with miniupnpc, which asks the router, behind the
-four functions of `host/ported_net/router.cpp`. The rest is not even built for the game, and 47 DLLs of abseil, protobuf and
+is known of the game. The router is asked by `net/router.blood` through miniupnpc, a C library in `bbhost.dll`. Nothing of
+`bbnet` is built for the game any more, and 47 DLLs of abseil, protobuf and
 libssl are gone from it, which were loaded at every start, offline too.
 
 **No real server has been asked and nobody has played with it.** Offline none of this code runs, and Blood's launcher always
@@ -46,7 +46,7 @@ For whoever changes something here.
 | `net/score.blood` | piece 13: the game's 14 functions for score boards and their replies |
 | `net_tests/talk.blood` | the shadNet server of the tests: plays a script, notes what it hears, serves several at once. Its header says how to use it |
 | `net/codec.blood`, `net/stream.blood`, `net/transport.blood`, `net/transport_p2p.blood` | pieces 1, 2 and 7: packets and keys, streams, the UDP socket between players with everything on it. `net/objects_peer.blood` gives its sockets the ids of piece 4 |
-| `net/pc.blood`, `net/netctl.blood`, `net/resolver.blood` | piece 5: this PC's addresses, `sceNetCtl`, names to addresses; `pc.blood` also asks the router |
+| `net/pc.blood`, `net/netctl.blood`, `net/resolver.blood` | piece 5: this PC's addresses, `sceNetCtl`, names to addresses |
 | `net/manager.blood`, `net/auth.blood`, `net/lookup.blood` | piece 12: the player's account, the ticket for the game's web server, who a name is |
 | `net/signaling.blood`, `net/signaling_calls.blood`, `net/signaling_rooms.blood` | pieces 14 and 15: how two players find each other, the game's 7 functions for it, and what it needs of the rooms |
 | `net/rooms.blood`, `net/room_requests.blood`, `net/room_answers.blood`, `net/room_contexts.blood`, `net/room_cache.blood` | pieces 16 to 18: the game's 27 matching functions, what goes to the server and comes back, the trees for the game's callbacks and the thread that calls them, and what is known of the rooms |
@@ -54,8 +54,8 @@ For whoever changes something here.
 | `net/translate*.blood`, `net/objects*.blood`, `net/net.blood`, `net/net_options.blood` | pieces 3, 4 and 6: the console's numbers as Windows', ids for sockets, epolls and lookups, and the game's 35 `sceNet` functions on them |
 | `net_tests/` | Blood and C++ on the same input in one process, with servers on 127.0.0.1 (`loopback.blood`); compares results and log lines. `doors.blood` gives the original's C++ what it asks of Blood |
 | `net_tests/together.blood`, `net_tests/players.blood` | **the whole**: two players in two processes, both Blood, and a shadNet server for several. They sign in, write and read scores, find each other's room, shake hands, send datagrams and 300,000 bytes of stream each way, leave and end |
-| `net_tests/router.blood` | a router on 127.0.0.1 for the C++ that is left, and how a process ends that has asked one |
-| `host/ported_net/router.cpp` | that C++: `net_upnp.cpp`, but for how its one object is made |
+| `net/router.blood` | opens the port on the router: `net_upnp.cpp`, with miniupnpc for the protocol |
+| `net_tests/router.blood` | a router on 127.0.0.1 for it, and how a process ends that has asked one |
 
 ## Building and testing
 
@@ -134,7 +134,7 @@ owned nearly all NP state, matching's and signaling's too; in Blood each piece h
 | signaling activation | asks the server for a peer's address (waits for the reply, so it has its own thread) | no |
 | "SceNpMatching2Ex", signaling's dispatcher | **guest threads**: they call the game's callbacks for rooms and peers | yes |
 | one for each HTTP request, one for each name lookup | the work, then ends | no |
-| the router's two (C++) | look for the router; wait for that and open the port | no |
+| the router's two | look for the router; wait for that and open the port | no |
 | the game's own | everything else. State changes of NP and NetCtl reach the game only inside `sceNpCheckCallback` and `sceNetCtlCheckCallback` | |
 
 **State.** Every piece has a block of variables (`memory.blood`) behind its own locks. **At most** 128 sockets.
@@ -191,7 +191,7 @@ password goes in clear text: do not log requests.
 | OpenSSL (libcrypto and zlib stay in the release: ffmpeg's DLLs need them) | http (TLS), p2p_crypto | HMAC-SHA1 is in `std.crypto`. Its AES is only public as AES-GCM, so the AES of a block comes from Windows' BCrypt, which `net/` links; CFB is a loop around it. Random bytes: BCrypt too |
 | cpp-httplib, zlib | http | **WinHTTP**, which `win/http.blood` already uses for the launcher: TLS, keep-alive, gzip, Windows' certificates. That also makes `windows_trust.h` needless: it teaches OpenSSL Windows' roots |
 | wepoll | host_net | `WSAPoll` over the sockets of one epoll, at most 128, and a loopback pair to wake it |
-| miniupnpc | net_upnp | stays, behind the glue (`host/ported_net/router.cpp`): see "Not to be ported" |
+| miniupnpc | net_upnp | stays a library: see "Not to be ported" |
 | Boost, fmt, nlohmann, magic_enum | everywhere | not needed |
 
 Blood's own `tls` speaks TLS 1.3 only and `http` stands on it; what the community server speaks is not known here, and
@@ -272,10 +272,9 @@ no reached one calls. Static reach is generous in three places, where the port c
 
 IPv6, Linux and macOS branches go.
 
-**UPnP stays in C++** (`net_upnp.cpp`, 180 lines, and miniupnpc), decided in piece 5. It cannot go: `BB_UPNP` is off when
+**miniupnpc stays a library**; what `net_upnp.cpp` did with it is `net/router.blood`. UPnP cannot go: `BB_UPNP` is off when
 nothing sets it, but the original's launcher sets it to 1 (`online_upnp`), and without it a host behind a router is
-reached only through the relay or a port opened by hand. It gains nothing to move: miniupnpc is linked into `bbhost.dll`,
-so no DLL would go, and a new version could only be tested with a real router.
+reached only through the relay or a port opened by hand. A protocol of our own could only be tested with real routers.
 
 ## Differences known
 
@@ -309,7 +308,7 @@ so no DLL would go, and a new version could only be tested with a real router.
   addresses behind the relay. An address in `BB_P2P_ADDRESS` that is none leaves the players' network off.
 - Blood's `proto` refuses a message with a number of more than 64 bits, a field number of more than 29, or a field of the
   wrong kind; protobuf drops the upper bits, or keeps the field as unknown. No encoder writes such.
-- The router: `BB_UPNP_URL` is new. Its C++ object is never destroyed, so its threads cannot hold up the end of the process.
+- The router: `BB_UPNP_URL` is new. Its threads cannot hold up the end of the process.
   A port that was opened is closed when the game calls `exit` or the transport stops. As in the original it stays open
   on the router when the window is closed or the game restarts: both end the process at once. The next start asks for the
   same port again.
