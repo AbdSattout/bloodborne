@@ -1,0 +1,852 @@
+/// Video out: the game's display buffers and its flips. A flip becomes a frame on the command thread and waits here
+/// for its time; the present thread takes it then, tells the game, and hands it to the thread that shows it. From
+/// videoout/driver.cpp and videoout/video_out.cpp: the 8 functions the game imports and the 2 that gnm calls. The
+/// rest of the graphics is behind a table of functions (host/ported_gpu/video_out_world.h).
+///
+/// The port keeps C++'s layout, because the command processor waits for its labels.
+namespace gpu
+
+const VO_WORLD: u64 = V_VIDEO_OUT
+/// The queue of flips: ends of a ring, counted up for good.
+const VO_LOCK: u64 = V_VIDEO_OUT + 8
+const VO_ARRIVED: u64 = V_VIDEO_OUT + 16
+const VO_FIRST: u64 = V_VIDEO_OUT + 24
+const VO_LAST: u64 = V_VIDEO_OUT + 32
+/// The same for the thread that shows frames.
+const SHOW_LOCK: u64 = V_VIDEO_OUT + 40
+const SHOW_ARRIVED: u64 = V_VIDEO_OUT + 48
+const SHOW_FIRST: u64 = V_VIDEO_OUT + 56
+const SHOW_LAST: u64 = V_VIDEO_OUT + 64
+const SHOW_BUSY: u64 = V_VIDEO_OUT + 72
+/// 0 with BB_PRESENT_THREAD=0: the present thread shows frames itself.
+const SHOW_APART: u64 = V_VIDEO_OUT + 80
+const VO_STOP: u64 = V_VIDEO_OUT + 88
+const VO_PRESENT_THREAD: u64 = V_VIDEO_OUT + 96
+const VO_SHOW_THREAD: u64 = V_VIDEO_OUT + 104
+const VO_EVENTS: u64 = V_VIDEO_OUT + 112
+const VO_LATE_LABELS: u64 = V_VIDEO_OUT + 120
+/// The performance counter's ticks a second.
+const VO_TICKS: u64 = V_VIDEO_OUT + 128
+/// The only port there is: handle 1.
+pub const VO_PORT: u64 = V_VIDEO_OUT + 0x1000
+
+// A flip in the queue.
+const REQUESTS: u64 = V_VIDEO_OUT + 0x2000
+const REQUEST_FRAME: u64 = 0
+const REQUEST_ARG: u64 = 8
+const REQUEST_INDEX: u64 = 16
+const REQUEST_EOP: u64 = 20
+const REQUEST_BYTES: u64 = 24
+// A frame to show; without one, a blank.
+const JOBS: u64 = V_VIDEO_OUT + 0x4000
+const JOB_FRAME: u64 = 0
+const JOB_HDR: u64 = 8
+const JOB_BYTES: u64 = 16
+/// Places in each ring. The presenter has far fewer frames.
+const RING: u64 = 256
+/// The game's event queues that want to know of flips.
+const EVENTS: u64 = V_VIDEO_OUT + 0x5000
+const EVENT_ROOM: u64 = 512
+
+const MAX_BUFFERS: u32 = 16
+const MAX_GROUPS: u32 = 4
+
+const VO_INVALID_VALUE: u32 = 0x8029_0001
+const VO_INVALID_ADDRESS: u32 = 0x8029_0002
+const VO_INVALID_PITCH: u32 = 0x8029_0004
+const VO_INVALID_TILING_MODE: u32 = 0x8029_0007
+const VO_INVALID_ASPECT_RATIO: u32 = 0x8029_0008
+const VO_RESOURCE_BUSY: u32 = 0x8029_0009
+const VO_INVALID_INDEX: u32 = 0x8029_000a
+const VO_INVALID_HANDLE: u32 = 0x8029_000b
+const VO_INVALID_EVENT_QUEUE: u32 = 0x8029_000c
+const VO_NO_EMPTY_SLOT: u32 = 0x8029_000f
+const VO_SLOT_OCCUPIED: u32 = 0x8029_0010
+const VO_FLIP_QUEUE_FULL: u32 = 0x8029_0012
+/// What the original's guard gave for a C++ exception.
+const VO_EIO: u32 = 0x8002_0005
+
+// `VideoOutWorld`.
+const W_VBLANK_HZ: u64 = 0
+const W_FRAME_LIMIT: u64 = 8
+const W_FLIP_LIMIT: u64 = 16
+const W_SET_PORT: u64 = 24
+const W_SEND_FLIP: u64 = 32
+const W_ON_FLIP_IRQ: u64 = 40
+const W_PRESENT: u64 = 48
+const W_PRESENT_BLANK: u64 = 56
+const W_PREPARE: u64 = 64
+const W_PREPARE_BLANK: u64 = 72
+const W_SURFACE: u64 = 80
+const W_CAPTURE_BUFFER: u64 = 88
+const W_CAPTURE_FLIP: u64 = 96
+const W_HANG_FLIP: u64 = 104
+const W_SUBMIT_END: u64 = 112
+const W_GPU_WORK: u64 = 120
+const W_PACING: u64 = 128
+const W_PRESENT_TARGET: u64 = 136
+const W_PRESENT_SHOWN: u64 = 144
+const W_VBLANKS_PER_FLIP: u64 = 152
+const W_EVENT_ADD: u64 = 160
+const W_EVENT_TRIGGER: u64 = 168
+const W_EVENT_REMOVE: u64 = 176
+const W_PROCESS_TIME: u64 = 184
+const W_TSC: u64 = 192
+const W_LOGS: u64 = 200
+const W_LOG: u64 = 208
+const W_SLEEP_ACCURATE: u64 = 216
+const W_SLEEP_PRECISE: u64 = 224
+const W_COUNTERS: u64 = 232
+const W_NOW: u64 = 240
+const W_SLEEP: u64 = 248
+const W_WAIT: u64 = 256
+const W_YIELD: u64 = 264
+const PACES_FRAMES: u64 = 1
+const PACING_KNOWN: u64 = 2
+const LIMITS_VBLANKS: u64 = 4
+
+@target(os: "windows")
+pub shareable extern service VoOs {
+    @indirect fn call(fp: u64, a: u64, b: u64, c: u64) -> u64;
+    @indirect fn write_log(fp: u64, level: u64, @ptr file: [u8], line: u64, @ptr function: [u8], @ptr text: [u8]) -> u64;
+    fn create(sec: u64, stack: u64, start: std.ffi.CFn<u64>, argument: u64, flags: u32, id: u64) -> u64 = "CreateThread";
+    fn describe(thread: u64, @ptr name: [u16]) -> i32 = "SetThreadDescription";
+    fn description(thread: u64, mut text: u64) -> i32 = "GetThreadDescription";
+    fn open_thread(access: u32, inherit: i32, id: u32) -> u64 = "OpenThread";
+    fn local_free(at: u64) -> u64 = "LocalFree";
+    fn set_priority(thread: u64, priority: i32) -> i32 = "SetThreadPriority";
+}
+const VO_THIS_THREAD: u64 = 0xffff_ffff_ffff_fffe
+
+pub bundle VoAll = { guest.Os, VoOs, RateOs, FormatOs }
+pub bundle Vo = { VoAll, std.Unsafe }
+
+@inline priv fn world(what: u64, a: u64 = 0, b: u64 = 0, c: u64 = 0) -> u64 needs { std.Unsafe, VoOs } {
+    VoOs.call(guest.r64(guest.r64(VO_WORLD) + what), a, b, c)
+}
+
+@inline priv fn vo_logs(level: u32) -> bool needs { std.Unsafe, VoOs } { world(W_LOGS, level.to_u64()) & 0xff != 0 }
+
+/// `line` and the names are the original's: people search the log for them.
+priv fn vo_log(level: u32, file: str, line: u64, function: str, text: str) needs { std.Unsafe, VoOs } {
+    if !vo_logs(level) { return }
+    let f = std.bytes.of_str(file)
+    f.push(0)
+    let n = std.bytes.of_str(function)
+    n.push(0)
+    let t = std.bytes.of_str(text)
+    t.push(0)
+    let _ = VoOs.write_log(guest.r64(guest.r64(VO_WORLD) + W_LOG), level.to_u64(), f, line, n, t)
+}
+priv fn vo_error(line: u64, function: str, text: str) needs { std.Unsafe, VoOs } { vo_log(LOG_ERROR, "video_out.cpp", line, function, text) }
+
+@inline priv fn vo_port(handle: i32) -> u64 { if handle == 1 { VO_PORT } else { 0 } }
+@inline priv fn vo_buffer(index: u32) -> u64 { VO_PORT + PORT_BUFFER_SLOTS + index.to_u64() * PORT_BUFFER_BYTES }
+@inline priv fn vo_group(index: u32) -> u64 { VO_PORT + PORT_GROUPS + index.to_u64() * PORT_GROUP_BYTES }
+@inline priv fn vo_label(index: u32) -> u64 { VO_PORT + PORT_BUFFER_LABELS + index.to_u64() * 8 }
+const NO_INDEX: u32 = 0xffff_ffff
+
+/// Wakes the command processor, which waits for a label.
+priv fn vo_signal_label() needs { guest.Kernel } {
+    guest.Kernel.lock(VO_PORT + PORT_VO_MUTEX)
+    guest.Kernel.wake(VO_PORT + PORT_VO_CV)
+    guest.Kernel.unlock(VO_PORT + PORT_VO_MUTEX)
+}
+
+// ---- the game's calls
+
+pub fn vo_open(table: u64, threads: bool) needs { Vo, VoOwn } {
+    let ticks: u64 = 0
+    let _ = guest.Kernel.frequency(mut ticks)
+    guest.w64(VO_TICKS, ticks)
+    guest.w64(VO_WORLD, table)
+    if guest.r64(table + W_NOW) == 0 {
+        guest.w64(table + W_NOW, VoOwn.now().raw())
+        guest.w64(table + W_SLEEP, VoOwn.sleep().raw())
+        guest.w64(table + W_WAIT, VoOwn.wait().raw())
+        guest.w64(table + W_YIELD, VoOwn.give_way().raw())
+    }
+    vo_forget()
+    guest.w64(SHOW_APART, if (guest.env("BB_PRESENT_THREAD") ?? "").starts_with("0") { 0 } else { 1 })
+    stats_open()
+    if !threads { return }
+    if guest.r64(SHOW_APART) != 0 { guest.w64(VO_SHOW_THREAD, VoOs.create(0, 0, VoOwn.show_thread(), 0, 0, 0)) }
+    let thread = VoOs.create(0, 0, VoOwn.present_thread(), 0, 0, 0)
+    if thread == 0 { guest.halt("cannot start video out's thread: error ${guest.Kernel.last_error()}") }
+    guest.w64(VO_PRESENT_THREAD, thread)
+}
+
+/// The program ends, and what the threads use with it.
+pub fn vo_stop() needs { guest.Sys } {
+    guest.store64(VO_STOP, 1)
+    // The lock: the thread may be between its look at VO_STOP and its sleep.
+    guest.Kernel.lock(SHOW_LOCK)
+    guest.Kernel.unlock(SHOW_LOCK)
+    guest.Kernel.wake_all(SHOW_ARRIVED)
+    for at in [VO_PRESENT_THREAD, VO_SHOW_THREAD] {
+        let thread = guest.load64(at)
+        if thread != 0 { let _ = guest.Kernel.wait(thread, 0xffff_ffff) }
+    }
+}
+
+/// The port as it is before it is opened.
+priv fn vo_forget() needs { guest.Sys } {
+    guest.w8(VO_PORT + PORT_IS_OPEN, 0)
+    guest.w32(VO_PORT + PORT_FLIP_RATE, 0)
+    guest.w32(VO_PORT + PORT_PREV_INDEX, NO_INDEX)
+    let _ = guest.Kernel.fill(VO_PORT + PORT_BUFFER_SLOTS, 0, PORT_FLIP_EVENTS - PORT_BUFFER_SLOTS)
+    for i in 0u32..MAX_BUFFERS { guest.w32(vo_buffer(i) + PORT_BUFFER_GROUP_INDEX, NO_INDEX) }
+    guest.wi64(VO_PORT + PORT_FLIP_STATUS + FLIP_FLIP_ARG, -1)
+    guest.w32(VO_PORT + PORT_FLIP_STATUS + FLIP_CURRENT_BUFFER, NO_INDEX)
+}
+
+priv fn vo_open_port(bus: i32, index: i32) -> u32 needs { Vo } {
+    if vo_logs(LOG_INFO) { vo_log(LOG_INFO, "video_out.cpp", 305, "sceVideoOutOpen", "called") }
+    if bus != 0 { guest.halt("sceVideoOutOpen: bus type $bus is not the main one") }
+    if index != 0 {
+        vo_error(309, "sceVideoOutOpen", "Index != 0")
+        return VO_INVALID_VALUE
+    }
+    if guest.r8(VO_PORT + PORT_IS_OPEN) != 0 {
+        vo_error(317, "sceVideoOutOpen", "All available handles are open")
+        return VO_RESOURCE_BUSY
+    }
+    guest.w8(VO_PORT + PORT_IS_OPEN, 1)
+    let _ = world(W_SET_PORT, VO_PORT)
+    1
+}
+
+priv fn vo_close() needs { Vo } {
+    guest.Kernel.lock(VO_LOCK)
+    defer guest.Kernel.unlock(VO_LOCK)
+    vo_forget()
+    for i in 0..guest.r64(VO_EVENTS) { let _ = world(W_EVENT_REMOVE, guest.r64(EVENTS + i * 8)) }
+    guest.w64(VO_EVENTS, 0)
+}
+
+priv fn vo_format_name(format: u32) -> str needs { guest.Sys } {
+    match format {
+        0x8000_0000 => "A8R8G8B8Srgb",
+        0x8000_2200 => "A8B8G8R8Srgb",
+        0x8806_0000 => "A2R10G10B10",
+        0x8800_0000 => "A2R10G10B10Srgb",
+        0x8874_0000 => "A2R10G10B10Bt2020Pq",
+        0xc106_0000 => "A16R16G16B16Float",
+        _ => { guest.halt("Unknown pixel format $format"); "" }
+    }
+}
+
+priv fn vo_attribute(at: u64, format: u32, tiling: u32, aspect: u32, width: u32, height: u32, pitch: u32) needs { Vo } {
+    if vo_logs(LOG_INFO) {
+        let name = vo_format_name(format)
+        vo_log(LOG_INFO, "video_out.cpp", 34, "sceVideoOutSetBufferAttribute",
+            "pixelFormat = $name, tilingMode = $tiling, aspectRatio = $aspect, width = $width, height = $height, pitchInPixel = $pitch")
+    }
+    guest.w32(at + PORT_ATTRIBUTE_PIXEL_FORMAT, format)
+    guest.w32(at + PORT_ATTRIBUTE_TILING_MODE, tiling)
+    guest.w32(at + PORT_ATTRIBUTE_ASPECT_RATIO, aspect)
+    guest.w32(at + PORT_ATTRIBUTE_WIDTH, width)
+    guest.w32(at + PORT_ATTRIBUTE_HEIGHT, height)
+    guest.w32(at + PORT_ATTRIBUTE_PITCH_IN_PIXEL, pitch)
+    guest.w32(at + PORT_ATTRIBUTE_OPTION, 0)
+    guest.w32(at + PORT_ATTRIBUTE_RESERVED0, 0)
+    guest.w64(at + PORT_ATTRIBUTE_RESERVED1, 0)
+}
+
+priv fn vo_add_flip_event(queue: u64, handle: i32, udata: u64) -> u32 needs { Vo } {
+    if vo_logs(LOG_INFO) { vo_log(LOG_INFO, "video_out.cpp", 47, "sceVideoOutAddFlipEvent", "handle = $handle") }
+    let port = vo_port(handle)
+    if port == 0 { return VO_INVALID_HANDLE }
+    if world(W_EVENT_ADD, queue, udata, port) == 0 { return VO_INVALID_EVENT_QUEUE }
+    let n = guest.r64(VO_EVENTS)
+    if n < EVENT_ROOM {
+        guest.w64(EVENTS + n * 8, queue)
+        guest.store64(VO_EVENTS, n + 1)
+    }
+    0
+}
+
+priv fn vo_refuse(line: u64, text: str, error: u32) -> u32 needs { std.Unsafe, VoOs } {
+    vo_log(LOG_ERROR, "driver.cpp", line, "RegisterBuffers", text)
+    error
+}
+
+priv fn vo_register(handle: i32, first: i32, addresses: u64, count: i32, attribute: u64) -> u32 needs { Vo } {
+    if addresses == 0 || attribute == 0 {
+        vo_error(133, "sceVideoOutRegisterBuffers", "Addresses are null")
+        return VO_INVALID_ADDRESS
+    }
+    if vo_port(handle) == 0 || guest.r8(VO_PORT + PORT_IS_OPEN) == 0 {
+        vo_error(139, "sceVideoOutRegisterBuffers", "Invalid handle = $handle")
+        return VO_INVALID_HANDLE
+    }
+    let index: u32 = 0
+    while index < MAX_GROUPS && guest.r8(vo_group(index) + PORT_GROUP_IS_OCCUPIED) != 0 { index += 1 }
+    if index >= MAX_GROUPS { return VO_NO_EMPTY_SLOT }
+    if first < 0 || count < 0 || first > 16 || count > 16 || first + count > 16 {
+        return vo_refuse(180, "Attempted to register too many buffers startIndex = $first, bufferNum = $count", VO_INVALID_VALUE)
+    }
+    let from = first.to_u32()
+    let n = count.to_u32()
+    for i in from..from + n { if guest.r32(vo_buffer(i) + PORT_BUFFER_GROUP_INDEX) != NO_INDEX { return VO_SLOT_OCCUPIED } }
+
+    let aspect = guest.ri32(attribute + PORT_ATTRIBUTE_ASPECT_RATIO)
+    let width = guest.r32(attribute + PORT_ATTRIBUTE_WIDTH)
+    let pitch = guest.r32(attribute + PORT_ATTRIBUTE_PITCH_IN_PIXEL)
+    let tiling = guest.r32(attribute + PORT_ATTRIBUTE_TILING_MODE)
+    if guest.r32(attribute + PORT_ATTRIBUTE_RESERVED0) != 0 || guest.r64(attribute + PORT_ATTRIBUTE_RESERVED1) != 0 {
+        return vo_refuse(192, "Invalid reserved members", VO_INVALID_VALUE)
+    }
+    if aspect != 0 { return vo_refuse(196, "Invalid aspect ratio = $aspect", VO_INVALID_ASPECT_RATIO) }
+    if width > pitch { return vo_refuse(201, "Buffer width $width is larger than pitch $pitch", VO_INVALID_PITCH) }
+    if tiling > 1 { return vo_refuse(206, "Invalid tilingMode = $tiling", VO_INVALID_TILING_MODE) }
+    let logs = vo_logs(LOG_INFO)
+    if logs {
+        let name = vo_format_name(guest.r32(attribute + PORT_ATTRIBUTE_PIXEL_FORMAT))
+        let height = guest.r32(attribute + PORT_ATTRIBUTE_HEIGHT)
+        let option = std.text.fmt_hex_u64(guest.r32(attribute + PORT_ATTRIBUTE_OPTION).to_u64(), 1)
+        vo_log(LOG_INFO, "driver.cpp", 215, "RegisterBuffers",
+            "startIndex = $first, bufferNum = $count, pixelFormat = $name, aspectRatio = $aspect, tilingMode = $tiling, width = $width, height = $height, pitchInPixel = $pitch, option = 0x$option")
+    }
+
+    let group = vo_group(index)
+    let _ = guest.Kernel.copy(group + PORT_GROUP_ATTRIB, attribute, PORT_ATTRIBUTE_BYTES)
+    guest.w8(group + PORT_GROUP_IS_OCCUPIED, 1)
+    for i in 0u32..n {
+        let address = guest.r64(addresses + i.to_u64() * 8)
+        let buffer = vo_buffer(from + i)
+        guest.w32(buffer + PORT_BUFFER_GROUP_INDEX, index)
+        guest.w64(buffer + PORT_BUFFER_ADDRESS_LEFT, address)
+        guest.w64(buffer + PORT_BUFFER_ADDRESS_RIGHT, 0)
+        let _ = world(W_CAPTURE_BUFFER, address)
+        guest.store64(vo_label(from + i), 0)
+        vo_signal_label()
+        if world(W_SURFACE, group, address) == 0 { return VO_EIO }
+        if logs { vo_log(LOG_INFO, "driver.cpp", 235, "RegisterBuffers", "buffers[${from + i}] = 0x${std.text.fmt_hex_u64(address, 1)}") }
+    }
+    index
+}
+
+/// `arg`, whose sign matters only here.
+@overflow(wrap) priv fn vo_signed(arg: u64) -> str { if arg >> 63 != 0 { "-${0 - arg}" } else { "$arg" } }
+
+priv fn vo_submit(handle: i32, index: i32, mode: i32, arg: u64) -> u32 needs { Vo } {
+    if vo_port(handle) == 0 {
+        vo_error(163, "sceVideoOutSubmitFlip", "Invalid handle = $handle")
+        return VO_INVALID_HANDLE
+    }
+    if mode != 1 { vo_log(LOG_WARNING, "video_out.cpp", 168, "sceVideoOutSubmitFlip", "flipmode = $mode") }
+    if index < -1 || index > 15 {
+        vo_error(172, "sceVideoOutSubmitFlip", "Invalid bufferIndex = $index")
+        return VO_INVALID_INDEX
+    }
+    let slot = if index == -1 { NO_INDEX } else { index.to_u32() }
+    if slot != NO_INDEX && guest.ri32(vo_buffer(slot) + PORT_BUFFER_GROUP_INDEX) < 0 {
+        vo_error(177, "sceVideoOutSubmitFlip", "Slot in bufferIndex = $index is not registered")
+        return VO_INVALID_INDEX
+    }
+    if vo_logs(LOG_DEBUG) {
+        vo_log(LOG_DEBUG, "video_out.cpp", 182, "sceVideoOutSubmitFlip", "bufferIndex = $index, flipMode = $mode, flipArg = ${vo_signed(arg)}")
+    }
+    if !vo_submit_flip(slot, arg, false) {
+        vo_error(185, "sceVideoOutSubmitFlip", "Flip queue is full")
+        return VO_FLIP_QUEUE_FULL
+    }
+    0
+}
+
+priv fn vo_status(handle: i32, out: u64) -> u32 needs { Vo } {
+    if out == 0 {
+        vo_error(251, "sceVideoOutGetFlipStatus", "Flip status is null")
+        return VO_INVALID_ADDRESS
+    }
+    if vo_port(handle) == 0 {
+        vo_error(257, "sceVideoOutGetFlipStatus", "Invalid port handle = $handle")
+        return VO_INVALID_HANDLE
+    }
+    guest.Kernel.lock(VO_PORT + PORT_PORT_MUTEX)
+    let _ = guest.Kernel.copy(out, VO_PORT + PORT_FLIP_STATUS, FLIP_BYTES)
+    guest.Kernel.unlock(VO_PORT + PORT_PORT_MUTEX)
+    if vo_logs(LOG_TRACE) {
+        vo_log(LOG_TRACE, "video_out.cpp", 271, "sceVideoOutGetFlipStatus",
+            "count = ${guest.r64(out + FLIP_COUNT)}, processTime = ${guest.r64(out + FLIP_PROCESS_TIME)}, tsc = ${guest.r64(out + FLIP_TSC)}, submitTsc = ${guest.r64(out + FLIP_SUBMIT_TSC)}, flipArg = ${guest.ri64(out + FLIP_FLIP_ARG)}, gcQueueNum = ${guest.ri32(out + FLIP_GC_QUEUE_NUM)}, flipPendingNum = ${guest.ri32(out + FLIP_FLIP_PENDING_NUM)}, currentBuffer = ${guest.ri32(out + FLIP_CURRENT_BUFFER)}")
+    }
+    0
+}
+
+// ---- a flip on its way
+
+/// Counts a flip as pending and sends it to the command thread, or, there already, makes its frame. False when 17
+/// are waiting.
+@overflow(wrap) priv fn vo_submit_flip(index: u32, arg: u64, eop: bool) -> bool needs { Vo } {
+    let status = VO_PORT + PORT_FLIP_STATUS
+    guest.Kernel.lock(VO_PORT + PORT_PORT_MUTEX)
+    let pending = guest.ri32(status + FLIP_FLIP_PENDING_NUM)
+    if index != NO_INDEX && pending > 16 {
+        guest.Kernel.unlock(VO_PORT + PORT_PORT_MUTEX)
+        vo_log(LOG_ERROR, "driver.cpp", 674, "SubmitFlip", "Flip queue is full")
+        return false
+    }
+    if eop { guest.w32(status + FLIP_GC_QUEUE_NUM, guest.r32(status + FLIP_GC_QUEUE_NUM) + 1) }
+    guest.wi32(status + FLIP_FLIP_PENDING_NUM, pending + 1)
+    guest.w64(status + FLIP_SUBMIT_TSC, world(W_TSC))
+    guest.Kernel.unlock(VO_PORT + PORT_PORT_MUTEX)
+    if eop { vo_submit_now(index, arg, true) } else { let _ = world(W_SEND_FLIP, VO_PORT, index.to_u64(), arg) }
+    true
+}
+
+/// On the command thread: makes the frame and queues it.
+priv fn vo_submit_now(index: u32, arg: u64, eop: bool) needs { Vo } {
+    let frame: u64 = 0
+    if index == NO_INDEX { frame = world(W_PREPARE_BLANK) } else {
+        let group = if index < MAX_BUFFERS { guest.r32(vo_buffer(index) + PORT_BUFFER_GROUP_INDEX) } else { NO_INDEX }
+        if group >= MAX_GROUPS { guest.halt("Trying to flip an unregistered buffer!") }
+        frame = world(W_PREPARE, vo_group(group), guest.r64(vo_buffer(index) + PORT_BUFFER_ADDRESS_LEFT))
+    }
+    if frame != 0 {
+        // The game frame this flip shows, for low latency.
+        guest.w64(frame + FRAME_LATENCY_ID, if eop && index != NO_INDEX { world(W_SUBMIT_END) } else { 0 })
+        let _ = world(W_GPU_WORK, frame)
+    }
+    guest.Kernel.lock(VO_LOCK)
+    let last = vo_place(VO_LOCK, VO_FIRST, VO_LAST)
+    let r = REQUESTS + last % RING * REQUEST_BYTES
+    guest.w64(r + REQUEST_FRAME, frame)
+    guest.w64(r + REQUEST_ARG, arg)
+    guest.w32(r + REQUEST_INDEX, index)
+    guest.w32(r + REQUEST_EOP, if eop { 1 } else { 0 })
+    guest.w64(VO_LAST, last + 1)
+    guest.Kernel.unlock(VO_LOCK)
+    guest.Kernel.wake(VO_ARRIVED)
+}
+
+/// The next place in a ring. It is never full in practice, but if it is, this waits.
+priv fn vo_place(lock: u64, first: u64, last: u64) -> u64 needs { guest.Sys } {
+    while guest.r64(last) - guest.r64(first) >= RING {
+        guest.Kernel.unlock(lock)
+        guest.Kernel.sleep(1)
+        guest.Kernel.lock(lock)
+    }
+    guest.r64(last)
+}
+
+/// The end of the frame's commands has come.
+priv fn vo_irq(buffer: u32, arg: u64) needs { Vo } {
+    // The write of the label can still be on its way from another thread. After 20 ms it flips anyway: at worst a
+    // frame is shown twice, and the game still gets its event.
+    if buffer < MAX_BUFFERS && guest.load64(vo_label(buffer)) != 1 {
+        let deadline = world(W_NOW) + 20_000_000
+        while guest.load64(vo_label(buffer)) != 1 && world(W_NOW) < deadline { let _ = world(W_YIELD) }
+        if guest.load64(vo_label(buffer)) != 1 && guest.add64(VO_LATE_LABELS, 1) < 5 {
+            guest.say("VideoOut: flip IRQ for buffer $buffer before its label was set; flipping anyway")
+        }
+    }
+    if !vo_submit_flip(buffer, arg, true) { guest.halt("EOP flip submission failed") }
+}
+
+/// The game's status of flips, its event, and the buffer shown before is free.
+@overflow(wrap) priv fn vo_tell(index: u32, arg: u64, eop: bool) needs { Vo } {
+    let status = VO_PORT + PORT_FLIP_STATUS
+    guest.Kernel.lock(VO_PORT + PORT_PORT_MUTEX)
+    guest.w64(status + FLIP_COUNT, guest.r64(status + FLIP_COUNT) + 1)
+    guest.w64(status + FLIP_PROCESS_TIME, world(W_PROCESS_TIME))
+    guest.w64(status + FLIP_TSC, world(W_TSC))
+    guest.w64(status + FLIP_FLIP_ARG, arg)
+    guest.w32(status + FLIP_CURRENT_BUFFER, index)
+    if eop { guest.w32(status + FLIP_GC_QUEUE_NUM, guest.r32(status + FLIP_GC_QUEUE_NUM) - 1) }
+    guest.w32(status + FLIP_FLIP_PENDING_NUM, guest.r32(status + FLIP_FLIP_PENDING_NUM) - 1)
+    guest.Kernel.unlock(VO_PORT + PORT_PORT_MUTEX)
+    // 6: the flip's event, in the low byte.
+    let data = arg << 16 | 6
+    for i in 0..guest.load64(VO_EVENTS) { let _ = world(W_EVENT_TRIGGER, guest.r64(EVENTS + i * 8), data) }
+    let before = guest.r32(VO_PORT + PORT_PREV_INDEX)
+    if before < MAX_BUFFERS {
+        guest.store64(vo_label(before), 0)
+        vo_signal_label()
+    }
+    guest.w32(VO_PORT + PORT_PREV_INDEX, index)
+}
+
+// ---- showing frames
+
+/// Shows `frame`, or a blank if it is 0, in order, on a thread of its own: acquiring and presenting an image block
+/// while the GPU is behind, which would delay the next flips. A blank is pointless while frames wait.
+priv fn vo_show(frame: u64, hdr: u64) needs { Vo } {
+    if guest.r64(SHOW_APART) == 0 { vo_show_now(frame, hdr); return }
+    guest.Kernel.lock(SHOW_LOCK)
+    if frame == 0 && (guest.r64(SHOW_BUSY) != 0 || guest.r64(SHOW_LAST) != guest.r64(SHOW_FIRST)) {
+        guest.Kernel.unlock(SHOW_LOCK)
+        return
+    }
+    let last = vo_place(SHOW_LOCK, SHOW_FIRST, SHOW_LAST)
+    let j = JOBS + last % RING * JOB_BYTES
+    guest.w64(j + JOB_FRAME, frame)
+    guest.w64(j + JOB_HDR, hdr)
+    guest.w64(SHOW_LAST, last + 1)
+    guest.Kernel.unlock(SHOW_LOCK)
+    guest.Kernel.wake(SHOW_ARRIVED)
+}
+
+@inline priv fn vo_show_now(frame: u64, hdr: u64) needs { std.Unsafe, VoOs } {
+    let _ = if frame == 0 { world(W_PRESENT_BLANK) } else { world(W_PRESENT, frame, hdr) }
+}
+
+priv fn vo_show_loop() needs { Vo } {
+    let _ = VoOs.describe(VO_THIS_THREAD, guest.wide("bb:Present"))
+    while true {
+        guest.Kernel.lock(SHOW_LOCK)
+        guest.w64(SHOW_BUSY, 0)
+        while guest.r64(SHOW_LAST) == guest.r64(SHOW_FIRST) {
+            if guest.load64(VO_STOP) != 0 { guest.Kernel.unlock(SHOW_LOCK); return }
+            let _ = guest.Kernel.sleep_on(SHOW_ARRIVED, SHOW_LOCK, 0xffff_ffff, 0)
+        }
+        let first = guest.r64(SHOW_FIRST)
+        let j = JOBS + first % RING * JOB_BYTES
+        let frame = guest.r64(j + JOB_FRAME)
+        let hdr = guest.r64(j + JOB_HDR)
+        guest.w64(SHOW_FIRST, first + 1)
+        guest.w64(SHOW_BUSY, 1)
+        guest.Kernel.unlock(SHOW_LOCK)
+        vo_show_now(frame, hdr)
+    }
+}
+
+// ---- the present thread
+
+@derive(Copy) priv struct Request { frame: u64, arg: u64, index: u32, eop: bool }
+
+/// The oldest flip. Its `frame` is 0 when there is none.
+priv fn vo_receive() -> Request needs { guest.Sys } {
+    guest.Kernel.lock(VO_LOCK)
+    defer guest.Kernel.unlock(VO_LOCK)
+    let first = guest.r64(VO_FIRST)
+    if guest.r64(VO_LAST) == first { return Request { frame: 0, arg: 0, index: 0, eop: false } }
+    let r = REQUESTS + first % RING * REQUEST_BYTES
+    guest.w64(VO_FIRST, first + 1)
+    Request { frame: guest.r64(r + REQUEST_FRAME), arg: guest.r64(r + REQUEST_ARG), index: guest.r32(r + REQUEST_INDEX), eop: guest.r32(r + REQUEST_EOP) != 0 }
+}
+
+/// Waits until a flip is there, and says whether one is, or until `until`.
+priv fn vo_await(until: u64) -> bool needs { Vo } {
+    guest.Kernel.lock(VO_LOCK)
+    defer guest.Kernel.unlock(VO_LOCK)
+    while guest.r64(VO_LAST) == guest.r64(VO_FIRST) {
+        if world(W_WAIT, VO_ARRIVED, VO_LOCK, until) != 0 { return guest.r64(VO_LAST) != guest.r64(VO_FIRST) }
+    }
+    true
+}
+
+priv fn vo_flip(r: Request) needs { Vo } {
+    let _ = world(W_HANG_FLIP)
+    rate_on_flip()
+    vo_show(r.frame, guest.r8(VO_PORT + PORT_IS_HDR).to_u64())
+    let _ = world(W_CAPTURE_FLIP, if r.index < MAX_BUFFERS { guest.r64(vo_buffer(r.index) + PORT_BUFFER_ADDRESS_LEFT) } else { 0 })
+    stats_flip()
+    vo_tell(r.index, r.arg, r.eop)
+}
+
+/// Low latency: a finished frame waits for its start plus a lead, so that frames that start a period apart are also
+/// shown a period apart (`pacer_show`).
+priv fn vo_pace(r: Request) needs { Vo } {
+    if guest.ri32(world(W_FLIP_LIMIT)) > 0 || world(W_PACING) & PACES_FRAMES == 0 { return }
+    let target = world(W_PRESENT_TARGET, guest.r64(r.frame + FRAME_LATENCY_ID))
+    if target > world(W_NOW) { let _ = world(W_SLEEP_PRECISE, target) }
+    let _ = world(W_PRESENT_SHOWN, target)
+}
+
+/// The time between two flips, 0 for no limit.
+priv fn vo_period(frame_limit: u32) -> u64 needs { std.Unsafe, VoOs } {
+    // While frames are generated the presenter may lower it.
+    let generated = guest.ri32(world(W_FLIP_LIMIT))
+    // Low latency keeps the limit before the game starts a frame, and a finished one is shown at once.
+    if generated <= 0 && world(W_PACING) & PACES_FRAMES != 0 { return 0 }
+    let limit = if generated > 0 && frame_limit != 0 { std.num.min(frame_limit, generated.to_u32()) } else { frame_limit }
+    if limit != 0 { 1_000_000_000 / limit.to_u64() } else { 0 }
+}
+
+/// The next flip's time: a period after this one's, but not much sooner than a period from now, so that the frame
+/// after a late one is not early.
+priv fn vo_next_slot(slot: u64, frame_limit: u32) -> u64 needs { std.Unsafe, VoOs } {
+    let period = vo_period(frame_limit)
+    std.num.max(slot + period, world(W_NOW) + period - period / 16)
+}
+
+/// Sleeps what is left of each period, and makes up for the error the next time (`AccurateTimer`).
+@derive(Copy) priv struct VoTimer { period: i64, left: i64, start: u64 }
+priv fn VoTimer.begin(mut t: VoTimer) needs { std.Unsafe, VoOs } {
+    let before = world(W_NOW)
+    if t.left > 0 { let _ = world(W_SLEEP_ACCURATE, t.left.to_u64()) }
+    t.start = world(W_NOW)
+    t.left -= (t.start - before).to_i64()
+}
+priv fn VoTimer.finish(mut t: VoTimer) needs { std.Unsafe, VoOs } { t.left += t.period - (world(W_NOW) - t.start).to_i64() }
+
+priv fn vo_flag(name: str, fallback: bool) -> bool needs { guest.Sys } {
+    match guest.env(name) { .Some(v) => v.starts_with("1") || v.starts_with("y") || v.starts_with("t"), .None => fallback }
+}
+
+/// Vblanks from one flip to the next. The game's number: -1 would divide by zero.
+@inline priv fn vo_vblanks() -> u64 needs { std.Unsafe } {
+    let rate = guest.r32(VO_PORT + PORT_FLIP_RATE)
+    if rate == NO_INDEX { 1 } else { rate.to_u64() + 1 }
+}
+
+/// Runs until the program ends.
+priv fn vo_present_loop() needs { Vo } {
+    let hz = world(W_VBLANK_HZ).to_u32()
+    let vblank = 1_000_000_000 / std.num.max(hz, 1).to_u64()
+    let timer = VoTimer { period: vblank.to_i64(), left: 0, start: 0 }
+    let frame_limit = world(W_FRAME_LIMIT).to_u32()
+    let next_flip = world(W_NOW)
+    guest.say("VideoOut: vblank $hz Hz, frame limit $frame_limit FPS")
+
+    // With a limit, or without any, a flip is shown as soon as it is there and its time has come. The presets of 30,
+    // 60 and 90 FPS flip on vblanks, unless low latency keeps their rate too, which is known once Vulkan is up.
+    let immediate = frame_limit != 0 || hz >= 480
+    let vblank_limited = false
+    let limit_known = immediate
+    // Vblanks on a fixed grid. Up to 120 Hz only, because the last half millisecond of the wait is spun.
+    let precise = !immediate && hz <= 120 && vo_flag("BB_PRECISE_VBLANK", true)
+    let next_tick = world(W_NOW)
+    let count = VO_PORT + PORT_VBLANK_STATUS_COUNT
+
+    while guest.load64(VO_STOP) == 0 {
+        if !limit_known {
+            let pacing = world(W_PACING)
+            if pacing & PACING_KNOWN != 0 {
+                limit_known = true
+                vblank_limited = pacing & LIMITS_VBLANKS != 0
+                if vblank_limited { immediate = true; precise = false }
+            }
+        }
+        if vblank_limited { let _ = world(W_VBLANKS_PER_FLIP, vo_vblanks()) }
+        if precise {
+            let now = world(W_NOW)
+            if now < next_tick { let _ = world(W_SLEEP_PRECISE, next_tick) }
+            // After a stall no burst of ticks to catch up.
+            else if now - next_tick > vblank { next_tick = now }
+            next_tick += vblank
+        } else { timer.begin() }
+        let now = world(W_NOW)
+        let deadline = now + vblank
+
+        if (!immediate || now >= next_flip) && (vblank_limited || guest.r64(count) % vo_vblanks() == 0) {
+            let r = vo_receive()
+            if r.frame != 0 {
+                if immediate { next_flip = vo_next_slot(next_flip, frame_limit) }
+                vo_pace(r)
+                vo_flip(r)
+            } else if (precise || timer.left < 0) && guest.r8(VO_PORT + PORT_IS_OPEN) == 0 { vo_show(0, 0) }
+        }
+        guest.w64(count, guest.r64(count) + 1)
+
+        if !immediate || (guest.r32(VO_PORT + PORT_FLIP_RATE) != 0 && !vblank_limited) {
+            if !precise { timer.finish() }
+            continue
+        }
+        while guest.load64(VO_STOP) == 0 {
+            if !vo_await(deadline) { break }
+            if world(W_NOW) < next_flip {
+                if next_flip >= deadline { break }
+                let _ = world(W_SLEEP_PRECISE, next_flip)
+            }
+            let r = vo_receive()
+            if r.frame != 0 {
+                vo_pace(r)
+                next_flip = vo_next_slot(next_flip, frame_limit)
+                vo_flip(r)
+            }
+        }
+        // A flip's time soon after this tick: the wait for the tick is precise too, or its lateness is lost.
+        let how = if next_flip > deadline && next_flip - deadline < vblank { W_SLEEP_PRECISE } else { W_SLEEP }
+        let _ = world(how, deadline)
+    }
+}
+
+// ---- time
+
+/// `std::chrono::steady_clock`, whose times the table's functions take and give.
+@inline priv fn vo_now() -> u64 needs { guest.Sys } {
+    let t: u64 = 0
+    let _ = guest.Kernel.counter(mut t)
+    let f = guest.r64(VO_TICKS)
+    t / f * 1_000_000_000 + t % f * 1_000_000_000 / f
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_vo_now")
+pub fn vo_now_c() -> u64 { provide { std.Unsafe } { provide { guest.Os } { vo_now() } } }
+
+/// `std::this_thread::sleep_until`: whole milliseconds, rounded up.
+@target(os: "windows")
+@c_fn("bb_gpu_vo_sleep")
+pub fn vo_sleep_c(until: u64) {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let now = vo_now()
+        if until > now { guest.Kernel.sleep(((until - now + 999_999) / 1_000_000).to_u32()) }
+    } }
+}
+
+/// `std::condition_variable::wait_until`: whole milliseconds, rounded down, so the last one is spun and a flip that
+/// comes then is not kept waiting. 1 when the time has come.
+@target(os: "windows")
+@c_fn("bb_gpu_vo_wait")
+pub fn vo_wait_c(condition: u64, lock: u64, until: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let now = vo_now()
+        if until <= now { return 1 }
+        let _ = guest.Kernel.sleep_on(condition, lock, ((until - now) / 1_000_000).to_u32(), 0)
+        if vo_now() < until { 0 } else { 1 }
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_vo_give_way")
+pub fn vo_give_way_c() { provide { guest.Os } { let _ = guest.Kernel.yield() } }
+
+// ---- for C++ and Windows
+
+@target(os: "windows")
+@c_fn("bb_gpu_vo_present_thread")
+pub fn vo_present_thread(first: u64) -> u32 {
+    provide { std.Unsafe } { provide { VoAll } {
+        // The tests run it on their own thread.
+        if first == 0 {
+            let _ = VoOs.describe(VO_THIS_THREAD, guest.wide("shadPS4:PresentThread"))
+            // It times the flips and sleeps nearly always; at normal priority it woke up to 4.7 ms late.
+            // 15: time critical.
+            if vo_flag("BB_PRESENT_PRIORITY", true) { let _ = VoOs.set_priority(VO_THIS_THREAD, 15) }
+        }
+        vo_present_loop()
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_vo_show_thread")
+pub fn vo_show_thread(_none: u64) -> u32 { provide { std.Unsafe } { provide { VoAll } { vo_show_loop(); 0 } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_vo_open")
+pub fn vo_open_c(table: u64, threads: u32) { provide { std.Unsafe } { provide { VoAll, VoOwn } { vo_open(table, threads != 0) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_vo_stop")
+pub fn vo_stop_c() { provide { std.Unsafe } { provide { guest.Os } { vo_stop() } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_vo_submit_now")
+pub fn vo_submit_now_c(_port: u64, index: u32, arg: u64, eop: u32) { provide { std.Unsafe } { provide { VoAll } { vo_submit_now(index, arg, eop != 0) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_vo_irq")
+pub fn vo_irq_c(_port: u64, buffer: u32, arg: u64) { provide { std.Unsafe } { provide { VoAll } { vo_irq(buffer, arg) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_vo_attribute")
+pub fn vo_attribute_c(at: u64, format: u32, tiling: u32, aspect: u32, width: u32, height: u32, pitch: u32) {
+    provide { std.Unsafe } { provide { VoAll } { vo_attribute(at, format, tiling, aspect, width, height, pitch) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_vo_add_flip_event")
+pub fn vo_add_flip_event_c(queue: u64, handle: i32, udata: u64) -> u32 { provide { std.Unsafe } { provide { VoAll } { vo_add_flip_event(queue, handle, udata) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_vo_register")
+pub fn vo_register_c(handle: i32, first: i32, addresses: u64, count: i32, attribute: u64) -> u32 {
+    provide { std.Unsafe } { provide { VoAll } { vo_register(handle, first, addresses, count, attribute) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_vo_flip_rate")
+pub fn vo_flip_rate_c(handle: i32, rate: u32) -> u32 {
+    provide { std.Unsafe } { provide { VoAll } {
+        if vo_logs(LOG_TRACE) { vo_log(LOG_TRACE, "video_out.cpp", 147, "sceVideoOutSetFlipRate", "called") }
+        if vo_port(handle) == 0 { return VO_INVALID_HANDLE }
+        guest.w32(VO_PORT + PORT_FLIP_RATE, rate)
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_vo_submit")
+pub fn vo_submit_c(handle: i32, index: i32, mode: i32, arg: u64) -> u32 { provide { std.Unsafe } { provide { VoAll } { vo_submit(handle, index, mode, arg) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_vo_status")
+pub fn vo_status_c(handle: i32, out: u64) -> u32 { provide { std.Unsafe } { provide { VoAll } { vo_status(handle, out) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_vo_open_port")
+pub fn vo_open_port_c(bus: i32, index: i32) -> u32 { provide { std.Unsafe } { provide { VoAll } { vo_open_port(bus, index) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_vo_close")
+pub fn vo_close_c(_handle: i32) -> u32 { provide { std.Unsafe } { provide { VoAll } { vo_close(); 0 } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_vo_labels")
+pub fn vo_labels_c(handle: i32, out: u64) -> u32 {
+    provide { std.Unsafe } {
+        if out == 0 { return VO_INVALID_ADDRESS }
+        if vo_port(handle) == 0 { return VO_INVALID_HANDLE }
+        guest.w64(out, VO_PORT + PORT_BUFFER_LABELS)
+        16
+    }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_vo_submit_eop")
+pub fn vo_submit_eop_c(handle: i32, buffer: u32, arg: u64) -> u32 {
+    provide { std.Unsafe } { provide { VoOs } {
+        if vo_port(handle) == 0 { return VO_INVALID_HANDLE }
+        let _ = world(W_ON_FLIP_IRQ, VO_PORT, buffer.to_u64(), arg)
+        0
+    } }
+}
+
+@target(os: "windows")
+pub shareable extern service VoOwn {
+    @c_symbol("bb_gpu_vo_now") fn now() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_vo_sleep") fn sleep() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_vo_wait") fn wait() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_vo_give_way") fn give_way() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_vo_present_thread") fn present_thread() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_vo_show_thread") fn show_thread() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_vo_open") fn open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_vo_stop") fn stop() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_vo_submit_now") fn submit_now() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_vo_irq") fn irq() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_vo_attribute") fn attribute() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_vo_add_flip_event") fn add_flip_event() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_vo_register") fn register() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_vo_flip_rate") fn flip_rate() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_vo_submit") fn submit() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_vo_status") fn status() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_vo_open_port") fn open_port() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_vo_close") fn close() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_vo_labels") fn labels() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_vo_submit_eop") fn submit_eop() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_frame_rate_patch") fn frame_rate_patch() -> std.ffi.CFn<u64>;
+}
+
+pub fn video_out_ports() -> Vec<guest.Port> needs { VoOwn } {
+    [
+        guest.Port { name: "gpu_vo_open", at: VoOwn.open().raw() }
+        guest.Port { name: "gpu_vo_stop", at: VoOwn.stop().raw() }
+        guest.Port { name: "gpu_vo_submit_now", at: VoOwn.submit_now().raw() }
+        guest.Port { name: "gpu_vo_irq", at: VoOwn.irq().raw() }
+        guest.Port { name: "gpu_vo_attribute", at: VoOwn.attribute().raw() }
+        guest.Port { name: "gpu_vo_add_flip_event", at: VoOwn.add_flip_event().raw() }
+        guest.Port { name: "gpu_vo_register", at: VoOwn.register().raw() }
+        guest.Port { name: "gpu_vo_flip_rate", at: VoOwn.flip_rate().raw() }
+        guest.Port { name: "gpu_vo_submit", at: VoOwn.submit().raw() }
+        guest.Port { name: "gpu_vo_status", at: VoOwn.status().raw() }
+        guest.Port { name: "gpu_vo_open_port", at: VoOwn.open_port().raw() }
+        guest.Port { name: "gpu_vo_close", at: VoOwn.close().raw() }
+        guest.Port { name: "gpu_vo_labels", at: VoOwn.labels().raw() }
+        guest.Port { name: "gpu_vo_submit_eop", at: VoOwn.submit_eop().raw() }
+        guest.Port { name: "gpu_frame_rate_patch", at: VoOwn.frame_rate_patch().raw() }
+    ]
+}
