@@ -1,0 +1,266 @@
+/// Arithmetic on scalar registers (frontend/translate/scalar_alu.cpp). Masks of 64 bits are one lane's bit for SCC.
+namespace shader
+
+priv fn Unit.set_scc(mut u: Unit, v: Value) { let _ = u.ir.emit(op.SetScc, [v]) }
+/// A result, and in SCC whether it is not 0.
+priv fn Unit.s_result(mut u: Unit, i: GcnInst, r: Value) {
+    u.set_dst(i.dst[0], r)
+    u.set_scc(u.ir.ine(r, imm(0)))
+}
+priv fn Unit.s_result_64(mut u: Unit, i: GcnInst, r: Value) {
+    u.set_dst64(i.dst[0], r)
+    u.set_scc(u.ir.ine(r, imm64(0)))
+}
+/// A mask of lanes, and in SCC this lane's bit of it.
+priv fn Unit.s_mask(mut u: Unit, i: GcnInst, r: Value) {
+    u.set_scc(u.ir.emit(op.InverseBallot, [r]))
+    u.set_dst64(i.dst[0], r)
+}
+priv fn Unit.s_two(mut u: Unit, i: GcnInst, o: u32) {
+    let a = u.src_u(i.src[0])
+    let b = u.src_u(i.src[1])
+    u.s_result(i, u.ir.emit(o, [a, b]))
+}
+/// `a o b` on masks, `b` or the result inverted.
+priv fn Unit.s_two_masks(mut u: Unit, i: GcnInst, o: u32, not_b: bool, not_r: bool) {
+    let a = u.src_u64(i.src[0])
+    let b = u.src_u64(i.src[1])
+    if not_b { b = u.ir.bnot(b) }
+    let r = u.ir.emit(o, [a, b])
+    if not_r { r = u.ir.bnot(r) }
+    u.s_mask(i, r)
+}
+priv fn Unit.s_minmax(mut u: Unit, i: GcnInst, o: u32) {
+    let a = u.src_u(i.src[0])
+    let b = u.src_u(i.src[1])
+    let r = u.ir.emit(o, [a, b])
+    u.set_dst(i.dst[0], r)
+    u.set_scc(u.ir.ieq(r, a))
+}
+/// A signed sum or difference, and in SCC whether it is out of range.
+priv fn Unit.s_signed(mut u: Unit, i: GcnInst, a: Value, b: Value, subtract: bool) {
+    let r = if subtract { u.ir.isub(a, b) } else { u.ir.iadd(a, b) }
+    u.set_dst(i.dst[0], r)
+    let sign_a = u.ir.shr(a, imm(31))
+    let sign_b = u.ir.shr(b, imm(31))
+    let sign_r = u.ir.shr(r, imm(31))
+    let may = if subtract { u.ir.ine(sign_a, sign_b) } else { u.ir.ieq(sign_a, sign_b) }
+    u.set_scc(u.ir.and(may, u.ir.ine(sign_a, sign_r)))
+}
+priv fn Unit.s_compare(mut u: Unit, i: GcnInst, how: u32, signed: bool) {
+    let a = u.src_u(i.src[0])
+    let b = u.src_u(i.src[1])
+    u.set_scc(u.ir.compare(how, a, b, signed))
+}
+/// SOPK's immediate, its sign extended, for unsigned comparisons too.
+priv fn s_immediate(i: GcnInst) -> Value { let v = i.bits(0, 16); imm(if v >= 0x8000 { v | 0xffff_0000 } else { v }) }
+priv fn Unit.s_compare_k(mut u: Unit, i: GcnInst, how: u32, signed: bool) {
+    let a = u.src_u(i.dst[0])
+    u.set_scc(u.ir.compare(how, a, s_immediate(i), signed))
+}
+/// SCC as 1 or 0.
+priv fn Unit.s_carry(mut u: Unit) -> Value { u.ir.b_to_u(u.ir.emit(op.GetScc, [])) }
+/// EXEC to a register, and the mask the instruction gives as the new EXEC.
+priv fn Unit.s_save_exec(mut u: Unit, i: GcnInst, o: u32, not_exec: bool) {
+    let exec = u.ir.emit(op.Ballot, [u.ir.emit(op.GetExec, [])])
+    let v = u.src_u64(i.src[0])
+    u.set_dst64(i.dst[0], exec)
+    if not_exec { exec = u.ir.bnot(exec) }
+    let on = u.ir.emit(op.InverseBallot, [u.ir.emit(o, [exec, v])])
+    let _ = u.ir.emit(op.SetExec, [on])
+    u.set_scc(on)
+}
+priv fn Unit.s_test_bit(mut u: Unit, i: GcnInst, wanted: u32) {
+    let at = u.ir.band(u.src_u(i.src[1]), imm(31))
+    let v = u.src_u(i.src[0])
+    let found = u.ir.band(u.ir.shr(v, at), imm(1))
+    u.set_scc(u.ir.ieq(found, imm(wanted)))
+}
+priv fn Unit.s_set_bit(mut u: Unit, i: GcnInst, to: u32) {
+    let old = u.src_u(i.dst[0])
+    let at = u.ir.bit_extract(u.src_u(i.src[0]), imm(0), imm(5), false)
+    u.set_dst(i.dst[0], u.ir.bit_insert(old, imm(to), at, imm(1)))
+}
+priv fn Unit.s_set_bit_64(mut u: Unit, i: GcnInst, to: u64) {
+    let old = u.src_u64(i.dst[0])
+    let at = u.ir.band(u.src_u(i.src[0]), imm(63))
+    u.set_dst64(i.dst[0], u.ir.bit_insert(old, imm64(to), at, imm(1)))
+}
+
+pub fn Unit.t_scalar(mut u: Unit, i: GcnInst) {
+    let to = i.dst[0]
+    match i.op {
+        gcn.S_MOV_B32 => { u.set_dst(to, u.src_u(i.src[0])) }
+        gcn.S_MOV_B64 => { u.set_dst64(to, u.src_u64(i.src[0])) }
+        gcn.S_MOVK_I32 => { u.set_dst(to, s_immediate(i)) }
+        gcn.S_CMOVK_I32 => {
+            let c = u.ir.emit(op.GetScc, [])
+            u.set_dst(to, u.ir.select(c, s_immediate(i), u.src_u(to)))
+        }
+        gcn.S_CSELECT_B32 => {
+            let a = u.src_u(i.src[0])
+            let b = u.src_u(i.src[1])
+            u.set_dst(to, u.ir.select(u.ir.emit(op.GetScc, []), a, b))
+        }
+        gcn.S_CSELECT_B64 => {
+            let a = u.src_u64(i.src[0])
+            let b = u.src_u64(i.src[1])
+            u.set_dst64(to, u.ir.select(u.ir.emit(op.GetScc, []), a, b))
+        }
+        // Lanes are not made to work in whole quads, in the C++ neither.
+        gcn.S_WQM_B64 => {}
+
+        // Sums. SCC is the carry, or for signed numbers whether the result is out of range.
+        gcn.S_ADD_U32 => {
+            let a = u.src_u(i.src[0])
+            let b = u.src_u(i.src[1])
+            let r = u.ir.iadd(a, b)
+            u.set_dst(to, r)
+            u.set_scc(u.ir.ilt(r, a, false))
+        }
+        gcn.S_SUB_U32 => {
+            let a = u.src_u(i.src[0])
+            let b = u.src_u(i.src[1])
+            u.set_dst(to, u.ir.isub(a, b))
+            u.set_scc(u.ir.igt(b, a, false))
+        }
+        gcn.S_ADDC_U32 => {
+            let a = u.src_u(i.src[0])
+            let b = u.src_u(i.src[1])
+            let carry = u.s_carry()
+            let first = u.ir.iadd(a, b)
+            let r = u.ir.iadd(first, carry)
+            let over = u.ir.ilt(first, a, false)
+            let over_too = u.ir.ilt(r, first, false)
+            u.set_dst(to, r)
+            u.set_scc(u.ir.or(over, over_too))
+        }
+        gcn.S_SUBB_U32 => {
+            let a = u.src_u(i.src[0])
+            let b = u.src_u(i.src[1])
+            let carry = u.s_carry()
+            let first = u.ir.isub(a, b)
+            u.set_dst(to, u.ir.isub(first, carry))
+            let under = u.ir.igt(b, a, false)
+            let under_too = u.ir.igt(carry, first, false)
+            u.set_scc(u.ir.or(under, under_too))
+        }
+        gcn.S_ADD_I32 | gcn.S_SUB_I32 => {
+            let a = u.src_u(i.src[0])
+            let b = u.src_u(i.src[1])
+            u.s_signed(i, a, b, i.op == gcn.S_SUB_I32)
+        }
+        gcn.S_ADDK_I32 => { let a = u.src_u(to); u.s_signed(i, a, s_immediate(i), false) }
+        gcn.S_ABSDIFF_I32 => {
+            let a = u.src_u(i.src[0])
+            let b = u.src_u(i.src[1])
+            u.s_result(i, u.ir.emit(op.IAbs32, [u.ir.isub(a, b)]))
+        }
+        gcn.S_ABS_I32 => { u.s_result(i, u.ir.emit(op.IAbs32, [u.src_u(i.src[0])])) }
+        gcn.S_MUL_I32 => {
+            let a = u.src_u(i.src[0])
+            let b = u.src_u(i.src[1])
+            u.set_dst(to, u.ir.imul(a, b))
+        }
+        gcn.S_MULK_I32 => { let a = u.src_u(to); u.set_dst(to, u.ir.imul(a, s_immediate(i))) }
+        gcn.S_MIN_I32 => { u.s_minmax(i, op.SMin32) }
+        gcn.S_MIN_U32 => { u.s_minmax(i, op.UMin32) }
+        gcn.S_MAX_I32 => { u.s_minmax(i, op.SMax32) }
+        gcn.S_MAX_U32 => { u.s_minmax(i, op.UMax32) }
+
+        // Bits
+        gcn.S_AND_B32 => { u.s_two(i, op.BitwiseAnd32) }
+        gcn.S_OR_B32 => { u.s_two(i, op.BitwiseOr32) }
+        gcn.S_XOR_B32 => { u.s_two(i, op.BitwiseXor32) }
+        gcn.S_ANDN2_B32 => {
+            let a = u.src_u(i.src[0])
+            let b = u.ir.bnot(u.src_u(i.src[1]))
+            u.s_result(i, u.ir.band(a, b))
+        }
+        gcn.S_NAND_B32 => {
+            let a = u.src_u(i.src[0])
+            let b = u.src_u(i.src[1])
+            u.s_result(i, u.ir.bnot(u.ir.band(a, b)))
+        }
+        gcn.S_NOT_B32 => { u.s_result(i, u.ir.bnot(u.src_u(i.src[0]))) }
+        gcn.S_AND_B64 => { u.s_two_masks(i, op.BitwiseAnd64, false, false) }
+        gcn.S_ANDN2_B64 => { u.s_two_masks(i, op.BitwiseAnd64, true, false) }
+        gcn.S_NAND_B64 => { u.s_two_masks(i, op.BitwiseAnd64, false, true) }
+        gcn.S_OR_B64 => { u.s_two_masks(i, op.BitwiseOr64, false, false) }
+        gcn.S_ORN2_B64 => { u.s_two_masks(i, op.BitwiseOr64, true, false) }
+        gcn.S_NOR_B64 => { u.s_two_masks(i, op.BitwiseOr64, false, true) }
+        gcn.S_XOR_B64 => { u.s_two_masks(i, op.BitwiseXor64, false, false) }
+        gcn.S_XNOR_B64 => { u.s_two_masks(i, op.BitwiseXor64, false, true) }
+        gcn.S_NOT_B64 => { u.s_mask(i, u.ir.bnot(u.src_u64(i.src[0]))) }
+        gcn.S_AND_SAVEEXEC_B64 => { u.s_save_exec(i, op.BitwiseAnd64, false) }
+        gcn.S_ORN2_SAVEEXEC_B64 => { u.s_save_exec(i, op.BitwiseOr64, true) }
+        gcn.S_LSHL_B32 | gcn.S_LSHR_B32 | gcn.S_ASHR_I32 => {
+            let v = u.src_u(i.src[0])
+            let by = u.ir.band(u.src_u(i.src[1]), imm(31))
+            u.s_result(i, match i.op { gcn.S_LSHL_B32 => u.ir.shl(v, by), gcn.S_LSHR_B32 => u.ir.shr(v, by), _ => u.ir.sar(v, by) })
+        }
+        gcn.S_LSHL_B64 | gcn.S_ASHR_I64 => {
+            let v = u.src_u64(i.src[0])
+            let by = u.ir.band(u.src_u64(i.src[1]), imm64(63))
+            u.s_result_64(i, if i.op == gcn.S_LSHL_B64 { u.ir.shl(v, by) } else { u.ir.sar(v, by) })
+        }
+        gcn.S_BFM_B32 => {
+            let width = u.ir.band(u.src_u(i.src[0]), imm(31))
+            let offset = u.ir.band(u.src_u(i.src[1]), imm(31))
+            let ones = u.ir.isub(u.ir.shl(imm(1), width), imm(1))
+            u.set_dst(to, u.ir.shl(ones, offset))
+        }
+        gcn.S_BFE_I32 | gcn.S_BFE_U32 => {
+            let v = u.src_u(i.src[0])
+            let field = u.src_u(i.src[1])
+            let offset = u.ir.band(field, imm(31))
+            let count = u.ir.bit_extract(field, imm(16), imm(7), false)
+            u.s_result(i, u.ir.bit_extract(v, offset, count, i.op == gcn.S_BFE_I32))
+        }
+        gcn.S_BREV_B32 => { u.set_dst(to, u.ir.emit(op.BitReverse32, [u.src_u(i.src[0])])) }
+        gcn.S_BCNT1_I32_B32 => { u.s_result(i, u.ir.bit_count(u.src_u(i.src[0]))) }
+        gcn.S_BCNT1_I32_B64 => { u.s_result(i, u.ir.bit_count(u.src_u64(i.src[0]))) }
+        gcn.S_FF1_I32_B32 => { u.set_dst(to, u.ir.find_ilsb(u.src_u(i.src[0]))) }
+        gcn.S_FF1_I32_B64 => { u.set_dst(to, u.ir.emit(op.BallotFindLsb, [u.src_u64(i.src[0])])) }
+        // The first bit from the left, which SPIR-V counts from the right; all ones when there is none.
+        gcn.S_FLBIT_I32_B32 => {
+            let v = u.src_u(i.src[0])
+            let from_left = u.ir.isub(imm(31), u.ir.find_umsb(v))
+            u.set_dst(to, u.ir.select(u.ir.ine(v, imm(0)), from_left, imm(0xffff_ffff)))
+        }
+        gcn.S_FLBIT_I32_B64 => {
+            let v = u.src_u64(i.src[0])
+            let from_left = u.ir.isub(imm(63), u.ir.find_umsb(v))
+            u.set_dst(to, u.ir.select(u.ir.ine(v, imm64(0)), from_left, imm(0xffff_ffff)))
+        }
+        gcn.S_BITSET0_B32 => { u.s_set_bit(i, 0) }
+        gcn.S_BITSET1_B32 => { u.s_set_bit(i, 1) }
+        gcn.S_BITSET0_B64 => { u.s_set_bit_64(i, 0) }
+        gcn.S_BITSET1_B64 => { u.s_set_bit_64(i, 1) }
+
+        // Comparisons. The C++ stops at S_BITCMP of 64 bits.
+        gcn.S_BITCMP0_B32 => { u.s_test_bit(i, 0) }
+        gcn.S_BITCMP1_B32 => { u.s_test_bit(i, 1) }
+        gcn.S_CMP_EQ_I32 | gcn.S_CMP_EQ_U32 => { u.s_compare(i, COMPARE_EQ, false) }
+        gcn.S_CMP_LG_I32 | gcn.S_CMP_LG_U32 => { u.s_compare(i, COMPARE_NE, false) }
+        gcn.S_CMP_GT_I32 => { u.s_compare(i, COMPARE_GT, true) }
+        gcn.S_CMP_GE_I32 => { u.s_compare(i, COMPARE_GE, true) }
+        gcn.S_CMP_LT_I32 => { u.s_compare(i, COMPARE_LT, true) }
+        gcn.S_CMP_LE_I32 => { u.s_compare(i, COMPARE_LE, true) }
+        gcn.S_CMP_GT_U32 => { u.s_compare(i, COMPARE_GT, false) }
+        gcn.S_CMP_GE_U32 => { u.s_compare(i, COMPARE_GE, false) }
+        gcn.S_CMP_LT_U32 => { u.s_compare(i, COMPARE_LT, false) }
+        gcn.S_CMP_LE_U32 => { u.s_compare(i, COMPARE_LE, false) }
+        gcn.S_CMPK_EQ_I32 | gcn.S_CMPK_EQ_U32 => { u.s_compare_k(i, COMPARE_EQ, false) }
+        gcn.S_CMPK_LG_I32 | gcn.S_CMPK_LG_U32 => { u.s_compare_k(i, COMPARE_NE, false) }
+        gcn.S_CMPK_GT_I32 => { u.s_compare_k(i, COMPARE_GT, true) }
+        gcn.S_CMPK_GE_I32 => { u.s_compare_k(i, COMPARE_GE, true) }
+        gcn.S_CMPK_LT_I32 => { u.s_compare_k(i, COMPARE_LT, true) }
+        gcn.S_CMPK_LE_I32 => { u.s_compare_k(i, COMPARE_LE, true) }
+        gcn.S_CMPK_GT_U32 => { u.s_compare_k(i, COMPARE_GT, false) }
+        gcn.S_CMPK_GE_U32 => { u.s_compare_k(i, COMPARE_GE, false) }
+        gcn.S_CMPK_LT_U32 => { u.s_compare_k(i, COMPARE_LT, false) }
+        gcn.S_CMPK_LE_U32 => { u.s_compare_k(i, COMPARE_LE, false) }
+        _ => { u.unknown(i) }
+    }
+}

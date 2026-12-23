@@ -1,0 +1,133 @@
+/// Formatted buffer reads and writes as plain ones (lower_buffer_format_to_raw.cpp): the words, and what the format
+/// makes of them. Emitted in the C++'s order.
+namespace shader
+
+/// A format as Vulkan has it, where its components go and how their numbers change.
+@derive(Copy) struct BufferFormat { data: u32, number: u32, swizzle: [u32; 4], conversion: u32, count: u32 }
+/// How many components a format has that the C++ can take apart; 0 for the others.
+priv fn format_components(data: u32) -> u32 {
+    match data {
+        data_format.Format8 | data_format.Format16 | data_format.Format32 => 1
+        data_format.Format8_8 | data_format.Format16_16 | data_format.Format32_32 => 2
+        data_format.Format10_11_11 | data_format.Format32_32_32 => 3
+        data_format.Format2_10_10_10 | data_format.Format8_8_8_8 | data_format.Format16_16_16_16 | data_format.Format32_32_32_32 => 4
+        _ => 0
+    }
+}
+/// The instruction's own format, or its descriptor's.
+priv fn Unit.format_of(u: Unit, i: u32) -> BufferFormat {
+    let flags = u.ir.insts[i].flags
+    let data = flag(flags, BUF_DATA_FORMAT)
+    if data != data_format.FormatInvalid {
+        let number = flag(flags, BUF_NUM_FORMAT)
+        let to = remap_data(data)
+        let identity = [comp_swizzle.Red, comp_swizzle.Green, comp_swizzle.Blue, comp_swizzle.Alpha]
+        return BufferFormat { data: to, number: remap_number(number, to), swizzle: remap_swizzle(data, identity), conversion: number_conversion_of(number, data), count: format_components(to) }
+    }
+    let b = u.info.buffers[u.ir.arg(i, 0).u()].sharp(u.flat, u.pgm_base)
+    BufferFormat { data: b.data(), number: b.number(), swizzle: b.swizzle(), conversion: number_conversion_of(b.raw_number(), b.raw_data()), count: format_components(b.data()) }
+}
+/// Which component of the shader's vector goes to each of the buffer's.
+priv fn inverse_swizzle(s: [u32; 4]) -> [u32; 4] {
+    let r: [u32; 4] = [comp_swizzle.Zero; 4]
+    for to in 0..4u32 {
+        for from in 0..4u32 { if s[from] == comp_swizzle.Red + to { r[to] = comp_swizzle.Red + from; break } }
+    }
+    r
+}
+/// The formats of whole words, whose numbers the buffer has as they are.
+priv fn plain_number(number: u32) -> bool { number == number_format.Uint || number == number_format.Sint || number == number_format.Float }
+
+priv fn Ir.load_format(mut ir: Ir, handle: Value, address: Value, flags: u64, f: BufferFormat) -> Value {
+    let raw = match f.data {
+        data_format.Format8 => ir.unpack_4x8(f.number, ir.uconvert(32, ir.emit_flags(op.LoadBufferU8, flags, [handle, address])))
+        data_format.Format8_8 => ir.unpack_4x8(f.number, ir.uconvert(32, ir.emit_flags(op.LoadBufferU16, flags, [handle, address])))
+        data_format.Format8_8_8_8 => ir.unpack_4x8(f.number, ir.emit_flags(op.LoadBufferU32, flags, [handle, address]))
+        data_format.Format16 => ir.unpack_2x16(f.number, ir.uconvert(32, ir.emit_flags(op.LoadBufferU16, flags, [handle, address])))
+        data_format.Format16_16 => ir.unpack_2x16(f.number, ir.emit_flags(op.LoadBufferU32, flags, [handle, address]))
+        data_format.Format10_11_11 => ir.unpack_10_11_11(f.number, ir.emit_flags(op.LoadBufferU32, flags, [handle, address]))
+        data_format.Format2_10_10_10 => ir.unpack_2_10_10_10(f.number, ir.emit_flags(op.LoadBufferU32, flags, [handle, address]))
+        data_format.Format16_16_16_16 => {
+            let words = ir.emit_flags(op.LoadBufferU32x2, flags, [handle, address])
+            ir.construct([ir.unpack_2x16(f.number, ir.extract(words, 0)), ir.unpack_2x16(f.number, ir.extract(words, 1))])
+        }
+        _ => ir.emit_flags(op.LoadBufferF32 + f.count - 1, flags, [handle, address])
+    }
+    if !ir.missing.is_empty() { return NONE }
+    // The two smallest formats leave components over.
+    if f.data == data_format.Format8 || f.data == data_format.Format16 { raw = ir.extract(raw, 0) }
+    if f.data == data_format.Format8_8 { raw = ir.construct([ir.extract(raw, 0), ir.extract(raw, 1)]) }
+    let e: [Value; 4] = [immf(0.0); 4]
+    for n in 0..f.count { e[n] = ir.read_conversion(if f.count == 1 { raw } else { ir.extract(raw, n) }, f.conversion) }
+    ir.swizzle(ir.construct(e), f.swizzle)
+}
+
+priv fn Ir.store_format(mut ir: Ir, handle: Value, address: Value, value: Value, flags: u64, f: BufferFormat) {
+    let moved = ir.swizzle(value, inverse_swizzle(f.swizzle))
+    let e: [Value; 4] = [immf(0.0); 4]
+    for n in 0..f.count { e[n] = ir.write_conversion(ir.extract(moved, n), f.conversion) }
+    let v = if f.count == 1 { e[0] } else { ir.construct(e[0..f.count.to_u64()]) }
+    if !ir.missing.is_empty() { return () }
+    let store = op.StoreBufferU32
+    let packed = match f.data {
+        data_format.Format8 => {
+            store = op.StoreBufferU8
+            ir.uconvert(8, ir.pack_4x8(f.number, ir.construct([v, immf(0.0), immf(0.0), immf(0.0)])))
+        }
+        data_format.Format8_8 => {
+            store = op.StoreBufferU16
+            ir.uconvert(16, ir.pack_4x8(f.number, ir.construct([ir.extract(v, 0), ir.extract(v, 1), immf(0.0), immf(0.0)])))
+        }
+        data_format.Format8_8_8_8 => ir.pack_4x8(f.number, v)
+        data_format.Format16 => {
+            store = op.StoreBufferU16
+            ir.uconvert(16, ir.pack_2x16(f.number, ir.construct([v, immf(0.0)])))
+        }
+        data_format.Format16_16 => ir.pack_2x16(f.number, v)
+        data_format.Format10_11_11 => ir.pack_10_11_11(f.number, v)
+        data_format.Format2_10_10_10 => ir.pack_2_10_10_10(f.number, v)
+        data_format.Format16_16_16_16 => {
+            store = op.StoreBufferU32x2
+            let lo = ir.pack_2x16(f.number, ir.construct([ir.extract(v, 0), ir.extract(v, 1)]))
+            let hi = ir.pack_2x16(f.number, ir.construct([ir.extract(v, 2), ir.extract(v, 3)]))
+            ir.construct([lo, hi])
+        }
+        _ => { store = op.StoreBufferF32 + f.count - 1; v }
+    }
+    let _ = ir.emit_flags(store, flags, [handle, address, packed])
+}
+
+pub fn pass_buffer_format(mut u: Unit) fails { Missing } {
+    for k in 0..u.ir.order.len() {
+        let i = u.ir.blocks[u.ir.order[k]].first
+        while i != NIL {
+            let o = u.ir.insts[i].op
+            if o == op.LoadBufferFormatF32 || o == op.StoreBufferFormatF32 { u.lower_format(i, o == op.LoadBufferFormatF32)? }
+            i = u.ir.insts[i].next
+        }
+    }
+}
+priv fn Unit.lower_format(mut u: Unit, i: u32, load: bool) fails { Missing } {
+    if u.ir.arg(i, 0).ty != ty.U32 || u.ir.arg(i, 0).u().to_u64() >= u.info.buffers.len() { fail Missing { what: "buffer_format: no such buffer" } }
+    let f = u.format_of(i)
+    u.ir.at_inst(i)
+    if f.data == data_format.FormatInvalid {
+        // A buffer that is not there: zeros, and nothing written.
+        if load { u.ir.replace_uses(i, u.ir.construct([immf(0.0), immf(0.0), immf(0.0), immf(0.0)])) } else { u.ir.invalidate(i) }
+        return ()
+    }
+    if f.count == 0 { fail Missing { what: "buffer_format: format ${f.data}" } }
+    let words = match f.data { data_format.Format32 | data_format.Format32_32 | data_format.Format32_32_32 | data_format.Format32_32_32_32 => true, _ => false }
+    if words && !plain_number(f.number) { fail Missing { what: "buffer_format: words as numbers of format ${f.number}" } }
+    let handle = u.ir.arg(i, 0)
+    let address = u.ir.arg(i, 1)
+    let flags = u.ir.insts[i].flags
+    if load {
+        let v = u.ir.load_format(handle, address, flags, f)
+        u.ir.replace_uses(i, v)
+    } else {
+        u.ir.store_format(handle, address, u.ir.arg(i, 2), flags, f)
+        u.ir.invalidate(i)
+    }
+    u.ir.check_missing()?
+}

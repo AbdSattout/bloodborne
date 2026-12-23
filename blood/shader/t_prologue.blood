@@ -1,0 +1,145 @@
+/// The registers a shader starts with (Translator::EmitPrologue).
+namespace shader
+
+/// What the registers of a pixel shader start with, by bit of SPI_PS_INPUT_ADDR and _ENA.
+priv const BARYCENTRIC: [(u32, u64, u32); 7] = [(0, attr.BaryCoordSmoothSample, 2), (1, attr.BaryCoordSmooth, 2), (2, attr.BaryCoordSmoothCentroid, 2), (3, attr.BaryCoordPullModel, 3),
+    (4, attr.BaryCoordNoPerspSample, 2), (5, attr.BaryCoordNoPersp, 2), (6, attr.BaryCoordNoPerspCentroid, 2)]
+const PS_LINE_STIPPLE: u32 = 7
+const PS_POSITION: u32 = 8
+const PS_FRONT_FACE: u32 = 12
+const PS_ANCILLARY: u32 = 13
+const PS_COVERAGE: u32 = 14
+
+/// Calls `f` with the register, attribute and component of each barycentric coordinate; the first register
+/// behind them.
+pub fn Unit.each_barycentric(mut u: Unit, f: fn(mut Unit, u32, u64, u32) -> ()) -> u32 {
+    if u.runtime.hw_stage != hw.Fragment { return 0 }
+    let flags = u.runtime.fs.addr_flags
+    let r: u32 = 0
+    for b in BARYCENTRIC {
+        if flags >> b.0 & 1 == 0 { continue }
+        for comp in 0..b.2 { f(mut u, r, b.1, comp); r += 1 }
+    }
+    if flags >> PS_LINE_STIPPLE & 1 != 0 { r += 1 }
+    r
+}
+/// Which user data register an indirect draw puts a number in; NIL for none.
+priv fn Unit.indirect_register(mut u: Unit, offset: u32) -> u32 {
+    if offset == 0 { return NIL }
+    let from: [u32; 6] = [0, 0x4c, 0, 0xcc, 0, 0x14c]
+    let r = offset.wrapping_sub(from[u.info.hw_stage])
+    if r >= 16 { u.ir.miss("prologue: an indirect draw's register"); return NIL }
+    r
+}
+/// The next register gets `v`.
+priv fn Unit.put(mut u: Unit, mut r: u32, v: Value) { u.ir.set_vreg(r, v); r += 1 }
+
+pub fn Unit.t_prologue(mut u: Unit) {
+    let _ = u.ir.emit(op.Prologue, [])
+    let _ = u.ir.emit(op.SetExec, [imm1(true)])
+    let sgpr = u.runtime.num_user_data
+    for r in 0..sgpr { u.ir.set_sreg(r, u.ir.get_user_data(r)) }
+    match u.info.sw_stage {
+        sw.Vertex => { u.prologue_vertex() }
+        sw.Fragment => { u.prologue_fragment() }
+        sw.TessellationControl => {
+            u.ir.set_vreg(0, u.ir.get_attribute_u(attr.PrimitiveId, 0))
+            // Bits 0 to 7: the patch in its group; 8 to 12: the output control point.
+            u.ir.set_vreg(1, u.ir.get_attribute_u(attr.PackedHullInvocationInfo, 0))
+            if u.runtime.sw_tcs.offchip_lds_enable { u.ir.set_sreg(sgpr, u.ir.get_attribute_u(attr.OffChipLdsBase, 0)); sgpr += 1 }
+            u.ir.set_sreg(sgpr, u.ir.get_attribute_u(attr.TessFactorsBufferBase, 0))
+        }
+        sw.TessellationEval => {
+            u.ir.set_vreg(0, u.ir.get_attribute(attr.TessellationEvaluationPointU, 0, 0))
+            u.ir.set_vreg(1, u.ir.get_attribute(attr.TessellationEvaluationPointV, 0, 0))
+            // The patch in its group: only the compiler's own addresses use it.
+            u.ir.set_vreg(2, imm(0))
+            u.ir.set_vreg(3, u.ir.get_attribute_u(attr.PrimitiveId, 0))
+        }
+        sw.Compute => {
+            for n in 0..3u32 { u.ir.set_vreg(n, u.ir.get_attribute_u(attr.LocalInvocationId, n)) }
+            for n in 0..3u32 { if u.runtime.cs.tgid_enable[n] { u.ir.set_sreg(sgpr, u.ir.get_attribute_u(attr.WorkgroupId, n)); sgpr += 1 } }
+        }
+        sw.Geometry => { u.prologue_geometry() }
+        _ => { u.ir.miss("prologue: stage") }
+    }
+}
+priv fn Unit.prologue_vertex(mut u: Unit) {
+    let r: u32 = 0
+    let vs = u.runtime.sw_vs
+    let count = u.runtime.num_input_vgprs
+    let base_vertex = u.indirect_register(vs.vertex_sgpr_offset)
+    if base_vertex != NIL { u.ir.set_sreg(base_vertex, u.ir.get_attribute_u(attr.BaseVertex, 0)) }
+    let base_instance = u.indirect_register(vs.instance_sgpr_offset)
+    if base_instance != NIL { u.ir.set_sreg(base_instance, u.ir.get_attribute_u(attr.BaseInstance, 0)) }
+    let fetch = u.translate.has_fetch
+    let vertex = u.ir.get_attribute_u(attr.VertexId, 0)
+    if base_vertex != NIL {
+        let added = if fetch { u.translate.fetch.vertex_offset } else { NIL }
+        if added == NIL { vertex = u.ir.isub(vertex, u.ir.get_attribute_u(attr.BaseVertex, 0)) }
+        else if added != base_vertex { u.ir.miss("prologue: the fetch shader adds another vertex offset") }
+    }
+    u.put(mut r, vertex)
+    if u.info.hw_stage == hw.Local {
+        if count > 0 { u.put(mut r, imm(0)) }
+        if count > 1 { r += 1 }
+    } else {
+        for n in 0..2u32 {
+            if count <= n { continue }
+            let rate = if n == 0 { vs.step_rate_0 } else { vs.step_rate_1 }
+            if rate == 0 { u.put(mut r, imm(0)); continue }
+            u.put(mut r, u.ir.emit(op.UDiv32, [u.ir.get_attribute_u(attr.InstanceId, 0), imm(rate)]))
+        }
+    }
+    if count > 2 {
+        let instance = u.ir.get_attribute_u(attr.InstanceId, 0)
+        if base_instance != NIL {
+            let added = if fetch { u.translate.fetch.instance_offset } else { NIL }
+            if added == NIL { instance = u.ir.isub(instance, u.ir.get_attribute_u(attr.BaseInstance, 0)) }
+            else if added != base_instance { u.ir.miss("prologue: the fetch shader adds another instance offset") }
+        }
+        u.put(mut r, instance)
+    }
+}
+priv fn Unit.prologue_fragment(mut u: Unit) {
+    let r = u.each_barycentric(|mut u, r, a, comp| {
+        if u.profile.supports_amd_shader_explicit_vertex_parameter || u.profile.supports_fragment_shader_barycentric { u.ir.set_vreg(r, u.ir.get_attribute(a, comp, 0)) }
+    })
+    let has = u.runtime.fs.addr_flags
+    let on = u.runtime.fs.en_flags
+    for n in 0..4u32 {
+        if has >> PS_POSITION + n & 1 == 0 { continue }
+        if on >> PS_POSITION + n & 1 == 0 { u.put(mut r, immf(0.0)); continue }
+        let v = u.ir.get_attribute(attr.FragCoord, n, 0)
+        u.put(mut r, if n == 3 { u.ir.frecip(v) } else { v })
+    }
+    if has >> PS_FRONT_FACE & 1 != 0 {
+        if on >> PS_FRONT_FACE & 1 == 0 { u.put(mut r, imm(0)) } else {
+            let front = u.ir.emit(op.GetAttributeU1, [val_attr(attr.IsFrontFace), imm(0)])
+            u.put(mut r, if u.runtime.fs.front_face_all_bits { u.ir.select(front, imm(1), imm(0)) } else { u.ir.select(front, immf(1.0), immf(-1.0)) })
+        }
+    }
+    if has >> PS_ANCILLARY & 1 != 0 { u.put(mut r, if on >> PS_ANCILLARY & 1 != 0 { u.ir.get_attribute_u(attr.PackedAncillary, 0) } else { imm(0) }) }
+    if has >> PS_COVERAGE & 1 != 0 {
+        if on >> PS_COVERAGE & 1 == 0 { u.put(mut r, imm(0)) } else {
+            let samples = u.runtime.fs.num_samples
+            if samples > 16 { samples = 16 }
+            let coverage = if samples > 1 { u.ir.band(u.ir.get_attribute_u(attr.SampleMask, 0), imm((1u32 << samples) - 1)) } else { imm(1) }
+            let helper = u.ir.emit(op.GetAttributeU1, [val_attr(attr.IsHelperInvocation), imm(0)])
+            u.put(mut r, u.ir.select(helper, imm(0), coverage))
+        }
+    }
+}
+/// v0, v1, v3 to v6: the primitive's vertices; v2: its number.
+priv fn Unit.prologue_geometry(mut u: Unit) {
+    let vertices: u32 = match u.runtime.gs.in_primitive {
+        primitive.AdjTriangleList | primitive.AdjTriangleStrip => 6
+        primitive.AdjLineList | primitive.AdjLineStrip => 4
+        primitive.TriangleList | primitive.TriangleStrip | primitive.RectList => 3
+        primitive.LineList | primitive.LineStrip => 2
+        _ => 1
+    }
+    let n = vertices
+    while n > 0 { n -= 1; u.ir.set_vreg(if n < 2 { n } else { n + 1 }, imm(n)) }
+    u.ir.set_vreg(2, u.ir.get_attribute_u(attr.PrimitiveId, 0))
+}

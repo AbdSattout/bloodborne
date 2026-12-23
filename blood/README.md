@@ -19,8 +19,9 @@ other installation of the port.
 | Launcher: window, settings, downloads, updates | Blood |
 | Loader: maps the game, links its imports, handles faults, starts and restarts it | Blood |
 | Calls between the PlayStation's and Windows' conventions | Blood, writing the machine code |
-| The system's services: threads, files, sound, pads, saves | C, from the original port, next |
-| Graphics | C++, from the original port |
+| The system's services: memory, threads, locks, files, saves, small ones | Blood |
+| Sound and pads | C, from the original port, next |
+| Graphics | C++, from the original port; the first functions are Blood ([plan](GRAPHICS.md)) |
 | Preparing the game's files | Python, from the original port |
 | Vulkan, SDL, FFmpeg, DLSS and FSR | libraries |
 
@@ -38,6 +39,7 @@ describes. `tools/release.sh --pack 0.0.1` then builds and packs the rest.
     host/ported_gpu/     what is left in C++ of the graphics files Blood has replaced
     gpu_tests/           runs graphics pieces in Blood and in the original's C++, and compares
     host/ported/         what is left in C of the services Blood has replaced
+    shader/              the shader recompiler, half done (SHADER.md)
     tests/               runs services in Blood and in the original's C, and compares
     bridge/              machine code between the two calling conventions, and the memory it lives in
     loader/              bb-blood.exe, which replaces src/probe.c

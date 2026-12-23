@@ -1,0 +1,264 @@
+/// The button prompts: every picture of every pad, the samples of tests/test_prompt_icons.cpp, random inputs and random
+/// pixels; then the same random events on both sides, with memory for each that must stay the same. The pictures in it
+/// are made up, with the hashes of the game's.
+namespace gpu_tests
+
+const PROMPT_SAMPLES: [str; 40] = ["", "e", "space", "escape", "lshift", "tab", "leftbutton", "rightbutton", "middlebutton", "mousewheelup",
+    "mousewheeldown", "sidebuttonback", "sidebuttonforward", "lshift+leftbutton", "lctrl+e", "w a s d", "mouse", "up down", "f11", "up down left right",
+    "left right", "i k", "lctrl+lalt+lshift+delete", "kp5", "kpenter", "+", "++", "a+", "+b", "a++b", "  x  y ", "mouse w", "mousewheelup mousewheeldown",
+    "lshift+w lshift+s", "leftbutton+q", "é", "ж ю", "printscreen", "fn", "scrolllock"]
+const PROMPT_PARTS: [str; 24] = ["w", "a", "lshift", "+", "+", " ", " ", "space", "up", "down", "left", "right", "mousewheelup", "leftbutton", "mouse", "f",
+    "1", "kp", "7", "é", "↑", "q", "backslash", "g"]
+const PROMPT_PADS: [str; 18] = ["cross", "circle", "square", "triangle", "l1", "r1", "l2", "r2", "l3", "r3", "options", "back", "share", "pad_up", "pad_down",
+    "pad_left", "", "paddle"]
+
+/// Memory of the test that is not mapped: [0, 1).
+const PROMPTS_HOLE: u64 = gpu.V_PROMPTS + 0xf000
+@target(os: "windows")
+@c_fn("bb_test_prompts_mapped")
+pub fn prompts_mapped_c(at: u64, bytes: u64) -> i32 {
+    provide { std.Unsafe } { if at + bytes <= guest.r64(PROMPTS_HOLE) || at >= guest.r64(PROMPTS_HOLE + 8) { 1 } else { 0 } }
+}
+@target(os: "windows")
+pub shareable extern service PromptsMapped { @c_symbol("bb_test_prompts_mapped") fn mapped() -> std.ffi.CFn<u64>; }
+
+const PROMPTS_ROOM: u64 = 0x12_0000
+const PROMPTS_ATLAS: u64 = 0x8_0000
+
+struct PromptSides { a: u64, b: u64, call: u64, up: u64, forge: u64, log: u64, strings: u64 }
+
+priv fn prompts_text(mut r: Random) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..r.below(6) { out.append_move(move std.bytes.of_str(PROMPT_PARTS[r.below(24).to_u64()])) }
+    // Not always UTF-8.
+    if r.below(4) == 0 { for _ in 0..r.below(5) { out.push((r.next() % 255 + 1).to_u8()) } }
+    out
+}
+/// The text as a C string at `at`, which is filled with zeros behind it.
+priv fn prompts_put(at: u64, b: [u8]) needs { Os, std.Unsafe } {
+    guest.put_bytes(at, b)
+    guest.w8(at + b.len(), 0)
+}
+priv fn prompts_alike(mut t: Test, what: str, a: u64, b: u64, n: u64) needs { Os, std.Unsafe } {
+    let i = first_difference(a, b, n / 8)
+    t.same("$what, word $i of ${n / 8}", if i == n / 8 { 0 } else { guest.r64(a + i * 8) }, if i == n / 8 { 0 } else { guest.r64(b + i * 8) })
+}
+
+/// Encodes the pixels at `pixels` on both sides, as an icon and as a sprite.
+priv fn prompts_encoded(mut t: Test, what: str, pixels: u64, a: u64, b: u64, w: u32, h: u32) needs { Os, std.Unsafe } {
+    let mine = guest.bytes(pixels, gpu.PROMPT_PIXELS)
+    guest.put_bytes(a, gpu.prompt_encode(mine))
+    let _ = Ref.call(t.original("ref_prompts_encode"), pixels, b, 0, 0, 0)
+    prompts_alike(mut t, "$what encoded", a, b, gpu.PROMPT_BYTES)
+    let area = gpu.prompt_encode_area(mine, w, h)
+    guest.put_bytes(a, area)
+    let n = Ref.call(t.original("ref_prompts_area"), pixels, w.to_u64(), h.to_u64(), b, 0)
+    t.same("$what: bytes of the sprite", area.len(), n)
+    prompts_alike(mut t, "$what as a sprite", a, b, n)
+}
+
+priv fn prompts_pictures(mut t: Test, mut r: Random) needs { Os, std.Unsafe } {
+    let a = room(0x4000)
+    let b = room(0x4000)
+    let text = room(4096)
+    let draw = t.original("ref_prompts_draw")
+    let label = t.original("ref_prompts_label")
+    t.same("the font", if gpu.prompts_font() { 1 } else { 0 }, Ref.call(t.original("ref_prompts_font"), 0, 0, 0, 0, 0) & 0xffff_ffff)
+    for i in 0u64..1500 {
+        let input = if i < 40 { std.bytes.of_str(PROMPT_SAMPLES[i]) } else { prompts_text(mut r) }
+        let said = std.text.from_utf8_lossy(input.view_of())
+        prompts_put(text, input)
+        guest.put_bytes(a, gpu.prompt_draw(input))
+        let _ = Ref.call(draw, text, b, 0, 0, 0)
+        prompts_alike(mut t, "picture $i of '$said'", a, b, gpu.PROMPT_PIXELS)
+        if i < 200 { prompts_encoded(mut t, "'$said'", b, a + 0x2000, b + 0x2000, 28, 32) }
+        prompts_put(a, gpu.prompt_label(input))
+        let _ = Ref.call(label, text, b, 0, 0, 0)
+        t.checks += 1
+        if guest.Kernel.strcmp(a, b) != 0 { t.bad += 1; guest.say("  label of '$said': ${guest.text(a)}, C++ ${guest.text(b)}") }
+    }
+    let k: u64 = 0
+    while k < gpu.PROMPT_KEYS.len() {
+        prompts_put(text, std.bytes.of_str(gpu.PROMPT_KEYS[k]))
+        let _ = Ref.call(label, text, b, 0, 0, 0)
+        t.checks += 1
+        if guest.text(b) != gpu.PROMPT_KEYS[k + 1] { t.bad += 1; guest.say("  label of ${gpu.PROMPT_KEYS[k]}: C++ ${guest.text(b)}") }
+        k += 2
+    }
+    let pads = t.original("ref_prompts_pad")
+    for pad in 0u32..3 {
+        for icon in 0u32..20 {
+            let theirs = Ref.call(pads, icon.to_u64(), pad.to_u64(), b, 0, 0) & 0xffff_ffff
+            let mine = gpu.prompt_draw_pad(icon, pad)
+            t.same("pad $pad has icon $icon", if mine is .Some(_) { 1 } else { 0 }, theirs)
+            let .Some(pixels) = mine else { continue }
+            guest.put_bytes(a, pixels)
+            prompts_alike(mut t, "pad $pad, icon $icon", a, b, gpu.PROMPT_PIXELS)
+            prompts_encoded(mut t, "pad $pad, icon $icon", b, a + 0x2000, b + 0x2000, 28, 32)
+        }
+    }
+    // Pixels that no icon has.
+    for i in 0u32..300 {
+        for p in 0u64..1024 {
+            let v = r.next()
+            let v = if i % 3 == 0 { v } else if i % 3 == 1 { v & 0x3f3f_3f3f } else if v & 0x300_0000 == 0 { v & 0xff_ffff } else { v | 0xff00_0000 }
+            guest.w32(a + p * 4, v)
+        }
+        prompts_encoded(mut t, "random pixels $i", a, a + 0x2000, b + 0x2000, 28 + i % 3 * 4, 28 + i % 2 * 8)
+    }
+    let block = t.original("ref_prompts_block_at")
+    for w in [32u32, 64, 1024] { for by in 0u32..64 { for bx in 0..w / 4 { t.same("block $bx $by of $w", gpu.prompt_block_at(bx, by, w), Ref.call(block, bx.to_u64(), by.to_u64(), w.to_u64(), 0, 0)) } } }
+    for id in 0u32..23 { t.same("hash $id", gpu.PROMPT_HASH[id.to_u64()], Ref.call(t.original("ref_prompts_hash_of"), id.to_u64(), 0, 0, 0, 0)) }
+}
+
+/// Random texts for the 20 icons at `s.strings`; the list of their addresses is in front.
+priv fn prompts_list(s: PromptSides, mut r: Random, pad: bool) needs { Os, std.Unsafe } {
+    for i in 0u64..20 {
+        let at = s.strings + 0x1000 + i * 256
+        guest.w64(s.strings + i * 8, if r.below(30) == 0 { 0 } else { at })
+        let text = if pad { std.bytes.of_str(PROMPT_PADS[r.below(18).to_u64()]) } else if r.below(2) == 0 { std.bytes.of_str(PROMPT_SAMPLES[r.below(40).to_u64()]) } else { prompts_text(mut r) }
+        prompts_put(at, text)
+    }
+}
+
+/// A picture with the game's hash, or one without, at both places.
+priv fn prompts_upload_one(mut t: Test, s: PromptSides, mut r: Random, pictures: u64) needs { Os, std.Unsafe } {
+    let atlas = r.below(6) == 0
+    let at = if atlas { r.below(2).to_u64() * PROMPTS_ATLAS } else { 2 * PROMPTS_ATLAS + r.below(40).to_u64() * 1024 }
+    let sound = r.below(5) != 0
+    let bytes = if atlas { PROMPTS_ATLAS } else { gpu.PROMPT_BYTES }
+    for id in 0u32..23 {
+        if (id >= 20) != atlas { continue }
+        if !atlas && r.below(20 - id) != 0 { continue }
+        let from = if sound { pictures + id.to_u64() * 1024 } else { pictures + 23 * 1024 }
+        for p in 0u32..(if atlas { gpu.HUD_BLOCKS } else { 64 }) {
+            let to = at + if atlas { gpu.prompt_block_at(gpu.HUD_X[(id - 20).to_u64()] / 4 + p % 7, 30 + p / 7, 1024) } else { p.to_u64() * 16 }
+            for side in [s.a, s.b] { let _ = guest.Kernel.copy(side + to, from + p.to_u64() * 16, 16) }
+        }
+        if !atlas { break }
+    }
+    let side: u32 = if atlas { 1024 } else { 32 }
+    let high: u32 = if atlas { 512 } else { 32 }
+    let levels: u32 = if r.below(20) == 0 { 2 } else { 1 }
+    let bits: u32 = if r.below(20) == 0 { 64 } else { 128 }
+    gpu.prompts_upload(s.a + at, bytes, side, high, levels, bits)
+    for v in [(0u64, s.b + at), (1, bytes), (2, side.to_u64()), (3, high.to_u64()), (4, levels.to_u64()), (5, bits.to_u64())] { guest.w64(s.strings + 0x800 + v.0 * 8, v.1) }
+    let _ = Ref.call(s.up, s.strings + 0x800, 0, 0, 0, 0)
+}
+
+priv fn prompts_events(mut t: Test, mut r: Random) needs { Os, std.Unsafe } {
+    let s = PromptSides { a: room(PROMPTS_ROOM), b: room(PROMPTS_ROOM), call: t.original("ref_prompts_do"), up: t.original("ref_prompts_upload"),
+        forge: t.original("ref_prompts_forge"), log: room(0x1_0000), strings: room(0x4000) }
+    // 23 pictures, and one that is no picture.
+    let pictures = room(24 * 1024)
+    for i in 0u64..6144 { guest.w32(pictures + i * 4, r.next()) }
+    for id in 0u64..23 {
+        let bytes: u64 = if id < 20 { 1024 } else { 896 }
+        t.same("made-up picture $id", 1, Ref.call(s.forge, pictures + id * 1024, bytes, gpu.PROMPT_HASH[id], 0, 0) & 0xffff_ffff)
+        t.same("hash of made-up picture $id", gpu.PromptsC.hash(pictures + id * 1024, bytes), gpu.PROMPT_HASH[id])
+    }
+    let name = guest.cstr("runtime_memory_is_mapped")
+    t.same("the memory's port", guest.Still.set_port(name, PromptsMapped.mapped().raw()).to_u64(), 1)
+    let memory = t.original("ref_prompts_memory")
+    let _ = Ref.call(memory, 0, 0, s.log, 0, 0)
+    let writes: u64 = 0
+    let shown: [u64; 4] = [0u64; 4]
+    for i in 0u32..20_000 {
+        let what = r.below(100)
+        if what < 2 {
+            prompts_list(s, mut r, false)
+            let count: i32 = if r.below(10) == 0 { 19 } else { 20 }
+            gpu.prompts_configure(s.strings, count)
+            let _ = Ref.call(s.call, 0, s.strings, count.to_u64(), 0, 0)
+        } else if what < 8 {
+            prompts_list(s, mut r, true)
+            gpu.prompts_configure_pad(s.strings, 20)
+            let _ = Ref.call(s.call, 1, s.strings, 20, 0, 0)
+        } else if what < 16 {
+            let device = r.below(4)
+            gpu.prompts_input(device)
+            let _ = Ref.call(s.call, 2, 0, device.to_u64(), 0, 0)
+        } else if what < 18 {
+            let device = r.below(3) + 1
+            gpu.prompts_connected(device)
+            let _ = Ref.call(s.call, 3, 0, device.to_u64(), 0, 0)
+        } else if what < 22 {
+            let v = if r.below(3) == 0 { r.below(5) } else { 0 }
+            guest.w32(gpu.PromptsC.setting(), v)
+            let _ = Ref.call(s.call, 5, 0, v.to_u64(), 0, 0)
+        } else if what < 25 {
+            // The game puts something else there.
+            let at = r.below(0x12_0000 / 8).to_u64() * 8
+            if at < 2 * PROMPTS_ATLAS { at = gpu.prompt_block_at(165 + r.below(23), 30 + r.below(8), 1024) + (at / PROMPTS_ATLAS) * PROMPTS_ATLAS }
+            let v = r.next()
+            guest.w32(s.a + at, v)
+            guest.w32(s.b + at, v)
+        } else if what < 27 {
+            // Some of it is not mapped, or all is again.
+            let from = r.below(0x120).to_u64() * 4096
+            let bytes = if r.below(2) == 0 { 0 } else { 4096u64 }
+            guest.w64(PROMPTS_HOLE, s.a + from)
+            guest.w64(PROMPTS_HOLE + 8, s.a + from + bytes)
+            let _ = Ref.call(memory, s.b + from, s.b + from + bytes, s.log, 0, 0)
+        } else if what < 60 {
+            prompts_upload_one(mut t, s, mut r, pictures)
+        } else {
+            guest.w64(s.log, 0)
+            gpu.prompts_apply()
+            let _ = Ref.call(s.call, 4, 0, 0, 0, 0)
+            t.checks += 1
+            if guest.Kernel.compare(s.a, s.b, PROMPTS_ROOM) != 0 {
+                t.bad += 1
+                let at = first_difference(s.a, s.b, PROMPTS_ROOM / 8) * 8
+                if t.bad <= 20 { guest.say("  event $i: the memory differs at ${std.text.fmt_hex_u64(at, 1)}") }
+                let _ = guest.Kernel.copy(s.a, s.b, PROMPTS_ROOM)
+            }
+            // The ranges that the original gave to the texture cache are those of Blood's for the same base.
+            for k in 0..guest.r64(s.log) {
+                let at = guest.r64(s.log + 8 + k * 16) - s.b
+                let bytes = guest.r64(s.log + 16 + k * 16)
+                writes += 1
+                let known: u64 = 0
+                for id in 19u32..23 { let range = gpu.prompts_range(id); if bytes == range.1 && at % (if id < 20 { 1024 } else { PROMPTS_ATLAS }) == range.0 { known = 1 } }
+                t.same("event $i, range at ${std.text.fmt_hex_u64(at, 1)}", known, 1)
+            }
+            if guest.r64(s.log) != 0 { shown[(guest.r32(gpu.PROMPTS_SHOWN) ^ 1).to_u64()] += 1 }
+        }
+    }
+    guest.say("  $writes pictures written, for keyboard ${shown[0]}, PlayStation ${shown[1]}, Xbox ${shown[2]}, Switch ${shown[3]} times")
+    prompts_times(mut t, s, mut r, pictures)
+}
+
+priv fn prompts_times(mut t: Test, s: PromptSides, mut r: Random, pictures: u64) needs { Os, std.Unsafe } {
+    prompts_list(s, mut r, false)
+    let ns: [u64; 6] = [0u64; 6]
+    for _ in 0u32..40 {
+        let t0 = std.perf.now_ns()
+        gpu.prompts_configure(s.strings, 20)
+        let t1 = std.perf.now_ns()
+        let _ = Ref.call(s.call, 0, s.strings, 20, 0, 0)
+        ns[0] += t1 - t0
+        ns[1] += std.perf.now_ns() - t1
+    }
+    gpu.prompts_apply()
+    let _ = Ref.call(s.call, 4, 0, 0, 0, 0)
+    // A texture that is no icon, but as large as one; and an event poll with nothing to do.
+    for v in [(0u64, pictures + 23 * 1024), (1, 1024), (2, 32), (3, 32), (4, 1), (5, 128)] { guest.w64(s.strings + 0x800 + v.0 * 8, v.1) }
+    let n: u64 = 200_000
+    let t0 = std.perf.now_ns()
+    for _ in 0..n { gpu.prompts_upload(pictures + 23 * 1024, 1024, 32, 32, 1, 128) }
+    let t1 = std.perf.now_ns()
+    for _ in 0..n { let _ = Ref.call(s.up, s.strings + 0x800, 0, 0, 0, 0) }
+    let t2 = std.perf.now_ns()
+    for _ in 0..n { gpu.prompts_apply() }
+    let t3 = std.perf.now_ns()
+    for _ in 0..n { let _ = Ref.call(s.call, 4, 0, 0, 0, 0) }
+    let t4 = std.perf.now_ns()
+    guest.say("  a new input.ini: Blood ${tenths(ns[0] / 1000, 40)} us, C++ ${tenths(ns[1] / 1000, 40)} us; a texture as large as an icon: Blood ${tenths(t1 - t0, n)} ns, C++ ${tenths(t2 - t1, n)} ns; nothing to do: Blood ${tenths(t3 - t2, n)} ns, C++ ${tenths(t4 - t3, n)} ns")
+}
+
+pub fn prompts(mut t: Test) needs { Os, std.Unsafe } {
+    let r = Random.new(0x1c0_115)
+    prompts_pictures(mut t, mut r)
+    prompts_events(mut t, mut r)
+}

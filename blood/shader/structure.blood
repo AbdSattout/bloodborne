@@ -1,0 +1,362 @@
+/// The control flow graph as ifs and loops, which is all SPIR-V knows (frontend/structured_control_flow.cpp):
+/// first every branch is a goto among one long list of statements, then each goto is moved next to its label
+/// and becomes an if or a loop. After Erosa and Hendren, "Taming Control Flow".
+namespace shader
+
+/// A statement in the list of its parent, or an expression (a tree, never changed).
+@derive(Copy) priv struct Stmt {
+    kind: u32 = 0
+    up: u32 = NIL
+    prev: u32 = NIL
+    next: u32 = NIL
+    first: u32 = NIL
+    last: u32 = NIL
+    /// The condition of a goto, if, loop or break; what a variable is set to; a Not's or Or's first part.
+    cond: u32 = NIL
+    /// An Or's second part.
+    other: u32 = NIL
+    /// A goto's label; the number of a label or variable.
+    label: u32 = NIL
+    id: u32 = 0
+    /// A block of the program, for code.
+    block: u32 = NIL
+    value: Value = Value {}
+}
+const ST_CODE: u32 = 0
+const ST_GOTO: u32 = 1
+const ST_LABEL: u32 = 2
+const ST_IF: u32 = 3
+const ST_LOOP: u32 = 4
+const ST_BREAK: u32 = 5
+const ST_RETURN: u32 = 6
+const ST_FUNCTION: u32 = 7
+const ST_IS: u32 = 8
+const ST_NOT: u32 = 9
+const ST_OR: u32 = 10
+const ST_SET: u32 = 11
+const ST_VARIABLE: u32 = 12
+/// The function itself is the first statement.
+const ST_ROOT: u32 = 0
+
+pub struct StructureState { priv st: Vec<Stmt> = [], priv gotos: Vec<u32> = [], priv labels: Vec<u32> = [] }
+
+priv fn st_new(mut s: StructureState, x: Stmt) -> u32 { s.st.push(x); (s.st.len() - 1).to_u32() }
+/// Puts `i` before `before` in `up`'s list; at its end when NIL.
+priv fn st_link(mut s: StructureState, i: u32, up: u32, before: u32) {
+    let prev = if before == NIL { s.st[up].last } else { s.st[before].prev }
+    s.st[i].up = up
+    s.st[i].prev = prev
+    s.st[i].next = before
+    if prev == NIL { s.st[up].first = i } else { s.st[prev].next = i }
+    if before == NIL { s.st[up].last = i } else { s.st[before].prev = i }
+}
+priv fn st_unlink(mut s: StructureState, i: u32) {
+    let x = s.st[i]
+    if x.prev == NIL { s.st[x.up].first = x.next } else { s.st[x.prev].next = x.next }
+    if x.next == NIL { s.st[x.up].last = x.prev } else { s.st[x.next].prev = x.prev }
+}
+/// A new statement before `before` in the list `up`.
+priv fn st_add(mut s: StructureState, x: Stmt, up: u32, before: u32) -> u32 {
+    let i = st_new(mut s, x)
+    st_link(mut s, i, up, before)
+    i
+}
+/// The statements from `from` up to `end` go into the empty list of `to`.
+priv fn st_move(mut s: StructureState, from: u32, end: u32, to: u32) {
+    let i = from
+    while i != end && i != NIL {
+        let next = s.st[i].next
+        st_unlink(mut s, i)
+        st_link(mut s, i, to, NIL)
+        i = next
+    }
+}
+priv fn st_variable(mut s: StructureState, id: u32) -> u32 { st_new(mut s, Stmt { kind: ST_VARIABLE, id: id }) }
+priv fn st_not(mut s: StructureState, e: u32) -> u32 { st_new(mut s, Stmt { kind: ST_NOT, cond: e }) }
+
+priv fn st_level(s: StructureState, i: u32) -> u32 {
+    let n: u32 = 0
+    let k = s.st[i].up
+    while k != NIL { n += 1; k = s.st[k].up }
+    n
+}
+/// One of the two is in the list the other is in, or in something in it.
+priv fn st_related(s: StructureState, a: u32, b: u32) -> bool {
+    let la = st_level(s, a)
+    let lb = st_level(s, b)
+    let low = if lb < la { b } else { a }
+    let high = if lb < la { a } else { b }
+    for _ in (if lb < la { lb } else { la })..(if lb < la { la } else { lb }) { high = s.st[high].up }
+    s.st[low].up == s.st[high].up
+}
+/// What of `uncle`'s list `nephew` is in.
+priv fn st_sibling(s: StructureState, uncle: u32, nephew: u32) -> u32 {
+    let k = nephew
+    while s.st[k].up != s.st[uncle].up { k = s.st[k].up }
+    k
+}
+/// `left` does not come at or after `right`.
+priv fn st_ordered(s: StructureState, left: u32, right: u32) -> bool {
+    let k = right
+    while k != NIL {
+        if k == left { return false }
+        k = s.st[k].next
+    }
+    true
+}
+
+/// The list of all blocks, each with its label before and its gotos behind.
+priv fn st_build(mut s: StructureState, mut ir: Ir, cfg: Cfg) fails { Missing } {
+    s.st.clear()
+    s.gotos.clear()
+    s.labels.clear()
+    st_new(mut s, Stmt { kind: ST_FUNCTION })
+    let no = st_new(mut s, Stmt { kind: ST_IS, value: imm1(false) })
+    let yes = st_new(mut s, Stmt { kind: ST_IS, value: imm1(true) })
+    for k in 0..cfg.blocks.len().to_u32() { s.labels.push(st_add(mut s, Stmt { kind: ST_LABEL, id: k }, ST_ROOT, NIL)) }
+    for k in 0..cfg.blocks.len().to_u32() {
+        let b = cfg.blocks[k]
+        let end = s.st[s.labels[k]].next
+        st_add(mut s, Stmt { kind: ST_SET, id: k, cond: no }, ST_ROOT, s.st[ST_ROOT].first)
+        st_add(mut s, Stmt { kind: ST_SET, id: k, cond: no }, ST_ROOT, end)
+        // The program's blocks are still those of the graph, one for one.
+        st_add(mut s, Stmt { kind: ST_CODE, block: ir.order[k] }, ST_ROOT, end)
+        if b.exits { st_add(mut s, Stmt { kind: ST_RETURN }, ST_ROOT, end); continue }
+        if b.cond == cond.True || b.cond == cond.False {
+            let to = if b.cond == cond.True { b.yes } else { b.no }
+            s.gotos.push(st_add(mut s, Stmt { kind: ST_GOTO, cond: yes, label: s.labels[to] }, ST_ROOT, end))
+            continue
+        }
+        let c = ir.blocks[ir.order[k]].cond.inst()
+        if c == NIL { fail Missing { what: "structure: a block without its condition" } }
+        let taken = st_new(mut s, Stmt { kind: ST_IS, value: ir.arg(c, 0) })
+        ir.invalidate(c)
+        s.gotos.push(st_add(mut s, Stmt { kind: ST_GOTO, cond: taken, label: s.labels[b.yes] }, ST_ROOT, end))
+        s.gotos.push(st_add(mut s, Stmt { kind: ST_GOTO, cond: yes, label: s.labels[b.no] }, ST_ROOT, end))
+    }
+}
+/// The goto one level further out: a variable says whether it was taken.
+priv fn st_outward(mut s: StructureState, g: u32) -> u32 fails { Missing } {
+    let x = s.st[g]
+    let up = x.up
+    let id = s.st[x.label].id
+    st_add(mut s, Stmt { kind: ST_SET, id: id, cond: x.cond }, up, g)
+    match s.st[up].kind {
+        ST_IF => {
+            // As in the C++ the first statement behind the goto is dropped.
+            let rest = x.next
+            if rest != NIL { let first = rest; rest = s.st[rest].next; st_unlink(mut s, first) }
+            let v = st_variable(mut s, id)
+            let not = st_not(mut s, v)
+            let body = st_add(mut s, Stmt { kind: ST_IF, cond: not }, up, g)
+            st_move(mut s, rest, NIL, body)
+        }
+        ST_LOOP => {
+            let v = st_variable(mut s, id)
+            st_add(mut s, Stmt { kind: ST_BREAK, cond: v }, up, g)
+        }
+        _ => { fail Missing { what: "structure: a goto out of nothing" } }
+    }
+    st_unlink(mut s, g)
+    let v = st_variable(mut s, id)
+    st_add(mut s, Stmt { kind: ST_GOTO, cond: v, label: x.label }, s.st[up].up, s.st[up].next)
+}
+/// The goto one level further in, towards its label.
+priv fn st_inward(mut s: StructureState, g: u32) -> u32 fails { Missing } {
+    let x = s.st[g]
+    let id = s.st[x.label].id
+    let nest = st_sibling(s, g, x.label)
+    st_add(mut s, Stmt { kind: ST_SET, id: id, cond: x.cond }, x.up, g)
+    let v = st_variable(mut s, id)
+    let from = s.st[g].next
+    if from != nest {
+        let not = st_not(mut s, v)
+        let body = st_add(mut s, Stmt { kind: ST_IF, cond: not }, x.up, g)
+        st_move(mut s, from, nest, body)
+    }
+    st_unlink(mut s, g)
+    match s.st[nest].kind {
+        ST_IF => { s.st[nest].cond = st_new(mut s, Stmt { kind: ST_OR, cond: v, other: s.st[nest].cond }) }
+        ST_LOOP => {}
+        _ => { fail Missing { what: "structure: a goto into nothing" } }
+    }
+    st_add(mut s, Stmt { kind: ST_GOTO, cond: v, label: x.label }, nest, s.st[nest].first)
+}
+/// A goto back to a label inside something before it: a loop around both.
+priv fn st_lift(mut s: StructureState, g: u32) -> u32 fails { Missing } {
+    let x = s.st[g]
+    let id = s.st[x.label].id
+    let nest = st_sibling(s, g, x.label)
+    let v = st_variable(mut s, id)
+    let around = st_add(mut s, Stmt { kind: ST_LOOP, cond: v }, x.up, g)
+    st_move(mut s, nest, around, around)
+    let k = s.st[around].first
+    while k != NIL {
+        if s.st[k].kind == ST_BREAK { fail Missing { what: "structure: a break in a lifted goto" } }
+        k = s.st[k].next
+    }
+    let new = st_add(mut s, Stmt { kind: ST_GOTO, cond: v, label: x.label }, around, s.st[around].first)
+    st_add(mut s, Stmt { kind: ST_SET, id: id, cond: x.cond }, around, NIL)
+    st_unlink(mut s, g)
+    new
+}
+priv fn st_remove_goto(mut s: StructureState, first: u32) fails { Missing } {
+    let g = first
+    let label = s.st[g].label
+    while !st_related(s, g, label) { g = st_outward(mut s, g)? }
+    let target = st_level(s, label)
+    let level = st_level(s, g)
+    if level > target {
+        for _ in target..level { g = st_outward(mut s, g)? }
+    } else {
+        if st_ordered(s, st_sibling(s, g, label), g) { g = st_lift(mut s, g)? }
+        while level < target { g = st_inward(mut s, g)?; level += 1 }
+    }
+    let x = s.st[g]
+    if x.next == label { st_unlink(mut s, g); return () }
+    if st_ordered(s, g, label) {
+        let not = st_not(mut s, x.cond)
+        let body = st_add(mut s, Stmt { kind: ST_IF, cond: not }, x.up, g)
+        st_move(mut s, x.next, label, body)
+    } else {
+        let around = st_add(mut s, Stmt { kind: ST_LOOP, cond: x.cond }, x.up, g)
+        st_move(mut s, label, around, around)
+    }
+    st_unlink(mut s, g)
+}
+
+priv fn st_expression(s: StructureState, mut ir: Ir, e: u32) -> Value fails { Missing } {
+    let x = s.st[e]
+    match x.kind {
+        ST_IS => x.value
+        ST_NOT => { let v = st_expression(s, mut ir, x.cond)?; ir.not(v) }
+        ST_OR => {
+            let a = st_expression(s, mut ir, x.cond)?
+            let b = st_expression(s, mut ir, x.other)?
+            ir.or(a, b)
+        }
+        ST_VARIABLE => ir.emit(op.GetGotoVariable, [imm(x.id)])
+        _ => fail Missing { what: "structure: no expression" }
+    }
+}
+/// The code from here on in this list, before any if or loop.
+priv fn st_code_ahead(s: StructureState, from: u32) -> u32 {
+    let k = from
+    while k != NIL && s.st[k].kind != ST_IF && s.st[k].kind != ST_LOOP {
+        if s.st[k].kind == ST_CODE { return k }
+        k = s.st[k].next
+    }
+    NIL
+}
+/// The block after `i`, made when there is none yet.
+priv fn st_merge_block(mut s: StructureState, mut ir: Ir, i: u32) -> u32 {
+    let k = st_code_ahead(s, s.st[i].next)
+    if k != NIL { return s.st[k].block }
+    let b = ir.new_block()
+    st_add(mut s, Stmt { kind: ST_CODE, block: b }, s.st[i].up, s.st[i].next)
+    b
+}
+priv fn st_node(mut ir: Ir, block: u32) { ir.syntax.push(Node { kind: syntax.Block, blocks: [block, NIL, NIL] }) }
+priv fn st_visit(mut s: StructureState, mut ir: Ir, parent: u32, on_break: u32, after: u32) fails { Missing } {
+    let block = NIL
+    let before = NIL
+    let code = st_code_ahead(s, s.st[parent].first)
+    if code == NIL {
+        block = ir.new_block()
+        st_node(mut ir, block)
+    } else {
+        block = s.st[code].block
+        before = ir.blocks[block].first
+    }
+    let i = s.st[parent].first
+    while i != NIL {
+        let x = s.st[i]
+        match x.kind {
+            ST_LABEL => {}
+            ST_CODE => {
+                block = x.block
+                before = NIL
+                st_node(mut ir, block)
+            }
+            ST_SET => {
+                ir.at(block, before)
+                let v = st_expression(s, mut ir, x.cond)?
+                let _ = ir.emit(op.SetGotoVariable, [imm(x.id), v])
+            }
+            ST_IF => {
+                let merge = st_merge_block(mut s, mut ir, i)
+                ir.at(block, before)
+                let v = st_expression(s, mut ir, x.cond)?
+                let c = ir.emit(op.ConditionRef, [v])
+                let at = ir.syntax.len()
+                ir.syntax.push(Node {})
+                st_visit(mut s, mut ir, i, on_break, merge)?
+                let then = ir.syntax[at + 1].blocks[0]
+                ir.add_branch(block, then)?
+                ir.add_branch(block, merge)?
+                block = merge
+                before = ir.blocks[block].first
+                ir.syntax[at] = Node { kind: syntax.If, cond: c, blocks: [then, merge, NIL] }
+                ir.syntax.push(Node { kind: syntax.EndIf, blocks: [merge, NIL, NIL] })
+            }
+            ST_LOOP => {
+                let header = ir.new_block()
+                if block != NIL { ir.add_branch(block, header)? }
+                st_node(mut ir, header)
+                let again = ir.new_block()
+                let merge = st_merge_block(mut s, mut ir, i)
+                let at = ir.syntax.len()
+                ir.syntax.push(Node {})
+                st_visit(mut s, mut ir, i, merge, again)?
+                ir.at(again, NIL)
+                let v = st_expression(s, mut ir, x.cond)?
+                let c = ir.emit(op.ConditionRef, [v])
+                let body = ir.syntax[at + 1].blocks[0]
+                ir.add_branch(header, body)?
+                ir.add_branch(again, header)?
+                ir.add_branch(again, merge)?
+                block = merge
+                before = ir.blocks[block].first
+                ir.syntax[at] = Node { kind: syntax.Loop, blocks: [body, again, merge] }
+                st_node(mut ir, again)
+                ir.syntax.push(Node { kind: syntax.Repeat, cond: c, blocks: [header, merge, NIL] })
+            }
+            ST_BREAK => {
+                let skip = st_merge_block(mut s, mut ir, i)
+                ir.at(block, before)
+                let v = st_expression(s, mut ir, x.cond)?
+                let c = ir.emit(op.ConditionRef, [v])
+                ir.add_branch(block, on_break)?
+                ir.add_branch(block, skip)?
+                block = skip
+                before = NIL
+                ir.syntax.push(Node { kind: syntax.Break, cond: c, blocks: [on_break, skip, NIL] })
+            }
+            ST_RETURN => {
+                let b = ir.new_block()
+                ir.at(b, NIL)
+                let _ = ir.emit(op.Epilogue, [])
+                ir.add_branch(block, b)?
+                st_node(mut ir, b)
+                block = NIL
+                ir.syntax.push(Node { kind: syntax.Return })
+            }
+            _ => { fail Missing { what: "structure: no statement" } }
+        }
+        i = s.st[i].next
+    }
+    if block != NIL {
+        if after != NIL { ir.add_branch(block, after)? } else { ir.syntax.push(Node { kind: syntax.Unreachable }) }
+    }
+}
+/// Also what recompiler.cpp does behind it: the blocks are those of the syntax.
+pub fn pass_structure(mut u: Unit) fails { Missing } {
+    st_build(mut u.structure, mut u.ir, u.cfg)?
+    let k = u.structure.gotos.len()
+    while k > 0 { k -= 1; st_remove_goto(mut u.structure, u.structure.gotos[k])? }
+    u.ir.syntax.clear()
+    st_visit(mut u.structure, mut u.ir, ST_ROOT, NIL, NIL)?
+    u.ir.order.clear()
+    for k in 0..u.ir.syntax.len() { if u.ir.syntax[k].kind == syntax.Block { u.ir.order.push(u.ir.syntax[k].blocks[0]) } }
+    u.ir.find_post_order(u.ir.order[0])
+}
