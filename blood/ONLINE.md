@@ -34,6 +34,7 @@ in the launcher, and before it a real evening of two people playing: no test her
 | `net/layout_game.blood` | where the fields of the 162 structures lie that cross to the game (`NET_...`, `CTL_...`, `HTTP_...`, `NP_...`, `M2_...` for matching, `SIG_...`, `SCORE_...`, `WEB_...`), from the compiler, by `tools/layout.py net/layouts/game.txt` |
 | `net/packet.blood`, `net/sock.blood` | shadNet's packet header; Windows' sockets with what a client needs |
 | `net/probe.blood` | the example, a whole file moved: `shadnet/server_probe.cpp`, with `host/ported_net/probe.cpp`, `net_tests/probe.blood`, `net_tests/ref/probe.cpp` |
+| `net/codec.blood`, `net/stream.blood`, `net/transport.blood`, `net/transport_p2p.blood` | pieces 1, 2 and 7: packets and keys, streams, the UDP socket between players with everything on it. `guest_net.cpp` still sees classes (`host/ported_net/transport.cpp`); they go with piece 4 |
 | `net_tests/` | Blood and C++ on the same input in one process, with servers on 127.0.0.1 (`loopback.blood`); compares results and log lines |
 | `host/quick.sh netref`, `tools/cut.py`, `host/CMakeLists.txt` | know `host/ported_net/`, and give its files the compiler flags of `bbnet` |
 
