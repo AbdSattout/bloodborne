@@ -5,10 +5,6 @@ namespace gpu
 /// What the image pieces call in C++ (host/ported_gpu/image_values.cpp). The formats are piece 1's.
 @target(os: "windows")
 pub shareable extern service ImageCpp {
-    /// The Vulkan format of a data and a number format, with the bits of a block above it.
-    fn surface(data: u32, number: u32) -> u64 = "bb_image_surface";
-    /// Others, by the number in the glue.
-    fn format(what: u32, a: u32, b: u32) -> u32 = "bb_image_format";
     /// What Vulkan-Hpp or magic_enum call a value, into 256 bytes at `to`.
     fn text(what: u32, value: u64, to: u64) = "bb_image_text";
     fn supported_format(instance: u64, format: u32, features: u64) -> u32 = "bb_image_supported_format";
@@ -36,14 +32,6 @@ pub shareable extern service ImageCpp {
 
 pub bundle ImageSys = { guest.Sys, ImageCpp }
 
-pub const IMAGE_FORMAT_DEPTH: u32 = 0
-pub const IMAGE_FORMAT_ELEMENT_BITS: u32 = 1
-pub const IMAGE_FORMAT_SAMPLES: u32 = 2
-pub const IMAGE_FORMAT_CLAMP: u32 = 3
-pub const IMAGE_FORMAT_COMPARE: u32 = 4
-pub const IMAGE_FORMAT_FILTER: u32 = 5
-pub const IMAGE_FORMAT_MIP_FILTER: u32 = 6
-pub const IMAGE_FORMAT_BORDER: u32 = 7
 pub const IMAGE_TEXT_FORMAT: u32 = 0
 pub const IMAGE_TEXT_TYPE: u32 = 1
 pub const IMAGE_TEXT_FLAGS: u32 = 2
@@ -290,19 +278,10 @@ priv fn image_class(format: u32) -> u32 needs { guest.Sys } {
     image_update_size(info)
 }
 
-@inline priv fn image_remap_data(format: u32) -> u32 { match format { 7 => 6, 8 => 9, 18 => 17, _ => format } }
-
-/// `format` is the data format before `image_remap_data`.
-priv fn image_remap_number(number: u32, format: u32) -> u32 {
-    match number {
-        0 => if format == 4 || format == 11 || format == 13 || format == 14 { 4 } else { 0 },
-        9 => if format >= 38 && format <= 40 { 0 } else { 9 },
-        2 => 4,
-        3 | 6 => 5,
-        10 => 0,
-        7 => if format == 1 { 4 } else { 7 },
-        _ => number,
-    }
+/// The Vulkan format of a data and a number format, with the bits of a block above it.
+@inline priv fn image_surface(data: u32, number: u32) -> u64 needs { guest.Sys } {
+    let format = surface_format(data, number)
+    (bits_per_block(data).to_u64() << 32) | format.to_u64()
 }
 
 @inline priv fn image_color_tile(cb: u64) -> u32 needs { std.Unsafe } {
@@ -314,7 +293,7 @@ priv fn image_color_surface(cb: u64) -> u64 needs { ImageSys } {
     let format = (raw >> 2) & 31
     let number = (raw >> 8) & 7
     // The colour buffers' 6 is sRGB.
-    ImageCpp.surface(image_remap_data(format), image_remap_number(if number == 6 { 9 } else { number }, format))
+    image_surface(remap_data_format(format), remap_number_format(if number == 6 { 9 } else { number }, format))
 }
 
 /// A render target, `cb` its registers; `hint`: the size in use, or 0.
@@ -351,7 +330,7 @@ priv fn image_color_surface(cb: u64) -> u64 needs { ImageSys } {
     let stencil = guest.r32(db + 4) & 1
     let tile = (z >> 20) & 7
     let array = tile_array_mode(tile)
-    let format = ImageCpp.format(IMAGE_FORMAT_DEPTH, z & 3, stencil)
+    let format = depth_format(z & 3, stencil)
     let bits: u32 = if z & 3 == 3 { 32 } else { 16 }
     let samples = 1u32 << ((z >> 2) & 3)
     let extent = guest.r32(db + 24)
@@ -414,10 +393,10 @@ pub const USE_WRITTEN: u32 = 4
     let w2 = guest.r64(sharp + 16)
     let alt = guest.r64(sharp + 24) & 0x100_0000 != 0
     let raw = ((w0 >> 52) & 63).to_u32()
-    let data = image_remap_data(raw)
+    let data = remap_data_format(raw)
     let tile = ((w1 >> 52) & 31).to_u32()
     let array = tile_array_mode(tile)
-    let surface = ImageCpp.surface(data, image_remap_number(((w0 >> 58) & 15).to_u32(), raw))
+    let surface = image_surface(data, remap_number_format(((w0 >> 58) & 15).to_u32(), raw))
     let format = image_low(surface)
     let props: u32 = 0
     if used & USE_DEPTH != 0 {
@@ -440,7 +419,7 @@ pub const USE_WRITTEN: u32 = 4
     guest.w32(info + INFO_RESOURCES_LAYERS, image_sharp_layers(w1, w2))
     guest.w32(info + INFO_NUM_SAMPLES, samples)
     if alt && data != 0 && array_is_macro(array) {
-        let banks = macro_banks_alt(macro_mode(tile, ImageCpp.format(IMAGE_FORMAT_ELEMENT_BITS, data, 0), samples))
+        let banks = macro_banks_alt(macro_mode(tile, bits_per_element(data), samples))
         guest.w8(info + INFO_BANK_SWIZZLE, (((banks - 1) << 4 & (w0 & 0xffff).to_u32()) >> 4).to_u8())
     }
     guest.w64(info + INFO_GUEST_ADDRESS, (w0 & 0x3f_ffff_ffff) << 8)
@@ -550,9 +529,9 @@ pub fn image_view_texture(view: u64, sharp: u64, used: u32) needs { ImageSys } {
     let w1 = guest.r64(sharp + 8)
     let w2 = guest.r64(sharp + 16)
     let raw = ((w0 >> 52) & 63).to_u32()
-    let number = image_remap_number(((w0 >> 58) & 15).to_u32(), raw)
+    let number = remap_number_format(((w0 >> 58) & 15).to_u32(), raw)
     let written = used & USE_WRITTEN != 0
-    let format = image_low(ImageCpp.surface(image_remap_data(raw), if written && number == 9 { 0 } else { number }))
+    let format = image_low(image_surface(remap_data_format(raw), if written && number == 9 { 0 } else { number }))
     if used & USE_DEPTH != 0 { format = image_promote_depth(format) }
     let whole = image_sharp_type(w1)
     // A cube stays an array, whatever the instruction says.
@@ -588,7 +567,7 @@ pub fn image_view_color(view: u64, cb: u64) needs { ImageSys } {
 
 /// A depth buffer's view, `slices` its register DB_DEPTH_VIEW.
 pub fn image_view_depth(view: u64, db: u64, slices: u32, written: bool) needs { ImageSys } {
-    let format = ImageCpp.format(IMAGE_FORMAT_DEPTH, guest.r32(db) & 3, guest.r32(db + 4) & 1)
+    let format = depth_format(guest.r32(db) & 3, guest.r32(db + 4) & 1)
     guest.w8(view + VIEW_IS_STORAGE, if written { 1 } else { 0 })
     image_view_target(view, format, slices & 0x7ff, (slices >> 13) & 0x7ff)
 }

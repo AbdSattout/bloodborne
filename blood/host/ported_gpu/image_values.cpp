@@ -7,7 +7,6 @@
 #include "core/libraries/videoout/buffer.h"
 #include "port_gpu.h"
 #include "shader_recompiler/resource.h"
-#include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -169,26 +168,8 @@ void TileManager::TileImage(Image &image, std::span<vk::BufferImageCopy> copies,
 } // namespace VideoCore
 
 using namespace VideoCore;
-namespace To = Vulkan::LiverpoolToVK;
 
 extern "C" {
-u64 bb_image_surface(u32 data, u32 number) {
-    const auto format = To::SurfaceFormat(AmdGpu::DataFormat(data), AmdGpu::NumberFormat(number));
-    return u64(AmdGpu::NumBitsPerBlock(AmdGpu::DataFormat(data))) << 32 | u32(format);
-}
-u32 bb_image_format(u32 what, u32 a, u32 b) {
-    switch (what) {
-    case 0: return u32(To::DepthFormat(AmdGpu::DepthBuffer::ZFormat(a), AmdGpu::DepthBuffer::StencilFormat(b)));
-    case 1: return AmdGpu::NumBitsPerElement(AmdGpu::DataFormat(a));
-    case 2: return u32(To::NumSamples(a, vk::SampleCountFlags(b)));
-    case 3: return u32(To::ClampMode(AmdGpu::ClampMode(a)));
-    case 4: return u32(To::DepthCompare(AmdGpu::DepthCompare(a)));
-    case 5: return u32(To::Filter(AmdGpu::Filter(a)));
-    case 6: return u32(To::MipFilter(AmdGpu::MipFilter(a)));
-    case 7: return u32(To::BorderColor(AmdGpu::BorderColor(a)));
-    }
-    return 0;
-}
 void bb_image_text(u32 what, u64 value, char *to) {
     const std::string text = what == 0   ? vk::to_string(vk::Format(value))
                              : what == 1 ? vk::to_string(vk::ImageType(value))
