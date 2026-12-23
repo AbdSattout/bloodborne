@@ -1,0 +1,97 @@
+/// The runtime: random copies, uploads, clears, blits, resolves and barriers through both sides, each with a Vulkan
+/// device of its own; what the device is asked for, the images' states and every byte at the end must be the same. The
+/// Blood side goes through its glue, so bbhost.dll must have the harness (ref/runtime.cpp) too:
+///
+///     bash host/quick.sh gpuref && BB_GPU_OBJECTS=out/quick-ref/gpu_tests_ref_runtime_cpp.o bash host/quick.sh
+///
+/// (and `bash host/quick.sh` again before that DLL goes to anyone). BB_RUNTIME_TEST_VALIDATION=1 turns the validation
+/// layer on, BB_GPU_PROFILE=1 the marks around transfers, BB_RUNTIME_TEST_ROUNDS=500 makes it longer.
+namespace gpu_tests
+
+struct RuntimeSide { from: u64, name: str }
+
+priv fn RuntimeSide.call(s: RuntimeSide, name: str, a: u64, b: u64, c: u64) -> u64 needs { Os, std.Unsafe } {
+    let n = std.bytes.of_str("runtime_t_$name")
+    n.push(0)
+    let at = Ref.proc(s.from, n)
+    if at == 0 { guest.halt("no runtime_t_$name in the ${s.name} DLL: see gpu_tests/vk_runtime.blood") }
+    Ref.call(at, a, b, c, 0, 0)
+}
+
+/// The harness' logs since the last time: 0 what the device was asked for and the images' states, 1 the commands.
+priv fn runtime_same_log(mut t: Test, ours: RuntimeSide, theirs: RuntimeSide, which: u64, what: str) needs { Os, std.Unsafe } {
+    let a = guest.text(ours.call("said", which, 0, 0))
+    let b = guest.text(theirs.call("said", which, 0, 0))
+    t.checks += 1
+    if a == b { return }
+    t.bad += 1
+    if t.bad > 10 { return }
+    let la = a.split("\n")
+    let lb = b.split("\n")
+    guest.say("  $what: ${la.len()} and ${lb.len()} lines")
+    for i in 0..std.num.min(la.len(), lb.len()) {
+        if la[i] != lb[i] {
+            for k in (if i > 6 { i - 6 } else { 0 })..i { guest.say("          ${la[k]}") }
+            guest.say("    Blood ${la[i]}\n    C++   ${lb[i]}")
+            return
+        }
+    }
+}
+
+const RUNTIME_SLOTS: [u64; 20] = [
+    vk.AT_CMD_PIPELINE_BARRIER2, vk.AT_CMD_COPY_BUFFER, vk.AT_CMD_FILL_BUFFER, vk.AT_CMD_COPY_BUFFER_TO_IMAGE, vk.AT_CMD_COPY_IMAGE_TO_BUFFER, vk.AT_CMD_COPY_IMAGE,
+    vk.AT_CMD_RESOLVE_IMAGE, vk.AT_CMD_CLEAR_COLOR_IMAGE, vk.AT_CMD_DRAW, vk.AT_CMD_PUSH_DESCRIPTOR_SET, vk.AT_CMD_BIND_PIPELINE, vk.AT_CMD_SET_VIEWPORT_WITH_COUNT,
+    vk.AT_CMD_SET_SCISSOR_WITH_COUNT, vk.AT_CREATE_IMAGE_VIEW, vk.AT_DESTROY_IMAGE_VIEW, vk.AT_CREATE_GRAPHICS_PIPELINES, vk.AT_CREATE_DESCRIPTOR_SET_LAYOUT,
+    vk.AT_CREATE_PIPELINE_LAYOUT, vk.AT_CREATE_SHADER_MODULE, vk.AT_SET_DEBUG_UTILS_OBJECT_NAME_EXT,
+]
+
+priv fn runtime_same_block(mut t: Test, theirs: RuntimeSide, format: u32) needs { Os, std.Unsafe } {
+    let b = gpu.runtime_block(format)
+    t.same("the block of format $format", b.width.to_u64() | b.height.to_u64() << 8 | b.bytes.to_u64() << 16, theirs.call("block", format.to_u64(), 0, 0))
+}
+
+priv fn runtime_times(ours: RuntimeSide, theirs: RuntimeSide) needs { Os, std.Unsafe } {
+    let names = ["IsBufferAccessed", "IsBufferAccessed with reads", "AccessBuffer, known", "AccessBuffer, new", "Transit, nothing to do", "SetBackingSamples, nothing to do",
+        "two Transits and FlushBarriers", "CopyBuffer", "FillBuffer"]
+    for i in 0..names.len() {
+        let n: u64 = if i < 6 { 2_000_000 } else { 100_000 }
+        let a = ~0u64
+        let b = ~0u64
+        for _ in 0..5 {
+            a = std.num.min(a, ours.call("time", i, n, 0))
+            b = std.num.min(b, theirs.call("time", i, n, 0))
+        }
+        guest.say("  ${names[i]}: Blood ${tenths(a, n)} ns, C++ ${tenths(b, n)} ns")
+    }
+}
+
+pub fn runtime_test(mut t: Test) needs { Os, std.Unsafe } {
+    guest.give(gpu.ports())
+    let ours = RuntimeSide { from: Ref.load(bridge.wide("bbhost.dll")), name: "tests' bbhost" }
+    let theirs = RuntimeSide { from: t.reference, name: "original's" }
+    for i in 1u32..185 { runtime_same_block(mut t, theirs, i) }
+    for i in [1000340000u32, 1000340001, 1000156007, 1000156008, 1000156017, 1000156018] { runtime_same_block(mut t, theirs, i) }
+    let validation: u64 = if guest.env("BB_RUNTIME_TEST_VALIDATION") is .Some(_) { 1 } else { 0 }
+    let _ = theirs.call("open", validation, 0, 0)
+    let device = ours.call("open", validation, 0, 0)
+    let _ = Ref.call(gpu.DeviceOwn.ready().raw(), guest.r64(device), guest.r64(device + 8), guest.r64(device + 16), guest.r64(device + 24), guest.r64(device + 32))
+    // Blood's calls to the device go through the recorders too.
+    for i in 0u64..20 { guest.w64(vk.TABLE + RUNTIME_SLOTS[i] * 8, guest.r64(device + 40 + i * 8)) }
+    let _ = ours.call("ready", 0, 0, 0)
+    let _ = theirs.call("ready", 0, 0, 0)
+    let a = room(64 << 20)
+    let b = room(64 << 20)
+    let rounds: u64 = if guest.env("BB_RUNTIME_TEST_ROUNDS") is .Some(v) { std.text.parse_u64(v) ?? 60 } else { 60 }
+    for i in 0..rounds {
+        let n = ours.call("round", i, 200, a)
+        t.same("the size of round $i", n, theirs.call("round", i, 200, b))
+        let words = (n + 7) / 8
+        let at = first_difference(a, b, words)
+        if at < words { t.same("round $i, byte ${at * 8} of $n", guest.r64(a + at * 8), guest.r64(b + at * 8)) } else { t.checks += 1 }
+        runtime_same_log(mut t, ours, theirs, 0, "round $i, calls")
+        runtime_same_log(mut t, ours, theirs, 1, "round $i, commands")
+    }
+    if guest.env("BB_GPU_LOG").is_none() && validation == 0 { runtime_times(ours, theirs) }
+    t.same("the validation layer's errors", ours.call("close", 0, 0, 0), 0)
+    t.same("the validation layer's errors of C++", theirs.call("close", 0, 0, 0), 0)
+}

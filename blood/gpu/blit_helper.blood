@@ -1,0 +1,183 @@
+/// Copies between images of different numbers of samples, which Vulkan has no command for: a draw of one triangle over
+/// all of the target. The whole of blit_helper.cpp.
+///
+/// `b` is the address of a `VideoCore::BlitHelper` (BLITTER_BYTES), C++'s. Its vectors of pipelines have Blood's own
+/// entries, and its handles are gone before C++ would destroy them.
+namespace gpu
+
+/// An entry: samples and format, whether the source has more than one, the pipeline.
+const BLIT_PIPELINE: u64 = 24
+
+const BLIT_SETS: u64 = BLITTER_SINGLE_TEXTURE_DESCRIPTOR_SET_LAYOUT + UNIQUE_HANDLE
+const BLIT_LAYOUT: u64 = BLITTER_SINGLE_TEXTURE_PL_LAYOUT + UNIQUE_HANDLE
+
+/// Vulkan's images, already in the layouts for it.
+@derive(Copy) pub struct Blit {
+    pub width: u32, pub height: u32
+    /// The target's.
+    pub samples: u32
+    pub src_msaa: bool
+    pub src: u64, pub src_format: u32
+    pub dst: u64, pub dst_format: u32
+}
+
+pub fn blit_open(b: u64) needs { vk.Sys, ImageCpp, RuntimeCpp } {
+    let s = vk.Scratch.new(512)
+    let start = s.room(0)
+    // The vertices, then the fragments: colour to depth, from many samples, from one.
+    for i in 0u32..4 {
+        let bytes: u64 = 0
+        let code = RuntimeCpp.blit_code(i, mut bytes)
+        let result = vk.create_shader_module(device(), s.put(vk.ShaderModuleCreateInfo { code_size: bytes, p_code: code }), 0, b + BLITTER_FS_TRI_VERTEX + i.to_u64() * 8)
+        if result != vk.SUCCESS { image_failed("vk_shader_util.cpp:17 CompileSPV", "Failed to compile SPIR-V shader: ", result) }
+    }
+    let binding = s.put(vk.DescriptorSetLayoutBinding { descriptor_type: vk.DESCRIPTOR_TYPE_SAMPLED_IMAGE, descriptor_count: 1, stage_flags: vk.SHADER_STAGE_FRAGMENT_BIT })
+    let sets = s.put(vk.DescriptorSetLayoutCreateInfo { flags: vk.DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT, binding_count: 1, p_bindings: binding })
+    let result = vk.create_descriptor_set_layout(device(), sets, 0, b + BLIT_SETS)
+    if result == vk.SUCCESS { result = vk.create_pipeline_layout(device(), s.put(vk.PipelineLayoutCreateInfo { set_layout_count: 1, p_set_layouts: b + BLIT_SETS }), 0, b + BLIT_LAYOUT) }
+    if result != vk.SUCCESS { image_failed("blit_helper.cpp:284 CreatePipelineLayouts", "Failed to create graphics pipeline layout: ", result) }
+    image_name(vk.OBJECT_TYPE_PIPELINE_LAYOUT, guest.r64(b + BLIT_LAYOUT), "Single texture pipeline layout")
+    guest.Kernel.free(start)
+}
+
+pub fn blit_close(b: u64) needs { vk.Sys } {
+    for i in 0u64..4 {
+        vk.destroy_shader_module(device(), guest.r64(b + BLITTER_FS_TRI_VERTEX + i * 8), 0)
+        guest.w64(b + BLITTER_FS_TRI_VERTEX + i * 8, 0)
+    }
+    for v in [b + BLITTER_MS_IMAGE_COPY_PL, b + BLITTER_COLOR_TO_MS_DEPTH_PL] {
+        for i in 0u64..vector_bytes(v) / BLIT_PIPELINE { vk.destroy_pipeline(device(), guest.r64(vector_begin(v) + i * BLIT_PIPELINE + 16), 0) }
+        vector_free(v)
+    }
+    vk.destroy_pipeline_layout(device(), guest.r64(b + BLIT_LAYOUT), 0)
+    guest.w64(b + BLIT_LAYOUT, 0)
+    vk.destroy_descriptor_set_layout(device(), guest.r64(b + BLIT_SETS), 0)
+    guest.w64(b + BLIT_SETS, 0)
+}
+
+/// The four channels of a colour image as the samples of a depth buffer.
+pub fn blit_color_to_depth(b: u64, job: Blit) needs { RuntimeSys } { blit_run(b, job, true) }
+
+/// Between colour images, one of which has one sample for each texel.
+pub fn blit_between_samples(b: u64, job: Blit) needs { RuntimeSys } { blit_run(b, job, false) }
+
+priv fn blit_run(b: u64, job: Blit, depth: bool) needs { RuntimeSys } {
+    let scheduler = guest.r64(b + BLITTER_SCHEDULER)
+    let s = vk.Scratch.new(512)
+    let start = s.room(0)
+    let src = blit_view(mut s, job.src, job.src_format, vk.IMAGE_USAGE_SAMPLED_BIT, IMAGE_COLOR, if depth { "blit_helper.cpp:68 ReinterpretColorAsMsDepth" } else { "blit_helper.cpp:169 CopyBetweenMsImages" })
+    let dst = if depth {
+        blit_view(mut s, job.dst, job.dst_format, vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, IMAGE_DEPTH, "blit_helper.cpp:87 ReinterpretColorAsMsDepth")
+    } else {
+        blit_view(mut s, job.dst, job.dst_format, vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT, IMAGE_COLOR, "blit_helper.cpp:188 CopyBetweenMsImages")
+    }
+    RuntimeCpp.defer_two(scheduler, RuntimeOwn.blit_views().raw(), src, dst)
+
+    let layout = if depth { vk.IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL } else { vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL }
+    // The scheduler keeps a pass's size in 16 bits.
+    let width = job.width & 0xffff
+    let height = job.height & 0xffff
+    RuntimeCpp.begin(scheduler, dst, layout, width, height, if depth { 1 } else { 0 })
+    let commands = RuntimeCpp.commands(scheduler)
+    let image = s.put(vk.DescriptorImageInfo { image_view: src, image_layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL })
+    let write = s.put(vk.WriteDescriptorSet { descriptor_count: 1, descriptor_type: vk.DESCRIPTOR_TYPE_SAMPLED_IMAGE, p_image_info: image })
+    vk.cmd_push_descriptor_set(commands, vk.PIPELINE_BIND_POINT_GRAPHICS, guest.r64(b + BLIT_LAYOUT), 0, 1, write)
+    vk.cmd_bind_pipeline(commands, vk.PIPELINE_BIND_POINT_GRAPHICS, blit_pipeline(b, job, depth))
+    vk.cmd_set_viewport_with_count(commands, 1, s.put(vk.Viewport { width: width.to_f32(), height: height.to_f32(), max_depth: 1.0 }))
+    vk.cmd_set_scissor_with_count(commands, 1, s.put(vk.Rect2D { extent: vk.Extent2D { width: width, height: height } }))
+    vk.cmd_draw(commands, 3, 1, 0, 0)
+    RuntimeCpp.end_rendering(scheduler)
+    RuntimeCpp.invalidate(scheduler)
+    guest.Kernel.free(start)
+}
+
+const IMAGE_COLOR: u32 = vk.IMAGE_ASPECT_COLOR_BIT
+
+priv fn blit_view(mut s: vk.Scratch, image: u64, format: u32, usage: u32, aspect: u32, at: str) -> u64 needs { vk.Sys, ImageCpp } {
+    let out = s.room(8)
+    let result = vk.create_image_view(device(), s.put(vk.ImageViewCreateInfo {
+        p_next: s.put(vk.ImageViewUsageCreateInfo { usage: usage }), image: image, view_type: vk.IMAGE_VIEW_TYPE_2D, format: format
+        subresource_range: vk.ImageSubresourceRange { aspect_mask: aspect, level_count: 1, layer_count: 1 }
+    }), 0, out)
+    if result != vk.SUCCESS { image_failed(at, "Failed to create image view: ", result) }
+    guest.r64(out)
+}
+
+priv fn blit_pipeline(b: u64, job: Blit, depth: bool) -> u64 needs { vk.Sys, ImageCpp } {
+    let all = b + (if depth { BLITTER_COLOR_TO_MS_DEPTH_PL } else { BLITTER_MS_IMAGE_COPY_PL })
+    let key = job.samples.to_u64() | job.dst_format.to_u64() << 32
+    let msaa: u64 = if job.src_msaa { 1 } else { 0 }
+    for i in 0u64..vector_bytes(all) / BLIT_PIPELINE {
+        let at = vector_begin(all) + i * BLIT_PIPELINE
+        if guest.r64(at) == key && guest.r64(at + 8) == msaa { return guest.r64(at + 16) }
+    }
+    let made = blit_make_pipeline(b, job, depth)
+    let at = vector_push(all, BLIT_PIPELINE)
+    guest.w64(at, key)
+    guest.w64(at + 8, msaa)
+    guest.w64(at + 16, made)
+    made
+}
+
+@cold priv fn blit_make_pipeline(b: u64, job: Blit, depth: bool) -> u64 needs { vk.Sys, ImageCpp } {
+    match job.samples {
+        1 | 2 | 4 | 8 | 16 => {},
+        _ => unreachable("blit_helper.cpp:30 ToSampleCount", "Unknown samples count = ${job.samples}"),
+    }
+    let s = vk.Scratch.new(2048)
+    let start = s.room(0)
+    let main = guest.cstr("main")
+    let fragments = if depth { BLITTER_COLOR_TO_MS_DEPTH_FRAG } else if job.src_msaa { BLITTER_SRC_MSAA_COPY_FRAG } else { BLITTER_SRC_NON_MSAA_COPY_FRAG }
+    let stages = s.put_all([
+        vk.PipelineShaderStageCreateInfo { stage: vk.SHADER_STAGE_VERTEX_BIT, r#module: guest.r64(b + BLITTER_FS_TRI_VERTEX), p_name: main },
+        vk.PipelineShaderStageCreateInfo { stage: vk.SHADER_STAGE_FRAGMENT_BIT, r#module: guest.r64(b + fragments), p_name: main },
+    ])
+    let tests: u32 = if depth { 1 } else { 0 }
+    let targets = 1 - tests
+    let blend = s.put(vk.PipelineColorBlendAttachmentState { color_write_mask: 15 })
+    // VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT and _SCISSOR_WITH_COUNT
+    let dynamic = s.put_all([1000267003u32, 1000267004])
+    let ci = s.put(vk.GraphicsPipelineCreateInfo {
+        p_next: s.put(vk.PipelineRenderingCreateInfo {
+            color_attachment_count: targets, p_color_attachment_formats: s.put(job.dst_format), depth_attachment_format: if depth { job.dst_format } else { 0 }
+        })
+        stage_count: 2, p_stages: stages
+        p_vertex_input_state: s.put(vk.PipelineVertexInputStateCreateInfo {})
+        p_input_assembly_state: s.put(vk.PipelineInputAssemblyStateCreateInfo { topology: vk.PRIMITIVE_TOPOLOGY_TRIANGLE_LIST })
+        p_viewport_state: s.put(vk.PipelineViewportStateCreateInfo {})
+        p_rasterization_state: s.put(vk.PipelineRasterizationStateCreateInfo { line_width: 1.0 })
+        p_multisample_state: s.put(vk.PipelineMultisampleStateCreateInfo { rasterization_samples: job.samples })
+        p_depth_stencil_state: s.put(vk.PipelineDepthStencilStateCreateInfo { depth_test_enable: tests, depth_write_enable: tests, depth_compare_op: vk.COMPARE_OP_ALWAYS })
+        p_color_blend_state: s.put(vk.PipelineColorBlendStateCreateInfo { logic_op: if depth { 0 } else { vk.LOGIC_OP_COPY }, attachment_count: targets, p_attachments: blend })
+        p_dynamic_state: s.put(vk.PipelineDynamicStateCreateInfo { dynamic_state_count: 2, p_dynamic_states: dynamic })
+        layout: guest.r64(b + BLIT_LAYOUT)
+    })
+    let out = s.room(8)
+    let result = vk.create_graphics_pipelines(device(), 0, 1, ci, 0, out)
+    if result != vk.SUCCESS {
+        image_failed(if depth { "blit_helper.cpp:350 CreateColorToMSDepthPipeline" } else { "blit_helper.cpp:428 CreateMsCopyPipeline" }, "Failed to create graphics pipeline: ", result)
+    }
+    let made = guest.r64(out)
+    image_name(vk.OBJECT_TYPE_PIPELINE, made, if depth { "Color to MS Depth ${job.samples}" } else { "Non MS Image to MS Image ${job.samples}" })
+    guest.Kernel.free(main)
+    guest.Kernel.free(start)
+    made
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_blit_open")
+pub fn blit_open_c(b: u64) { provide { std.Unsafe } { provide { vk.Os, ImageCpp, RuntimeCpp } { blit_open(b) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_blit_close")
+pub fn blit_close_c(b: u64) { provide { std.Unsafe } { provide { vk.Os } { blit_close(b) } } }
+
+/// Once the GPU is done with them.
+@target(os: "windows")
+@c_fn("bb_gpu_blit_views")
+pub fn blit_views_c(src: u64, dst: u64) {
+    provide { std.Unsafe } { provide { vk.Os } {
+        vk.destroy_image_view(device(), src, 0)
+        vk.destroy_image_view(device(), dst, 0)
+    } }
+}

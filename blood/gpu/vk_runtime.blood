@@ -1,0 +1,840 @@
+/// Copies, clears and barriers of the game's buffers and images, in the order of the draws: the whole of
+/// vk_runtime.cpp. It knows what was read and written since the last barrier (barrier_tracker.blood) and collects the
+/// barriers that images need, so that one command brings them all.
+///
+/// For other pieces: `r` is the address of a `Vulkan::Runtime` (RUNTIME_BYTES), C++'s; images are IMAGEs, buffers
+/// BUFFERs, `range` a SubresourceRange or 0 for all of an image.
+///
+///     let wait = gpu.runtime_transit(r, image, layout, stage, access, 0)      // whether the image needs a barrier
+///     wait |= gpu.runtime_is_accessed(r, buffer, offset, bytes, is_written)   // the same for a part of a buffer
+///     if wait { gpu.runtime_flush_barriers(r) }                               // then the command itself
+///     gpu.runtime_access(r, buffer, offset, bytes, stage, access)             // what it does to the buffer
+///
+/// Copies, fills and clears do all of that themselves. One thread at a time for each runtime.
+namespace gpu
+
+/// Where the optimizations are that can be switched off while the game runs.
+const RUNTIME_TOGGLES: u64 = V_RUNTIME + 0
+/// BbToggle::AccessMemo and CoarseReadTracking
+const RUNTIME_NO_MEMO: u64 = 512
+const RUNTIME_NO_COARSE: u64 = 2048
+
+/// ImageFlagBits: what the image has is older than the game's memory; it was written by the GPU.
+const RUNTIME_DIRTY: u32 = 7
+const RUNTIME_GPU_MODIFIED: u32 = 8
+
+const RUNTIME_READS: u64 = vk.ACCESS_2_INDEX_READ_BIT | vk.ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | vk.ACCESS_2_UNIFORM_READ_BIT |
+    vk.ACCESS_2_SHADER_READ_BIT | vk.ACCESS_2_COLOR_ATTACHMENT_READ_BIT | vk.ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+    vk.ACCESS_2_TRANSFER_READ_BIT | vk.ACCESS_2_MEMORY_READ_BIT
+const RUNTIME_WRITES: u64 = vk.ACCESS_2_SHADER_WRITE_BIT | vk.ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+    vk.ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | vk.ACCESS_2_TRANSFER_WRITE_BIT | vk.ACCESS_2_MEMORY_WRITE_BIT |
+    vk.ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT
+
+// A VkMemoryBarrier2.
+const RUNTIME_SRC_STAGE: u64 = RUNTIME_MEMORY_BARRIER + 16
+const RUNTIME_SRC_ACCESS: u64 = RUNTIME_MEMORY_BARRIER + 24
+const RUNTIME_DST_STAGE: u64 = RUNTIME_MEMORY_BARRIER + 32
+const RUNTIME_DST_ACCESS: u64 = RUNTIME_MEMORY_BARRIER + 40
+/// How many barriers the images need: boost's small_vector has its address, then its size.
+const RUNTIME_IMAGE_BARRIER_COUNT: u64 = RUNTIME_IMAGE_BARRIERS + 8
+
+const BUFFER_COPY: u64 = 24
+const IMAGE_COPY: u64 = 68
+const BUFFER_IMAGE_COPY: u64 = 56
+const IMAGE_BARRIER: u64 = 96
+const MEMORY_BARRIER: u64 = 48
+const DEPENDENCY: u64 = 64
+
+/// What this piece and the blits call in C++ (host/ported_gpu/vk_runtime.cpp): the scheduler `s` above all.
+@target(os: "windows")
+pub shareable extern service RuntimeCpp {
+    fn end_rendering(s: u64) = "bb_gpu_run_end_rendering";
+    /// Room for what the next `record` points to: it lives until that has run.
+    fn room(s: u64, bytes: u64) -> u64 = "bb_gpu_run_room";
+    /// The same with a copy of `bytes` at `from`, or `from` itself where nothing is recorded for later.
+    fn data(s: u64, from: u64, bytes: u64) -> u64 = "bb_gpu_run_data";
+    /// `f(words, command buffer)` in the order of the commands, on a copy of the five words, maybe on the recording thread.
+    fn record(s: u64, f: u64, @ptr words: [u64]) = "bb_gpu_run_record";
+    /// `f` ahead of the current command buffer, after the barriers. The last of the words becomes the address of a copy
+    /// of the regions.
+    fn front_copy(s: u64, barriers: u64, n_barriers: u64, f: u64, @ptr words: [u64], regions: u64, n_regions: u64) = "bb_gpu_run_front_copy";
+    /// `f(a, b)` once the GPU is done with this submission.
+    fn defer_two(s: u64, f: u64, a: u64, b: u64) = "bb_gpu_run_defer";
+    /// A render pass with one attachment, cleared at its start.
+    fn begin(s: u64, view: u64, layout: u32, width: u32, height: u32, depth: u32) = "bb_gpu_run_begin";
+    /// The command buffer itself, for commands on this thread, and to say that they changed the dynamic state.
+    fn commands(s: u64) -> u64 = "bb_gpu_run_commands";
+    fn invalidate(s: u64) = "bb_gpu_run_invalidate";
+    fn native_access(targets: u64, image: u64, access: u64) = "bb_gpu_run_native_access";
+    fn copies_depth(instance: u64) -> u32 = "bb_gpu_run_maintenance8";
+    /// The image's backing with this many samples, or 0; and a new one, still without its Vulkan image.
+    fn backing(image: u64, samples: u32) -> u64 = "bb_gpu_run_backing";
+    fn new_backing(instance: u64, image: u64, samples: u32) -> u64 = "bb_gpu_run_new_backing";
+    /// BB_GPU_PROFILE: a segment for a transfer, 0 = up, 1 = down; gives what `unmark` needs, 0 for nothing.
+    fn mark(r: u64, which: u32, image: u64) -> u64 = "bb_gpu_run_mark";
+    fn unmark(resume: u64) = "bb_gpu_run_unmark";
+    /// The blits' shaders by number.
+    fn blit_code(which: u32, mut bytes: u64) -> u64 = "bb_gpu_run_blit_code";
+    @indirect fn before(fp: u64, context: u64);
+}
+
+/// What the commands need.
+pub bundle RuntimeSys = { vk.Sys, Ground, ImageCpp, RuntimeCpp, RuntimeOwn }
+
+// Commands that wait to be recorded: the kind, then up to four words.
+const RUN_COPY_BUFFER: u64 = 0
+const RUN_FILL: u64 = 1
+const RUN_UPLOAD: u64 = 2
+const RUN_DOWNLOAD: u64 = 3
+const RUN_COPY_IMAGE: u64 = 4
+const RUN_RESOLVE: u64 = 5
+const RUN_THROUGH_BUFFER: u64 = 6
+const RUN_CLEAR: u64 = 7
+const RUN_BARRIERS: u64 = 8
+
+// Two images with a buffer between them: 4 words, a barrier and its VkDependencyInfo, then the regions of the first copy
+// and those of the second.
+const THROUGH_BARRIER: u64 = 32
+const THROUGH_DEPENDENCY: u64 = THROUGH_BARRIER + MEMORY_BARRIER
+const THROUGH_REGIONS: u64 = THROUGH_DEPENDENCY + DEPENDENCY
+
+@inline priv fn runtime_record(r: u64, kind: u64, a: u64, b: u64, c: u64, d: u64) needs { RuntimeSys } {
+    let words: [u64; 5] = [kind, a, b, c, d]
+    RuntimeCpp.record(guest.r64(r + RUNTIME_SCHEDULER), RuntimeOwn.job().raw(), words)
+}
+
+priv fn runtime_job(job: u64, commands: u64) needs { vk.Sys } {
+    let a = guest.r64(job + 8)
+    let b = guest.r64(job + 16)
+    let n = image_low(guest.r64(job + 24))
+    let d = guest.r64(job + 32)
+    match guest.r64(job) {
+        RUN_COPY_BUFFER => vk.cmd_copy_buffer(commands, a, b, n, d),
+        RUN_FILL => vk.cmd_fill_buffer(commands, a, b, guest.r64(job + 24), image_low(d)),
+        RUN_UPLOAD => vk.cmd_copy_buffer_to_image(commands, a, b, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, n, d),
+        RUN_DOWNLOAD => vk.cmd_copy_image_to_buffer(commands, a, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b, n, d),
+        RUN_COPY_IMAGE => vk.cmd_copy_image(commands, a, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, n, d),
+        RUN_RESOLVE => vk.cmd_resolve_image(commands, a, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, n, d),
+        RUN_THROUGH_BUFFER => {
+            let regions = guest.r64(a + 24)
+            let downs = a + THROUGH_REGIONS
+            let mips = image_low(regions)
+            vk.cmd_copy_image_to_buffer(commands, guest.r64(a), vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, guest.r64(a + 16), mips, downs)
+            vk.cmd_pipeline_barrier2(commands, a + THROUGH_DEPENDENCY)
+            vk.cmd_copy_buffer_to_image(commands, guest.r64(a + 16), guest.r64(a + 8), vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, mips, downs + regions * BUFFER_IMAGE_COPY)
+        },
+        // The colour, then the range.
+        RUN_CLEAR => vk.cmd_clear_color_image(commands, a, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, b, 1, b + 16),
+        _ => vk.cmd_pipeline_barrier2(commands, a),
+    }
+}
+
+@inline priv fn runtime_image(image: u64) -> u64 needs { std.Unsafe } { guest.r64(guest.r64(image + IMAGE_BACKING) + BACKING_IMAGE + UNIQUE_IMAGE_IMAGE) }
+@inline priv fn runtime_info(image: u64, at: u64) -> u32 needs { std.Unsafe } { guest.r32(image + IMAGE_INFO + at) }
+@inline priv fn runtime_type(image: u64) -> u32 needs { guest.Sys } { runtime_image_type(guest.r64(image + IMAGE_INFO + INFO_TYPE)) }
+@inline priv fn runtime_flags(image: u64, more: u32) needs { std.Unsafe } { guest.w32(image + IMAGE_FLAGS, (guest.r32(image + IMAGE_FLAGS) | more) & ~RUNTIME_DIRTY) }
+/// The copy has what `src` had.
+@inline priv fn runtime_is_copy(src: u64, dst: u64) needs { std.Unsafe } { runtime_flags(dst, guest.r32(src + IMAGE_FLAGS) & RUNTIME_GPU_MODIFIED) }
+@inline priv fn runtime_mip(size: u32, mip: u32) -> u32 { std.num.max(size >> mip, 1u32) }
+
+priv fn runtime_image_type(kind: u64) -> u32 needs { guest.Sys } {
+    match kind {
+        TYPE_1D | TYPE_1D_ARRAY => vk.IMAGE_TYPE_1D,
+        TYPE_2D | TYPE_MSAA | TYPE_2D_ARRAY => vk.IMAGE_TYPE_2D,
+        TYPE_3D => vk.IMAGE_TYPE_3D,
+        _ => { unreachable("vk_runtime.cpp:32 ConvertImageType", "Unexpected image type ${image_low(kind)}"); 0 }
+    }
+}
+
+@derive(Copy) struct RuntimeLayers { src: u32, dst: u32 }
+
+/// How many layers of each image a copy takes: Vulkan has no more than one for a volume, and as many of an array as the
+/// volume on the other side is deep.
+priv fn runtime_layers(src: u64, dst: u64, depth: u32) -> RuntimeLayers needs { guest.Sys } {
+    let from = runtime_type(src)
+    let to = runtime_type(dst)
+    let n = RuntimeLayers { src: runtime_info(src, INFO_RESOURCES_LAYERS), dst: runtime_info(dst, INFO_RESOURCES_LAYERS) }
+    if from == vk.IMAGE_TYPE_3D && n.src != 1 {
+        runtime_warn("vk_runtime.cpp:47 SanitizeCopyLayers", "Coercing copy 3D source layers ${n.src} to 1.")
+        n.src = 1
+    }
+    if to == vk.IMAGE_TYPE_3D && n.dst != 1 {
+        runtime_warn("vk_runtime.cpp:51 SanitizeCopyLayers", "Coercing copy 3D destination layers ${n.dst} to 1.")
+        n.dst = 1
+    }
+    if from == to {
+        if n.src != n.dst {
+            runtime_warn("vk_runtime.cpp:60 SanitizeCopyLayers", "Coercing copy source layers ${n.src} and destination layers ${n.dst} to minimum.")
+            n.src = std.num.min(n.src, n.dst)
+            n.dst = n.src
+        }
+    } else {
+        if from == vk.IMAGE_TYPE_2D && to == vk.IMAGE_TYPE_3D && n.src != depth {
+            runtime_warn("vk_runtime.cpp:69 SanitizeCopyLayers", "Coercing copy 2D source layers ${n.src} to 3D destination depth $depth")
+            n.src = depth
+        }
+        if from == vk.IMAGE_TYPE_3D && to == vk.IMAGE_TYPE_2D && n.dst != depth {
+            runtime_warn("vk_runtime.cpp:76 SanitizeCopyLayers", "Coercing copy 2D destination layers ${n.dst} to 3D source depth $depth")
+            n.dst = depth
+        }
+    }
+    n
+}
+@cold priv fn runtime_warn(at: str, what: str) needs { guest.Sys } { log_warning("Render.Vulkan", at, what) }
+
+/// Bytes of a texel, or of a block of them, by Vulkan's number of the format.
+const RUNTIME_BLOCK: [u8; 185] = [
+    0, 1, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 2, 2, 2, 2, 2, 2, 2,
+    4, 4, 4, 4, 4, 4, 4, 6, 6, 6, 6, 6, 6, 6, 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 8, 8, 8, 12, 12, 12, 16, 16, 16, 8, 8, 8, 16, 16, 16, 24, 24, 24, 32, 32, 32,
+    4, 4, 2, 4, 4, 1, 3, 4, 5, 8, 8, 8, 8, 16, 16, 16, 16, 8, 8, 16, 16, 16, 16, 16, 16, 8, 8, 8, 8, 16, 16, 8, 8, 16, 16, 16, 16,
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+]
+/// Width and height of a block as digits of 16, from format 157 on, two formats each: ASTC.
+const RUNTIME_ASTC: [u8; 14] = [0x44, 0x54, 0x55, 0x65, 0x66, 0x85, 0x86, 0x88, 0xa5, 0xa6, 0xa8, 0xaa, 0xca, 0xcc]
+
+@derive(Copy) pub struct RuntimeBlock { pub width: u32, pub height: u32, pub bytes: u32 }
+
+pub fn runtime_block(format: u32) -> RuntimeBlock {
+    if format >= 185 {
+        let bytes: u32 = match format {
+            1000340000 | 1000340001 | 1000156007 | 1000156017 => 2,
+            1000156008 | 1000156018 => 4,
+            _ => 0,
+        }
+        return RuntimeBlock { width: 1, height: 1, bytes: bytes }
+    }
+    let size: u32 = if format < 131 { 0x11 } else if format < 157 { 0x44 } else { RUNTIME_ASTC[((format - 157) / 2).to_u64()].to_u32() }
+    RuntimeBlock { width: size >> 4, height: size & 15, bytes: RUNTIME_BLOCK[format.to_u64()].to_u32() }
+}
+
+/// The bytes in the buffer from the first texel of a VkBufferImageCopy to its last.
+@overflow(wrap) priv fn runtime_copy_size(copy: u64, block: RuntimeBlock) -> u32 needs { std.Unsafe } {
+    let row = guest.r32(copy + 8)
+    let rows = guest.r32(copy + 12)
+    let layers = guest.r32(copy + 28)
+    let width = guest.r32(copy + 44)
+    let height = guest.r32(copy + 48)
+    let depth = guest.r32(copy + 52)
+    if row == 0 { row = width }
+    if rows == 0 { rows = height }
+    let pitch = row / block.width * block.bytes
+    let slice = rows / block.height * pitch
+    (depth * layers - 1) * slice + ((height + block.height - 1) / block.height - 1) * pitch + (width + block.width - 1) / block.width * block.bytes
+}
+
+/// For a new one, whose parts C++ has made.
+pub fn runtime_open(r: u64) needs { guest.Sys, CopyOs } {
+    guest.w64(RUNTIME_TOGGLES, CopyOs.toggles())
+    guest.w64(r + RUNTIME_DST_STAGE, vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT)
+    guest.w64(r + RUNTIME_DST_ACCESS, vk.ACCESS_2_MEMORY_READ_BIT | vk.ACCESS_2_MEMORY_WRITE_BIT)
+}
+
+/// Before image state changes on this thread: the rasterizer joins the helper that also changes it.
+@inline pub fn runtime_before_images(r: u64) needs { std.Unsafe, RuntimeCpp } {
+    let f = guest.r64(r + RUNTIME_IMAGE_ACCESS_HOOK)
+    if f != 0 { RuntimeCpp.before(f, guest.r64(r + RUNTIME_IMAGE_ACCESS_CONTEXT)) }
+}
+
+@inline priv fn runtime_end_rendering(r: u64) needs { std.Unsafe, RuntimeCpp } { RuntimeCpp.end_rendering(guest.r64(r + RUNTIME_SCHEDULER)) }
+
+// What was read and written since the last barrier.
+
+/// Whether something wrote to these bytes of the buffer or, for one who writes them, read them.
+@inline @overflow(wrap) pub fn runtime_is_accessed(r: u64, buffer: u64, offset: u64, bytes: u64, written: bool) -> bool needs { std.Unsafe } {
+    let t = r + RUNTIME_BARRIER_TRACKER
+    let last = offset + bytes - 1
+    tracker_find(t, buffer, offset, last, TRACK_WRITE) || (written && tracker_find(t, buffer, offset, last, TRACK_READ))
+}
+
+@inline @overflow(wrap) pub fn runtime_access(r: u64, buffer: u64, offset: u64, bytes: u64, stage: u64, access: u64) needs { guest.Sys } {
+    let first = offset
+    let last = offset + bytes - 1
+    let off = guest.r64(guest.r64(RUNTIME_TOGGLES))
+    // Reads count by pages. Constants come from a ring, at a new offset for every draw: by pages they are in ranges
+    // that are known already, and the tree stays small. It can only make barriers more, not fewer.
+    if access & RUNTIME_WRITES == 0 && off & RUNTIME_NO_COARSE == 0 {
+        first &= ~0xfffu64
+        last |= 0xfff
+    }
+    if access & RUNTIME_WRITES != 0 { runtime_note(r, buffer, first, last, TRACK_WRITE, off) }
+    if access & RUNTIME_READS != 0 { runtime_note(r, buffer, first, last, TRACK_READ, off) }
+    guest.w64(r + RUNTIME_SRC_STAGE, guest.r64(r + RUNTIME_SRC_STAGE) | stage)
+    guest.w64(r + RUNTIME_SRC_ACCESS, guest.r64(r + RUNTIME_SRC_ACCESS) | (access & RUNTIME_WRITES))
+}
+
+/// Into the tracker, unless a table of what went there since the last barrier says that it has it: draws use the same
+/// ranges again and again.
+@inline @overflow(wrap) priv fn runtime_note(r: u64, buffer: u64, first: u64, last: u64, access: u32, off: u64) needs { guest.Sys } {
+    if off & RUNTIME_NO_MEMO != 0 {
+        tracker_insert(r + RUNTIME_BARRIER_TRACKER, buffer, first, last, access)
+        return
+    }
+    let hash = buffer ^ (first * 0x9e37_79b9_7f4a_7c15) ^ (last << 13) ^ (access.to_u64() << 61)
+    hash = (hash ^ (hash >> 31)) * 0xff51_afd7_ed55_8ccd
+    let memo = r + RUNTIME_ACCESS_MEMO + ((hash ^ (hash >> 29)) & 511) * ACCESS_MEMO_BYTES
+    // The epoch and the access as one word.
+    let now = guest.r32(r + RUNTIME_ACCESS_EPOCH).to_u64() | access.to_u64() << 32
+    let other = (guest.r64(memo + ACCESS_MEMO_EPOCH) ^ now) | (guest.r64(memo + ACCESS_MEMO_RESOURCE) ^ buffer) |
+        (guest.r64(memo + ACCESS_MEMO_START) ^ first) | (guest.r64(memo + ACCESS_MEMO_END) ^ last)
+    if other != 0 { runtime_note_new(r, memo, buffer, first, last, now) }
+}
+
+/// Apart, so that what is known already costs no saved registers.
+@overflow(wrap) priv fn runtime_note_new(r: u64, memo: u64, buffer: u64, first: u64, last: u64, now: u64) needs { guest.Sys } {
+    tracker_insert(r + RUNTIME_BARRIER_TRACKER, buffer, first, last, (now >> 32).to_u32())
+    guest.w64(memo + ACCESS_MEMO_RESOURCE, buffer)
+    guest.w64(memo + ACCESS_MEMO_START, first)
+    guest.w64(memo + ACCESS_MEMO_END, last)
+    guest.w64(memo + ACCESS_MEMO_EPOCH, now)
+}
+
+/// The image will be used in this way. Whether it needs a barrier first, which the next flush brings.
+pub fn runtime_transit(r: u64, image: u64, layout: u32, stage: u64, access: u64, range: u64) -> bool needs { ImageSys, RuntimeCpp } {
+    runtime_before_images(r)
+    let targets = guest.r64(r + RUNTIME_SCENE_TARGETS)
+    if targets != 0 { RuntimeCpp.native_access(targets, image, access) }
+    let n = guest.r64(r + RUNTIME_IMAGE_BARRIER_COUNT)
+    image_barriers(image, r + RUNTIME_IMAGE_BARRIERS, layout, access, stage, range)
+    guest.r64(r + RUNTIME_IMAGE_BARRIER_COUNT) != n
+}
+
+/// One command with a barrier for all that was written and one for each image that waits for one. Then nothing is known
+/// as read or written.
+pub fn runtime_flush_barriers(r: u64) needs { RuntimeSys } {
+    runtime_before_images(r)
+    let memory: u32 = if guest.r64(r + RUNTIME_SRC_STAGE) != 0 { 1 } else { 0 }
+    let images = guest.r64(r + RUNTIME_IMAGE_BARRIER_COUNT)
+    if memory == 0 && images == 0 { return }
+    runtime_end_rendering(r)
+    let bytes = images * IMAGE_BARRIER
+    let at = RuntimeCpp.room(guest.r64(r + RUNTIME_SCHEDULER), DEPENDENCY + MEMORY_BARRIER + bytes)
+    std.ffi.MutPtr.from_raw<vk.DependencyInfo>(at).write(vk.DependencyInfo {
+        memory_barrier_count: memory, p_memory_barriers: at + DEPENDENCY
+        image_memory_barrier_count: images.to_u32(), p_image_memory_barriers: at + DEPENDENCY + MEMORY_BARRIER
+    })
+    for i in 0u64..6 { guest.w64(at + DEPENDENCY + i * 8, guest.r64(r + RUNTIME_MEMORY_BARRIER + i * 8)) }
+    if bytes != 0 { let _ = guest.Kernel.copy(at + DEPENDENCY + MEMORY_BARRIER, guest.r64(r + RUNTIME_IMAGE_BARRIERS), bytes) }
+    runtime_record(r, RUN_BARRIERS, at, 0, 0, 0)
+
+    guest.w64(r + RUNTIME_SRC_STAGE, 0)
+    guest.w64(r + RUNTIME_SRC_ACCESS, 0)
+    guest.w64(r + RUNTIME_IMAGE_BARRIER_COUNT, 0)
+    tracker_clear(r + RUNTIME_BARRIER_TRACKER)
+    runtime_next_epoch(r)
+}
+@inline @overflow(wrap) priv fn runtime_next_epoch(r: u64) needs { std.Unsafe } { guest.w32(r + RUNTIME_ACCESS_EPOCH, guest.r32(r + RUNTIME_ACCESS_EPOCH) + 1) }
+
+// Buffers.
+
+/// `n` VkBufferCopy at `copies`.
+@overflow(wrap) pub fn runtime_copy_buffer(r: u64, src: u64, dst: u64, copies: u64, n: u64) needs { RuntimeSys } {
+    runtime_end_rendering(r)
+    // Many regions count as one that has them all, on each side: two searches instead of two for each. It can only bring
+    // more barriers.
+    let bounded = n > 4
+    let src_min = ~0u64
+    let src_max: u64 = 0
+    let dst_min = ~0u64
+    let dst_max: u64 = 0
+    let wait = false
+    let end = copies + n * BUFFER_COPY
+    let c = copies
+    while c != end {
+        let from = guest.r64(c)
+        let to = guest.r64(c + 8)
+        let bytes = guest.r64(c + 16)
+        if bounded {
+            src_min = std.num.min(src_min, from)
+            src_max = std.num.max(src_max, from + bytes)
+            dst_min = std.num.min(dst_min, to)
+            dst_max = std.num.max(dst_max, to + bytes)
+        } else {
+            wait = wait || runtime_is_accessed(r, src, from, bytes, false) || runtime_is_accessed(r, dst, to, bytes, true)
+        }
+        c += BUFFER_COPY
+    }
+    if bounded { wait = runtime_is_accessed(r, src, src_min, src_max - src_min, false) || runtime_is_accessed(r, dst, dst_min, dst_max - dst_min, true) }
+    if wait { runtime_flush_barriers(r) }
+    let regions = RuntimeCpp.data(guest.r64(r + RUNTIME_SCHEDULER), copies, n * BUFFER_COPY)
+    runtime_record(r, RUN_COPY_BUFFER, buffer_handle(src), buffer_handle(dst), n, regions)
+    if bounded {
+        runtime_copied(r, src, src_min, src_max - src_min, dst, dst_min, dst_max - dst_min)
+        return
+    }
+    c = copies
+    while c != end {
+        runtime_copied(r, src, guest.r64(c), guest.r64(c + 16), dst, guest.r64(c + 8), guest.r64(c + 16))
+        c += BUFFER_COPY
+    }
+}
+
+priv fn runtime_copied(r: u64, src: u64, from: u64, n: u64, dst: u64, to: u64, m: u64) needs { guest.Sys } {
+    runtime_access(r, src, from, n, vk.PIPELINE_STAGE_2_COPY_BIT, vk.ACCESS_2_TRANSFER_READ_BIT)
+    runtime_access(r, dst, to, m, vk.PIPELINE_STAGE_2_COPY_BIT, vk.ACCESS_2_TRANSFER_WRITE_BIT)
+}
+
+pub fn runtime_fill_buffer(r: u64, dst: u64, offset: u64, bytes: u64, value: u32) needs { RuntimeSys } {
+    runtime_end_rendering(r)
+    if runtime_is_accessed(r, dst, offset, bytes, true) { runtime_flush_barriers(r) }
+    runtime_record(r, RUN_FILL, buffer_handle(dst), offset, bytes, value.to_u64())
+    runtime_access(r, dst, offset, bytes, vk.PIPELINE_STAGE_2_CLEAR_BIT, vk.ACCESS_2_TRANSFER_WRITE_BIT)
+}
+
+// Between buffers and images; `n` VkBufferImageCopy at `copies`.
+
+@inline priv fn runtime_to_source(r: u64, image: u64, stage: u64) -> bool needs { ImageSys, RuntimeCpp } {
+    runtime_transit(r, image, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stage, vk.ACCESS_2_TRANSFER_READ_BIT, 0)
+}
+@inline priv fn runtime_to_target(r: u64, image: u64, stage: u64) -> bool needs { ImageSys, RuntimeCpp } {
+    runtime_transit(r, image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, stage, vk.ACCESS_2_TRANSFER_WRITE_BIT, 0)
+}
+/// Both images of a copy; whether that takes a barrier.
+priv fn runtime_ready(r: u64, src: u64, dst: u64, stage: u64) -> bool needs { ImageSys, RuntimeCpp } {
+    let wait = runtime_to_source(r, src, stage)
+    runtime_to_target(r, dst, stage) || wait
+}
+
+pub fn runtime_upload(r: u64, dst: u64, src: u64, copies: u64, n: u64) needs { RuntimeSys } {
+    runtime_set_samples(r, dst, runtime_info(dst, INFO_NUM_SAMPLES), false)
+    runtime_end_rendering(r)
+    let resume = RuntimeCpp.mark(r, 0, dst)
+    runtime_buffer_image(r, dst, src, copies, n, true)
+    runtime_flags(dst, 0)
+    if resume != 0 { RuntimeCpp.unmark(resume) }
+}
+
+pub fn runtime_download(r: u64, src: u64, dst: u64, copies: u64, n: u64) needs { RuntimeSys } {
+    runtime_set_samples(r, src, runtime_info(src, INFO_NUM_SAMPLES), true)
+    runtime_end_rendering(r)
+    let resume = RuntimeCpp.mark(r, 1, src)
+    runtime_buffer_image(r, src, dst, copies, n, false)
+    if resume != 0 { RuntimeCpp.unmark(resume) }
+}
+
+priv fn runtime_buffer_image(r: u64, image: u64, buffer: u64, copies: u64, n: u64, up: bool) needs { RuntimeSys } {
+    let wait = if up { runtime_to_target(r, image, vk.PIPELINE_STAGE_2_COPY_BIT) } else { runtime_to_source(r, image, vk.PIPELINE_STAGE_2_COPY_BIT) }
+    let block = runtime_block(runtime_info(image, INFO_PIXEL_FORMAT))
+    for i in 0u64..n {
+        let c = copies + i * BUFFER_IMAGE_COPY
+        wait = wait || runtime_is_accessed(r, buffer, guest.r64(c), runtime_copy_size(c, block).to_u64(), !up)
+    }
+    if wait { runtime_flush_barriers(r) }
+    let regions = RuntimeCpp.data(guest.r64(r + RUNTIME_SCHEDULER), copies, n * BUFFER_IMAGE_COPY)
+    let handle = buffer_handle(buffer)
+    if up { runtime_record(r, RUN_UPLOAD, handle, runtime_image(image), n, regions) } else { runtime_record(r, RUN_DOWNLOAD, runtime_image(image), handle, n, regions) }
+    let access = if up { vk.ACCESS_2_TRANSFER_READ_BIT } else { vk.ACCESS_2_TRANSFER_WRITE_BIT }
+    for i in 0u64..n {
+        let c = copies + i * BUFFER_IMAGE_COPY
+        runtime_access(r, buffer, guest.r64(c), runtime_copy_size(c, block).to_u64(), vk.PIPELINE_STAGE_2_COPY_BIT, access)
+    }
+}
+
+/// The first upload of a new texture, ahead of the current command buffer. `src` has what this submission copied from
+/// the game's memory.
+pub fn runtime_upload_front(r: u64, dst: u64, src: u64, copies: u64, n: u64) needs { RuntimeSys } {
+    runtime_before_images(r)
+    // The image's barriers go to the end of the runtime's list only to be made there.
+    let had = guest.r64(r + RUNTIME_IMAGE_BARRIER_COUNT)
+    image_barriers(dst, r + RUNTIME_IMAGE_BARRIERS, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.ACCESS_2_TRANSFER_WRITE_BIT, vk.PIPELINE_STAGE_2_COPY_BIT, 0)
+    let more = guest.r64(r + RUNTIME_IMAGE_BARRIER_COUNT) - had
+    let barriers = guest.r64(r + RUNTIME_IMAGE_BARRIERS) + had * IMAGE_BARRIER
+    for i in 0u64..more {
+        // Nothing earlier to wait for: a new image's stage is all commands, and that would wait for every submission before.
+        guest.w64(barriers + i * IMAGE_BARRIER + 16, 0)
+        guest.w64(barriers + i * IMAGE_BARRIER + 24, 0)
+    }
+    let words: [u64; 5] = [RUN_UPLOAD, buffer_handle(src), runtime_image(dst), n, 0]
+    RuntimeCpp.front_copy(guest.r64(r + RUNTIME_SCHEDULER), barriers, more, RuntimeOwn.job().raw(), words, copies, n)
+    guest.w64(r + RUNTIME_IMAGE_BARRIER_COUNT, had)
+    runtime_flags(dst, 0)
+}
+
+// Between images.
+
+@inline priv fn runtime_part(aspect: u32, mip: u32, layer: u32, layers: u32) -> vk.ImageSubresourceLayers {
+    vk.ImageSubresourceLayers { aspect_mask: aspect, mip_level: mip, base_array_layer: layer, layer_count: layers }
+}
+@inline priv fn runtime_size(image: u64, mip: u32, depth: u32) -> vk.Extent3D needs { std.Unsafe } {
+    vk.Extent3D { width: runtime_mip(runtime_info(image, INFO_SIZE_WIDTH), mip), height: runtime_mip(runtime_info(image, INFO_SIZE_HEIGHT), mip), depth: depth }
+}
+@inline priv fn runtime_samples(image: u64) -> u32 needs { std.Unsafe } { runtime_info(image, INFO_NUM_SAMPLES) }
+
+/// A copy of one region or, for it has the same fields, a resolve.
+priv fn runtime_record_copy(r: u64, kind: u64, src: u64, dst: u64, from: vk.ImageSubresourceLayers, to: vk.ImageSubresourceLayers, size: vk.Extent3D) needs { RuntimeSys } {
+    let at = RuntimeCpp.room(guest.r64(r + RUNTIME_SCHEDULER), IMAGE_COPY)
+    std.ffi.MutPtr.from_raw<vk.ImageCopy>(at).write(vk.ImageCopy { src_subresource: from, dst_subresource: to, extent: size })
+    runtime_record(r, kind, runtime_image(src), runtime_image(dst), 1, at)
+}
+
+/// The mips that both images have. No image of the game's has more than 16.
+priv fn runtime_mips(src: u64, dst: u64) -> u32 needs { guest.Sys } {
+    let n = std.num.min(runtime_info(src, INFO_RESOURCES_LEVELS), runtime_info(dst, INFO_RESOURCES_LEVELS))
+    if n > 16 { guest.halt("a copy of an image with $n mips") }
+    n
+}
+
+/// Every mip and layer both have.
+pub fn runtime_copy_image(r: u64, src: u64, dst: u64) needs { RuntimeSys } {
+    let mips = runtime_mips(src, dst)
+    let a = runtime_info(src, INFO_PIXEL_FORMAT)
+    let b = runtime_info(dst, INFO_PIXEL_FORMAT)
+    if a != b && log_on(LOG_DEBUG) {
+        let to = image_text(IMAGE_TEXT_FORMAT, b.to_u64())
+        log(LOG_DEBUG, "Render.Vulkan", "vk_runtime.cpp:322 CopyImage", "Copy between different formats: src=${image_text(IMAGE_TEXT_FORMAT, a.to_u64())}, dst=$to. Result may be undefined.")
+    }
+    let depth = runtime_info(if guest.r64(dst + IMAGE_INFO + INFO_TYPE) == TYPE_3D { dst } else { src }, INFO_SIZE_DEPTH)
+    runtime_set_samples(r, dst, runtime_samples(dst), false)
+    runtime_set_samples(r, src, runtime_samples(src), true)
+
+    let from = runtime_type(src)
+    let to = runtime_type(dst)
+    let layers: [RuntimeLayers; 16] = [RuntimeLayers { src: 0, dst: 0 }; 16]
+    for i in 0u32..mips { layers[i.to_u64()] = runtime_layers(src, dst, runtime_mip(depth, i)) }
+
+    runtime_end_rendering(r)
+    if runtime_ready(r, src, dst, vk.PIPELINE_STAGE_2_COPY_BIT) { runtime_flush_barriers(r) }
+
+    let src_aspect = guest.r32(src + IMAGE_ASPECT_MASK) & ~vk.IMAGE_ASPECT_STENCIL_BIT
+    let dst_aspect = guest.r32(dst + IMAGE_ASPECT_MASK) & ~vk.IMAGE_ASPECT_STENCIL_BIT
+    let at = RuntimeCpp.room(guest.r64(r + RUNTIME_SCHEDULER), mips.to_u64() * IMAGE_COPY)
+    for i in 0u32..mips {
+        let n = layers[i.to_u64()]
+        let deep: u32 = 1
+        if from == vk.IMAGE_TYPE_2D && to == vk.IMAGE_TYPE_3D {
+            deep = n.src
+            n.dst = 1
+        } else if from == vk.IMAGE_TYPE_3D && to == vk.IMAGE_TYPE_2D {
+            deep = n.dst
+            n.src = 1
+        } else if from == vk.IMAGE_TYPE_3D {
+            deep = runtime_mip(depth, i)
+            n = RuntimeLayers { src: 1, dst: 1 }
+        } else {
+            n.src = std.num.min(n.src, n.dst)
+            n.dst = n.src
+        }
+        std.ffi.MutPtr.from_raw<vk.ImageCopy>(at + i.to_u64() * IMAGE_COPY).write(vk.ImageCopy {
+            src_subresource: runtime_part(src_aspect, i, 0, n.src), dst_subresource: runtime_part(dst_aspect, i, 0, n.dst), extent: runtime_size(src, i, deep)
+        })
+    }
+    runtime_record(r, RUN_COPY_IMAGE, runtime_image(src), runtime_image(dst), mips.to_u64(), at)
+    runtime_is_copy(src, dst)
+}
+
+/// The same through `buffer` from `offset` on: between a depth buffer and a colour image, where the device has no copy
+/// for that.
+@overflow(wrap) pub fn runtime_copy_through_buffer(r: u64, src: u64, dst: u64, buffer: u64, offset: u64) needs { RuntimeSys } {
+    let mips = std.num.max(runtime_mips(src, dst), 1u32)
+    if runtime_info(src, INFO_RESOURCES_LAYERS) != runtime_info(dst, INFO_RESOURCES_LAYERS) { assert_failed("vk_runtime.cpp:420 CopyImageWithBuffer", "") }
+    runtime_set_samples(r, dst, runtime_samples(dst), false)
+    runtime_set_samples(r, src, runtime_samples(src), true)
+
+    let bytes = runtime_through_regions(src, offset, mips, 0, 0)
+    runtime_end_rendering(r)
+    let wait = runtime_ready(r, src, dst, vk.PIPELINE_STAGE_2_COPY_BIT)
+    if wait || runtime_is_accessed(r, buffer, offset, bytes, false) { runtime_flush_barriers(r) }
+
+    let regions = mips.to_u64() * BUFFER_IMAGE_COPY
+    let at = RuntimeCpp.room(guest.r64(r + RUNTIME_SCHEDULER), THROUGH_REGIONS + 2 * regions)
+    guest.w64(at, runtime_image(src))
+    guest.w64(at + 8, runtime_image(dst))
+    guest.w64(at + 16, buffer_handle(buffer))
+    guest.w64(at + 24, mips.to_u64())
+    std.ffi.MutPtr.from_raw<vk.MemoryBarrier2>(at + THROUGH_BARRIER).write(vk.MemoryBarrier2 {
+        src_stage_mask: vk.PIPELINE_STAGE_2_COPY_BIT, src_access_mask: vk.ACCESS_2_TRANSFER_WRITE_BIT
+        dst_stage_mask: vk.PIPELINE_STAGE_2_COPY_BIT, dst_access_mask: vk.ACCESS_2_TRANSFER_READ_BIT
+    })
+    std.ffi.MutPtr.from_raw<vk.DependencyInfo>(at + THROUGH_DEPENDENCY).write(vk.DependencyInfo {
+        dependency_flags: vk.DEPENDENCY_BY_REGION_BIT, memory_barrier_count: 1, p_memory_barriers: at + THROUGH_BARRIER
+    })
+    let _ = runtime_through_regions(src, offset, mips, guest.r32(src + IMAGE_ASPECT_MASK) & ~vk.IMAGE_ASPECT_STENCIL_BIT, at + THROUGH_REGIONS)
+    let _ = runtime_through_regions(src, offset, mips, guest.r32(dst + IMAGE_ASPECT_MASK) & ~vk.IMAGE_ASPECT_STENCIL_BIT, at + THROUGH_REGIONS + regions)
+    runtime_record(r, RUN_THROUGH_BUFFER, at, 0, 0, 0)
+    runtime_is_copy(src, dst)
+}
+
+/// The image's mips one after the other in a buffer, each but the first at a multiple of 16: the bytes of all. With
+/// `out`, a VkBufferImageCopy for each goes there.
+@overflow(wrap) priv fn runtime_through_regions(image: u64, offset: u64, mips: u32, aspect: u32, out: u64) -> u64 needs { std.Unsafe } {
+    let block = runtime_block(runtime_info(image, INFO_PIXEL_FORMAT))
+    let layers = runtime_info(image, INFO_RESOURCES_LAYERS)
+    let bytes: u64 = 0
+    for i in 0u32..mips {
+        let start = if i == 0 { offset } else { (offset + bytes + 15) & ~15u64 }
+        let size = runtime_size(image, i, runtime_mip(runtime_info(image, INFO_SIZE_DEPTH), i))
+        let pitch = size.width / block.width * block.bytes
+        let slices = (size.depth * layers - 1) * (size.height / block.height * pitch)
+        let rows = ((size.height + block.height - 1) / block.height - 1) * pitch
+        let row = (size.width + block.width - 1) / block.width * block.bytes
+        // The original's sum for the first one has no offset, and counts in 32 bits.
+        bytes = start - offset + (slices + rows + row).to_u64()
+        if out != 0 {
+            std.ffi.MutPtr.from_raw<vk.BufferImageCopy>(out + i.to_u64() * BUFFER_IMAGE_COPY).write(vk.BufferImageCopy {
+                buffer_offset: start, image_subresource: runtime_part(aspect, i, 0, layers), image_extent: size
+            })
+        }
+    }
+    bytes
+}
+
+/// All of `src` into one mip of `dst`, from layer `slice` on.
+pub fn runtime_copy_mip(r: u64, src: u64, dst: u64, mip: u32, slice: u32) needs { RuntimeSys } {
+    if mip > 15 { guest.halt("a copy into mip $mip") }
+    // In blocks of 4 by 4 where the format has them.
+    let to: u32 = if runtime_info(dst, INFO_PROPS) & PROP_BLOCK != 0 { 2 } else { 0 }
+    let from: u32 = if runtime_info(src, INFO_PROPS) & PROP_BLOCK != 0 { 2 } else { 0 }
+    let pitch = guest.r32(dst + IMAGE_INFO + INFO_MIPS_LAYOUT + mip.to_u64() * MIP + 4)
+    if runtime_mip(runtime_info(dst, INFO_SIZE_WIDTH), mip + to) != runtime_info(src, INFO_SIZE_WIDTH) >> from { assert_failed("vk_runtime.cpp:500 CopyMip", "") }
+    if runtime_mip(runtime_info(dst, INFO_SIZE_HEIGHT), mip + to) != runtime_info(src, INFO_SIZE_HEIGHT) >> from { assert_failed("vk_runtime.cpp:501 CopyMip", "") }
+    if runtime_mip(pitch, to) != runtime_info(src, INFO_PITCH) >> from { assert_failed("vk_runtime.cpp:502 CopyMip", "") }
+    let depth = runtime_info(src, INFO_SIZE_DEPTH)
+    let layers = runtime_layers(src, dst, depth)
+    let aspect = guest.r32(src + IMAGE_ASPECT_MASK)
+    runtime_set_samples(r, dst, runtime_samples(dst), true)
+    runtime_set_samples(r, src, runtime_samples(src), true)
+    runtime_end_rendering(r)
+    if runtime_ready(r, src, dst, vk.PIPELINE_STAGE_2_COPY_BIT) { runtime_flush_barriers(r) }
+    runtime_record_copy(r, RUN_COPY_IMAGE, src, dst, runtime_part(aspect, 0, 0, layers.src), runtime_part(aspect, mip, slice, layers.dst), runtime_size(src, 0, depth))
+    runtime_is_copy(src, dst)
+}
+
+@inline priv fn runtime_image_bytes(image: u64) -> u64 needs { std.Unsafe } { guest.r64(guest.r64(image + IMAGE_BACKING) + BACKING_IMAGE + UNIQUE_IMAGE_SIZE_BYTES) }
+
+/// Between a colour image and a depth buffer that share the game's memory.
+@overflow(wrap) pub fn runtime_copy_color_and_depth(r: u64, src: u64, dst: u64) needs { RuntimeSys } {
+    let from = runtime_samples(src)
+    let to = runtime_samples(dst)
+    if from == 1 && to == 1 {
+        if RuntimeCpp.copies_depth(guest.r64(r + RUNTIME_INSTANCE)) != 0 || (runtime_info(src, INFO_PROPS) ^ runtime_info(dst, INFO_PROPS)) & PROP_DEPTH == 0 {
+            runtime_copy_image(r, src, dst)
+            return
+        }
+        // An image's allocation has room for all of its mips.
+        let bytes = std.num.max(runtime_image_bytes(src), runtime_image_bytes(dst))
+        let staging = staging_request(r + RUNTIME_STAGING_POOL, (bytes + 0xf_ffff) & ~0xf_ffffu64, DEVICE_LOCAL, 0, false)
+        runtime_copy_through_buffer(r, src, dst, staging.buffer, staging.offset)
+    } else if from == 1 && to > 1 && runtime_info(dst, INFO_PROPS) & PROP_DEPTH != 0 {
+        // The source's channels are the samples of the target: a draw puts them there.
+        let wait = runtime_transit(r, src, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, vk.PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, vk.ACCESS_2_SHADER_READ_BIT, 0)
+        let tests = vk.PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | vk.PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT
+        if runtime_transit(r, dst, vk.IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, tests, vk.ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, 0) || wait {
+            runtime_flush_barriers(r)
+        }
+        blit_color_to_depth(guest.r64(r + RUNTIME_BLIT_HELPER), Blit {
+            width: runtime_info(dst, INFO_SIZE_WIDTH), height: runtime_info(dst, INFO_SIZE_HEIGHT), samples: to, src_msaa: false
+            src: runtime_image(src), src_format: runtime_info(src, INFO_PIXEL_FORMAT)
+            dst: runtime_image(dst), dst_format: runtime_info(dst, INFO_PIXEL_FORMAT)
+        })
+    } else {
+        log_warning("Render.Vulkan", "vk_runtime.cpp:580 CopyColorAndDepth", "Unimplemented depth overlap copy")
+    }
+}
+
+/// Of `range` only the layers count.
+pub fn runtime_copy_depth_stencil(r: u64, src: u64, dst: u64, range: u64) needs { RuntimeSys } {
+    runtime_end_rendering(r)
+    if runtime_ready(r, src, dst, vk.PIPELINE_STAGE_2_COPY_BIT) { runtime_flush_barriers(r) }
+    let aspect = guest.r32(src + IMAGE_ASPECT_MASK) & guest.r32(dst + IMAGE_ASPECT_MASK)
+    let part = runtime_part(aspect, 0, guest.r32(range + 4), guest.r32(range + 12))
+    runtime_record_copy(r, RUN_COPY_IMAGE, src, dst, part, part, runtime_size(dst, 0, 1))
+    runtime_flags(dst, RUNTIME_GPU_MODIFIED)
+}
+
+/// One sample for each texel, from the layer where `src_range` begins to that of `dst_range`.
+pub fn runtime_resolve(r: u64, src: u64, dst: u64, src_range: u64, dst_range: u64) needs { RuntimeSys } {
+    runtime_set_samples(r, dst, 1, false)
+    runtime_end_rendering(r)
+    let many = guest.r32(guest.r64(src + IMAGE_BACKING) + BACKING_NUM_SAMPLES) != 1
+    if runtime_ready(r, src, dst, if many { vk.PIPELINE_STAGE_2_RESOLVE_BIT } else { vk.PIPELINE_STAGE_2_COPY_BIT }) { runtime_flush_barriers(r) }
+    let layers = runtime_layers(src, dst, 1)
+    runtime_record_copy(r, if many { RUN_RESOLVE } else { RUN_COPY_IMAGE }, src, dst, runtime_part(vk.IMAGE_ASPECT_COLOR_BIT, 0, guest.r32(src_range + 4), layers.src),
+        runtime_part(vk.IMAGE_ASPECT_COLOR_BIT, 0, guest.r32(dst_range + 4), layers.dst), runtime_size(src, 0, 1))
+    runtime_flags(dst, RUNTIME_GPU_MODIFIED)
+}
+
+/// `color`: a VkClearColorValue.
+pub fn runtime_clear(r: u64, dst: u64, range: u64, color: u64) needs { RuntimeSys } {
+    runtime_end_rendering(r)
+    if runtime_transit(r, dst, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.PIPELINE_STAGE_2_CLEAR_BIT, vk.ACCESS_2_TRANSFER_WRITE_BIT, range) { runtime_flush_barriers(r) }
+    let at = RuntimeCpp.room(guest.r64(r + RUNTIME_SCHEDULER), 40)
+    guest.w64(at, guest.r64(color))
+    guest.w64(at + 8, guest.r64(color + 8))
+    std.ffi.MutPtr.from_raw<vk.ImageSubresourceRange>(at + 16).write(vk.ImageSubresourceRange {
+        aspect_mask: vk.IMAGE_ASPECT_COLOR_BIT, base_mip_level: guest.r32(range), level_count: guest.r32(range + 8)
+        base_array_layer: guest.r32(range + 4), layer_count: guest.r32(range + 12)
+    })
+    runtime_record(r, RUN_CLEAR, runtime_image(dst), at, 0, 0)
+    runtime_flags(dst, RUNTIME_GPU_MODIFIED)
+}
+
+/// The image gets a Vulkan image with this many samples, the one it had for that or a new one; with `copy` it has what
+/// the one before had.
+pub fn runtime_set_samples(r: u64, image: u64, samples: u32, copy: bool) needs { RuntimeSys } {
+    runtime_before_images(r)
+    let old = guest.r64(image + IMAGE_BACKING)
+    if old != 0 && guest.r32(old + BACKING_NUM_SAMPLES) != samples { runtime_swap_backing(r, image, old, samples, copy) }
+}
+
+@cold priv fn runtime_swap_backing(r: u64, image: u64, old: u64, samples: u32, copy: bool) needs { RuntimeSys } {
+    if runtime_info(image, INFO_PROPS) & PROP_DEPTH != 0 {
+        assert_failed("vk_runtime.cpp:733 SetBackingSamples", "Swapping samples is only valid for color images")
+    }
+    let new = RuntimeCpp.backing(image, samples)
+    if new == 0 { new = runtime_new_backing(r, image, old, samples) }
+    if copy {
+        runtime_end_rendering(r)
+        // Levels and layers.
+        if guest.r64(image + IMAGE_INFO + INFO_RESOURCES) != 0x1_0000_0001 { assert_failed("vk_runtime.cpp:758 SetBackingSamples", "") }
+        let _ = runtime_transit(r, image, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, vk.PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, vk.ACCESS_2_SHADER_READ_BIT, 0)
+        // What the other one had before does not matter.
+        let access = vk.ACCESS_2_COLOR_ATTACHMENT_READ_BIT | vk.ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+        let from = guest.r64(old + BACKING_IMAGE + UNIQUE_IMAGE_IMAGE)
+        let to = guest.r64(new + BACKING_IMAGE + UNIQUE_IMAGE_IMAGE)
+        std.ffi.MutPtr.from_raw<vk.ImageMemoryBarrier2>(ImageCpp.more_barriers(r + RUNTIME_IMAGE_BARRIERS)).write(vk.ImageMemoryBarrier2 {
+            src_stage_mask: vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT
+            src_access_mask: vk.ACCESS_2_MEMORY_READ_BIT | vk.ACCESS_2_MEMORY_WRITE_BIT
+            dst_stage_mask: vk.PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+            dst_access_mask: access
+            new_layout: vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+            src_queue_family_index: 0xffff_ffff
+            dst_queue_family_index: 0xffff_ffff
+            image: to
+            subresource_range: vk.ImageSubresourceRange { aspect_mask: guest.r32(image + IMAGE_ASPECT_MASK), level_count: 1, layer_count: 1 }
+        })
+        runtime_flush_barriers(r)
+        let format = runtime_info(image, INFO_PIXEL_FORMAT)
+        blit_between_samples(guest.r64(r + RUNTIME_BLIT_HELPER), Blit {
+            width: runtime_info(image, INFO_SIZE_WIDTH), height: runtime_info(image, INFO_SIZE_HEIGHT), samples: samples
+            src_msaa: guest.r32(old + BACKING_NUM_SAMPLES) > 1, src: from, src_format: format, dst: to, dst_format: format
+        })
+        image_set_state(new + BACKING_STATE, vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, access, vk.PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT)
+    }
+    guest.w64(image + IMAGE_BACKING, new)
+}
+
+priv fn runtime_new_backing(r: u64, image: u64, old: u64, samples: u32) -> u64 needs { RuntimeSys } {
+    let new = RuntimeCpp.new_backing(guest.r64(r + RUNTIME_INSTANCE), image, samples)
+    let own = new + BACKING_IMAGE
+    let ci = own + UNIQUE_IMAGE_IMAGE_CI
+    for i in 0u64..11 { guest.w64(ci + i * 8, guest.r64(old + BACKING_IMAGE + UNIQUE_IMAGE_IMAGE_CI + i * 8)) }
+    // Its samples.
+    guest.w32(ci + 48, vk_samples(samples, guest.r32(image + IMAGE_SUPPORTED_SAMPLES)))
+    if !image_try(own, ci) { image_failed("image.cpp:166 Create", "Failed allocating image with error ", vk.ERROR_OUT_OF_DEVICE_MEMORY) }
+    let info = image + IMAGE_INFO
+    let what = "${image_tile_name(guest.r32(info + INFO_TILE_MODE))} ${image_text(IMAGE_TEXT_FORMAT, guest.r32(info + INFO_PIXEL_FORMAT).to_u64())}"
+    let counts = "L:${guest.r32(info + INFO_RESOURCES_LAYERS)} M:${guest.r32(info + INFO_RESOURCES_LEVELS)} S:$samples"
+    image_name(vk.OBJECT_TYPE_IMAGE, guest.r64(own + UNIQUE_IMAGE_IMAGE), "Image ${image_size_text(info)} $what ${image_place_text(info)} $counts (backing)")
+    new
+}
+
+// What C++ calls (host/ported_gpu/vk_runtime.cpp).
+
+@target(os: "windows")
+@c_fn("bb_gpu_runtime_open")
+pub fn runtime_open_c(r: u64) { provide { std.Unsafe } { provide { guest.Os, CopyOs } { runtime_open(r) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_runtime_is_accessed")
+pub fn runtime_is_accessed_c(r: u64, buffer: u64, offset: u64, bytes: u64, written: u32) -> u32 {
+    provide { std.Unsafe } { if runtime_is_accessed(r, buffer, offset, bytes, written != 0) { 1 } else { 0 } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_runtime_access")
+pub fn runtime_access_c(r: u64, buffer: u64, offset: u64, bytes: u64, stage: u64, access: u64) {
+    provide { std.Unsafe } { provide { guest.Os } { runtime_access(r, buffer, offset, bytes, stage, access) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_runtime_flush_barriers")
+pub fn runtime_flush_barriers_c(r: u64) { provide { std.Unsafe } { provide { vk.Os, Ground, ImageCpp, RuntimeCpp, RuntimeOwn } { runtime_flush_barriers(r) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_runtime_copy_buffer")
+pub fn runtime_copy_buffer_c(r: u64, src: u64, dst: u64, copies: u64, n: u64) {
+    provide { std.Unsafe } { provide { vk.Os, Ground, ImageCpp, RuntimeCpp, RuntimeOwn } { runtime_copy_buffer(r, src, dst, copies, n) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_runtime_fill_buffer")
+pub fn runtime_fill_buffer_c(r: u64, dst: u64, offset: u64, bytes: u64, value: u32) {
+    provide { std.Unsafe } { provide { vk.Os, Ground, ImageCpp, RuntimeCpp, RuntimeOwn } { runtime_fill_buffer(r, dst, offset, bytes, value) } }
+}
+
+/// 0: up, 1: up ahead of the frame, 2: down.
+@target(os: "windows")
+@c_fn("bb_gpu_runtime_buffer_image")
+pub fn runtime_buffer_image_c(how: u32, r: u64, image: u64, buffer: u64, copies: u64, n: u64) {
+    provide { std.Unsafe } { provide { vk.Os, Ground, ImageCpp, RuntimeCpp, RuntimeOwn } {
+        match how {
+            0 => runtime_upload(r, image, buffer, copies, n), 1 => runtime_upload_front(r, image, buffer, copies, n),
+            _ => runtime_download(r, image, buffer, copies, n),
+        }
+    } }
+}
+
+/// 0: all, 1: through the buffer `a` at `b`, 2: into mip `a` at slice `b`, 3: colour and depth, 4: depth and stencil of the
+/// range `a`, 5: resolve the range `a` to the range `b`.
+@target(os: "windows")
+@c_fn("bb_gpu_runtime_copy_image")
+pub fn runtime_copy_image_c(how: u32, r: u64, src: u64, dst: u64, a: u64, b: u64) {
+    provide { std.Unsafe } { provide { vk.Os, Ground, ImageCpp, RuntimeCpp, RuntimeOwn } {
+        match how {
+            0 => runtime_copy_image(r, src, dst), 1 => runtime_copy_through_buffer(r, src, dst, a, b),
+            2 => runtime_copy_mip(r, src, dst, image_low(a), image_low(b)), 3 => runtime_copy_color_and_depth(r, src, dst),
+            4 => runtime_copy_depth_stencil(r, src, dst, a), _ => runtime_resolve(r, src, dst, a, b),
+        }
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_runtime_clear")
+pub fn runtime_clear_c(r: u64, dst: u64, range: u64, color: u64) {
+    provide { std.Unsafe } { provide { vk.Os, Ground, ImageCpp, RuntimeCpp, RuntimeOwn } { runtime_clear(r, dst, range, color) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_runtime_set_samples")
+pub fn runtime_set_samples_c(r: u64, image: u64, samples: u32, copy: u32) {
+    provide { std.Unsafe } { provide { vk.Os, Ground, ImageCpp, RuntimeCpp, RuntimeOwn } { runtime_set_samples(r, image, samples, copy != 0) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_runtime_job")
+pub fn runtime_job_c(job: u64, commands: u64) { provide { std.Unsafe } { provide { vk.Os } { runtime_job(job, commands) } } }
+
+@target(os: "windows")
+pub shareable extern service RuntimeOwn {
+    @c_symbol("bb_gpu_runtime_open") fn open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_runtime_is_accessed") fn is_accessed() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_runtime_access") fn access() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_runtime_flush_barriers") fn flush_barriers() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_runtime_copy_buffer") fn copy_buffer() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_runtime_fill_buffer") fn fill_buffer() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_runtime_buffer_image") fn buffer_image() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_runtime_copy_image") fn copy_image() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_runtime_clear") fn clear() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_runtime_set_samples") fn set_samples() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_runtime_job") fn job() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_blit_open") fn blit_open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_blit_close") fn blit_close() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_blit_views") fn blit_views() -> std.ffi.CFn<u64>;
+}
+
+pub fn runtime_ports() -> Vec<guest.Port> needs { RuntimeOwn } {
+    [
+        guest.Port { name: "gpu_runtime_open", at: RuntimeOwn.open().raw() }
+        guest.Port { name: "gpu_runtime_is_accessed", at: RuntimeOwn.is_accessed().raw() }
+        guest.Port { name: "gpu_runtime_access", at: RuntimeOwn.access().raw() }
+        guest.Port { name: "gpu_runtime_flush_barriers", at: RuntimeOwn.flush_barriers().raw() }
+        guest.Port { name: "gpu_runtime_copy_buffer", at: RuntimeOwn.copy_buffer().raw() }
+        guest.Port { name: "gpu_runtime_fill_buffer", at: RuntimeOwn.fill_buffer().raw() }
+        guest.Port { name: "gpu_runtime_buffer_image", at: RuntimeOwn.buffer_image().raw() }
+        guest.Port { name: "gpu_runtime_copy_image", at: RuntimeOwn.copy_image().raw() }
+        guest.Port { name: "gpu_runtime_clear", at: RuntimeOwn.clear().raw() }
+        guest.Port { name: "gpu_runtime_set_samples", at: RuntimeOwn.set_samples().raw() }
+        guest.Port { name: "gpu_blit_open", at: RuntimeOwn.blit_open().raw() }
+        guest.Port { name: "gpu_blit_close", at: RuntimeOwn.blit_close().raw() }
+    ]
+}
