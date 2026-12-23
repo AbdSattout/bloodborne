@@ -4,7 +4,6 @@
 #pragma once
 
 #include "common/object_pool.h"
-#include "shader_recompiler/ir/passes/resource_pass.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/program.h"
 
@@ -12,53 +11,6 @@ namespace Shader {
 
 struct Profile;
 struct RuntimeInfo;
-
-namespace Gcn {
-class CFG;
-}
-
-/// bbport: when set, called after every stage of a translation, by its number (blood/shader/ref/
-/// replay.cpp, which makes the golden data for the recompiler in Blood). Stages that do not run for
-/// a shader are left out.
-enum class Stage : u32 {
-    Translate,
-    ClipDistance,
-    Fp64,
-    Ssa,
-    ConstProp,
-    Tessellation,
-    Ring,
-    ReadLane,
-    Discover,
-    Flatten,
-    Patch,
-    BufferFormat,
-    SharedSimplify,
-    SharedStorage,
-    ClipPlanes,
-    PhiSimplify,
-    InverseBallot,
-    Intrinsics,
-    LowerPhis,
-    Structure,
-    SsaRepair,
-    SsaAgain,
-    SharedBarrier,
-    DeadCode,
-    Wave64,
-    ConstPropAgain,
-    DeadCodeAgain,
-    InterpInteger,
-    Collect,
-};
-struct StageView {
-    Stage stage;
-    const IR::Program& program;
-    const RuntimeInfo& runtime_info;
-    Gcn::CFG& cfg;
-    const Optimization::ResourceDiscoveryList* resources;
-};
-extern void (*stage_hook)(const StageView& view);
 
 struct Pools {
     static constexpr u32 InstPoolSize = 8192;

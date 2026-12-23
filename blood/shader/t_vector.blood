@@ -1,27 +1,653 @@
-/// Arithmetic on vector registers (frontend/translate/vector_alu.cpp).
+/// Arithmetic on vector registers (frontend/translate/vector_alu.cpp, and reading and writing single lanes from
+/// data_share.cpp). Sources are read in their order, each once, before anything is computed, as in the C++.
 namespace shader
+
+// Shapes most instructions have: sources, one opcode, the result
+
+priv fn Unit.two_u(mut u: Unit, i: GcnInst) -> (Value, Value) { let a = u.src_u(i.src[0]); let b = u.src_u(i.src[1]); (a, b) }
+priv fn Unit.two_f(mut u: Unit, i: GcnInst) -> (Value, Value) { let a = u.src_f(i.src[0]); let b = u.src_f(i.src[1]); (a, b) }
+priv fn Unit.two_u64(mut u: Unit, i: GcnInst) -> (Value, Value) { let a = u.src_u64(i.src[0]); let b = u.src_u64(i.src[1]); (a, b) }
+priv fn Unit.two_f64(mut u: Unit, i: GcnInst) -> (Value, Value) { let a = u.src_f64(i.src[0]); let b = u.src_f64(i.src[1]); (a, b) }
+priv fn Unit.two_u16(mut u: Unit, i: GcnInst) -> (Value, Value) { let a = u.src_u16(i.src[0]); let b = u.src_u16(i.src[1]); (a, b) }
+priv fn Unit.three_u(mut u: Unit, i: GcnInst) -> (Value, Value, Value) { let a = u.src_u(i.src[0]); let b = u.src_u(i.src[1]); let c = u.src_u(i.src[2]); (a, b, c) }
+priv fn Unit.three_f(mut u: Unit, i: GcnInst) -> (Value, Value, Value) { let a = u.src_f(i.src[0]); let b = u.src_f(i.src[1]); let c = u.src_f(i.src[2]); (a, b, c) }
+
+priv fn Unit.v_one_u(mut u: Unit, i: GcnInst, o: u32) { u.set_dst(i.dst[0], u.ir.emit(o, [u.src_u(i.src[0])])) }
+priv fn Unit.v_one_f(mut u: Unit, i: GcnInst, o: u32) { u.set_dst(i.dst[0], u.ir.emit(o, [u.src_f(i.src[0])])) }
+priv fn Unit.v_two_u(mut u: Unit, i: GcnInst, o: u32) { let s = u.two_u(i); u.set_dst(i.dst[0], u.ir.emit(o, [s.0, s.1])) }
+priv fn Unit.v_two_f(mut u: Unit, i: GcnInst, o: u32) { let s = u.two_f(i); u.set_dst(i.dst[0], u.ir.emit(o, [s.0, s.1])) }
+priv fn Unit.v_three_u(mut u: Unit, i: GcnInst, o: u32) { let s = u.three_u(i); u.set_dst(i.dst[0], u.ir.emit(o, [s.0, s.1, s.2])) }
+priv fn Unit.v_three_f(mut u: Unit, i: GcnInst, o: u32) { let s = u.three_f(i); u.set_dst(i.dst[0], u.ir.emit(o, [s.0, s.1, s.2])) }
+/// From a double, to a double.
+priv fn Unit.v_one_f64(mut u: Unit, i: GcnInst, o: u32) { u.set_dst64(i.dst[0], u.ir.emit(o, [u.src_f64(i.src[0])])) }
+priv fn Unit.v_two_f64(mut u: Unit, i: GcnInst, o: u32) { let s = u.two_f64(i); u.set_dst64(i.dst[0], u.ir.emit(o, [s.0, s.1])) }
+priv fn Unit.v_two_f16(mut u: Unit, i: GcnInst, o: u32) {
+    let a = u.src_f16(i.src[0])
+    let b = u.src_f16(i.src[1])
+    u.set_dst16(i.dst[0], u.ir.emit(o, [a, b]))
+}
+priv fn Unit.v_three_f16(mut u: Unit, i: GcnInst, o: u32) {
+    let a = u.src_f16(i.src[0])
+    let b = u.src_f16(i.src[1])
+    let c = u.src_f16(i.src[2])
+    u.set_dst16(i.dst[0], u.ir.emit(o, [a, b, c]))
+}
+/// The same on both halves of the registers.
+priv fn Unit.v_two_pk_f(mut u: Unit, i: GcnInst, o: u32) {
+    let a = u.src_pk_f(i.src[0])
+    let b = u.src_pk_f(i.src[1])
+    let lo = u.ir.emit(o, [a.0, b.0])
+    let hi = u.ir.emit(o, [a.1, b.1])
+    u.set_dst_pk(i.dst[0], (lo, hi), true, false)
+}
+priv fn Unit.v_two_pk(mut u: Unit, i: GcnInst, o: u32, signed: bool) {
+    let a = if signed { u.src_pk_s(i.src[0]) } else { u.src_pk_u(i.src[0]) }
+    let b = if signed { u.src_pk_s(i.src[1]) } else { u.src_pk_u(i.src[1]) }
+    let lo = u.ir.emit(o, [a.0, b.0])
+    let hi = u.ir.emit(o, [a.1, b.1])
+    u.set_dst_pk(i.dst[0], (lo, hi), false, signed)
+}
+/// Two floats as the halves of a register, in a number_format.*
+priv fn Unit.v_pack(mut u: Unit, i: GcnInst, nf: u32) {
+    let s = u.two_f(i)
+    u.set_dst(i.dst[0], u.ir.pack_2x16(nf, u.ir.construct([s.0, s.1])))
+}
+priv fn Unit.v_pack_u(mut u: Unit, i: GcnInst, nf: u32) {
+    let a = u.ir.u_to_f(u.src_u(i.src[0]))
+    let b = u.ir.u_to_f(u.src_u(i.src[1]))
+    u.set_dst(i.dst[0], u.ir.pack_2x16(nf, u.ir.construct([a, b])))
+}
 
 pub fn Unit.t_vector(mut u: Unit, i: GcnInst) {
     let to = i.dst[0]
     match i.op {
+        gcn.V_NOP => {}
         gcn.V_MOV_B32 => { u.set_dst(to, u.src_f(i.src[0])) }
-        gcn.V_ADD_F32 => { u.set_dst(to, u.ir.fadd(u.src_f(i.src[0]), u.src_f(i.src[1]))) }
-        gcn.V_MUL_F32 => { u.set_dst(to, u.ir.fmul(u.src_f(i.src[0]), u.src_f(i.src[1]))) }
-        gcn.V_MAD_F32 => {
-            let a = u.src_f(i.src[0])
-            let b = u.src_f(i.src[1])
-            let c = u.src_f(i.src[2])
-            u.set_dst(to, u.ir.fadd(u.ir.fmul(a, b), c))
+        gcn.V_CNDMASK_B32 => {
+            let mask = if i.src[2].field == gcn.field.Undefined { u.vcc_mask() } else { u.src_u64(i.src[2]) }
+            let c = u.ir.emit(op.InverseBallot, [mask])
+            let yes = u.src_f(i.src[1])
+            let no = u.src_f(i.src[0])
+            u.set_dst(to, u.ir.select(c, yes, no))
         }
-        gcn.V_MADMK_F32 => {
-            let a = u.src_f(i.src[0])
-            let b = u.src_f(i.src[1])
-            let k = u.src_f(i.src[2])
-            u.set_dst(to, u.ir.fadd(u.ir.fmul(a, k), b))
+        gcn.V_READFIRSTLANE_B32 => { u.v_one_u(i, op.ReadFirstLane) }
+        gcn.V_READLANE_B32 => { if i.src[0].field == gcn.field.VectorGPR { u.v_two_u(i, op.ReadLane) } else { u.unknown(i) } }
+        gcn.V_WRITELANE_B32 => {
+            let s = u.two_u(i)
+            let old = u.src_u(to)
+            u.ir.set_vreg(to.code, u.ir.emit(op.WriteLane, [old, s.0, s.1]))
         }
-        gcn.V_FRACT_F32 => { u.set_dst(to, u.ir.ffract(u.src_f(i.src[0]))) }
-        gcn.V_RCP_F32 => { u.set_dst(to, u.ir.frecip(u.src_f(i.src[0]))) }
-        gcn.V_CVT_PKRTZ_F16_F32 => { u.set_dst(to, u.ir.pack_2x16(number_format.Float, u.ir.construct([u.src_f(i.src[0]), u.src_f(i.src[1])]))) }
-        _ => { u.unknown(i) }
+
+        // Floats
+        gcn.V_ADD_F32 => { u.v_two_f(i, op.FPAdd32) }
+        gcn.V_SUB_F32 => { u.v_two_f(i, op.FPSub32) }
+        gcn.V_SUBREV_F32 => { let s = u.two_f(i); u.set_dst(to, u.ir.fsub(s.1, s.0)) }
+        gcn.V_MUL_F32 => { u.v_two_f(i, op.FPMul32) }
+        gcn.V_MUL_LEGACY_F32 => { let s = u.two_f(i); u.set_dst(to, u.v_mul_legacy(s.0, s.1)) }
+        gcn.V_MIN_F32 => { u.v_two_f(i, op.FPMin32) }
+        gcn.V_MAX_F32 => { u.v_two_f(i, op.FPMax32) }
+        gcn.V_MIN_LEGACY_F32 => { u.v_legacy_minmax(i, op.FPMin32) }
+        gcn.V_MAX_LEGACY_F32 => { u.v_legacy_minmax(i, op.FPMax32) }
+        gcn.V_MAC_F32 => { u.v_mad(i, to, false) }
+        gcn.V_MAD_F32 => { u.v_mad(i, i.src[2], false) }
+        // 0 times anything is 0 only by the GCN's rules for floats.
+        gcn.V_MAC_LEGACY_F32 => { u.v_mad(i, to, u.profile.gcn_float_rules) }
+        gcn.V_MAD_LEGACY_F32 => { u.v_mad(i, i.src[2], u.profile.gcn_float_rules) }
+        gcn.V_MADMK_F32 => { let s = u.three_f(i); u.set_dst(to, u.ir.fadd(u.ir.fmul(s.0, s.2), s.1)) }
+        gcn.V_MADAK_F32 | gcn.V_FMA_F32 => { u.v_three_f(i, op.FPFma32) }
+        gcn.V_MIN3_F32 => { u.v_three_f(i, op.FPMinTri32) }
+        gcn.V_MAX3_F32 => { u.v_three_f(i, op.FPMaxTri32) }
+        gcn.V_MED3_F32 => { u.v_three_f(i, op.FPMedTri32) }
+        gcn.V_LDEXP_F32 => {
+            let a = u.src_f(i.src[0])
+            let by = u.src_u(i.src[1])
+            u.set_dst(to, u.ir.emit(op.FPLdexp, [a, by]))
+        }
+        gcn.V_FRACT_F32 => { u.v_one_f(i, op.FPFract32) }
+        gcn.V_TRUNC_F32 => { u.v_one_f(i, op.FPTrunc32) }
+        gcn.V_CEIL_F32 => { u.v_one_f(i, op.FPCeil32) }
+        gcn.V_RNDNE_F32 => { u.v_one_f(i, op.FPRoundEven32) }
+        gcn.V_FLOOR_F32 => { u.v_one_f(i, op.FPFloor32) }
+        gcn.V_EXP_F32 => { u.v_one_f(i, op.FPExp2) }
+        gcn.V_LOG_F32 | gcn.V_LOG_CLAMP_F32 => { u.v_one_f(i, op.FPLog2) }
+        gcn.V_RCP_F32 | gcn.V_RCP_IFLAG_F32 => { u.v_one_f(i, op.FPRecip32) }
+        gcn.V_RSQ_F32 | gcn.V_RSQ_LEGACY_F32 => { u.v_one_f(i, op.FPRecipSqrt32) }
+        gcn.V_RCP_CLAMP_F32 => { u.set_dst(to, u.v_clamp_infinity(u.ir.frecip(u.src_f(i.src[0])))) }
+        gcn.V_RSQ_CLAMP_F32 => { u.set_dst(to, u.v_clamp_infinity(u.ir.frecip_sqrt(u.src_f(i.src[0])))) }
+        gcn.V_RCP_LEGACY_F32 => { u.v_rcp_legacy(i) }
+        gcn.V_SQRT_F32 => { u.v_one_f(i, op.FPSqrt) }
+        gcn.V_SIN_F32 => { u.v_one_f(i, op.FPSin) }
+        gcn.V_COS_F32 => { u.v_one_f(i, op.FPCos) }
+        gcn.V_FREXP_EXP_I32_F32 => { u.v_one_f(i, op.FPFrexpExp32) }
+        gcn.V_FREXP_MANT_F32 => { u.v_one_f(i, op.FPFrexpSig32) }
+        gcn.V_CUBEID_F32 | gcn.V_CUBESC_F32 | gcn.V_CUBETC_F32 | gcn.V_CUBEMA_F32 => { u.v_cube(i) }
+
+        // Integers
+        gcn.V_MUL_I32_I24 | gcn.V_MUL_U32_U24 => {
+            let signed = i.op == gcn.V_MUL_I32_I24
+            let a = u.v_24_bits(i.src[0], signed)
+            let b = u.v_24_bits(i.src[1], signed)
+            u.set_dst(to, u.ir.imul(a, b))
+        }
+        gcn.V_MAD_I32_I24 | gcn.V_MAD_U32_U24 => {
+            let signed = i.op == gcn.V_MAD_I32_I24
+            let a = u.v_24_bits(i.src[0], signed)
+            let b = u.v_24_bits(i.src[1], signed)
+            let c = u.src_u(i.src[2])
+            u.set_dst(to, u.ir.iadd(u.ir.imul(a, b), c))
+        }
+        gcn.V_MUL_LO_U32 | gcn.V_MUL_LO_I32 => { u.v_two_u(i, op.IMul32) }
+        gcn.V_MUL_HI_U32 => { u.v_two_u(i, op.UMulHi) }
+        gcn.V_MUL_HI_I32 => { u.v_two_u(i, op.SMulHi) }
+        gcn.V_MAD_U64_U32 => { u.v_mad_u64(i) }
+        gcn.V_MIN_I32 => { u.v_two_u(i, op.SMin32) }
+        gcn.V_MAX_I32 => { u.v_two_u(i, op.SMax32) }
+        gcn.V_MIN_U32 => { u.v_two_u(i, op.UMin32) }
+        gcn.V_MAX_U32 => { u.v_two_u(i, op.UMax32) }
+        gcn.V_MIN3_I32 => { u.v_three_u(i, op.SMinTri32) }
+        gcn.V_MIN3_U32 => { u.v_three_u(i, op.UMinTri32) }
+        gcn.V_MAX3_I32 => { u.v_three_u(i, op.SMaxTri32) }
+        gcn.V_MAX3_U32 => { u.v_three_u(i, op.UMaxTri32) }
+        gcn.V_MED3_I32 => { u.v_three_u(i, op.SMedTri32) }
+        gcn.V_MED3_U32 => { u.v_three_u(i, op.UMedTri32) }
+        gcn.V_ADD_I32 => {
+            let s = u.two_u(i)
+            let r = u.ir.iadd(s.0, s.1)
+            u.set_dst(to, r)
+            u.carry_out(i, u.ir.ilt(r, s.0, false))
+        }
+        gcn.V_SUB_I32 => { let s = u.two_u(i); u.v_sub(i, s.0, s.1) }
+        gcn.V_SUBREV_I32 => { let s = u.two_u(i); u.v_sub(i, s.1, s.0) }
+        gcn.V_ADDC_U32 => {
+            let s = u.two_u(i)
+            let carry = u.carry_in(i)
+            let first = u.ir.iadd(s.0, s.1)
+            let r = u.ir.iadd(first, carry)
+            let over = u.ir.ilt(first, s.0, false)
+            let over_too = u.ir.ilt(r, first, false)
+            u.set_dst(to, r)
+            u.carry_out(i, u.ir.or(over, over_too))
+        }
+        gcn.V_SUBB_U32 => { let s = u.two_u(i); u.v_sub_borrow(i, s.0, s.1) }
+        gcn.V_SUBBREV_U32 => { let s = u.two_u(i); u.v_sub_borrow(i, s.1, s.0) }
+        gcn.V_ADD3_U32 => { let s = u.three_u(i); u.set_dst(to, u.ir.iadd(s.0, u.ir.iadd(s.1, s.2))) }
+        gcn.V_SAD_U32 => {
+            let s = u.three_u(i)
+            let r = if s.0 == imm(0) { s.1 } else if s.1 == imm(0) { s.0 } else {
+                let most = u.ir.emit(op.UMax32, [s.0, s.1])
+                let least = u.ir.emit(op.UMin32, [s.0, s.1])
+                u.ir.isub(most, least)
+            }
+            u.set_dst(to, u.ir.iadd(r, s.2))
+        }
+
+        // Bits
+        gcn.V_AND_B32 => { u.v_two_u(i, op.BitwiseAnd32) }
+        gcn.V_OR_B32 => { u.v_two_u(i, op.BitwiseOr32) }
+        gcn.V_XOR_B32 => { u.v_two_u(i, op.BitwiseXor32) }
+        gcn.V_NOT_B32 => { u.v_one_u(i, op.BitwiseNot32) }
+        gcn.V_OR3_B32 => { let s = u.three_u(i); u.set_dst(to, u.ir.bor(u.ir.bor(s.0, s.1), s.2)) }
+        gcn.V_AND_OR_B32 => { let s = u.three_u(i); u.set_dst(to, u.ir.bor(u.ir.band(s.0, s.1), s.2)) }
+        gcn.V_BFI_B32 => { let s = u.three_u(i); u.set_dst(to, u.ir.bor(u.ir.band(s.0, s.1), u.ir.band(u.ir.bnot(s.0), s.2))) }
+        gcn.V_BFM_B32 => {
+            let width = u.ir.bit_extract(u.src_u(i.src[0]), imm(0), imm(5), false)
+            let offset = u.ir.bit_extract(u.src_u(i.src[1]), imm(0), imm(5), false)
+            let ones = u.ir.isub(u.ir.shl(imm(1), width), imm(1))
+            u.set_dst(to, u.ir.shl(ones, offset))
+        }
+        gcn.V_BFE_U32 | gcn.V_BFE_I32 => {
+            let s = u.three_u(i)
+            let offset = if s.1.is_imm() { s.1 } else { u.ir.band(s.1, imm(31)) }
+            let count = if s.2.is_imm() { s.2 } else { u.ir.band(s.2, imm(31)) }
+            u.set_dst(to, u.ir.bit_extract(s.0, offset, count, i.op == gcn.V_BFE_I32))
+        }
+        gcn.V_BFREV_B32 => { u.v_one_u(i, op.BitReverse32) }
+        gcn.V_BCNT_U32_B32 => { let s = u.two_u(i); u.set_dst(to, u.ir.iadd(u.ir.bit_count(s.0), s.1)) }
+        gcn.V_MBCNT_LO_U32_B32 | gcn.V_MBCNT_HI_U32_B32 => {
+            let s = u.two_u(i)
+            u.set_dst(to, u.ir.emit(op.MaskedBitCount32, [s.0, s.1, imm1(i.op == gcn.V_MBCNT_HI_U32_B32)]))
+        }
+        gcn.V_FFBL_B32 => { u.v_one_u(i, op.FindILsb32) }
+        gcn.V_FFBH_U32 => {
+            // GCN counts from the left, SPIR-V from the right.
+            let v = u.src_u(i.src[0])
+            let from_left = u.ir.isub(imm(31), u.ir.find_umsb(v))
+            u.set_dst(to, u.ir.select(u.ir.ine(v, imm(0)), from_left, imm(0xffff_ffff)))
+        }
+        gcn.V_FFBH_I32 => {
+            let v = u.src_u(i.src[0])
+            let from_left = u.ir.isub(imm(31), u.ir.emit(op.FindSMsb32, [v]))
+            let some = u.ir.and(u.ir.ine(v, imm(0)), u.ir.ine(v, imm(0xffff_ffff)))
+            u.set_dst(to, u.ir.select(some, from_left, imm(0xffff_ffff)))
+        }
+
+        // Shifts
+        gcn.V_LSHL_B32 => { let s = u.two_u(i); u.set_dst(to, u.ir.shl(s.0, u.ir.band(s.1, imm(31)))) }
+        gcn.V_LSHLREV_B32 => { let s = u.two_u(i); u.set_dst(to, u.ir.shl(s.1, u.ir.band(s.0, imm(31)))) }
+        gcn.V_LSHR_B32 => { let s = u.two_u(i); u.set_dst(to, u.ir.shr(s.0, u.ir.band(s.1, imm(31)))) }
+        gcn.V_LSHRREV_B32 => { let s = u.two_u(i); u.set_dst(to, u.ir.shr(s.1, u.ir.band(s.0, imm(31)))) }
+        gcn.V_ASHR_I32 => { let s = u.two_u(i); u.set_dst(to, u.ir.sar(s.0, u.ir.band(s.1, imm(31)))) }
+        gcn.V_ASHRREV_I32 => { let s = u.two_u(i); u.set_dst(to, u.ir.sar(s.1, u.ir.band(s.0, imm(31)))) }
+        gcn.V_LSHL_B64 => { let s = u.two_u64(i); u.set_dst64(to, u.ir.shl(s.0, u.ir.band(s.1, imm64(63)))) }
+        gcn.V_LSHR_B64 => { let s = u.two_u64(i); u.set_dst64(to, u.ir.shr(s.0, u.ir.band(s.1, imm64(63)))) }
+        gcn.V_ASHR_I64 => { let s = u.two_u64(i); u.set_dst64(to, u.ir.sar(s.0, u.ir.band(s.1, imm64(63)))) }
+        gcn.V_ADD_LSHL_U32 => {
+            let s = u.three_u(i)
+            let by = u.ir.band(s.2, imm(31))
+            u.set_dst(to, u.ir.shl(u.ir.iadd(s.0, s.1), by))
+        }
+        gcn.V_LSHL_ADD_U32 => {
+            let s = u.three_u(i)
+            let by = u.ir.band(s.1, imm(31))
+            u.set_dst(to, u.ir.iadd(u.ir.shl(s.0, by), s.2))
+        }
+        gcn.V_LSHL_OR_B32 => {
+            let s = u.three_u(i)
+            let by = u.ir.band(s.1, imm(31))
+            u.set_dst(to, u.ir.bor(u.ir.shl(s.0, by), s.2))
+        }
+        gcn.V_ALIGNBIT_B32 | gcn.V_ALIGNBYTE_B32 => {
+            let s = u.three_u(i)
+            let by = if i.op == gcn.V_ALIGNBIT_B32 { u.ir.band(s.2, imm(31)) } else { u.ir.shl(u.ir.band(s.2, imm(3)), imm(3)) }
+            let lo = u.ir.shr(s.1, by)
+            let hi = u.ir.shl(u.ir.shl(s.0, imm(1)), u.ir.isub(imm(31), by))
+            u.set_dst(to, u.ir.bor(lo, hi))
+        }
+
+        // Conversions
+        gcn.V_CVT_F32_I32 => { u.v_one_u(i, op.ConvertF32S32) }
+        gcn.V_CVT_F32_U32 => { u.v_one_u(i, op.ConvertF32U32) }
+        gcn.V_CVT_U32_F32 => { u.v_one_f(i, op.ConvertU32F32) }
+        gcn.V_CVT_I32_F32 => { u.v_one_f(i, op.ConvertS32F32) }
+        gcn.V_CVT_FLR_I32_F32 => { u.set_dst(to, u.ir.f_to_i(true, u.ir.ffloor(u.src_f(i.src[0])))) }
+        gcn.V_CVT_RPI_I32_F32 => { u.set_dst(to, u.ir.f_to_i(true, u.ir.ffloor(u.ir.fadd(u.src_f(i.src[0]), immf(0.5))))) }
+        gcn.V_CVT_F32_UBYTE0 => { u.v_byte(i, 0) }
+        gcn.V_CVT_F32_UBYTE1 => { u.v_byte(i, 8) }
+        gcn.V_CVT_F32_UBYTE2 => { u.v_byte(i, 16) }
+        gcn.V_CVT_F32_UBYTE3 => { u.v_byte(i, 24) }
+        gcn.V_CVT_OFF_F32_I4 => {
+            // Sixteenths, signed.
+            let v = u.src_u(i.src[0])
+            if v.is_inst() { u.ir.miss("vector: V_CVT_OFF_F32_I4 of a register"); return () }
+            let n = v.u() & 15
+            u.set_dst(to, immf(if n < 8 { n.to_f32() / 16.0 } else { n.to_f32() / 16.0 - 1.0 }))
+        }
+        gcn.V_CVT_F16_F32 => {
+            let v = u.src_f(i.src[0])
+            if u.profile.support_float16 { u.set_dst(to, u.v_half_bits(v)); return () }
+            let packed = u.ir.pack_2x16(number_format.Float, u.ir.construct([v, immf(0.0)]))
+            u.set_dst(to, u.ir.bit_extract(packed, imm(0), imm(16), false))
+        }
+        gcn.V_CVT_F32_F16 => {
+            let v = u.src_u(i.src[0])
+            if u.profile.support_float16 { u.set_dst(to, u.ir.fconvert(32, u.ir.emit(op.BitCastF16U16, [u.ir.uconvert(16, v)]))); return () }
+            u.set_dst(to, u.ir.extract(u.ir.unpack_2x16(number_format.Float, v), 0))
+        }
+        gcn.V_CVT_PKNORM_U16_F32 => { u.v_pack(i, number_format.Unorm) }
+        gcn.V_CVT_PKNORM_I16_F32 => { u.v_pack(i, number_format.Snorm) }
+        gcn.V_CVT_PKRTZ_F16_F32 => { u.v_pack(i, number_format.Float) }
+        gcn.V_CVT_PK_U16_U32 => { u.v_pack_u(i, number_format.Uint) }
+        gcn.V_CVT_PK_I16_I32 => { u.v_pack_u(i, number_format.Sint) }
+        gcn.V_CVT_PK_U8_F32 => {
+            let v = u.src_f(i.src[0])
+            let which = u.src_u(i.src[1])
+            let into = u.src_u(i.src[2])
+            let clamped = u.ir.fclamp(u.ir.fround_even(v), immf(0.0), immf(255.0))
+            let number = u.ir.select(u.ir.fis_nan(v), immf(0.0), clamped)
+            let whole = u.ir.f_to_i(false, number)
+            let offset = u.ir.shl(u.ir.band(which, imm(3)), imm(3))
+            u.set_dst(to, u.ir.bit_insert(into, whole, offset, imm(8)))
+        }
+
+        // Doubles
+        gcn.V_ADD_F64 => { u.v_two_f64(i, op.FPAdd64) }
+        gcn.V_MUL_F64 => { u.v_two_f64(i, op.FPMul64) }
+        gcn.V_MAX_F64 => { u.v_two_f64(i, op.FPMax64) }
+        gcn.V_FMA_F64 => {
+            let s = u.two_f64(i)
+            let c = u.src_f64(i.src[2])
+            u.set_dst64(to, u.ir.fma(s.0, s.1, c))
+        }
+        gcn.V_RCP_F64 => { u.v_one_f64(i, op.FPRecip64) }
+        gcn.V_FLOOR_F64 => { u.v_one_f64(i, op.FPFloor64) }
+        gcn.V_FRACT_F64 => { u.v_one_f64(i, op.FPFract64) }
+        gcn.V_FREXP_MANT_F64 => { u.v_one_f64(i, op.FPFrexpSig64) }
+        gcn.V_FREXP_EXP_I32_F64 => { u.set_dst(to, u.ir.ffrexp_exp(u.src_f64(i.src[0]))) }
+        gcn.V_CVT_I32_F64 => { u.set_dst(to, u.ir.f_to_i(true, u.src_f64(i.src[0]))) }
+        gcn.V_CVT_F32_F64 => { u.set_dst(to, u.ir.fconvert(32, u.src_f64(i.src[0]))) }
+        gcn.V_CVT_F64_F32 => { u.set_dst64(to, u.ir.fconvert(64, u.src_f(i.src[0]))) }
+        gcn.V_CVT_F64_I32 => { u.set_dst64(to, u.ir.i_to_f(64, 32, true, u.src_u(i.src[0]))) }
+        gcn.V_CVT_F64_U32 => { u.set_dst64(to, u.ir.i_to_f(64, 32, false, u.src_u(i.src[0]))) }
+
+        // 16 bits
+        gcn.V_ADD_F16 => { u.v_two_f16(i, op.FPAdd32) }
+        gcn.V_SUB_F16 => { u.v_two_f16(i, op.FPSub32) }
+        gcn.V_MUL_F16 => { u.v_two_f16(i, op.FPMul32) }
+        gcn.V_MIN_F16 => { u.v_two_f16(i, op.FPMin32) }
+        gcn.V_MAX_F16 => { u.v_two_f16(i, op.FPMax32) }
+        gcn.V_MIN3_F16 => { u.v_three_f16(i, op.FPMinTri32) }
+        gcn.V_MAX3_F16 => { u.v_three_f16(i, op.FPMaxTri32) }
+        gcn.V_MED3_F16 => { u.v_three_f16(i, op.FPMedTri32) }
+        gcn.V_LSHLREV_B16 => { let s = u.two_u16(i); u.set_dst16(to, u.ir.shl(s.1, u.ir.band(s.0, imm(15)))) }
+        gcn.V_LSHRREV_B16 => { let s = u.two_u16(i); u.set_dst16(to, u.ir.shr(s.1, u.ir.band(s.0, imm(15)))) }
+        gcn.V_ASHRREV_I16 => {
+            let by = u.src_s16(i.src[0])
+            let v = u.src_s16(i.src[1])
+            u.set_dst_s16(to, u.ir.sar(v, u.ir.band(by, imm(15))))
+        }
+
+        // Two times 16 bits
+        gcn.V_PK_MUL_LO_U16 => { u.v_two_pk(i, op.IMul32, false) }
+        gcn.V_PK_ADD_I16 => { u.v_two_pk(i, op.IAdd32, true) }
+        gcn.V_PK_ADD_U16 => { u.v_two_pk(i, op.IAdd32, false) }
+        gcn.V_PK_SUB_I16 => { u.v_two_pk(i, op.ISub32, true) }
+        gcn.V_PK_SUB_U16 => { u.v_two_pk(i, op.ISub32, false) }
+        gcn.V_PK_MAX_U16 => { u.v_two_pk(i, op.UMax32, false) }
+        gcn.V_PK_MIN_U16 => { u.v_two_pk(i, op.UMin32, false) }
+        gcn.V_PK_LSHLREV_B16 | gcn.V_PK_LSHRREV_B16 => {
+            let by = u.src_pk_u(i.src[0])
+            let v = u.src_pk_u(i.src[1])
+            let left = i.op == gcn.V_PK_LSHLREV_B16
+            let lo = if left { u.ir.shl(v.0, by.0) } else { u.ir.shr(v.0, by.0) }
+            let hi = if left { u.ir.shl(v.1, by.1) } else { u.ir.shr(v.1, by.1) }
+            u.set_dst_pk(to, (lo, hi), false, false)
+        }
+        gcn.V_PK_MAD_U16 => {
+            let a = u.src_pk_u(i.src[0])
+            let b = u.src_pk_u(i.src[1])
+            let c = u.src_pk_u(i.src[2])
+            let lo = u.ir.iadd(u.ir.imul(a.0, b.0), c.0)
+            let hi = u.ir.iadd(u.ir.imul(a.1, b.1), c.1)
+            u.set_dst_pk(to, (lo, hi), false, false)
+        }
+        gcn.V_PK_FMA_F16 => {
+            let a = u.src_pk_f(i.src[0])
+            let b = u.src_pk_f(i.src[1])
+            let c = u.src_pk_f(i.src[2])
+            let lo = u.ir.fma(a.0, b.0, c.0)
+            let hi = u.ir.fma(a.1, b.1, c.1)
+            u.set_dst_pk(to, (lo, hi), true, false)
+        }
+        gcn.V_PK_ADD_F16 => { u.v_two_pk_f(i, op.FPAdd32) }
+        gcn.V_PK_MUL_F16 => { u.v_two_pk_f(i, op.FPMul32) }
+        gcn.V_PK_MIN_F16 => { u.v_two_pk_f(i, op.FPMin32) }
+        gcn.V_PK_MAX_F16 => { u.v_two_pk_f(i, op.FPMax32) }
+        gcn.V_MAD_MIX_F32 | gcn.V_MAD_MIXLO_F16 | gcn.V_MAD_MIXHI_F16 => {
+            let a = u.src_mix(i.src[0])
+            let b = u.src_mix(i.src[1])
+            let c = u.src_mix(i.src[2])
+            let r = u.ir.fadd(u.ir.fmul(a, b), c)
+            if i.op == gcn.V_MAD_MIX_F32 { u.set_dst(to, r); return () }
+            let half = u.ir.emit(op.BitCastU16F16, [u.ir.fconvert(16, r)])
+            let old = u.src_u(to)
+            let new = u.ir.bit_insert(old, u.ir.uconvert(32, half), imm(if i.op == gcn.V_MAD_MIXHI_F16 { 16 } else { 0 }), imm(16))
+            u.set_dst(to, new)
+        }
+
+        // Registers by number in M0
+        gcn.V_MOVRELD_B32 => {
+            let v = u.src_u(i.src[0])
+            u.v_to_relative(to.code, v, u.ir.emit(op.GetM0, []))
+        }
+        gcn.V_MOVRELS_B32 => { u.set_dst(to, u.v_from_relative(i.src[0].code, u.ir.emit(op.GetM0, []))) }
+        gcn.V_MOVRELSD_B32 => {
+            let m0 = u.ir.emit(op.GetM0, [])
+            let v = u.v_from_relative(i.src[0].code, m0)
+            u.v_to_relative(to.code, v, m0)
+        }
+
+        gcn.V_CMP_CLASS_F32 => { u.v_class(i) }
+        _ => { u.v_compare(i) }
     }
+}
+
+// Floats
+
+/// `a * b + add`.
+priv fn Unit.v_mad(mut u: Unit, i: GcnInst, add: Operand, legacy: bool) {
+    let s = u.two_f(i)
+    let c = u.src_f(add)
+    let product = if legacy { u.v_mul_legacy(s.0, s.1) } else { u.ir.fmul(s.0, s.1) }
+    u.set_dst(i.dst[0], u.ir.fadd(product, c))
+}
+/// 0 times anything is 0, infinity and NaN too.
+priv fn Unit.v_mul_legacy(mut u: Unit, a: Value, b: Value) -> Value {
+    let a_zero = u.ir.feq(a, immf(0.0), true)
+    let b_zero = u.ir.feq(b, immf(0.0), true)
+    let either = u.ir.or(a_zero, b_zero)
+    u.ir.select(either, immf(0.0), u.ir.fmul(a, b))
+}
+/// The second source when one is NaN.
+priv fn Unit.v_legacy_minmax(mut u: Unit, i: GcnInst, o: u32) {
+    let s = u.two_f(i)
+    let r = u.ir.emit(o, [s.0, s.1])
+    u.set_dst(i.dst[0], u.ir.select(u.ir.funordered(s.0, s.1), s.1, r))
+}
+/// The largest float in place of infinity.
+priv fn Unit.v_clamp_infinity(mut u: Unit, v: Value) -> Value {
+    if !u.profile.gcn_float_rules { return v }
+    let sign = u.ir.band(u.ir.f_to_u(v), imm(0x8000_0000))
+    let largest = u.ir.u_to_f(u.ir.bor(sign, imm(0x7f7f_ffff)))
+    u.ir.select(u.ir.fis_inf(v), largest, v)
+}
+/// 0 in place of infinity. The C++ looks for the sign in the number as an integer.
+priv fn Unit.v_rcp_legacy(mut u: Unit, i: GcnInst) {
+    let r = u.ir.frecip(u.src_f(i.src[0]))
+    let infinite = u.ir.fis_inf(r)
+    let sign = u.ir.shr(u.ir.f_to_i(false, r), imm(31))
+    let negative = u.ir.ine(sign, imm(0))
+    let zero = u.ir.select(negative, immf(-0.0), immf(0.0))
+    u.set_dst(i.dst[0], u.ir.select(infinite, zero, r))
+}
+/// The bits of a float as a half float.
+priv fn Unit.v_half_bits(mut u: Unit, v: Value) -> Value { u.ir.uconvert(32, u.ir.emit(op.BitCastU16F16, [u.ir.fconvert(16, v)])) }
+
+/// Of the three results the one for the axis a direction points along most: z before y before x.
+priv fn Unit.v_cube_pick(mut u: Unit, d: (Value, Value, Value), x: Value, y: Value, z: Value) -> Value {
+    let ax = u.ir.fabs(d.0)
+    let ay = u.ir.fabs(d.1)
+    let az = u.ir.fabs(d.2)
+    let is_z = u.ir.and(u.ir.fge(az, ax, true), u.ir.fge(az, ay, true))
+    let is_y = u.ir.fge(ay, ax, true)
+    u.ir.select(is_z, z, u.ir.select(is_y, y, x))
+}
+/// A direction's face of a cube, its coordinates on that face, and twice its length along the face's axis.
+priv fn Unit.v_cube(mut u: Unit, i: GcnInst) {
+    let d = u.three_f(i)
+    let x = d.0
+    let y = d.1
+    let z = d.2
+    let zero = immf(0.0)
+    let r = match i.op {
+        gcn.V_CUBEID_F32 if u.profile.supports_native_cube_calc => u.ir.emit(op.CubeFaceIndex, [u.ir.construct([x, y, z])])
+        gcn.V_CUBEID_F32 => {
+            let x_neg = u.ir.flt(x, zero, true)
+            let y_neg = u.ir.flt(y, zero, true)
+            let z_neg = u.ir.flt(z, zero, true)
+            let x_face = u.ir.select(x_neg, immf(1.0), immf(0.0))
+            let y_face = u.ir.select(y_neg, immf(3.0), immf(2.0))
+            let z_face = u.ir.select(z_neg, immf(5.0), immf(4.0))
+            u.v_cube_pick(d, x_face, y_face, z_face)
+        }
+        gcn.V_CUBESC_F32 => {
+            let x_neg = u.ir.flt(x, zero, true)
+            let z_neg = u.ir.flt(z, zero, true)
+            let on_x = u.ir.select(x_neg, z, u.ir.fneg(z))
+            let on_z = u.ir.select(z_neg, u.ir.fneg(x), x)
+            u.v_cube_pick(d, on_x, x, on_z)
+        }
+        gcn.V_CUBETC_F32 => {
+            let y_neg = u.ir.flt(y, zero, true)
+            let on_xz = u.ir.fneg(y)
+            let on_y = u.ir.select(y_neg, u.ir.fneg(z), z)
+            u.v_cube_pick(d, on_xz, on_y, on_xz)
+        }
+        _ => {
+            let x_axis = u.ir.fmul(x, immf(2.0))
+            let y_axis = u.ir.fmul(y, immf(2.0))
+            let z_axis = u.ir.fmul(z, immf(2.0))
+            u.v_cube_pick(d, x_axis, y_axis, z_axis)
+        }
+    }
+    u.set_dst(i.dst[0], r)
+}
+
+// Integers
+
+priv fn Unit.v_24_bits(mut u: Unit, o: Operand, signed: bool) -> Value { u.ir.bit_extract(u.src_u(o), imm(0), imm(24), signed) }
+priv fn Unit.v_byte(mut u: Unit, i: GcnInst, from: u32) {
+    let byte = u.ir.bit_extract(u.src_u(i.src[0]), imm(from), imm(8), false)
+    u.set_dst(i.dst[0], u.ir.i_to_f(32, 32, false, byte))
+}
+priv fn Unit.vcc_mask(mut u: Unit) -> Value {
+    let lo = u.ir.emit(op.GetVccLo, [])
+    let hi = u.ir.emit(op.GetVccHi, [])
+    u.ir.emit(op.PackUint2x32, [u.ir.construct([lo, hi])])
+}
+/// 1 or 0. The long encoding names the register the carry is in, the short one takes VCC.
+priv fn Unit.carry_in(mut u: Unit, i: GcnInst) -> Value {
+    let mask = if i.src_count == 3 { u.src_u64(i.src[2]) } else { u.vcc_mask() }
+    u.ir.b_to_u(u.ir.emit(op.InverseBallot, [mask]))
+}
+priv fn Unit.carry_out(mut u: Unit, i: GcnInst, carry: Value) {
+    let mask = u.ir.emit(op.Ballot, [carry])
+    if i.dst_count == 2 { u.set_dst64(i.dst[1], mask) } else { u.v_set_vcc(mask) }
+}
+priv fn Unit.v_set_vcc(mut u: Unit, mask: Value) {
+    let both = u.ir.emit(op.UnpackUint2x32, [mask])
+    let lo = u.ir.extract(both, 0)
+    let hi = u.ir.extract(both, 1)
+    let _ = u.ir.emit(op.SetVccLo, [lo])
+    let _ = u.ir.emit(op.SetVccHi, [hi])
+}
+/// `a - b`
+priv fn Unit.v_sub(mut u: Unit, i: GcnInst, a: Value, b: Value) {
+    u.set_dst(i.dst[0], u.ir.isub(a, b))
+    u.carry_out(i, u.ir.igt(b, a, false))
+}
+/// `a - b - carry`
+priv fn Unit.v_sub_borrow(mut u: Unit, i: GcnInst, a: Value, b: Value) {
+    let carry = u.carry_in(i)
+    u.set_dst(i.dst[0], u.ir.isub(u.ir.isub(a, b), carry))
+    let under = u.ir.igt(b, a, false)
+    let difference = u.ir.isub(a, b)
+    let under_too = u.ir.igt(carry, difference, false)
+    u.carry_out(i, u.ir.or(under, under_too))
+}
+/// The carry goes to VCC, whatever the instruction names.
+priv fn Unit.v_mad_u64(mut u: Unit, i: GcnInst) {
+    let s = u.two_u(i)
+    let c = u.src_u64(i.src[2])
+    let product = u.ir.imul(u.ir.uconvert(64, s.0), u.ir.uconvert(64, s.1))
+    let sum = u.ir.iadd(product, c)
+    u.set_dst64(i.dst[0], sum)
+    let over = u.ir.ilt(sum, product, false)
+    let over_too = u.ir.ilt(sum, c, false)
+    let either = u.ir.or(over, over_too)
+    u.v_set_vcc(u.ir.emit(op.Ballot, [either]))
+}
+/// Vector register `from` + M0: a choice among all from there on; the first register beyond them.
+priv fn Unit.v_from_relative(mut u: Unit, from: u32, m0: Value) -> Value {
+    let v = u.ir.get_vreg(0)
+    for r in from..u.runtime.num_allocated_vgprs {
+        let is_it = u.ir.ieq(m0, imm(r - from))
+        v = u.ir.select(is_it, u.ir.get_vreg(r), v)
+    }
+    v
+}
+priv fn Unit.v_to_relative(mut u: Unit, to: u32, v: Value, m0: Value) {
+    for r in to..u.runtime.num_allocated_vgprs {
+        let is_it = u.ir.ieq(m0, imm(r - to))
+        u.ir.set_vreg(r, u.ir.select(is_it, v, u.ir.get_vreg(r)))
+    }
+}
+
+// Comparisons
+
+/// In the order of the vector comparisons' opcodes.
+pub const COMPARE_FALSE: u32 = 0
+pub const COMPARE_LT: u32 = 1
+pub const COMPARE_EQ: u32 = 2
+pub const COMPARE_LE: u32 = 3
+pub const COMPARE_GT: u32 = 4
+pub const COMPARE_NE: u32 = 5
+pub const COMPARE_GE: u32 = 6
+pub const COMPARE_TRUE: u32 = 7
+
+/// Two integers of 32 or 64 bits.
+pub fn Ir.compare(mut ir: Ir, how: u32, a: Value, b: Value, signed: bool) -> Value {
+    match how {
+        COMPARE_FALSE => imm1(false)
+        COMPARE_LT => ir.ilt(a, b, signed)
+        COMPARE_EQ => ir.ieq(a, b)
+        COMPARE_LE => ir.ile(a, b, signed)
+        COMPARE_GT => ir.igt(a, b, signed)
+        COMPARE_NE => ir.ine(a, b)
+        COMPARE_GE => ir.ige(a, b, signed)
+        _ => imm1(true)
+    }
+}
+/// A comparison of floats, by the last four bits of its opcode. From 9 on they are the negations of others: true
+/// when a source is NaN, so the opposite comparison (NGE: less than) in its unordered form.
+priv fn Unit.v_compare_f(mut u: Unit, n: u32, a: Value, b: Value) -> Value {
+    if n == 8 { return u.ir.funordered(a, b) }
+    let negated = n >= 9 && n < 15
+    let ordered = !(negated && u.profile.gcn_float_rules)
+    match if negated { n - 8 } else { n } {
+        COMPARE_FALSE => imm1(false)
+        COMPARE_LT => u.ir.flt(a, b, ordered)
+        COMPARE_EQ => u.ir.feq(a, b, ordered)
+        COMPARE_LE => u.ir.fle(a, b, ordered)
+        COMPARE_GT => u.ir.fgt(a, b, ordered)
+        COMPARE_NE => u.ir.fne(a, b, ordered)
+        COMPARE_GE => u.ir.fge(a, b, ordered)
+        _ => imm1(true)
+    }
+}
+/// A row of comparisons: the first opcode, how many, and which of them the C++ has (a bit each).
+@derive(Copy) struct CompareRow { first: u32, count: u32, known: u32, float: bool = false, wide: bool = false, signed: bool = false, exec: bool = false }
+priv const COMPARE_ROWS: [CompareRow; 11] = [
+    CompareRow { first: gcn.V_CMP_F_F32, count: 16, known: 0x7f7f, float: true },
+    CompareRow { first: gcn.V_CMPX_F_F32, count: 16, known: 0xfe7f, float: true, exec: true },
+    CompareRow { first: gcn.V_CMP_F_F64, count: 16, known: 0x7f7f, float: true, wide: true },
+    CompareRow { first: gcn.V_CMP_F_I32, count: 8, known: 0x7e, signed: true },
+    CompareRow { first: gcn.V_CMPX_F_I32, count: 8, known: 0x7e, signed: true, exec: true },
+    CompareRow { first: gcn.V_CMP_F_U32, count: 8, known: 0xff },
+    CompareRow { first: gcn.V_CMPX_F_U32, count: 8, known: 0xff, exec: true },
+    CompareRow { first: gcn.V_CMP_F_I64, count: 8, known: 0xff, wide: true, signed: true },
+    CompareRow { first: gcn.V_CMPX_F_I64, count: 8, known: 0x04, wide: true, signed: true, exec: true },
+    CompareRow { first: gcn.V_CMP_F_U64, count: 8, known: 0x36, wide: true },
+    CompareRow { first: gcn.V_CMPX_F_U64, count: 8, known: 0x24, wide: true, exec: true },
+]
+priv fn Unit.v_compare(mut u: Unit, i: GcnInst) {
+    for row in COMPARE_ROWS {
+        if i.op < row.first || i.op >= row.first + row.count { continue }
+        let n = i.op - row.first
+        if row.known >> n & 1 == 0 { break }
+        let s = if row.float { if row.wide { u.two_f64(i) } else { u.two_f(i) } } else if row.wide { u.two_u64(i) } else { u.two_u(i) }
+        let r = if row.float { u.v_compare_f(n, s.0, s.1) } else { u.ir.compare(n, s.0, s.1, row.signed) }
+        if row.exec {
+            // Lanes that are off stay off.
+            r = u.ir.and(u.ir.emit(op.GetExec, []), r)
+            let _ = u.ir.emit(op.SetExec, [r])
+        }
+        u.set_dst64(i.dst[1], u.ir.emit(op.Ballot, [r]))
+        return ()
+    }
+    u.unknown(i)
+}
+/// The bits of V_CMP_CLASS's mask: NaNs, infinities, everything negative.
+priv const CLASS_NAN: u32 = 0x003
+priv const CLASS_INFINITE: u32 = 0x204
+priv const CLASS_NEGATIVE: u32 = 0x03c
+priv fn Unit.v_class(mut u: Unit, i: GcnInst) {
+    let v = u.src_f(i.src[0])
+    let mask = u.src_u(i.src[1])
+    // A mask in a register may turn out to be a constant later.
+    let r = if mask.is_inst() { u.ir.emit(op.FPCmpClass32, [v, mask]) }
+        else if mask.u() & CLASS_NAN == CLASS_NAN { u.ir.fis_nan(v) }
+        else if mask.u() & CLASS_INFINITE == CLASS_INFINITE { u.ir.fis_inf(v) }
+        else if mask.u() & CLASS_NEGATIVE == CLASS_NEGATIVE { u.ir.fle(v, immf(-0.0), true) }
+        else { u.ir.miss("vector: V_CMP_CLASS_F32 of this mask"); return () }
+    u.set_dst64(i.dst[1], u.ir.emit(op.Ballot, [r]))
 }
