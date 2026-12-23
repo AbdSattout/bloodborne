@@ -7,5 +7,5 @@ cd "$(dirname "$0")/.."
 mkdir -p out/bin
 blood load . > out/load.txt 2>&1 || { head -60 out/load.txt; exit 1; }
 blood check --all-errors 2>&1 | tail -60
-blood build shader.testing.main -o out/bin/shader-test.exe --release 2>&1 | grep -v '^ok' || true
+blood build shader_tests.main -o out/bin/shader-test.exe --release 2>&1 | grep -v '^ok' || true
 ./out/bin/shader-test.exe "${GOLDEN:-S:/dev/blood-borne/.local/golden}" "$@"
