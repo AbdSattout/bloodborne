@@ -20,6 +20,7 @@ same time; only their last step, dropping the C++ objects, has an order.
 | `gpu/pm4.blood` | one function of a 1,849-line file moved: the packet reader in `amdgpu/liverpool.cpp` |
 | `gpu/files.blood`, `gpu/cache_storage.blood` | whole files moved: `video_core/cache_storage.cpp`, `common/`: `io_file`, `path_util`, `string_util`, `thread`, `error` (of C++'s `IOFile` only the reading and writing in its header stays, for shader dumps) |
 | `gpu/settings.blood`, `gpu/pc_menu.blood` | whole files moved: `shim/bbport_settings.cpp`, `shim/bbport_pc_menu.cpp`; C++ reads the settings in Blood's memory. `bbport_toggles.h` and `bbport_pc_fsr.h` are only headers and stay while C++ includes them |
+| `gpu/pipelines.blood`, `gpu/shader_hle.blood` | whole files moved: `vk_graphics_pipeline.cpp`, `vk_compute_pipeline.cpp`, `vk_pipeline_common.cpp`, `vk_shader_hle.cpp`. C++ keeps the pipeline objects and calls the recompiler for the auxiliary shaders. `host/ported_gpu/record.h` lets Blood put a command into the scheduler's chunks. They use the first 0x1000 bytes of `V_PIPELINES`; piece 20 begins behind |
 | `gpu_tests/` | Blood and C++ on the same input in one process, compared and timed |
 | `tools/cut.py`, `tools/layout.py` | leave functions out of a C++ file; where the fields of a C++ class are |
 
