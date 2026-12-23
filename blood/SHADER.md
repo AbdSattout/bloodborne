@@ -7,18 +7,20 @@ for the translator, `shader/spv_image.blood` for SPIR-V).
 
 ## State
 
-17 of the 402 golden shaders go the whole way from the game's code to byte-identical SPIR-V with nothing from the C++
+19 of the 402 golden shaders go the whole way from the game's code to byte-identical SPIR-V with nothing from the C++
 (`test.sh --chain`; the smallest is `000000007cde8e5f_0`). Every stage is also tested alone, on what the C++ made
 until then:
 
 | Stage | Equal of 402 | Missing |
 | --- | --- | --- |
 | decode, cfg | 402 | |
-| translate | 52 | most arithmetic, memory instructions. The rest of the 350 is right |
+| translate | 57 | most arithmetic. The rest of the 345 is right |
 | ssa, const_prop, shared_*, clip_*, phi_simplify, inverse_ballot, intrinsics, lower_phis, structure, ssa_repair, dead_code, wave64, collect, and those that run twice | 402 | |
-| tessellation, ring, read_lane | 395, 400, 400 | the shaders that have such things |
-| discover, flatten, patch, buffer_format | those with nothing to do | the stages |
-| spirv | 332 | motion vectors 53, tessellation and geometry 11, atomics 5, one packed format |
+| tessellation, ring | 402 | |
+| read_lane | 400 | the shaders that have such things |
+| discover, patch | 402 | |
+| flatten, buffer_format | those with nothing to do | the stages |
+| spirv | 343 | motion vectors 53, atomics 5, one packed format |
 
 Nothing differs anywhere: what is not there says so.
 
@@ -63,7 +65,7 @@ the number of shaders.
 ## Design
 
 - **`Unit`** is one translation: inputs, what stages leave for each other, each stage's own state, outputs. It is kept
-  and used again: a warm translation allocates next to nothing (`--time` counts: 13 times for 17 shaders). It must stay so: working
+  and used again: a warm translation allocates nothing (`--time` counts). It must stay so: working
   lists are `Vec` fields of the stage's state struct, cleared and not made anew; text is built only for a failure.
 - **`Ir`** is one arena. Instructions, blocks and arguments are `u32` indices; `NIL` is none. Instructions of a block
   are a linked list, so are the uses of an instruction, newest first as in the C++: several passes depend on that order.
@@ -116,13 +118,14 @@ Test: `--stage translate`, `read_lane`, `buffer_format`.
 **2. Vector arithmetic.** `t_vector.blood`. From `frontend/translate/vector_alu.cpp`: 2,050 lines, 83 opcodes with
 comparisons. About 700 lines. Test: `--stage translate`.
 
-**3. Memory instructions.** `t_memory.blood`, `t_share.blood`. From `frontend/translate/{vector_memory,data_share}.cpp`:
+**3. Memory instructions: done.** `t_memory.blood`, `t_share.blood`. From `frontend/translate/{vector_memory,data_share}.cpp`:
 1,100 lines, 28 opcodes (buffers, images, LDS, append and consume, quad swizzle). `Unit.scratch_vgpr` is there. About 500
-lines. Test: `--stage translate`.
+lines. Test: `--stage translate`. Atomics on 64 bits and on floats stay unknown: no golden shader has them.
 
-**4. Resources.** `discover.blood`, `patch.blood`. From `ir/passes/{resource_discover_pass,resource_patching_pass}.cpp`,
-`resource_pass.h`, `resource.h`: 1,500 lines. The most intricate part: descriptors with special forms, coordinates,
-number conversions. `sharp.blood` has V# and T#; S# belongs to this part. About 800 lines.
+**4. Resources: done.** `discover.blood`, `patch.blood`. From `ir/passes/{resource_discover_pass,resource_patching_pass}.cpp`,
+`resource_pass.h`, `resource.h`. The golden shaders have none of the descriptors' special forms, no images with samples,
+FMasks, number conversions, offsets or atomics; those were compared with the C++ on 6,268 golden shaders with changed
+instructions and descriptors, up to this stage. `sharp.blood` has V# and T#, `patch.blood` S#.
 Test: `--stage discover` (compares the list too), `--stage patch` (gets the C++'s list and flat table).
 
 **5. Tables.** `flatten.blood`, and `x86.blood` if it helps. From `ir/passes/{flatten_extended_userdata_pass.cpp,srt.h}`
@@ -132,11 +135,13 @@ and the value numbering it uses: 1,000 lines. Makes the list of pointers to foll
 Where the C++ sorts by a block's address, the reference has blocks in the order
 they were made. About 500 lines. Test: `--stage flatten`.
 
-**6. Tessellation and geometry.** `tess.blood`, `lower.blood` (ring of a geometry shader, with its copy shader),
+**6. Tessellation and geometry: done.** `tess.blood`, `lower.blood` (ring of a geometry shader), `copy_shader.blood`,
 `spv_stages.blood`. From `ir/passes/{hull_shader_transform,ring_access_elimination}.cpp`, `frontend/copy_shader.cpp`,
 `frontend/tessellation.h`, and these stages' cases in `backend/spirv/{spirv_emit_context,emit_spirv,
 emit_spirv_context_get_set,emit_spirv_special}.cpp`: 1,500 lines. About 800 lines.
 Test: `--stage tessellation`, `ring`, and `spirv` (stages 1 to 4). Only 9 shaders: read the C++ with care.
+The golden ones are quads whose hull shader leaves the control points as they are, and points that become triangle strips.
+Ported but never compared: hull shaders that write control points, isolines, triangles, other primitives of a geometry shader.
 
 **7. The rest of SPIR-V.** `spv_motion.blood`, `spv_atomic.blood`, `spv_lib.blood`, `spv_aux.blood`. From
 `motion_{storage,varyings}.h`, the motion parts of `backend/spirv/{spirv_emit_context,emit_spirv_special}.cpp`,
