@@ -137,7 +137,10 @@ and the value numbering it uses: 1,000 lines. Makes the list of pointers to foll
 Where the C++ sorts by a block's address, the reference has blocks in the order
 they were made. Test: `--stage flatten`, and `blood test shader/flatten_tests.blood` for arithmetic on offsets and tables in tables,
 which the golden shaders hardly have. Those were also compared with the C++ on golden shaders with changed instructions.
-Never run: the walk over pages the GPU wrote (`guest_page` in `memory.blood`).
+In the game (`BB_SHADER_BLOOD=2`, empty cache) the tables filled from live memory equal the C++'s for every shader. With
+`BB_READBACKS=2`, the only setting that locks pages the GPU wrote, `guest_page` (`memory.blood`) read 300 pages and none was
+locked: the game keeps no tables there so far. Its way through a locked page ran only in a test by itself, with a page
+that a fault handler unlocks and fills.
 
 **6. Tessellation and geometry: done.** `tess.blood`, `lower.blood` (ring of a geometry shader), `copy_shader.blood`,
 `spv_stages.blood`. From `ir/passes/{hull_shader_transform,ring_access_elimination}.cpp`, `frontend/copy_shader.cpp`,
