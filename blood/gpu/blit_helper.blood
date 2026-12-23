@@ -21,13 +21,13 @@ const BLIT_LAYOUT: u64 = BLITTER_SINGLE_TEXTURE_PL_LAYOUT + UNIQUE_HANDLE
     pub dst: u64, pub dst_format: u32
 }
 
-pub fn blit_open(b: u64) needs { vk.Sys, ImageCpp, RuntimeCpp } {
+pub fn blit_open(b: u64) needs { AllSys } {
     let s = vk.Scratch.new(512)
     let start = s.room(0)
     // The vertices, then the fragments: colour to depth, from many samples, from one.
     for i in 0u32..4 {
         let bytes: u64 = 0
-        let code = RuntimeCpp.blit_code(i, mut bytes)
+        let code = CountersC.shader_code(SHADER_BLITS + i, mut bytes)
         let result = vk.create_shader_module(device(), s.put(vk.ShaderModuleCreateInfo { code_size: bytes, p_code: code }), 0, b + BLITTER_FS_TRI_VERTEX + i.to_u64() * 8)
         if result != vk.SUCCESS { image_failed("vk_shader_util.cpp:17 CompileSPV", "Failed to compile SPIR-V shader: ", result) }
     }
@@ -63,7 +63,7 @@ pub fn blit_between_samples(b: u64, job: Blit) needs { RuntimeSys } { blit_run(b
 
 priv fn blit_run(b: u64, job: Blit, depth: bool) needs { RuntimeSys } {
     let scheduler = guest.r64(b + BLITTER_SCHEDULER)
-    let s = vk.Scratch.new(512)
+    let s = vk.Scratch.new(1024 + RS_BYTES)
     let start = s.room(0)
     let src = blit_view(mut s, job.src, job.src_format, vk.IMAGE_USAGE_SAMPLED_BIT, IMAGE_COLOR, if depth { "blit_helper.cpp:68 ReinterpretColorAsMsDepth" } else { "blit_helper.cpp:169 CopyBetweenMsImages" })
     let dst = if depth {
@@ -71,14 +71,27 @@ priv fn blit_run(b: u64, job: Blit, depth: bool) needs { RuntimeSys } {
     } else {
         blit_view(mut s, job.dst, job.dst_format, vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT, IMAGE_COLOR, "blit_helper.cpp:188 CopyBetweenMsImages")
     }
-    RuntimeCpp.defer_two(scheduler, RuntimeOwn.blit_views().raw(), src, dst)
+    sched_defer(scheduler, RuntimeOwn.blit_views().raw(), [src, dst])
 
     let layout = if depth { vk.IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL } else { vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL }
     // The scheduler keeps a pass's size in 16 bits.
     let width = job.width & 0xffff
     let height = job.height & 0xffff
-    RuntimeCpp.begin(scheduler, dst, layout, width, height, if depth { 1 } else { 0 })
-    let commands = RuntimeCpp.commands(scheduler)
+    let state = s.room(RS_BYTES)
+    let _ = guest.Kernel.fill(state, 0, RS_BYTES)
+    guest.w16(state + RS_WIDTH, width.to_u16())
+    guest.w16(state + RS_HEIGHT, height.to_u16())
+    guest.w16(state + RS_NUM_LAYERS, 1)
+    guest.w16(state + RS_NUM_COLOR_ATTACHMENTS, if depth { 0 } else { 1 })
+    let to = if depth { state + RS_DEPTH_STENCIL_ATTACHMENT } else { state }
+    guest.w64(to + ATT_IMAGE_VIEW, dst)
+    guest.w32(to + ATT_IMAGE_LAYOUT, layout)
+    if depth {
+        guest.w8(to + ATT_HAS_DEPTH, 1)
+        guest.w8(to + ATT_DEPTH_CLEAR, 1)
+    } else { guest.w32(to + ATT_IS_CLEAR, 1) }
+    sched_begin_rendering(scheduler, state)
+    let commands = sched_command_buffer(scheduler)
     let image = s.put(vk.DescriptorImageInfo { image_view: src, image_layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL })
     let write = s.put(vk.WriteDescriptorSet { descriptor_count: 1, descriptor_type: vk.DESCRIPTOR_TYPE_SAMPLED_IMAGE, p_image_info: image })
     vk.cmd_push_descriptor_set(commands, vk.PIPELINE_BIND_POINT_GRAPHICS, guest.r64(b + BLIT_LAYOUT), 0, 1, write)
@@ -86,14 +99,14 @@ priv fn blit_run(b: u64, job: Blit, depth: bool) needs { RuntimeSys } {
     vk.cmd_set_viewport_with_count(commands, 1, s.put(vk.Viewport { width: width.to_f32(), height: height.to_f32(), max_depth: 1.0 }))
     vk.cmd_set_scissor_with_count(commands, 1, s.put(vk.Rect2D { extent: vk.Extent2D { width: width, height: height } }))
     vk.cmd_draw(commands, 3, 1, 0, 0)
-    RuntimeCpp.end_rendering(scheduler)
-    RuntimeCpp.invalidate(scheduler)
+    sched_end_rendering(scheduler)
+    dyn_invalidate(scheduler + SCHED_DYNAMIC_STATE)
     guest.Kernel.free(start)
 }
 
 const IMAGE_COLOR: u32 = vk.IMAGE_ASPECT_COLOR_BIT
 
-priv fn blit_view(mut s: vk.Scratch, image: u64, format: u32, usage: u32, aspect: u32, at: str) -> u64 needs { vk.Sys, ImageCpp } {
+priv fn blit_view(mut s: vk.Scratch, image: u64, format: u32, usage: u32, aspect: u32, at: str) -> u64 needs { AllSys } {
     let out = s.room(8)
     let result = vk.create_image_view(device(), s.put(vk.ImageViewCreateInfo {
         p_next: s.put(vk.ImageViewUsageCreateInfo { usage: usage }), image: image, view_type: vk.IMAGE_VIEW_TYPE_2D, format: format
@@ -103,7 +116,7 @@ priv fn blit_view(mut s: vk.Scratch, image: u64, format: u32, usage: u32, aspect
     guest.r64(out)
 }
 
-priv fn blit_pipeline(b: u64, job: Blit, depth: bool) -> u64 needs { vk.Sys, ImageCpp } {
+priv fn blit_pipeline(b: u64, job: Blit, depth: bool) -> u64 needs { AllSys } {
     let all = b + (if depth { BLITTER_COLOR_TO_MS_DEPTH_PL } else { BLITTER_MS_IMAGE_COPY_PL })
     let key = job.samples.to_u64() | job.dst_format.to_u64() << 32
     let msaa: u64 = if job.src_msaa { 1 } else { 0 }
@@ -119,7 +132,7 @@ priv fn blit_pipeline(b: u64, job: Blit, depth: bool) -> u64 needs { vk.Sys, Ima
     made
 }
 
-@cold priv fn blit_make_pipeline(b: u64, job: Blit, depth: bool) -> u64 needs { vk.Sys, ImageCpp } {
+@cold priv fn blit_make_pipeline(b: u64, job: Blit, depth: bool) -> u64 needs { AllSys } {
     match job.samples {
         1 | 2 | 4 | 8 | 16 => {},
         _ => unreachable("blit_helper.cpp:30 ToSampleCount", "Unknown samples count = ${job.samples}"),
@@ -166,7 +179,7 @@ priv fn blit_pipeline(b: u64, job: Blit, depth: bool) -> u64 needs { vk.Sys, Ima
 
 @target(os: "windows")
 @c_fn("bb_gpu_blit_open")
-pub fn blit_open_c(b: u64) { provide { std.Unsafe } { provide { vk.Os, ImageCpp, RuntimeCpp } { blit_open(b) } } }
+pub fn blit_open_c(b: u64) { provide { std.Unsafe } { provide { AllOs } { blit_open(b) } } }
 
 @target(os: "windows")
 @c_fn("bb_gpu_blit_close")
@@ -175,9 +188,9 @@ pub fn blit_close_c(b: u64) { provide { std.Unsafe } { provide { vk.Os } { blit_
 /// Once the GPU is done with them.
 @target(os: "windows")
 @c_fn("bb_gpu_blit_views")
-pub fn blit_views_c(src: u64, dst: u64) {
+pub fn blit_views_c(words: u64) {
     provide { std.Unsafe } { provide { vk.Os } {
-        vk.destroy_image_view(device(), src, 0)
-        vk.destroy_image_view(device(), dst, 0)
+        vk.destroy_image_view(device(), guest.r64(words), 0)
+        vk.destroy_image_view(device(), guest.r64(words + 8), 0)
     } }
 }

@@ -5,7 +5,8 @@
 # out/ref/bbgpuref.dll: the unchanged graphics, for gpu_tests/; with `netref` out/ref/bbnetref.dll: the unchanged online
 # side, for net_tests/. Runs in an MSYS2 CLANG64 shell.
 # $BB_GPU_OBJECTS: objects that take the place of the same ones in the graphics library
-# (shader/ref/build.sh makes them).
+# (shader/ref/build.sh makes them), or the tests' doors of the pieces whose classes the tests use as C++ does; with
+# those comes gpu_tests/glue: what only they still call of these classes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 built=${BB_BUILT:-$PWD}; tree=$built/..; obj=out/quick; ref=${1:-}; [[ -z $ref ]] || obj=out/quick-ref
@@ -31,9 +32,12 @@ done
 . host/gpu_flags.sh
 gpu=(host/ported_gpu/*.cpp host/ported_net/*.cpp); python tools/cut.py "$tree" out "${gpu[@]}"
 [[ -z $ref ]] || gpu=(); [[ $ref != gpuref ]] || gpu=(gpu_tests/ref/*.cpp); [[ $ref != netref ]] || gpu=(net_tests/ref/*.cpp)
+# (not those that a door into the original includes itself)
+[[ -n $ref || -z ${BB_GPU_OBJECTS:-} ]] || for f in gpu_tests/glue/*.cpp; do grep -q "include \"../glue/$(basename "$f")\"" gpu_tests/ref/*.cpp || gpu+=("$f"); done
 for f in "${gpu[@]}"; do
     o=$obj/$(echo "$f" | tr '/.' '__').o; objects+=("$o")
-    if [[ ! $o -nt $f || ! $o -nt host/ported_gpu/port_gpu.h || $f == net_tests/* && ! $o -nt net_tests/ref/ref.h ]]; then
+    old=; for i in $(grep -hoE '#include "(\.\./[^"]+|[a-z_]+\.cpp)"' "$f" | cut -d'"' -f2); do [[ $o -nt $(dirname "$f")/$i ]] || old=1; done
+    if [[ -n $old || ! $o -nt $f || ! $o -nt host/ported_gpu/port_gpu.h || $f == net_tests/* && ! $o -nt net_tests/ref/ref.h ]]; then
         gpu_flags "$built" "$f" "$o.flags"
         clang++ "@$o.flags" -w -Ihost/ported_gpu -Iout -c "$f" -o "$o" & jobs+=($!)
     fi
@@ -56,7 +60,7 @@ if [[ $ref == netref ]]; then
 fi
 if [[ -n $ref ]]; then
     # Everything the headers of C and C++ declare, so that tests can call it, without what only host/ported has.
-    { grep -vwFf <(grep -hoE '\b(host|bb)_[a-z0-9_]+' host/ported/*.c host/ported_gpu/*.cpp host/ported_net/*.cpp | sort -u) host/bbhost.def; printf '    %s\n' lc_install lc_set_host runtime_thread_tcb_offset; grep -ohE '\bruntime_[a-z0-9_]+ ?\(' ../src/runtime.h ../gpu/shim/bbgpu.cpp | tr -d ' (' | sort -u | grep -vxFf <(awk '{print $1}' host/bbhost.def) | sed 's/^/    /'; } |
+    { grep -vwFf <(grep -hoE '\b(host|bb)_[a-z0-9_]+' host/ported/*.c host/ported_gpu/*.cpp host/ported_net/*.cpp | sort -u) host/bbhost.def; printf '    %s\n' bbgpu_register_kernel bbgpu_resolve lc_install lc_set_host runtime_thread_tcb_offset; grep -ohE '\bruntime_[a-z0-9_]+ ?\(' ../src/runtime.h ../gpu/shim/bbgpu.cpp | tr -d ' (' | sort -u | grep -vxFf <(awk '{print $1}' host/bbhost.def) | sed 's/^/    /'; } |
         sed 's/^LIBRARY.*/LIBRARY bbref.dll/' > "$obj/bbref.def"
     clang++ -O2 -g -shared -mwindows "$obj/bbref.def" -o out/ref/bbref.dll "${objects[@]}" $libs
     echo "Built out/ref/bbref.dll"; exit

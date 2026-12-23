@@ -1,0 +1,69 @@
+/// The game's memory as the graphics sees it: what is mapped, copies of it, writes past its protection. From the
+/// original's core/memory.h as shim/bbgpu.cpp has it; the memory itself is runtime/memory.blood's, which one asks
+/// directly for the rest: `runtime.memory_is_mapped`, `runtime.gpu_protect`.
+namespace gpu
+
+/// How much is mapped from `address` on without a gap, up to `size`.
+@inline pub fn game_clamp(address: u64, size: u64) -> u64 needs { guest.Sys } { runtime.memory_clamp(address, size) }
+@inline pub fn game_is_mapped(address: u64, size: u64) -> bool needs { guest.Sys } { runtime.memory_is_mapped(address, size) != 0 }
+
+/// The caller wrote there: the renderer, if there is one yet, forgets what it has of these bytes.
+pub fn game_changed(address: u64, size: u64) needs { AllSys } {
+    let r = guest.r64(PAGES_RASTERIZER)
+    if r != 0 { let _ = rast_invalidate(r, address, size, false) }
+}
+
+/// The source of these writes in write_log.blood.
+const GAME_WRITE_BACKING: u32 = 0
+
+/// Writes also where the game's pages are protected. False when part of the range is not mapped; what comes before it
+/// is written.
+@inline pub fn game_write_backing(address: u64, data: u64, size: u64) -> bool needs { guest.Sys } {
+    write_note(1, address, data, size, GAME_WRITE_BACKING)
+    runtime.memory_write_backing(address, data, size) != 0
+}
+
+const GAME_CHUNK: u64 = 0x8_0000
+
+/// Copies the game's memory at `address`; gaps read as zeros. Large copies (streaming) are split across the copy
+/// threads.
+pub fn game_copy_sparse(address: u64, to: u64, size: u64) needs { CopySys, GameOwn } {
+    if size < 4 * GAME_CHUNK || !copy_enabled() { game_copy_serial(address, to, size); return }
+    let c = guest.Kernel.malloc(24)
+    guest.w64(c, address)
+    guest.w64(c + 8, to)
+    guest.w64(c + 16, size)
+    copy_each((size + GAME_CHUNK - 1) / GAME_CHUNK, GameOwn.copy_part().raw(), c)
+    guest.Kernel.free(c)
+}
+
+@overflow(wrap) priv fn game_copy_serial(address: u64, to: u64, size: u64) needs { guest.Sys } {
+    // BB_READBACKS=2 protects GPU-written pages against reads: the copy threads and recorders read through the
+    // backing view, as a read fault on them would wait for the GPU thread, which waits for them.
+    if emu_readbacks() == READBACKS_PRECISE { runtime.memory_read_backing(address, to, size); return }
+    let from = address
+    let at = to
+    let left = size
+    while left != 0 {
+        let r = runtime.memory_region(from)
+        let n = if r.there { std.num.min(left, r.end - from) } else { left }
+        let _ = if r.mapped { guest.Kernel.copy(at, from, n) } else { guest.Kernel.fill(at, 0, n) }
+        from += n
+        at += n
+        left -= n
+    }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_game_copy_part")
+pub fn game_copy_part(c: u64, i: u64) {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let offset = i * GAME_CHUNK
+        game_copy_serial(guest.r64(c) + offset, guest.r64(c + 8) + offset, std.num.min(GAME_CHUNK, guest.r64(c + 16) - offset))
+    } }
+}
+
+@target(os: "windows")
+pub shareable extern service GameOwn {
+    @c_symbol("bb_gpu_game_copy_part") fn copy_part() -> std.ffi.CFn<u64>;
+}

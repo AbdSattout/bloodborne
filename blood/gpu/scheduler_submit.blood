@@ -2,6 +2,18 @@
 /// scheduler's semaphore reaches when the GPU is done with it.
 namespace gpu
 
+// Waits with a name in BB_FRAME_STATS: the file's number, and the line in the original.
+const WAIT_NUMBERS: u64 = 1 << 40
+const WAIT_FILES: u64 = V_SCHEDULER + 0xf00
+const WAIT_FILE_ROOM: u64 = 32
+const WAIT_FILE_NAMES: [str; 5] = ["vk_rasterizer.cpp\0", "buffer.cpp\0", "buffer_cache.cpp\0", "fault_manager.cpp\0", "texture_cache.cpp\0"]
+const WAIT_FINISH: u64 = 0 << 32 | 1518
+const WAIT_STREAM: u64 = 1 << 32 | 289
+const WAIT_DOWNLOAD: u64 = 2 << 32 | 402
+const WAIT_FAULTS: u64 = 3 << 32 | 89
+const WAIT_IMAGE_DOWNLOAD: u64 = 4 << 32 | 195
+const WAIT_RECLAIM: u64 = 4 << 32 | 1687
+
 /// libc++'s std::deque: the list of its blocks, the first element's place, how many.
 const SCHED_DEQUE_BLOCKS: u64 = 8
 const SCHED_DEQUE_START: u64 = 32
@@ -23,7 +35,7 @@ const BARRIER_BYTES: u64 = 96
 /// Whether the GPU has reached a tick; asks the driver if need be.
 pub fn sched_is_free(s: u64, tick: u64) -> bool needs { SchedSys } {
     if sched_known(s, tick) { return true }
-    SchedCpp.tick_refresh(s + SCHED_WORK_SEMAPHORE)
+    semaphore_refresh(s + SCHED_WORK_SEMAPHORE)
     sched_known(s, tick)
 }
 
@@ -34,7 +46,7 @@ priv fn sched_check(result: i32) needs { SchedSys } {
 
 /// Opens a new command buffer, in which no dynamic state is set.
 priv fn sched_next_buffer(s: u64) needs { SchedSys } {
-    let cmdbuf = SchedCpp.commit(s + SCHED_COMMAND_POOL)
+    let cmdbuf = command_pool_commit(s + SCHED_COMMAND_POOL)
     guest.w64(s + SCHED_CURRENT_CMDBUF, cmdbuf)
     sched_begin(s, cmdbuf)
     dyn_invalidate(s + SCHED_DYNAMIC_STATE)
@@ -66,10 +78,46 @@ pub fn sched_flush(s: u64) needs { SchedSys } {
 pub fn sched_wait(s: u64, tick: u64, wher: u64) needs { SchedSys } {
     if tick >= sched_tick(s) { sched_flush(s) }
     let start = sched_now()
-    SchedCpp.tick_wait(s + SCHED_WORK_SEMAPHORE, tick)
+    semaphore_wait(s + SCHED_WORK_SEMAPHORE, tick)
     let ns = sched_now() - start
-    let _ = guest.add64(guest.r64(SCHED_STAT_TICK_WAIT), ns)
-    if wher != 0 && guest.r64(SCHED_SITES) != 0 { SchedCpp.note_wait(wher, ns) }
+    let _ = guest.add64(counter(N_TICK_WAIT_NS), ns)
+    if wher != 0 && guest.r64(SCHED_SITES) != 0 { sched_note_wait(wher, ns) }
+}
+/// Who waited, for the list of BB_FRAME_STATS (BbStats::NoteWaitSite). `wher`: the address of C++'s source_location, or
+/// a WAIT_ number.
+@overflow(wrap) priv fn sched_note_wait(wher: u64, ns: u64) needs { SchedSys } {
+    let file = WAIT_FILES + (wher >> 32) * WAIT_FILE_ROOM
+    let function = file
+    let line = wher & 0xffff_ffff
+    if wher >= WAIT_NUMBERS {
+        let at = guest.r64(wher)
+        file = guest.r64(at)
+        function = guest.r64(at + 8)
+        line = guest.r32(at + 16).to_u64()
+    }
+    let key = file << 16 ^ line ^ 1
+    let first = key * 0x9e37_79b9_7f4a_7c15 >> 58
+    for probe in 0u64..64 {
+        let site = counter(N_WAIT_SITES) + ((first + probe) & 63) * WAIT_SITE_BYTES
+        let seen = guest.load64(site + WAIT_SITE_KEY)
+        if seen == 0 {
+            // Claimed with a placeholder first, so that readers never see a key without its names.
+            seen = guest.cas64(site + WAIT_SITE_KEY, 0, ~0u64)
+            if seen == 0 {
+                guest.w64(site + WAIT_SITE_FILE, file)
+                guest.w64(site + WAIT_SITE_FUNCTION, function)
+                guest.w32(site + WAIT_SITE_LINE, line.to_u32())
+                guest.store64(site + WAIT_SITE_KEY, key)
+                seen = key
+            }
+        }
+        if seen == key {
+            guest.store32(site + WAIT_SITE_THREAD, guest.Kernel.thread_id())
+            let _ = guest.add64(site + WAIT_SITE_NS, ns)
+            let _ = guest.add64(site + WAIT_SITE_CALLS, 1)
+            return
+        }
+    }
 }
 /// Submits and waits for it.
 pub fn sched_finish(s: u64, wher: u64) needs { SchedSys } {
@@ -97,7 +145,7 @@ pub fn sched_wait_submitted(s: u64, wher: u64) needs { SchedSys } {
             let polls = guest.r32(s + SCHED_PENDING_POLLS) + 1
             guest.w32(s + SCHED_PENDING_POLLS, polls)
             if polls & 31 != 0 && !sched_disabled(SCHED_TOGGLE_POLL_LIMIT) { ask = false }
-            else { SchedCpp.tick_refresh(s + SCHED_WORK_SEMAPHORE) }
+            else { semaphore_refresh(s + SCHED_WORK_SEMAPHORE) }
         }
         while ask && guest.r64(ops + SCHED_DEQUE_SIZE) != 0 && sched_known(s, sched_first_tick(ops)) {
             SchedCpp.pending_run(ops)
@@ -147,6 +195,37 @@ priv fn device_small(object: u64) -> bool needs { std.Unsafe } {
     most < 7 << 30
 }
 
+/// Commands for the command buffer ahead of the current one, `list` one of its SCHED_FRONT_ lists: `f(words, command
+/// buffer)`, a C function, on a copy of the words. First all of the staging, then all compute, then the copies.
+pub fn sched_front_add(s: u64, list: u64, f: u64, words: [u64]) needs { SchedSys } {
+    guest.Kernel.lock(s + SCHED_FRONT_MUTEX)
+    sched_front_put(s + list, f, words, 0, 0)
+    guest.Kernel.unlock(s + SCHED_FRONT_MUTEX)
+}
+/// The same for a copy, with the `n` VkImageMemoryBarrier2 it needs before. `more` bytes at `data` follow the words.
+pub fn sched_front_copy(s: u64, barriers: u64, n: u64, f: u64, words: [u64], data: u64, more: u64) needs { SchedSys } {
+    guest.Kernel.lock(s + SCHED_FRONT_MUTEX)
+    if n != 0 { let _ = guest.Kernel.copy(vector_push(s + SCHED_FRONT_BARRIERS, n * BARRIER_BYTES), barriers, n * BARRIER_BYTES) }
+    sched_front_put(s + SCHED_FRONT_COPIES, f, words, data, more)
+    guest.Kernel.unlock(s + SCHED_FRONT_MUTEX)
+}
+/// An entry: the function, the bytes of what follows, the words, the data.
+priv fn sched_front_put(list: u64, f: u64, words: [u64], data: u64, more: u64) needs { SchedSys } {
+    let bytes = words.len() * 8 + ((more + 7) & ~7u64)
+    let at = vector_push(list, 16 + bytes)
+    guest.w64(at, f)
+    guest.w64(at + 8, bytes)
+    for i in 0..words.len() { guest.w64(at + 16 + i * 8, words[i]) }
+    if more != 0 { let _ = guest.Kernel.copy(at + 16 + words.len() * 8, data, more) }
+}
+priv fn sched_front_run(list: u64, cmdbuf: u64) needs { SchedSys } {
+    let at = vector_begin(list)
+    while at < vector_end(list) {
+        SchedCpp.run(guest.r64(at), at + 16, cmdbuf)
+        at += 16 + guest.r64(at + 8)
+    }
+}
+
 /// Makes the command buffer that goes ahead of the current one: 0 when nothing waits for it.
 priv fn sched_front(s: u64) -> u64 needs { SchedSys } {
     guest.Kernel.lock(s + SCHED_FRONT_MUTEX)
@@ -154,11 +233,11 @@ priv fn sched_front(s: u64) -> u64 needs { SchedSys } {
     let cmdbuf: u64 = 0
     if compute || guest.r64(s + SCHED_FRONT_COPIES) != guest.r64(s + SCHED_FRONT_COPIES + 8) {
         let at = sched_own(s) + SCHED_OWN_SUBMIT
-        cmdbuf = SchedCpp.commit(s + SCHED_COMMAND_POOL)
+        cmdbuf = command_pool_commit(s + SCHED_COMMAND_POOL)
         sched_begin(s, cmdbuf)
         if guest.r64(s + SCHED_FRONT_STAGING) != guest.r64(s + SCHED_FRONT_STAGING + 8) {
             // Tiled data goes to video memory in one copy each; the detile shaders then read it there.
-            SchedCpp.front_run(s + SCHED_FRONT_STAGING, cmdbuf)
+            sched_front_run(s + SCHED_FRONT_STAGING, cmdbuf)
             sched_put(at, vk.DependencyInfo { memory_barrier_count: 1, p_memory_barriers: at + 64 })
             sched_put(at + 64, vk.MemoryBarrier2 {
                 src_stage_mask: vk.PIPELINE_STAGE_2_COPY_BIT, src_access_mask: vk.ACCESS_2_TRANSFER_WRITE_BIT,
@@ -166,7 +245,7 @@ priv fn sched_front(s: u64) -> u64 needs { SchedSys } {
             })
             vk.cmd_pipeline_barrier2(cmdbuf, at)
         }
-        SchedCpp.front_run(s + SCHED_FRONT_COMPUTE, cmdbuf)
+        sched_front_run(s + SCHED_FRONT_COMPUTE, cmdbuf)
         let barriers = guest.r64(s + SCHED_FRONT_BARRIERS)
         sched_put(at, vk.DependencyInfo {
             memory_barrier_count: if compute { 1 } else { 0 }, p_memory_barriers: at + 64,
@@ -177,9 +256,9 @@ priv fn sched_front(s: u64) -> u64 needs { SchedSys } {
             dst_stage_mask: vk.PIPELINE_STAGE_2_COPY_BIT, dst_access_mask: vk.ACCESS_2_TRANSFER_READ_BIT,
         })
         vk.cmd_pipeline_barrier2(cmdbuf, at)
-        SchedCpp.front_run(s + SCHED_FRONT_COPIES, cmdbuf)
+        sched_front_run(s + SCHED_FRONT_COPIES, cmdbuf)
         sched_check(vk.end_command_buffer(cmdbuf))
-        SchedCpp.front_clear(s + SCHED_FRONT_STAGING)
+        for v in [SCHED_FRONT_STAGING, SCHED_FRONT_COMPUTE, SCHED_FRONT_BARRIERS, SCHED_FRONT_COPIES] { vector_clear(s + v) }
     }
     guest.Kernel.unlock(s + SCHED_FRONT_MUTEX)
     cmdbuf
@@ -187,10 +266,16 @@ priv fn sched_front(s: u64) -> u64 needs { SchedSys } {
 
 /// Submits what is recorded with the waits and signals of `info`, a `SubmitInfo`, and opens a new command buffer.
 pub fn sched_submit(s: u64, info: u64) needs { SchedSys } {
-    let lock = guest.r64(SCHED_SUBMIT_MUTEX)
+    let lock = counter(N_SUBMIT_MUTEX)
     guest.Kernel.lock(lock)
     let tick = guest.add64(s + SCHED_TICK, 1)
-    if guest.r64(s + SCHED_ON_SUBMIT) != 0 { SchedCpp.on_submit(s + SCHED_ON_SUBMIT, info) }
+    let own = sched_own(s)
+    let rasterizer = guest.r64(own + SCHED_OWN_RASTERIZER)
+    if rasterizer != 0 {
+        runtime_flush_barriers(guest.r64(rasterizer + RAS_RUNTIME))
+        arena_submit(info)
+    }
+    if guest.r64(own + SCHED_OWN_HOOK) != 0 { SchedCpp.hook(guest.r64(own + SCHED_OWN_HOOK), guest.r64(own + SCHED_OWN_HOOK_FOR), info) }
     sched_end_rendering(s)
     prof_submission(s)
     sched_sync(s)
@@ -201,7 +286,7 @@ pub fn sched_submit(s: u64, info: u64) needs { SchedSys } {
     let front = sched_front(s)
 
     submit_add_signal(info, guest.r64(s + SCHED_TIMELINE), tick)
-    let at = sched_own(s) + SCHED_OWN_SUBMIT
+    let at = own + SCHED_OWN_SUBMIT
     let buffers = at + 0x80
     let stages = at + 0xa0
     guest.w64(buffers, front)
@@ -233,7 +318,7 @@ pub fn sched_submit(s: u64, info: u64) needs { SchedSys } {
         device_lost(guest.r64(s + SCHED_INSTANCE), "submit")
         assert_failed("vk_scheduler.cpp:622 SubmitExecution", "Device lost during submit")
     }
-    SchedCpp.tick_refresh(s + SCHED_WORK_SEMAPHORE)
+    semaphore_refresh(s + SCHED_WORK_SEMAPHORE)
     sched_next_buffer(s)
     sched_pop(s)
     guest.Kernel.unlock(lock)

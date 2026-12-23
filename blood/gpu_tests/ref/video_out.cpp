@@ -1,6 +1,6 @@
 // Video out for gpu_tests/video_out.blood: the original's files are compiled here once more, in a made-up world with its
 // own clock, presenter, command thread and event queues. Blood's version runs in the same world through its table
-// (host/ported_gpu/video_out_world.h). What each side does, and when, is a text; the texts must be equal.
+// (gpu_tests/ref/video_out_world.h). What each side does, and when, is a text; the texts must be equal.
 #include "bbport_flip_tail.h"
 #include "bbport_hang.h"
 #include "bbport_present_pacing.h"

@@ -43,6 +43,3 @@ extern "C" void host_router_map(u16 port) {
 /// Waits for the search, if it still runs.
 extern "C" void host_router_unmap(u16 port) { UPnPClient::Instance().UnmapPort(port); }
 extern "C" u32 host_router_address() { return UPnPClient::Instance().GetExternalIp(); }
-
-// The original's files made their functions known here. The game has them from net.imports() now.
-extern "C" void bbnet_register() {}

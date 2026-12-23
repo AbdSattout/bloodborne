@@ -18,9 +18,10 @@ real"), and then a page in the launcher (piece 20).
 For whoever changes something here.
 
 - **Never connect to a real server, never make an account.** All tests run against servers of our own on 127.0.0.1.
-- **Bind to 127.0.0.1 only**, or Windows asks the user about the firewall. The socket between players binds to 0.0.0.0 unless
-  `BB_P2P_ADDRESS=127.0.0.1` is set (`net/transport_p2p.blood`): set it in every test that starts it. The original's
-  `StartLocked` in `net_p2p.cpp` does not know it: never run that. `Transport::Create` takes the address as an argument and is fine.
+- **Bind to 127.0.0.1 only**, or Windows asks the user about the firewall. The search for a router is a multicast and makes it
+  ask too: `BB_UPNP_URL` goes without. The socket between players binds to 0.0.0.0 unless `BB_P2P_ADDRESS=127.0.0.1` is set
+  (`net/transport_p2p.blood`): set it in every test that starts it. The original's `StartLocked` in `net_p2p.cpp` does not know
+  it: never run that. `Transport::Create` takes the address as an argument and is fine.
 - **The code falls back to a real server** (`https://ss4.scej-network.jp:20443`) for an address without a scheme, unless
   `BB_SERVER_INFO_URL` says another; `sceNetCtl` and UPnP ask for public addresses. So every process of a test sets
   `BB_SERVER_INFO_URL=http://127.0.0.1:1/ss.info`, `BB_P2P_ADDRESS=127.0.0.1`, `BB_UPNP=0`,
@@ -94,12 +95,6 @@ compare names, 4 `sceNpAuth`, 27 `sceNpMatching2`, 7 `sceNpSignaling`, 14 `sceNp
 one has an online version in `net/` and an offline one in `runtime/services.blood`. Trophies, the shop and the profile
 dialog stay with the runtime in both.
 
-**The 24 imports that the log missed in "497 of 521 are Blood" are not online's.** 16 are the film player
-(`sceAvPlayer`: Init, PostInit, AddSource, SetLooping, Close, Start, Stop, IsActive, Pause, Resume, GetVideoDataEx, CurrentTime,
-StreamCount, GetStreamInfo, EnableStream, GetAudioData), which is piece 11 of GRAPHICS.md. 8 are `sceVideoOut` (AddFlipEvent,
-Close, GetFlipStatus, Open, RegisterBuffers, SetBufferAttribute, SetFlipRate, SubmitFlip): `gpu/video_out.blood` does their
-work, but C++ still registers them; they only have to be listed in `gpu.imports()`. With both the count is 521 of 521.
-
 **Offline**, all that runs is `net.game` ("Co-op: CUSA03173, NP communication id ...") and `net.start`, which ends at once.
 
 ## How it hangs together
@@ -148,7 +143,7 @@ owned nearly all NP state, matching's and signaling's too; in Blood each piece h
 - the handler: `H_SIGN_LOCK`, `H_PENDING_LOCK`, `H_CLIENTS_LOCK`. What other pieces do with a reply is called with none held.
 - `SG_LOCK` (signaling), then matching's contexts, its cache of rooms, its events.
 - `SCORE_LOCK` before the handler's. The lookup's is never held while the handler is called.
- 
+
 `sceNetErrnoLoc` and the last web API error are thread locals (`guest.Kernel.fls_*`).
 
 **What the game gets.** Ids (`s32`) for all objects, never addresses. Out parameters in its own memory, written by the
@@ -314,7 +309,6 @@ so no DLL would go, and a new version could only be tested with a real router.
   addresses behind the relay. An address in `BB_P2P_ADDRESS` that is none leaves the players' network off.
 - Blood's `proto` refuses a message with a number of more than 64 bits, a field number of more than 29, or a field of the
   wrong kind; protobuf drops the upper bits, or keeps the field as unknown. No encoder writes such.
-
 - The router: `BB_UPNP_URL` is new. Its C++ object is never destroyed, so its threads cannot hold up the end of the process.
   A port that was opened is closed when the game calls `exit` or the transport stops. As in the original it stays open
   on the router when the window is closed or the game restarts: both end the process at once. The next start asks for the
@@ -324,7 +318,8 @@ so no DLL would go, and a new version could only be tested with a real router.
 
 The settings are environment variables. `bb-prep.exe` hands on those it was started with, and so does the launcher, except
 that it sets `BB_ONLINE=0`: for a try, build a launcher with `1` there (`launcher/play.blood`), set the others, and start it from
-the same console. None of this has been tried.
+the same console. None of this has been tried. The original's launcher knows the servers (`launcher/bbport_launcher_win.py`,
+at the top).
 
 | | |
 |---|---|
@@ -336,13 +331,14 @@ the same console. None of this has been tried.
 | `BB_UPNP` | `1`: the router is asked to forward the UDP port. Off when nothing sets it; the original's launcher has it on |
 | `BB_UPNP_URL` | the address of the router's description, when it does not answer to the search |
 | `BB_P2P_PORT` | another UDP port than 3658, as for a port that was opened by hand |
-| `SHADPS4_HTTP_HOST_OVERRIDES_JSON` | **needed, see below**: a file that says which server stands in for the game's own |
+| `SHADPS4_HTTP_HOST_OVERRIDES_JSON` | another place for the file with the servers, see below |
 | `BB_HOST_ROUTES` | `host=address,...`: the web requests to that host go to this address |
 | `BB_GPU_LOG` | `info` or `trace`: how much is logged |
 
 **The file with the servers.** The game knows only the address of its own, real server, for messages, bloodstains and its
 sign-in. The original's `run.py` writes `user\host_overrides.json` before each online start; **`bb-prep.exe` does not do that yet**, and
-without it the game asks the real one. By hand, with the community's server for `COMMUNITY`:
+without it the game asks the real one. **So write it before the first start**: to `user\host_overrides.json` in the data folder, with
+the community's server (`COMMUNITY_SERVER` in `run.py`) for `COMMUNITY`:
 
     { "https://ss4.scej-network.jp:20443": "https://COMMUNITY",
       "https://bb-playlog-prod.s3.amazonaws.com:443": "https://COMMUNITY:18671",
@@ -353,24 +349,25 @@ for 4 s: nothing to set. The original's "Russia route" is another address for th
 `BB_SHADNET_SERVER` and `BB_SHADNET_WEBAPI`, and `BB_HOST_ROUTES=host=address,...` for the names the game's web requests go to
 (`relay_routes` in `launcher/bbport_launcher_win.py`).
 
-**What to look for in the log**, in this order: `Co-op: ... online play on`, `Imports: 521 of 521` or near it, `ServerInfo OK`,
-`Logged in npid=`, `Server features: matching2_enabled=true`, `P2P on UDP port`, `UPNP: mapped UDP port` if it is on; and with the other
-player `peer`, `ESTABLISHED`.
+**What to look for in the log**: `Co-op: ... online play on`, `Imports: ... are Blood`, `ServerInfo OK`, `Logged in npid=`,
+`Server features: matching2_enabled=true`, `P2P on UDP port`, and with `BB_UPNP=1` `UPNP: mapped UDP port`. With the other player
+`Peer connect request from shadNet`; `connecting through the relay` means that the direct way did not work.
 
 ## What only two real players can find out
 
 - Whether a real server takes our packets as it takes the original's: they are the same bytes in the tests, but the servers
   in the tests are our own.
-- TLS with the community's server, and what the game makes of its answers: messages, bloodstains, summon signs. That
-  this goes over the web server is only read off the names of the requests.
+- TLS with the community's server, and what the game makes of its answers: messages, bloodstains and summon signs all
+  come from there.
 - Whether the game's own steps work: ringing the bell, finding, joining, fighting together, going home, an invader. The tests
   call the game's functions in an order of ours.
 - Two routers: opening the port with UPnP, finding the way without it, and the server's relay. Here everything has one address.
 - Losses and delays of a real line. The streams were tested with made-up ones.
 - A long session: a dropped connection that comes back, a PC that sleeps, a server that restarts.
-- Sound between players: it goes over the same sockets, but no test sends any.
-- Blood with the original on the other side: the packets are equal, and one case of the transport's test has both, but a whole
-  session was only between two of ours.
+- Blood with the original on the other side: their packets are equal, but a whole session was only between two of ours.
+- How smooth it stays: what the threads and callbacks cost while the game draws was never measured.
+
+There is nothing to find out about voice chat: the game's `sceVoice` functions do nothing, as in the original.
 
 ## How these numbers were made
 

@@ -1,0 +1,275 @@
+/// What starts the graphics (the original's shim/bbgpu.cpp): the settings and the window, then the command processor,
+/// the presenter and video out. And what the runtime asks of the window, by runtime/graphics.blood's table.
+///
+/// SDL's video is driven from one thread, so the window lives on a host thread of its own, "bb:window".
+namespace gpu
+
+const START: u64 = V_SHIM + 0x3000
+/// Frontend::WindowSDL, by the WINDOW_ constants; 0 until it is open.
+const START_WINDOW: u64 = START + 0
+const START_LOCK: u64 = START + 8
+const START_OPENED: u64 = START + 16
+/// The window's title and size, for its thread.
+const START_TITLE: u64 = START + 24
+const START_SIZE: u64 = START + 32
+/// The game's serial, a C string, which names its pipeline cache.
+const START_SERIAL: u64 = START + 40
+
+// How fresh the input is (BB_LATENCY_LOG=1 or BB_FRAME_STATS=1), in nanoseconds: when the window's thread last took
+// events, the sum and the longest of the times between, and how many.
+const PUMP_LAST: u64 = START + 64
+const PUMP_SUM: u64 = START + 72
+const PUMP_WORST: u64 = START + 80
+const PUMPS: u64 = START + 88
+/// 0 not known yet, 1 off, 2 on.
+const PUMP_LOGS: u64 = START + 92
+/// Of what follows: since when, the sum and the worst of the input's age, and how often the game read it.
+const READ_LOCK: u64 = START + 96
+const READ_SINCE: u64 = START + 104
+const READ_SUM: u64 = START + 112
+const READ_WORST: u64 = START + 120
+const READS: u64 = START + 128
+/// The window itself.
+const START_OBJECT: u64 = START + 0x100
+
+@target(os: "windows")
+pub shareable extern service StartC {
+    /// Makes the renderer's objects, which are still C++'s (host/ported_gpu/vk_presenter.cpp).
+    fn presenter(window: u64, processor: u64) = "bb_gpu_presenter_new";
+    /// The game's SDK version, for the online libraries.
+    /// For C's environment too.
+    fn put_env(@ptr name: [u8], value: u64) -> i32 = "_putenv_s";
+    fn delay(ms: u32) = "SDL_Delay";
+    fn end_process(process: u64, code: u32) -> i32 = "TerminateProcess";
+}
+
+/// The game that runs, as its pipeline cache's folder names it.
+pub fn start_serial() -> str needs { guest.Sys } { guest.text(guest.r64(START_SERIAL)) }
+@inline priv fn start_window() -> u64 needs { guest.Sys } { guest.load64(START_WINDOW) }
+
+/// `title`, `serial` and `user`, the folder for caches and logs (or 0), are C strings that stay.
+pub fn start(title: u64, serial: u64, user: u64, sdk: u32, width: i32, height: i32) needs { AllSys } {
+    settings_load()
+    guest.w64(START_SERIAL, serial)
+    if user != 0 && guest.env("BB_GPU_USER_DIR") is .None { let _ = StartC.put_env(b"BB_GPU_USER_DIR\0", user) }
+    // A window (not fullscreen) opens at the chosen output size: at the game's 1920x1080 it showed a 1440p or 4K
+    // output shrunk into 1080p, every other pixel skipped (blocky UI, shimmering edges). `window_open` fits it to the
+    // screen.
+    let output = set_i(SETTINGS_OUTPUT_RES)
+    let size = if output >= 0 && output.to_u64() < OUTPUT_WIDTHS.len() { (OUTPUT_WIDTHS[output.to_u64()], OUTPUT_HEIGHTS[output.to_u64()]) } else { (width, height) }
+    guest.w64(START_TITLE, title)
+    guest.wi32(START_SIZE, size.0)
+    guest.wi32(START_SIZE + 4, size.1)
+    let thread = FilesWin.thread(0, 0, StartOwn.window_thread(), 0, 0, 0)
+    if thread == 0 { guest.halt("cannot start the window's thread: error ${guest.Kernel.last_error()}") }
+    let _ = guest.Kernel.close(thread)
+    guest.Kernel.lock(START_LOCK)
+    while start_window() == 0 { let _ = guest.Kernel.sleep_on(START_OPENED, START_LOCK, 0xffff_ffff, 0) }
+    guest.Kernel.unlock(START_LOCK)
+
+    log(LOG_INFO, "Lib_GnmDriver", "gnmdriver.cpp:2935 RegisterLib", "Initializing presenter")
+    // The presenter is there before video out's threads, which use it.
+    StartC.presenter(start_window(), command_processor_new())
+    gnm_open(sdk.to_i32(), 0)
+    vo_open(0, true)
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_window_thread")
+pub fn window_thread(_arg: u64) -> u32 {
+    provide { std.Unsafe } { provide { AllOs } {
+        thread_name("bb:window")
+        let w = START_OBJECT
+        window_new(w)
+        window_open(w, guest.ri32(START_SIZE), guest.ri32(START_SIZE + 4), guest.r64(START_TITLE))
+        guest.Kernel.lock(START_LOCK)
+        guest.store64(START_WINDOW, w)
+        guest.Kernel.wake_all(START_OPENED)
+        guest.Kernel.unlock(START_LOCK)
+        while window_poll(w) {
+            input_pumped()
+            // Keyboard and mouse events reach the game at most a millisecond late.
+            StartC.delay(1)
+        }
+        log(LOG_INFO, "Frontend", "bbgpu.cpp:348 operator()", "Window closed by user")
+        // At once, without anyone's exit code: `exit` first stops every other thread and then runs each DLL's own end;
+        // a driver's DLL (DLSS Frame Generation's) that waits there for one of its threads waits forever, and the
+        // game stayed in the background after its window was closed.
+        let _ = FilesWin.stream_flush(0)
+        let _ = StartC.end_process(0xffff_ffff_ffff_ffff, 0)
+    } }
+    0
+}
+
+/// The object as its class starts it, in zeroed memory.
+priv fn window_new(w: u64) needs { std.Unsafe } {
+    guest.w8(w + WINDOW_IS_OPEN, 1)
+    guest.w8(w + WINDOW_WINDOW_FOCUSED, 1)
+    guest.wf32(w + WINDOW_WINDOW_INFO_RENDER_SURFACE_SCALE, 1.0)
+}
+
+priv fn input_logs() -> bool needs { guest.Sys } {
+    let known = guest.r32(PUMP_LOGS)
+    if known == 0 {
+        let on = (guest.env("BB_LATENCY_LOG") ?? "").starts_with("1") || (guest.env("BB_FRAME_STATS") ?? "").starts_with("1")
+        known = if on { 2 } else { 1 }
+        guest.w32(PUMP_LOGS, known)
+    }
+    known == 2
+}
+
+/// The window's thread took the events.
+priv fn input_pumped() needs { guest.Sys } {
+    let now = clock_ns()
+    let last = guest.swap64(PUMP_LAST, now)
+    if last == 0 || !input_logs() { return }
+    let gap = now - last
+    let _ = guest.add64(PUMP_SUM, gap)
+    let _ = guest.add32(PUMPS, 1)
+    // Only this thread raises it; the report may have put it back to 0 meanwhile, which costs one gap.
+    if gap > guest.load64(PUMP_WORST) { guest.store64(PUMP_WORST, gap) }
+}
+
+/// The game reads the pad. Every 5 seconds a line about it.
+priv fn input_read() needs { guest.Sys, FormatOs } {
+    if !input_logs() { return }
+    guest.Kernel.lock(READ_LOCK)
+    defer guest.Kernel.unlock(READ_LOCK)
+    let last = guest.load64(PUMP_LAST)
+    let now = clock_ns()
+    if last != 0 {
+        let age = if now > last { now - last } else { 0 }
+        guest.w64(READ_SUM, guest.r64(READ_SUM) + age)
+        guest.w64(READ_WORST, std.num.max(guest.r64(READ_WORST), age))
+        guest.w32(READS, guest.r32(READS) + 1)
+    }
+    if guest.r64(READ_SINCE) == 0 { guest.w64(READ_SINCE, now) }
+    let time = now - guest.r64(READ_SINCE)
+    let reads = guest.r32(READS)
+    if time < 5_000_000_000 || reads == 0 { return }
+    let pumps = guest.swap32(PUMPS, 0)
+    let sum = guest.swap64(PUMP_SUM, 0)
+    let worst = guest.swap64(PUMP_WORST, 0)
+    guest.say(format("Input: %u pad reads/s, input %.2f ms old when read (worst %.2f); events taken every %.2f ms (worst %.2f)", [
+        (reads.to_f64() * 1e9 / time.to_f64()).to_u64(), real(guest.r64(READ_SUM).to_f64() / 1e6 / reads.to_f64()),
+        real(guest.r64(READ_WORST).to_f64() / 1e6), real(if pumps != 0 { sum.to_f64() / 1e6 / pumps.to_f64() } else { 0.0 }), real(worst.to_f64() / 1e6),
+    ]))
+    guest.w64(READ_SINCE, now)
+    guest.w64(READ_SUM, 0)
+    guest.w64(READ_WORST, 0)
+    guest.w32(READS, 0)
+}
+
+/// The game should be silent: its window has not the focus, and the player wants that.
+pub fn start_muted() -> bool needs { guest.Sys } {
+    let w = start_window()
+    w != 0 && set_b(SETTINGS_MUTE_UNFOCUSED) && guest.r8(w + WINDOW_WINDOW_FOCUSED) == 0
+}
+
+// ---- What the runtime asks (the ASK_ numbers of runtime/graphics.blood). Any thread; also before the window opens.
+
+@target(os: "windows")
+@c_fn("bb_gpu_ask_note_read")
+pub fn ask_note_read() { provide { std.Unsafe } { provide { guest.Os, FormatOs } { input_read() } } }
+@c_fn("bb_gpu_ask_menu_open")
+pub fn ask_menu_open() -> i32 { provide { std.Unsafe } { if overlay_captures() { 1 } else { 0 } } }
+@target(os: "windows")
+@c_fn("bb_gpu_ask_mouse")
+pub fn ask_mouse(to: u64) {
+    provide { std.Unsafe } { provide { guest.Os, WindowSdl } {
+        for i in 0u64..3 { guest.w64(to + i * 8, 0) }
+        let w = start_window()
+        if w == 0 { return }
+        window_mouse_take(w, to)
+        if aim_enabled() && aim_locked_on() { guest.w32(to + 20, 1) }
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_ask_reload")
+pub fn ask_reload() -> i32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let w = start_window()
+        if w == 0 { 0 } else { window_reload(w) }
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_ask_input")
+pub fn ask_input(available: i32, toggle: i32, reload: i32) {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let w = start_window()
+        if w != 0 { window_input(w, available != 0, toggle, reload) }
+    } }
+}
+@c_fn("bb_gpu_ask_camera")
+pub fn ask_camera(direct: i32, sensitivity: f32, x: f32, y: f32, sync: i32) { provide { std.Unsafe } { aim_configure(direct != 0, sensitivity, x, y, sync != 0) } }
+@target(os: "windows")
+@c_fn("bb_gpu_ask_prompts")
+pub fn ask_prompts(texts: u64, count: i32) { provide { std.Unsafe } { provide { AllOs } { prompts_configure(texts, count) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_ask_prompts_pad")
+pub fn ask_prompts_pad(names: u64, count: i32) { provide { std.Unsafe } { provide { guest.Os } { prompts_configure_pad(names, count) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_ask_muted")
+pub fn ask_muted() -> i32 { provide { std.Unsafe } { provide { guest.Os } { if start_muted() { 1 } else { 0 } } } }
+@target(os: "windows")
+@c_fn("bb_gpu_ask_text_begin")
+pub fn ask_text_begin(initial: u64, prompt: u64) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let w = start_window()
+        if w == 0 { return 0 }
+        let begin = if initial == 0 { guest.cstr("") } else { initial }
+        let title = if prompt == 0 { guest.cstr("Text") } else { prompt }
+        window_text_begin(w, begin, guest.Kernel.strlen(begin), title, guest.Kernel.strlen(title))
+        1
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_ask_text_poll")
+pub fn ask_text_poll(to: u64, room: u64) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let w = start_window()
+        if w == 0 { 2 } else { window_text_poll(w, to, room) }
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_ask_text_cancel")
+pub fn ask_text_cancel() {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let w = start_window()
+        if w != 0 { window_text_cancel(w) }
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_ask_trophy")
+pub fn ask_trophy(id: i32) { provide { std.Unsafe } { provide { guest.Os } { overlay_trophy(id) } } }
+
+@target(os: "windows")
+pub shareable extern service StartOwn {
+    @c_symbol("bb_gpu_window_thread") fn window_thread() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ask_note_read") fn note_read() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ask_menu_open") fn menu_open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ask_mouse") fn mouse() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ask_reload") fn reload() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ask_input") fn input() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ask_camera") fn camera() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ask_prompts") fn prompts() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ask_prompts_pad") fn prompts_pad() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ask_muted") fn muted() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ask_text_begin") fn text_begin() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ask_text_poll") fn text_poll() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ask_text_cancel") fn text_cancel() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ask_trophy") fn trophy() -> std.ffi.CFn<u64>;
+}
+
+/// After `open`, before the game's threads.
+pub fn serve_runtime() needs { StartOwn, MenuFns, std.Unsafe } {
+    let all = [
+        StartOwn.note_read().raw(), StartOwn.menu_open().raw(), StartOwn.mouse().raw(), StartOwn.reload().raw(), StartOwn.input().raw(),
+        StartOwn.camera().raw(), StartOwn.prompts().raw(), StartOwn.prompts_pad().raw(), StartOwn.muted().raw(), StartOwn.text_begin().raw(),
+        StartOwn.text_poll().raw(), StartOwn.text_cancel().raw(), StartOwn.trophy().raw(), MenuFns.ask().raw(),
+    ]
+    let asks: [u64; 14] = [runtime.ASK_NOTE_READ, runtime.ASK_MENU_OPEN, runtime.ASK_MOUSE, runtime.ASK_RELOAD, runtime.ASK_INPUT, runtime.ASK_CAMERA,
+        runtime.ASK_PROMPTS, runtime.ASK_PROMPTS_PAD, runtime.ASK_MUTED, runtime.ASK_TEXT_BEGIN, runtime.ASK_TEXT_POLL, runtime.ASK_TEXT_CANCEL,
+        runtime.ASK_TROPHY, runtime.ASK_PC_MENU]
+    for i in 0..asks.len() { guest.w64(runtime.GRAPHICS + asks[i] * 8, all[i]) }
+}

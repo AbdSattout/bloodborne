@@ -37,7 +37,7 @@ struct Rand {
     u32 operator()(u32 n) { return (*this)() % n; }
     bool once(u32 in) { return (*this)(in) == 0; }
 };
-#define DOORS(X) X(gpu_rast_ask) X(gpu_rast_drain) X(gpu_rast_guard) X(gpu_rast_guard_prepare) X(gpu_rast_in_order) X(gpu_rast_is_mapped) X(gpu_rast_map) X(gpu_rast_mark_pass) X(gpu_rast_marker) X(gpu_rast_note_write) X(gpu_rast_packet) X(gpu_rast_pass) X(gpu_rast_tick) X(gpu_rast_update_state) X(gpu_rast_write_overlaps) X(gpu_sched_begin_rendering) X(gpu_sched_sync) X(profiler)
+#define DOORS(X) X(gpu_rast_ask) X(gpu_rast_drain) X(gpu_rast_guard) X(gpu_rast_guard_prepare) X(gpu_rast_in_order) X(gpu_rast_is_mapped) X(gpu_rast_map) X(gpu_rast_mark_pass) X(gpu_rast_marker) X(gpu_rast_note_write) X(gpu_rast_packet) X(gpu_rast_pass) X(gpu_rast_tick) X(gpu_rast_update_state) X(gpu_rast_write_overlaps) X(gpu_sched_begin_rendering) X(gpu_sched_sync) X(gpu_textures_meta) X(profiler)
 #define DOOR(name) void *door_##name;
 DOORS(DOOR)
 template <class R = u32, class... A> R Blood(void *door, A... a) { return reinterpret_cast<R (*)(A...)>(door)(a...); }
@@ -345,7 +345,10 @@ void RunDispatches(Side &s, Rand &r, u32 steps) {
         p->is_compute = !r.once(20);
         const auto *info = shaders.New(r, 4, false);
         p->stages[u32(Shader::SwStage::Compute)] = info;
-        if (r.once(4)) for (auto &[at, m] : metas) const_cast<VideoCore::TextureCache::MetaDataInfo &>(m).clear_mask = 0;
+        if (r.once(4)) {
+            if (s.blood) Blood<u64>(door_gpu_textures_meta, 1u, u64{0});
+            for (auto &[at, m] : metas) const_cast<VideoCore::TextureCache::MetaDataInfo &>(m).clear_mask = 0;
+        }
         auto &cs = s.cp.mapped_queues[3].cs_state;
         cs.num_thread_x.full = r.once(5) ? 32 : 64;
         cs.dim_x = 1 + r(8);
@@ -355,7 +358,11 @@ void RunDispatches(Side &s, Rand &r, u32 steps) {
         }
         for (u32 what = 3; what < 6; ++what) { const bool is = s.Pass(what, p); yes[what - 3] += is; mock_say("%d", is); }
         mock_say(" metas");
-        for (u64 k = 0; k < 12; ++k) { const auto it = metas.find(0x100000 + k * 0x1000); if (it != metas.end()) mock_say(" %x", it->second.clear_mask); }
+        for (u64 k = 0; k < 12; ++k) {
+            const u64 at = 0x100000 + k * 0x1000;
+            if (s.blood) { if (const u64 is = Blood<u64>(door_gpu_textures_meta, 4u, at)) mock_say(" %x", u32(is)); }
+            else if (const auto it = metas.find(at); it != metas.end()) mock_say(" %x", it->second.clear_mask);
+        }
         mock_say("\n");
     }
     mock_say("clears %u, copies %u, image clears %u\n", yes[0], yes[1], yes[2]);
@@ -448,7 +455,11 @@ REF Side *ref_rest_new(u32 blood, Rasterizer *r, AmdGpu::Liverpool *cp) {
     auto &c = r->texture_cache;
     new (&c.surface_metas) decltype(c.surface_metas);
     new (&c.page_table) decltype(c.page_table);
-    for (u64 k = 0; k < 12; k += 2) c.surface_metas.emplace(0x100000 + k * 0x1000, VideoCore::TextureCache::MetaDataInfo{});
+    if (blood) Blood<u64>(door_gpu_textures_meta, 2u, u64{0});
+    for (u64 k = 0; k < 12; k += 2) {
+        c.surface_metas.emplace(0x100000 + k * 0x1000, VideoCore::TextureCache::MetaDataInfo{});
+        if (blood) Blood<u64>(door_gpu_textures_meta, 0u, 0x100000 + k * 0x1000);
+    }
     r->pending_min = ~0ull;
     r->target_scale = {1.f, 1.f};
     r->liverpool = cp;

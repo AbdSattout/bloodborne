@@ -1,0 +1,133 @@
+/// What the original's settings (EmulatorSettings) are in this port: the BB_ variables of the environment, each read
+/// when it is first asked for and then kept. From shim/core/emulator_settings.h. What the original asks for and the
+/// port has fixed is not here.
+///
+///     if gpu.emu_on(gpu.EMU_HDR) { … }
+///     let precise = gpu.emu_readbacks() == gpu.READBACKS_PRECISE
+namespace gpu
+
+/// For each setting its value plus one, 0 until it is known. Threads that race here find the same.
+const EMU: u64 = V_SHIM + 0x100
+
+// Switches.
+pub const EMU_COPY_GPU_BUFFERS: u64 = 0
+pub const EMU_DIRECT_MEMORY_ACCESS: u64 = 1
+pub const EMU_FSR1: u64 = 2
+pub const EMU_HDR: u64 = 3
+/// Gamma 2.2 for the SDR picture when Windows runs the display in HDR (post_process.frag).
+pub const EMU_HDR_GAMMA: u64 = 4
+pub const EMU_NULL_GPU: u64 = 5
+pub const EMU_PIPELINE_CACHE: u64 = 6
+pub const EMU_RCAS: u64 = 7
+pub const EMU_READBACK_LINEAR: u64 = 8
+pub const EMU_MARKERS: u64 = 9
+pub const EMU_VALIDATION: u64 = 10
+pub const EMU_VALIDATION_SYNC: u64 = 11
+/// BB_VRR=1, variable refresh rate (G-Sync, FreeSync): V-Sync (FIFO), whose images a VRR display shows as they come,
+/// and a frame cap a little below the refresh rate so the game stays in the display's range (at the refresh rate
+/// itself V-Sync queues frames).
+pub const EMU_VRR: u64 = 12
+pub const EMU_ONLINE: u64 = 13
+const EMU_SWITCHES: u64 = 14
+// Numbers, the bits of a signed 32-bit one.
+pub const EMU_GPU_ID: u64 = 14
+pub const EMU_RCAS_ATTENUATION: u64 = 15
+const EMU_READBACKS: u64 = 16
+const EMU_VBLANK_HZ: u64 = 17
+const EMU_FPS_LIMIT: u64 = 18
+const EMU_REFRESH_HZ: u64 = 19
+const EMU_FRAME_LIMIT: u64 = 20
+
+const EMU_NAMES: [str; 19] = ["BB_COPY_GPU_BUFFERS", "BB_DIRECT_MEMORY_ACCESS", "BB_FSR1", "BB_HDR", "BB_HDR_GAMMA", "BB_NULL_GPU",
+    "BB_PIPELINE_CACHE", "BB_RCAS", "BB_READBACK_LINEAR", "BB_VK_MARKERS", "BB_VK_VALIDATION", "BB_VK_VALIDATION_SYNC", "BB_VRR",
+    "BB_ONLINE", "BB_GPU_ID", "BB_RCAS_ATTENUATION", "BB_READBACKS", "BB_VBLANK_HZ", "BB_FPS_LIMIT"]
+const EMU_OTHERWISE: [i32; 19] = [1, 0, 0, 0, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, -1, 250, 1, 60, -1]
+
+pub const READBACKS_RELAXED: u32 = 1
+pub const READBACKS_PRECISE: u32 = 2
+
+/// Whether a switch is on: its first letter is 1, y or t.
+@inline pub fn emu_on(which: u64) -> bool needs { guest.Sys } { emu_bits(which) != 0 }
+@inline @overflow(wrap) pub fn emu_number(which: u64) -> i32 needs { guest.Sys } { emu_bits(which).to_i32() }
+
+@inline priv fn emu_bits(which: u64) -> u32 needs { guest.Sys } {
+    let kept = guest.r64(EMU + which * 8)
+    if kept != 0 { (kept - 1).to_u32() } else { emu_read(which) }
+}
+@cold @overflow(wrap) priv fn emu_read(which: u64) -> u32 needs { guest.Sys } {
+    let v = match guest.env(EMU_NAMES[which]) {
+        .Some(text) => if which < EMU_SWITCHES { if emu_yes(text) { 1 } else { 0 } } else { emu_integer(text) },
+        .None => EMU_OTHERWISE[which],
+    }
+    emu_keep(which, v.to_u32())
+}
+priv fn emu_keep(which: u64, v: u32) -> u32 needs { std.Unsafe } { guest.w64(EMU + which * 8, v.to_u64() + 1); v }
+
+priv fn emu_yes(text: str) -> bool { text.starts_with("1") || text.starts_with("y") || text.starts_with("t") }
+
+/// C's `strtol`: spaces, a sign and digits; what does not fit stays at the end of the range.
+@overflow(wrap) pub fn emu_integer(text: str) -> i32 {
+    let v: i64 = 0
+    let minus = false
+    let begun = false
+    for b in std.bytes.of_str(text).view_of() {
+        if !begun && (b == 32 || (b >= 9 && b <= 13)) { continue }
+        if !begun && (b == 43 || b == 45) { minus = b == 45; begun = true; continue }
+        if b < 48 || b > 57 { break }
+        begun = true
+        v = std.num.min(v * 10 + (b - 48).to_i64(), 0x8000_0000i64)
+    }
+    if minus { (0i64 - v).to_i32() } else { std.num.min(v, 0x7fff_ffffi64).to_i32() }
+}
+
+/// BB_PRESENT_MODE.
+pub fn emu_present_mode() -> str needs { guest.Sys } { guest.env("BB_PRESENT_MODE") ?? "Mailbox" }
+
+/// Relaxed by default: FaceGen GPU-writes the face, and the next upload must see those vertices. BB_READBACKS=0
+/// (launcher Off) used to skip that copy and explode the hunter's face; Off is treated as Relaxed. 2 is Precise
+/// (read-protects every GPU page; can flicker cloth).
+@inline pub fn emu_readbacks() -> u32 needs { guest.Sys } {
+    let mode = emu_bits(EMU_READBACKS)
+    if mode == 0 { READBACKS_RELAXED } else { mode }
+}
+
+/// BB_VBLANK_HZ=0 (uncapped presets): vblank runs at 480 Hz so a finished frame is shown within ~2 ms instead of
+/// waiting for the next display-rate vblank (below the display rate frames alternated 10/20 ms at 100 Hz: judder), and
+/// `emu_frame_limit` caps the rate at the display refresh, at most 120 (above ~120 FPS movement timing breaks: running
+/// slows). An explicit BB_VBLANK_HZ is used as given, without a limit (measurements).
+pub fn emu_vblank_hz() -> u32 needs { guest.Sys } {
+    let hz = emu_number(EMU_VBLANK_HZ)
+    if hz > 0 { hz.to_u32() } else { 480 }
+}
+
+/// The highest frame rate with VRR: 3 FPS or 2.5% below the refresh rate, at most 120.
+priv fn emu_vrr_limit() -> u32 needs { guest.Sys, WindowSdl } {
+    let hz = display_refresh_hz()
+    std.num.min(120u32, hz - std.num.max(3u32, hz / 40))
+}
+
+/// Frames per second the present thread lets through; 0 = no limit. BB_FPS_LIMIT overrides.
+pub fn emu_frame_limit() -> u32 needs { guest.Sys, WindowSdl } {
+    let kept = guest.r64(EMU + EMU_FRAME_LIMIT * 8)
+    if kept != 0 { return (kept - 1).to_u32() }
+    let limit = emu_number(EMU_FPS_LIMIT)
+    let uncapped = emu_number(EMU_VBLANK_HZ) <= 0
+    let v = if limit >= 0 { limit.to_u32() } else if !uncapped { 0 } else { std.num.min(display_refresh_hz(), 120u32) }
+    // VRR: uncapped (BB_VBLANK_HZ=0) frame rates stay below the refresh rate.
+    if emu_on(EMU_VRR) && uncapped && (v == 0 || v > emu_vrr_limit()) { v = emu_vrr_limit() }
+    emu_keep(EMU_FRAME_LIMIT, v)
+}
+
+/// Primary display refresh rate, 60 when unknown and at least that.
+pub fn display_refresh_hz() -> u32 needs { guest.Sys, WindowSdl } {
+    let kept = guest.r64(EMU + EMU_REFRESH_HZ * 8)
+    if kept != 0 { return (kept - 1).to_u32() }
+    let mode = WindowSdl.current_mode(WindowSdl.primary())
+    let rate: u32 = 60
+    if mode != 0 {
+        let hz = guest.rf32(mode + 20)
+        if hz > 0.0 && hz < 100_000.0 { rate = (hz + 0.5).to_u32() }
+    }
+    guest.say("GPU: vblank follows the display refresh rate, $rate Hz")
+    emu_keep(EMU_REFRESH_HZ, std.num.max(rate, 60u32))
+}

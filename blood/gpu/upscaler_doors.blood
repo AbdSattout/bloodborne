@@ -1,12 +1,13 @@
-/// What the upscaler calls in C++: the scheduler, textures, camera and scene targets, and the SDKs of FSR, DLSS and
-/// frame generation. host/ported_gpu/upscaler_doors.h makes the table, `upscaler_new` copies it here.
-///
-/// For the pieces that become Blood: a door is used only through its function below, so changing that function is
-/// all it takes.
+/// What the upscaler asks of the others: the scheduler, textures, camera and scene targets, and in C++ the SDKs of FSR,
+/// DLSS and frame generation. `upscaler_new` copies the table of host/ported_gpu/upscaler_sdks.h here. In the game it
+/// has the SDKs, the shaders and a little of the device; where a door is 0, Blood's own is called. The table of
+/// gpu_tests/ref/upscaler_doors.h has all of them, as its world is C++'s.
 namespace gpu
 
 const UP_DOORS: u64 = V_UPSCALER
 const UP_DOOR_COUNT: u64 = 75
+/// The places in the original that wait (`wait_place`).
+const UP_PLACES: u64 = V_UPSCALER + 0xe00
 const UP_TOGGLES: u64 = 0
 const UP_COMMANDS: u64 = 1
 const UP_END_RENDERING: u64 = 2
@@ -99,12 +100,15 @@ pub shareable extern service UpscalerOs {
     @c_symbol("bb_gpu_upscaler_drop_view") fn drop_view() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_upscaler_write_dump") fn write_dump() -> std.ffi.CFn<u64>;
 }
-pub bundle UpSys = { vk.Sys, UpscalerOs, SettingsWin }
+pub bundle UpOs = { AllOs }
+pub bundle UpSys = { UpOs, std.Unsafe }
 
 @inline fn up_door(which: u64) -> u64 needs { std.Unsafe } { guest.r64(UP_DOORS + which * 8) }
 @inline fn up_call(which: u64, a: u64, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0, f: u64 = 0) -> u64 needs { std.Unsafe, UpscalerOs } {
     UpscalerOs.call(up_door(which), a, b, c, d, e, f)
 }
+/// Whether this one is Blood's own function.
+@inline fn up_own(which: u64) -> bool needs { std.Unsafe } { up_door(which) == 0 }
 /// Of a door that gives a `bool` as u32.
 @inline fn up_yes(which: u64, a: u64, b: u64 = 0, c: u64 = 0) -> bool needs { std.Unsafe, UpscalerOs } { up_call(which, a, b, c) & 0xffff_ffff != 0 }
 
@@ -113,29 +117,75 @@ pub bundle UpSys = { vk.Sys, UpscalerOs, SettingsWin }
 
 // ---- the scheduler, textures and barriers
 
+@inline fn up_scheduler(u: u64) -> u64 needs { std.Unsafe } { guest.r64(u + TU_SCHEDULER) }
 /// What is being recorded now, open for commands of the caller's thread.
-fn up_commands(u: u64) -> u64 needs { UpSys } { up_call(UP_COMMANDS, guest.r64(u + TU_SCHEDULER)) }
-fn up_end_rendering(u: u64) needs { UpSys } { let _ = up_call(UP_END_RENDERING, guest.r64(u + TU_SCHEDULER)) }
-/// Submits and waits for the GPU.
-fn up_finish(u: u64) needs { UpSys } { let _ = up_call(UP_FINISH, guest.r64(u + TU_SCHEDULER)) }
+fn up_commands(u: u64) -> u64 needs { UpSys } { if up_own(UP_COMMANDS) { sched_command_buffer(up_scheduler(u)) } else { up_call(UP_COMMANDS, up_scheduler(u)) } }
+fn up_end_rendering(u: u64) needs { UpSys } { if up_own(UP_END_RENDERING) { sched_end_rendering(up_scheduler(u)) } else { let _ = up_call(UP_END_RENDERING, up_scheduler(u)) } }
+const UP_AT_CLOSE: u64 = 0
+const UP_AT_FRAME: u64 = 1
+const UP_AT_RESOURCES: u64 = 2
+const UP_AT_UI: u64 = 3
+const UP_AT_DISPLAY: u64 = 4
+const UP_AT_DIRECT: u64 = 5
+const UP_AT_EXTRA: u64 = 6
+const UP_AT_SCALED: u64 = 7
+const UP_AT_DLSS: u64 = 8
+priv fn up_places() needs { guest.Sys } {
+    let lines: [u32; 9] = [245, 351, 443, 1741, 2355, 819, 973, 1969, 2555]
+    let columns: [u32; 9] = [36, 19, 19, 15, 19, 19, 19, 23, 19]
+    let names = ["Vulkan::TemporalUpscaler::~TemporalUpscaler()", "bool Vulkan::TemporalUpscaler::OnFrameStart()",
+        "bool Vulkan::TemporalUpscaler::EnsureResources(u32, u32, u32, u32, bool)", "void Vulkan::TemporalUpscaler::EnsureUiResources(u32, u32, vk::Format, vk::Format)",
+        "bool Vulkan::TemporalUpscaler::RedirectColor(VideoCore::ImageId, const VideoCore::ImageViewInfo &, Target &)",
+        "bool Vulkan::TemporalUpscaler::DirectSharpen(vk::CommandBuffer, Fsr4Upscaler::Image &)",
+        "void Vulkan::TemporalUpscaler::ExtraSharpen(vk::CommandBuffer, vk::Image, bool, u32, u32, vk::ImageView)", "void Vulkan::TemporalUpscaler::PrepareScaled()",
+        "bool Vulkan::TemporalUpscaler::RecordDlss(vk::CommandBuffer, const Dlss::Resource &, const Dlss::Resource &, u32, u32, u32, u32, float, bool)"]
+    for i in 0u64..9 { wait_place(UP_PLACES + i * PLACE_BYTES, "gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp", names[i], lines[i], columns[i]) }
+}
+/// Submits and waits for the GPU. `at`: who waits, for BB_FRAME_STATS.
+fn up_finish(u: u64, at: u64) needs { UpSys } {
+    if up_own(UP_FINISH) { sched_finish(up_scheduler(u), UP_PLACES + at * PLACE_BYTES) } else { let _ = up_call(UP_FINISH, up_scheduler(u)) }
+}
 /// Waits for what is submitted; what is being recorded stays open.
-fn up_wait_submitted(u: u64) needs { UpSys } { let _ = up_call(UP_WAIT_SUBMITTED, guest.r64(u + TU_SCHEDULER)) }
+fn up_wait_submitted(u: u64, at: u64) needs { UpSys } {
+    if up_own(UP_WAIT_SUBMITTED) { sched_wait_submitted(up_scheduler(u), UP_PLACES + at * PLACE_BYTES) } else { let _ = up_call(UP_WAIT_SUBMITTED, up_scheduler(u)) }
+}
+/// The game's pipelines need their dynamic state again after what was recorded.
+fn up_forget_state(u: u64) needs { UpSys } {
+    if up_own(UP_INVALIDATE_STATE) { dyn_invalidate(up_scheduler(u) + SCHED_DYNAMIC_STATE) } else { let _ = up_call(UP_INVALIDATE_STATE, up_scheduler(u)) }
+}
 /// Words that a command recorded later, or done when the GPU is, may bring with it.
 const UP_WORDS: u64 = 12
-fn up_record(u: u64, f: std.ffi.CFn<u64>, words: u64) needs { UpSys } { let _ = up_call(UP_RECORD, guest.r64(u + TU_SCHEDULER), f.raw(), words) }
+/// Calls `f(copy of the words, command buffer)` in order with the other commands.
+fn up_record(u: u64, f: std.ffi.CFn<u64>, words: u64) needs { UpSys } {
+    if up_own(UP_RECORD) { motion_record(up_scheduler(u), f, words, UP_WORDS * 8) } else { let _ = up_call(UP_RECORD, up_scheduler(u), f.raw(), words) }
+}
 /// Destroys the view when the GPU is done with it.
 fn up_drop_view_later(u: u64, view: u64) needs { UpSys } {
+    if up_own(UP_DEFER) { sched_defer(up_scheduler(u), UpscalerOs.drop_view().raw(), [view]); return }
     let s = vk.Scratch.new(UP_WORDS * 8)
     let words = s.room(UP_WORDS * 8)
     guest.w64(words, view)
-    let _ = up_call(UP_DEFER, guest.r64(u + TU_SCHEDULER), UpscalerOs.drop_view().raw(), words)
+    let _ = up_call(UP_DEFER, up_scheduler(u), UpscalerOs.drop_view().raw(), words)
     up_done(mut s)
 }
-@inline fn up_image(u: u64, id: u32) -> u64 needs { UpSys } { up_call(UP_GET_IMAGE, guest.r64(u + TU_TEXTURE_CACHE), id.to_u64()) }
-fn up_transit(u: u64, image: u64, layout: u32, stage: u64, access: u64) needs { UpSys } {
-    let _ = up_call(UP_TRANSIT, guest.r64(u + TU_RUNTIME), image, layout.to_u64(), stage, access)
+@inline fn up_image(u: u64, id: u32) -> u64 needs { UpSys } {
+    if up_own(UP_GET_IMAGE) { motion_image(guest.r64(u + TU_TEXTURE_CACHE), id) } else { up_call(UP_GET_IMAGE, guest.r64(u + TU_TEXTURE_CACHE), id.to_u64()) }
 }
-fn up_flush_barriers(u: u64) needs { UpSys } { let _ = up_call(UP_FLUSH_BARRIERS, guest.r64(u + TU_RUNTIME)) }
+fn up_transit(u: u64, image: u64, layout: u32, stage: u64, access: u64) needs { UpSys } {
+    let runtime = guest.r64(u + TU_RUNTIME)
+    if up_own(UP_TRANSIT) { let _ = runtime_transit(runtime, image, layout, stage, access, 0) } else { let _ = up_call(UP_TRANSIT, runtime, image, layout.to_u64(), stage, access) }
+}
+fn up_flush_barriers(u: u64) needs { UpSys } {
+    if up_own(UP_FLUSH_BARRIERS) { runtime_flush_barriers(guest.r64(u + TU_RUNTIME)) } else { let _ = up_call(UP_FLUSH_BARRIERS, guest.r64(u + TU_RUNTIME)) }
+}
+/// A UniqueImage's image is made, or destroyed if there is one.
+fn up_image_create(own: u64, info: u64) needs { UpSys } { let _ = if up_own(UP_IMAGE_CREATE) { motion_image_create(own, info, true) } else { up_yes(UP_IMAGE_CREATE, own, info) } }
+fn up_image_destroy(own: u64) needs { UpSys } { if up_own(UP_IMAGE_DESTROY) { motion_image_destroy(own) } else { let _ = up_call(UP_IMAGE_DESTROY, own) } }
+/// Whether the game shows what it has at this address.
+fn up_shows(address: u64) -> bool needs { UpSys } { if up_own(UP_IS_DISPLAY) { capture_is_display(address) } else { up_yes(UP_IS_DISPLAY, address) } }
+/// The width the UI is drawn for, and how much larger than for 1920x1080 it is.
+fn up_canvas_width() -> u32 needs { UpSys } { if up_own(UP_CANVAS_WIDTH) { ui_canvas().0 } else { (up_call(UP_CANVAS_WIDTH, 0) & 0xffff_ffff).to_u32() } }
+fn up_stage_scale() -> f32 needs { UpSys } { if up_own(UP_STAGE_SCALE) { ui_stage_scale() } else { UpscalerOs.real(up_door(UP_STAGE_SCALE), 0) } }
 
 /// Memory for the structures of the calls below: each takes it from the start again.
 fn up_scratch() -> vk.Scratch needs { guest.Sys } { vk.Scratch.new(4096) }
@@ -163,31 +213,64 @@ fn up_ready(u: u64) -> bool needs { std.Unsafe } {
     let c = up_camera(u)
     guest.r8(c + CAM_CURRENT_VALID) != 0 && guest.r8(c + CAM_PREVIOUS_VALID) != 0 && guest.r32(c + CAM_DEPTH_ID) != UP_NO_IMAGE
 }
-fn up_near(u: u64) -> f32 needs { UpSys } { UpscalerOs.real(up_door(UP_NEAR), up_camera(u)) }
-fn up_vertical_fov(u: u64) -> f32 needs { UpSys } { UpscalerOs.real(up_door(UP_VERTICAL_FOV), up_camera(u)) }
+fn up_near(u: u64) -> f32 needs { UpSys } { if up_own(UP_NEAR) { camera_near(up_camera(u)) } else { UpscalerOs.real(up_door(UP_NEAR), up_camera(u)) } }
+fn up_far(u: u64, otherwise: f32) -> f32 needs { UpSys } { if up_own(UP_FAR) { camera_far(up_camera(u), otherwise) } else { UpscalerOs.real_or(up_door(UP_FAR), up_camera(u), otherwise) } }
+fn up_vertical_fov(u: u64) -> f32 needs { UpSys } { if up_own(UP_VERTICAL_FOV) { camera_fov(up_camera(u)) } else { UpscalerOs.real(up_door(UP_VERTICAL_FOV), up_camera(u)) } }
+/// `CameraMotion::TaaDepthParameters`, 12 floats.
+fn up_taa_depth(u: u64, out: u64) needs { UpSys } { if up_own(UP_TAA_DEPTH) { camera_taa(up_camera(u), out) } else { let _ = up_call(UP_TAA_DEPTH, up_camera(u), out) } }
 fn up_record_motion(u: u64, cmd: u64, depth: u64, motion: u64, w: u32, h: u32) needs { UpSys } {
-    let _ = up_call(UP_RECORD_MOTION, up_camera(u), cmd, depth, motion, w.to_u64(), h.to_u64())
+    if up_own(UP_RECORD_MOTION) { camera_record(up_camera(u), cmd, depth, motion, w, h) } else { let _ = up_call(UP_RECORD_MOTION, up_camera(u), cmd, depth, motion, w.to_u64(), h.to_u64()) }
 }
-/// Where objects of their own motion are, at this size; 0 without.
-fn up_object_view(u: u64, w: u32, h: u32) -> u64 needs { UpSys } { up_call(UP_OBJECT_VIEW, up_camera(u), w.to_u64(), h.to_u64()) }
+/// The image of the objects' own motion at this size, and its view; 0 without.
+fn up_object_image(u: u64, w: u32, h: u32) -> u64 needs { UpSys } {
+    if !up_own(UP_OBJECT_IMAGE) { return up_call(UP_OBJECT_IMAGE, up_camera(u), w.to_u64(), h.to_u64()) }
+    let objects = guest.r64(up_camera(u) + CAM_OBJECT_MOTION)
+    if objects != 0 && guest.r8(objects + OBJECT_ENABLED) != 0 { object_image(objects, w, h) } else { 0 }
+}
+fn up_object_view(u: u64, w: u32, h: u32) -> u64 needs { UpSys } {
+    if !up_own(UP_OBJECT_VIEW) { return up_call(UP_OBJECT_VIEW, up_camera(u), w.to_u64(), h.to_u64()) }
+    if up_object_image(u, w, h) != 0 { guest.r64(guest.r64(up_camera(u) + CAM_OBJECT_MOTION) + OBJECT_VIEW + HANDLE_AT) } else { 0 }
+}
+/// The matrices of `FrameGenCamera`, and which are there.
+fn up_matrices(u: u64, camera: u64) needs { UpSys } {
+    let c = up_camera(u)
+    if !up_own(UP_CAMERA) { let _ = up_call(UP_CAMERA, c, camera); return }
+    guest.w8(camera + 13, if camera_world(c, camera + 16) { 1 } else { 0 })
+    guest.w8(camera + 12, if camera_clip_transforms(c, camera + 64, camera + 128, camera + 192) { 1 } else { 0 })
+}
 
 @inline fn up_scene_width(u: u64) -> u32 needs { std.Unsafe } { guest.r32(guest.r64(u + TU_SCENE_TARGETS) + SCENE_SIZE_WIDTH) }
 @inline fn up_scene_height(u: u64) -> u32 needs { std.Unsafe } { guest.r32(guest.r64(u + TU_SCENE_TARGETS) + SCENE_SIZE_HEIGHT) }
 /// The scene is drawn at another size than the game's.
 @inline fn up_reduced(u: u64) -> bool needs { std.Unsafe } { up_scene_width(u) != 1920 || up_scene_height(u) != 1080 }
-fn up_eligible(u: u64, image: u64) -> bool needs { UpSys } { up_yes(UP_ELIGIBLE_SCENE, guest.r64(u + TU_SCENE_TARGETS), image) }
+fn up_eligible(u: u64, image: u64) -> bool needs { UpSys } {
+    let scene = guest.r64(u + TU_SCENE_TARGETS)
+    if up_own(UP_ELIGIBLE_SCENE) { guest.r64(image + IMAGE_INFO + INFO_SIZE) == 0x438_0000_0780 && scene_eligible(scene, image) } else { up_yes(UP_ELIGIBLE_SCENE, scene, image) }
+}
+fn up_set_scene_size(u: u64, w: u32, h: u32) needs { UpSys } {
+    let scene = guest.r64(u + TU_SCENE_TARGETS)
+    if up_own(UP_SET_SIZE) { let _ = scene_set_size(scene, w, h) } else { let _ = up_call(UP_SET_SIZE, scene, w.to_u64(), h.to_u64()) }
+}
 
 /// The scene's target of another size that stands for an image of the game.
 @derive(Copy)
 struct UpTarget { image: u64, view: u64, layout: u32 }
 fn up_read(u: u64, id: u32, format: u32, stage: u64 = vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, access: u64 = vk.ACCESS_2_SHADER_READ_BIT) -> UpTarget needs { UpSys } {
-    let s = vk.Scratch.new(64)
-    let ask = s.room(24)
-    guest.w64(ask, format.to_u64())
-    guest.w64(ask + 8, stage)
-    guest.w64(ask + 16, access)
+    let scene = guest.r64(u + TU_SCENE_TARGETS)
+    let s = vk.Scratch.new(128)
     let out = s.room(24)
-    let _ = up_call(UP_READ, guest.r64(u + TU_SCENE_TARGETS), id.to_u64(), ask, out)
+    if up_own(UP_READ) {
+        let info = s.room(VIEW_BYTES)
+        present_view_info(info)
+        guest.w32(info + VIEW_FORMAT, format)
+        scene_read(scene, id, scene_lookup(scene, id, 0), info, stage, access, out)
+    } else {
+        let ask = s.room(24)
+        guest.w64(ask, format.to_u64())
+        guest.w64(ask + 8, stage)
+        guest.w64(ask + 16, access)
+        let _ = up_call(UP_READ, scene, id.to_u64(), ask, out)
+    }
     let t = UpTarget { image: guest.r64(out), view: guest.r64(out + 8), layout: guest.r32(out + 16) }
     up_done(mut s)
     t
@@ -195,6 +278,7 @@ fn up_read(u: u64, id: u32, format: u32, stage: u64 = vk.PIPELINE_STAGE_2_COMPUT
 
 /// Names what follows for BB_GPU_PROFILE.
 fn up_mark(key: u64, label: [u8], hashed: bool) needs { UpSys } {
+    if up_own(UP_RECORD) && guest.r64(PROF_OBJECT) == 0 { return }
     let at = guest.Kernel.calloc(1, label.len() + 1)
     guest.put_bytes(at, label)
     let _ = up_call(UP_MARK, key, at, if hashed { 1 } else { 0 })

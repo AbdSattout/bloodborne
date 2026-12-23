@@ -1,0 +1,73 @@
+/// C++'s `Common::SlotVector`: objects by number that never move, in a GiB of addresses that gets its memory by 2 MiB.
+/// A free number is used again, the last freed first.
+///
+///     let i = gpu.slot_take(v, 88)        // a number for an object of 88 bytes, whose memory has any content
+///     gpu.slot_at(v, i, 88)               // where the object is
+///     gpu.slot_give(v, i)                 // the object there is gone
+///
+/// `v` is the address of the vector; `slots_open` makes one of 72 zero bytes, `slots_close` gives the memory back.
+namespace gpu
+
+const SLOTS_VALUES: u64 = 0
+const SLOTS_CAPACITY: u64 = 8
+const SLOTS_COMMITTED: u64 = 16
+/// Vector: a bit for each number in use.
+const SLOTS_USED: u64 = 24
+/// Vector of u32: the free numbers.
+const SLOTS_FREE: u64 = 48
+
+const SLOTS_CHUNK: u64 = 2 << 20
+const SLOTS_ROOM: u64 = 1 << 30
+
+pub fn slots_open(v: u64, bytes: u64) needs { guest.Sys } {
+    guest.w64(v + SLOTS_VALUES, guest.Kernel.alloc(0, SLOTS_ROOM, 0x2000, 1))
+    if guest.r64(v + SLOTS_VALUES) == 0 { assert_failed("slot_vector_pages.cpp:21 SlotVectorReservePages", "SlotVector: reserving address space failed") }
+    slots_more(v, bytes)
+}
+pub fn slots_close(v: u64) needs { guest.Sys } {
+    let _ = guest.Kernel.release(guest.r64(v + SLOTS_VALUES), 0, 0x8000)
+    guest.w64(v + SLOTS_VALUES, 0)
+    guest.w64(v + SLOTS_CAPACITY, 0)
+    guest.w64(v + SLOTS_COMMITTED, 0)
+    vector_free(v + SLOTS_USED)
+    vector_free(v + SLOTS_FREE)
+}
+
+@cold priv fn slots_more(v: u64, bytes: u64) needs { guest.Sys } {
+    let had = guest.r64(v + SLOTS_COMMITTED)
+    if had + SLOTS_CHUNK > SLOTS_ROOM { assert_failed("slot_vector.h:255 AddChunk", "SlotVector out of space") }
+    let at = guest.r64(v + SLOTS_VALUES) + had
+    if guest.Kernel.alloc(at, SLOTS_CHUNK, 0x1000, 4) != at { assert_failed("slot_vector_pages.cpp:37 SlotVectorCommitPages", "SlotVector: committing memory failed") }
+    guest.w64(v + SLOTS_COMMITTED, had + SLOTS_CHUNK)
+    let old = guest.r64(v + SLOTS_CAPACITY)
+    let new = (had + SLOTS_CHUNK) / bytes
+    let words = (new + 63) / 64 * 8 - vector_bytes(v + SLOTS_USED)
+    if words != 0 { let _ = guest.Kernel.fill(vector_push(v + SLOTS_USED, words), 0, words) }
+    // The lowest new number on top.
+    let free = vector_push(v + SLOTS_FREE, (new - old) * 4)
+    for i in 0..new - old { guest.w32(free + i * 4, (new - 1 - i).to_u32()) }
+    guest.w64(v + SLOTS_CAPACITY, new)
+}
+
+@inline pub fn slot_at(v: u64, i: u32, bytes: u64) -> u64 needs { std.Unsafe } { guest.r64(v + SLOTS_VALUES) + i.to_u64() * bytes }
+
+@overflow(wrap) pub fn slot_take(v: u64, bytes: u64) -> u32 needs { guest.Sys } {
+    if vector_bytes(v + SLOTS_FREE) == 0 { slots_more(v, bytes) }
+    let last = vector_end(v + SLOTS_FREE) - 4
+    let i = guest.r32(last)
+    guest.w64(v + SLOTS_FREE + 8, last)
+    let word = vector_begin(v + SLOTS_USED) + (i / 64).to_u64() * 8
+    guest.w64(word, guest.r64(word) | 1u64 << (i & 63).to_u64())
+    i
+}
+
+@overflow(wrap) pub fn slot_give(v: u64, i: u32) needs { guest.Sys } {
+    guest.w32(vector_push(v + SLOTS_FREE, 4), i)
+    let word = vector_begin(v + SLOTS_USED) + (i / 64).to_u64() * 8
+    guest.w64(word, guest.r64(word) & ~(1u64 << (i & 63).to_u64()))
+}
+
+/// Whether the number is in use.
+@inline pub fn slot_used(v: u64, i: u32) -> bool needs { std.Unsafe } {
+    guest.r64(vector_begin(v + SLOTS_USED) + (i / 64).to_u64() * 8) >> (i & 63).to_u64() & 1 != 0
+}

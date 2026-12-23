@@ -3,10 +3,8 @@
 #include <bit>
 #include <cstring>
 #include <mutex>
-#include <SDL3/SDL.h>
 #include "port_gpu.h"
-#include "bbport_overlay.h"
-#include "bbport_settings.h"
+#include "video_core/renderer_vulkan/vk_common.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "imgui_impl_vulkan.h"
@@ -24,45 +22,6 @@ asm(".section .rdata,\"dr\"\n"
     ".text\n");
 extern "C" const unsigned char bb_font_ttf[];
 extern "C" const unsigned char bb_font_ttf_end[];
-
-BLOOD(void, gpu_overlay_init, (const void *instance, const char *name, u64 bytes, u32 format, u32 images))
-BLOOD(int, gpu_overlay_event, (const void *event))
-BLOOD(void, gpu_overlay_text_input, (SDL_Window *window))
-BLOOD(int, gpu_overlay_ask, (u32 what))
-BLOOD(void, gpu_overlay_render, (VkCommandBuffer commands, VkImageView view, u32 width, u32 height))
-BLOOD(void, gpu_overlay_presented, ())
-BLOOD(void, gpu_overlay_text_entry, (int active, const char *prompt, u64 prompt_bytes, const char *text, u64 text_bytes))
-BLOOD(int, gpu_overlay_text_area, (float *area))
-BLOOD(void, gpu_overlay_warn, (const char *headline, u64 headline_bytes, const char *detail, u64 detail_bytes, float fraction))
-BLOOD(void, gpu_overlay_trophy, (int id))
-BLOOD(void, gpu_overlay_vram, (u64 used, u64 limit, u64 pressure, u64 critical, u64 card_free))
-
-namespace BbOverlay {
-void Init(const Vulkan::Instance &instance, vk::Format format, u32 images) {
-    const std::string_view name = instance.GetModelName();
-    gpu_overlay_init(&instance, name.data(), name.size(), u32(format), images);
-}
-bool HandleEvent(const SDL_Event &event) { return gpu_overlay_event(&event); }
-void UpdateTextInput(SDL_Window *window) { gpu_overlay_text_input(window); }
-bool Visible() { return gpu_overlay_ask(0); }
-bool CapturesInput() { return gpu_overlay_ask(1); }
-void Render(vk::CommandBuffer commands, vk::ImageView view, vk::Extent2D extent) {
-    gpu_overlay_render(commands, view, extent.width, extent.height);
-}
-void NotePresent() { gpu_overlay_presented(); }
-void SetTextEntry(bool active, const std::string &prompt, const std::string &text) {
-    gpu_overlay_text_entry(active, prompt.data(), prompt.size(), text.data(), text.size());
-}
-static_assert(sizeof(TextArea) == 28);
-bool TextEntryArea(TextArea &area) { return gpu_overlay_text_area(&area.x); }
-void Warn(const std::string &headline, const std::string &detail, float fraction) {
-    gpu_overlay_warn(headline.data(), headline.size(), detail.data(), detail.size(), fraction);
-}
-void TrophyUnlocked(int id) { gpu_overlay_trophy(id); }
-void SetVramUsage(u64 used, u64 limit, u64 pressure, u64 critical, u64 card_free) {
-    gpu_overlay_vram(used, limit, pressure, critical, card_free);
-}
-} // namespace BbOverlay
 
 // ImGui for Blood.
 
@@ -90,9 +49,6 @@ static_assert(ImGuiKey_Tab == 512 && ImGuiKey_End == 520 && ImGuiKey_Delete == 5
     ImGuiMod_Shift == 0x2000 && ImGuiMod_Alt == 0x4000);
 
 extern "C" {
-void runtime_restart(void); // bb-probe (probe.c)
-void bb_gpu_ui_restart() { runtime_restart(); }
-
 // The context, its font and its Vulkan backend.
 void bb_gpu_ui_new() {
     IMGUI_CHECKVERSION();

@@ -124,13 +124,13 @@ pub shareable extern service BuffersOut {
     /// `copies` are `n` VkBufferImageCopy.
     @indirect fn buffers_f_tile(fp: u64, textures: u64, image: u64, copies: u64, n: u64, buffer: u64, offset: u64);
     @indirect fn buffers_f_over_budget(fp: u64);
-    @indirect fn buffers_f_lost(fp: u64, instance: u64, @ptr where_: [u8]);
+    @indirect fn buffers_f_lost(fp: u64, instance: u64, where_: u64);
     /// Video memory used and the driver's budget, two words. 0 when the driver does not say.
     @indirect fn buffers_f_memory_use(fp: u64, instance: u64, @ptr mut out: [u64]) -> u32;
     /// The original's log lines, by number.
     @indirect fn buffers_f_log(fp: u64, line: u32, a: u64, b: u64);
 }
-pub bundle BuffersOs = { vk.Os, Ground, PagesOs, CopyOs, TexOutside, BuffersOut }
+pub bundle BuffersOs = { AllOs }
 pub bundle BuffersSys = { BuffersOs, std.Unsafe }
 
 const BUFFERS_LOG_ARENAS: u32 = 0
@@ -148,6 +148,7 @@ const BUFFERS_OFF_TEXTURE_MEMO: u64 = 1024
 const BUFFERS_OFF_DEFERRED_STREAM: u64 = 16384
 const BUFFERS_OFF_HOT_PAGES: u64 = 32768
 const BUFFERS_OFF_FAULT_WINDOW: u64 = 65536
+const BUFFERS_OFF_SMALL_COPIES: u64 = 524288
 const BUFFERS_OFF_RELEASE: u64 = 1u64 << 60
 
 @inline priv fn buffers_disabled(what: u64) -> bool needs { std.Unsafe } { guest.r64(guest.r64(BUFFERS_OFF)) & what != 0 }
@@ -171,11 +172,11 @@ priv fn buffers_find_image(textures: u64, address: u64, size: u64) -> u32 needs 
 }
 @inline priv fn buffers_tick() -> u64 needs { BuffersSys } {
     let f = guest.r64(BUFFERS_F_TICK)
-    if f == 0 { ground_tick(guest.r64(BUFFERS_SCHEDULER)) } else { BuffersOut.buffers_f_tick(f, guest.r64(BUFFERS_SCHEDULER)) }
+    if f == 0 { sched_tick(guest.r64(BUFFERS_SCHEDULER)) } else { BuffersOut.buffers_f_tick(f, guest.r64(BUFFERS_SCHEDULER)) }
 }
 @inline priv fn buffers_is_free(tick: u64) -> bool needs { BuffersSys } {
     let f = guest.r64(BUFFERS_F_IS_FREE)
-    if f == 0 { ground_is_free(guest.r64(BUFFERS_SCHEDULER), tick) } else { BuffersOut.buffers_f_is_free(f, guest.r64(BUFFERS_SCHEDULER), tick) != 0 }
+    if f == 0 { sched_is_free(guest.r64(BUFFERS_SCHEDULER), tick) } else { BuffersOut.buffers_f_is_free(f, guest.r64(BUFFERS_SCHEDULER), tick) != 0 }
 }
 /// Memory for commands of the current tick. `kind`: HOST_UNCACHED or HOST_CACHED.
 @inline priv fn buffers_staging(size: u64, kind: u32, alignment: u64) -> Staging needs { BuffersSys } {
@@ -229,20 +230,99 @@ priv fn buffers_parallel(n: u64, run: u64, with: u64) needs { BuffersSys } {
 }
 priv fn buffers_over_budget() needs { BuffersSys } {
     let f = guest.r64(BUFFERS_F_OVER_BUDGET)
-    if f == 0 { Ground.ground_over_budget(guest.r64(GROUND_OVER_BUDGET), b"buffer\0") } else { BuffersOut.buffers_f_over_budget(f) }
+    if f == 0 { device_over_budget(false) } else { BuffersOut.buffers_f_over_budget(f) }
 }
-priv fn buffers_lost(where_: [u8]) needs { BuffersSys } {
+priv fn buffers_lost(where_: str) needs { BuffersSys } {
     let f = guest.r64(BUFFERS_F_LOST)
-    if f == 0 { Ground.ground_lost(guest.r64(GROUND_LOST), guest.r64(BUFFERS_INSTANCE), where_) } else { BuffersOut.buffers_f_lost(f, guest.r64(BUFFERS_INSTANCE), where_) }
+    if f == 0 { device_lost(guest.r64(BUFFERS_INSTANCE), where_) } else { BuffersOut.buffers_f_lost(f, guest.r64(BUFFERS_INSTANCE), guest.cstr(where_)) }
 }
 @inline priv fn buffers_copy(from: u64, to: u64, list: u64) needs { BuffersSys } {
+    if guest.r64(BUFFERS_F_COPY) == 0 { runtime_copy_buffer(guest.r64(BUFFERS_RUNTIME), from, to, copies_at(list), copies_count(list)); return }
     BuffersOut.buffers_f_copy(guest.r64(BUFFERS_F_COPY), guest.r64(BUFFERS_RUNTIME), from, to, copies_at(list), copies_count(list))
 }
 @inline priv fn buffers_fill(buffer: u64, offset: u64, size: u64, value: u32) needs { BuffersSys } {
+    if guest.r64(BUFFERS_F_FILL) == 0 { runtime_fill_buffer(guest.r64(BUFFERS_RUNTIME), buffer, offset, size, value); return }
     BuffersOut.buffers_f_fill(guest.r64(BUFFERS_F_FILL), guest.r64(BUFFERS_RUNTIME), buffer, offset, size, value)
 }
 @inline priv fn buffers_read_game(address: u64, to: u64, size: u64) needs { BuffersSys } {
-    BuffersOut.buffers_f_read_game(guest.r64(BUFFERS_F_READ_GAME), guest.r64(BUFFERS_MEMORY), address, to, size)
+    let f = guest.r64(BUFFERS_F_READ_GAME)
+    if f == 0 { game_copy_sparse(address, to, size) } else { BuffersOut.buffers_f_read_game(f, guest.r64(BUFFERS_MEMORY), address, to, size) }
+}
+@inline priv fn buffers_write_game(address: u64, from: u64, size: u64) needs { BuffersSys } {
+    let f = guest.r64(BUFFERS_F_WRITE_GAME)
+    if f == 0 { let _ = game_write_backing(address, from, size) } else { BuffersOut.buffers_f_write_game(f, guest.r64(BUFFERS_MEMORY), address, from, size) }
+}
+/// Waits until the GPU is done with `tick`, and runs what was put off until then.
+priv fn buffers_wait(tick: u64) needs { BuffersSys } {
+    let s = guest.r64(BUFFERS_SCHEDULER)
+    if guest.r64(BUFFERS_F_WAIT) != 0 { BuffersOut.buffers_f_wait(guest.r64(BUFFERS_F_WAIT), s, tick, 1); return }
+    sched_wait(s, tick, WAIT_FAULTS)
+    sched_pop(s)
+}
+/// Submits, and waits for the GPU.
+priv fn buffers_finish() needs { BuffersSys } {
+    let f = guest.r64(BUFFERS_F_FINISH)
+    if f == 0 { sched_finish(guest.r64(BUFFERS_SCHEDULER), WAIT_DOWNLOAD) } else { BuffersOut.buffers_f_finish(f, guest.r64(BUFFERS_SCHEDULER)) }
+}
+/// The commands of now, outside of a render pass.
+priv fn buffers_commands() -> u64 needs { BuffersSys } {
+    let s = guest.r64(BUFFERS_SCHEDULER)
+    if guest.r64(BUFFERS_F_COMMANDS) != 0 { return BuffersOut.buffers_f_commands(guest.r64(BUFFERS_F_COMMANDS), s) }
+    sched_end_rendering(s)
+    sched_command_buffer(s)
+}
+/// A copy of the game's memory that is done before the commands of now start.
+@inline priv fn buffers_queue(item: [u64; 6]) needs { BuffersSys } {
+    let s = guest.r64(BUFFERS_SCHEDULER)
+    if guest.r64(BUFFERS_F_QUEUE_COPY) != 0 { BuffersOut.buffers_f_queue_copy(guest.r64(BUFFERS_F_QUEUE_COPY), s, item); return }
+    for i in 0u64..6 { guest.w64(BUFFERS_ITEM + i * 8, item[i]) }
+    // Small copies run on the recording thread: it spins for work, so they cost no wakeup.
+    if sched_deferred(s) && !buffers_disabled(BUFFERS_OFF_SMALL_COPIES) { sched_host_copy(s, BUFFERS_ITEM) } else { copy_queue(BUFFERS_ITEM) }
+}
+/// Runs `run(a, b, c)` on the GPU's thread and waits for it.
+priv fn buffers_on_gpu_thread(run: u64, a: u64, b: u64, c: u64) needs { BuffersSys } {
+    let f = guest.r64(BUFFERS_F_ON_GPU_THREAD)
+    if f == 0 { commands_call(run, a, b, c) } else { BuffersOut.buffers_f_on_gpu_thread(f, guest.r64(BUFFERS_LIVERPOOL), run, a, b, c) }
+}
+/// Video memory used and the driver's budget, two words. False when the driver does not say.
+priv fn buffers_memory_use(mut out: [u64]) -> bool needs { BuffersSys } {
+    let instance = guest.r64(BUFFERS_INSTANCE)
+    let f = guest.r64(BUFFERS_F_MEMORY_USE)
+    if f != 0 { return BuffersOut.buffers_f_memory_use(f, instance, mut out) != 0 }
+    if guest.r8(instance + INST_SUPPORTS_MEMORY_BUDGET) == 0 { return false }
+    let (used, may) = device_memory(instance)
+    out[0] = used
+    out[1] = may
+    true
+}
+
+// ---- what is in images ----
+
+/// 0 when no surface's metadata is there, or 1 + its kind.
+@inline priv fn buffers_meta(address: u64) -> u32 needs { BuffersSys } {
+    let f = guest.r64(BUFFERS_F_IS_META)
+    if f != 0 { return BuffersOut.buffers_f_is_meta(f, guest.r64(BUFFERS_TEXTURES), address) }
+    let at = meta_find(address)
+    if at == 0 { 0 } else { meta_type(at) + 1 }
+}
+/// A number that changes when an image comes or goes.
+@inline priv fn buffers_images_at() -> u64 needs { BuffersSys } {
+    let f = guest.r64(BUFFERS_F_IMAGES_AT)
+    if f == 0 { guest.r64(guest.r64(BUFFERS_TEXTURES) + TEXTURES_REGISTRY_GENERATION) } else { BuffersOut.buffers_f_images_at(f, guest.r64(BUFFERS_TEXTURES)) }
+}
+/// The image with this number, which may be changed then.
+priv fn buffers_image(id: u32) -> u64 needs { BuffersSys } {
+    let textures = guest.r64(BUFFERS_TEXTURES)
+    if guest.r64(BUFFERS_F_IMAGE) != 0 { return BuffersOut.buffers_f_image(guest.r64(BUFFERS_F_IMAGE), textures, guest.r64(BUFFERS_RUNTIME), id) }
+    // What reads images on another thread finishes first.
+    runtime_before_images(guest.r64(BUFFERS_RUNTIME))
+    tex_image(textures, id)
+}
+/// The image's texels into `buffer`, as the game has them: `n` VkBufferImageCopy at `copies`.
+priv fn buffers_tile(image: u64, copies: u64, n: u64, buffer: u64, offset: u64) needs { BuffersSys } {
+    let textures = guest.r64(BUFFERS_TEXTURES)
+    if guest.r64(BUFFERS_F_TILE) != 0 { BuffersOut.buffers_f_tile(guest.r64(BUFFERS_F_TILE), textures, image, copies, n, buffer, offset) }
+    else { tile_tile(textures + TEXTURES_TILE_MANAGER, image, copies, n, buffer, TilePart { buffer: buffer_handle(buffer), offset: offset }) }
 }
 
 /// The original's log lines.

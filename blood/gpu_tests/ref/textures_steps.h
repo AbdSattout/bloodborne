@@ -336,7 +336,7 @@ REF void SIDE(clear)() { tex_lines.clear(); }
 REF void SIDE(state)() {
     auto &c = *cache;
     Say("used {} evictions {} {} {} kept {} {} images {} {} second {} samplers {} tick {} generation {} metas {} stats {} {} {}", c.total_used_memory, c.gc_evictions, c.gc_downloads,
-        c.gc_dropped, c.gc_kept, c.gc_kept_bytes, c.image_count, c.image_bytes, c.gc_second, c.total_used_samplers, c.gc_tick, c.registry_generation.load(), c.surface_metas.size(),
+        c.gc_dropped, c.gc_kept, c.gc_kept_bytes, c.image_count, c.image_bytes, c.gc_second, c.total_used_samplers, c.gc_tick, c.registry_generation.load(), METAS(c),
         BbStats::images_registered.load(), BbStats::image_upload_bytes.load(), BbStats::fault_tex_skips.load());
     for (u32 n = 0; n < c.slot_images.values_capacity; ++n) {
         if (!c.slot_images.is_allocated(ImageId{n})) continue;

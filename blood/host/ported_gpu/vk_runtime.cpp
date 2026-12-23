@@ -1,6 +1,5 @@
 // renderer_vulkan/vk_runtime.cpp and texture_cache/blit_helper.cpp are gpu/vk_runtime.blood and gpu/blit_helper.blood
-// now. Here: their functions for the C++ that calls them, and what they call in C++ (RuntimeCpp in gpu/vk_runtime.blood),
-// most of all the scheduler.
+// now. Here: their functions for the C++ that calls them.
 #include <fmt/format.h>
 #include "port_gpu.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
@@ -10,11 +9,6 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
-
-#include "video_core/host_shaders/color_to_ms_depth_frag.h"
-#include "video_core/host_shaders/fs_tri_vert.h"
-#include "video_core/host_shaders/ms_image_blit_frag.h"
-#include "video_core/host_shaders/ms_image_blit_msaa_frag.h"
 
 namespace Vulkan {
 BLOOD(void, gpu_runtime_open, (void *self))
@@ -103,64 +97,3 @@ namespace VideoCore {
 BlitHelper::BlitHelper(const Vulkan::Instance &instance_, Vulkan::Scheduler &scheduler_) : instance{instance_}, scheduler{scheduler_} { Vulkan::gpu_blit_open(this); }
 BlitHelper::~BlitHelper() { Vulkan::gpu_blit_close(this); }
 } // namespace VideoCore
-
-using namespace Vulkan;
-extern "C" {
-using Job = void (*)(u64 *words, VkCommandBuffer);
-void bb_gpu_run_end_rendering(Scheduler *s) { s->EndRendering(); }
-const void *bb_gpu_run_data(Scheduler *s, const u64 *from, u64 bytes) { return s->RecordData(std::span<const u64>{from, bytes / 8}).data(); }
-void *bb_gpu_run_room(Scheduler *s, u64 bytes) {
-    // Commands that do not wait run at once, before the next call. Otherwise the copy of this in the chunk is the room.
-    static thread_local std::vector<u64> now;
-    if (now.size() < (bytes + 7) / 8) now.resize((bytes + 7) / 8 + 512);
-    return const_cast<u64 *>(s->RecordData(std::span<const u64>{now.data(), (bytes + 7) / 8}).data());
-}
-void bb_gpu_run_record(Scheduler *s, Job f, const u64 *words) {
-    std::array<u64, 5> job;
-    std::copy_n(words, job.size(), job.data());
-    s->Record([f, job](vk::CommandBuffer cmdbuf) mutable { f(job.data(), cmdbuf); });
-}
-void bb_gpu_run_front_copy(Scheduler *s, const vk::ImageMemoryBarrier2 *barriers, u64 n_barriers, Job f, const u64 *words, const vk::BufferImageCopy *regions, u64 n) {
-    std::array<u64, 5> job;
-    std::copy_n(words, job.size(), job.data());
-    s->RecordFrontCopy({barriers, n_barriers}, [f, job, all = std::vector(regions, regions + n)](vk::CommandBuffer cmdbuf) mutable {
-        job.back() = u64(all.data());
-        f(job.data(), cmdbuf);
-    });
-}
-void bb_gpu_run_defer(Scheduler *s, void (*f)(u64, u64), u64 a, u64 b) { s->DeferOperation([f, a, b] { f(a, b); }); }
-void bb_gpu_run_begin(Scheduler *s, VkImageView view, u32 layout, u32 width, u32 height, u32 depth) {
-    RenderState state{};
-    state.width = u16(width);
-    state.height = u16(height);
-    state.num_layers = 1;
-    state.num_color_attachments = !depth;
-    auto &to = depth ? state.depth_stencil_attachment : state.color_attachments[0];
-    to.image_view = view;
-    to.image_layout = vk::ImageLayout(layout);
-    if (depth) to.has_depth = to.depth_clear = true;
-    else to.is_clear = true;
-    s->BeginRendering(state);
-}
-VkCommandBuffer bb_gpu_run_commands(Scheduler *s) { return s->CommandBuffer(); }
-void bb_gpu_run_invalidate(Scheduler *s) { s->GetDynamicState().Invalidate(); }
-void bb_gpu_run_native_access(SceneTargets *targets, VideoCore::Image *image, u64 access) { targets->NativeAccess(*image, vk::AccessFlags2(access)); }
-u32 bb_gpu_run_maintenance8(const Instance *instance) { return instance->IsMaintenance8Supported(); }
-void *bb_gpu_run_backing(VideoCore::Image *image, u32 samples) {
-    for (auto &b : image->backing_images) if (b.num_samples == samples) return &b;
-    return nullptr;
-}
-void *bb_gpu_run_new_backing(const Instance *instance, VideoCore::Image *image, u32 samples) {
-    auto &b = image->backing_images.emplace_back();
-    b.num_samples = samples;
-    b.image = VideoCore::UniqueImage{instance->GetDevice(), instance->GetAllocator()};
-    return &b;
-}
-u64 bb_gpu_run_mark(Runtime *runtime, u32 which, const VideoCore::Image *image) { return Mark(*runtime, which ? "image download" : "image upload", *image); }
-void bb_gpu_run_unmark(u64 resume) { GpuProfiler::Get()->Resume(resume); }
-const u32 *bb_gpu_run_blit_code(u32 which, u64 *bytes) {
-    const std::span<const u32> all[] = {FS_TRI_VERT, COLOR_TO_MS_DEPTH_FRAG, MS_IMAGE_BLIT_MSAA_FRAG, MS_IMAGE_BLIT_FRAG};
-    *bytes = all[which].size_bytes();
-    return all[which].data();
-}
-}

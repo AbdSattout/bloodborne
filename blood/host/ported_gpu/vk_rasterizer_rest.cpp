@@ -5,7 +5,6 @@
 #include <source_location>
 #include "bbport_toggles.h"
 #include "common/assert.h"
-#include <xxhash.h>
 #include "core/emulator_settings.h"
 #include "core/libraries/kernel/process.h"
 #include "core/memory.h"
@@ -15,7 +14,6 @@
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #undef private
-#include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/texture_cache/texture_cache.h"
@@ -132,15 +130,6 @@ u32 bb_gpu_rest_walk(Shader::PFN_SrtWalker walker, const u32 *user, u32 *flat) n
     return 1;
 }
 
-// The texture cache's list of surfaces that describe others, a C++ map.
-u32 bb_gpu_rest_meta(VideoCore::TextureCache *cache, u32 what, u64 address, u32 slice) noexcept {
-    switch (what) {
-    case 0: return cache->IsMeta(address).has_value();
-    case 1: return cache->IsMetaCleared(address, slice);
-    case 2: return cache->ClearMeta(address);
-    default: return cache->TouchMeta(address, slice, false);
-    }
-}
 // An empty ImageDesc; whether the emulator is a PS4 Pro.
 u32 bb_gpu_rest_description(void *out) noexcept {
     static_assert(std::is_trivially_copyable_v<VideoCore::TextureCache::ImageDesc>);
@@ -149,7 +138,6 @@ u32 bb_gpu_rest_description(void *out) noexcept {
     return Libraries::Kernel::sceKernelIsNeoMode() != 0;
 }
 
-u64 bb_gpu_rest_hash(const void *at, u64 bytes) noexcept { return XXH3_64bits(at, bytes); }
 // Whether the profile knows a label; with a text it does from then on.
 u32 bb_gpu_rest_label(GpuProfiler *profiler, u64 key, const char *text, u64 bytes) noexcept {
     if (bytes) profiler->described.emplace(key, std::string(text, bytes));
