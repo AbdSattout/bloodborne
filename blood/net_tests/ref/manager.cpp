@@ -66,7 +66,9 @@ REF u64 ref_np_call(u64 function, const u64 *a) {
     return reinterpret_cast<u64 PS4_SYSV_ABI (*)(u64, u64, u64, u64)>(function)(a[0], a[1], a[2], a[3]);
 }
 /// Signs in, as the start of the game does. sceNpAuth looks once whether online play is on.
+void ref_user(); // handler.cpp
 REF void ref_np_start() {
+    ref_user();
     bbnet_configure("no such folder", "TEST00000", "Test", "01.00");
     Core::Loader::SymbolsResolver sym;
     NpAuth::RegisterLib(&sym);
