@@ -16,7 +16,7 @@
 #include "core/emulator_settings.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 
-BLOOD(u64, bb_shader_open, (u64 read_guest))
+BLOOD(u64, bb_shader_open, ())
 /// Translates what the sections in `words` say and returns how many words of sections the answer has.
 BLOOD(u64, bb_shader_translate, (u64 unit, const u32 *words, u64 count))
 BLOOD(void, bb_shader_answer, (u64 unit, u32 *out, u64 count))
@@ -49,15 +49,6 @@ Mode GetMode() {
         return which == '2' || !Folder().empty() ? Mode::Both : Mode::Blood;
     }();
     return mode;
-}
-
-/// Tables a descriptor comes from can be gone or null: they read as zeros.
-u32 ReadGuest(u32* out, u64 address, u64 bytes) {
-    if (address < 0x10000) {
-        std::memset(out, 0, bytes);
-        return 0;
-    }
-    return BbGuest::Read(out, address, bytes);
 }
 
 Words RuntimeWords(const Shader::RuntimeInfo& runtime) {
@@ -140,7 +131,7 @@ struct Answer {
 std::mutex mutex;
 
 Answer Ask(const Sections& inputs) {
-    static u64 unit = bb_shader_open(reinterpret_cast<u64>(&ReadGuest));
+    static u64 unit = bb_shader_open();
     std::scoped_lock lock{mutex};
     Answer answer;
     answer.words.resize(bb_shader_translate(unit, inputs.words.data(), inputs.words.size()));
