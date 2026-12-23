@@ -1,0 +1,615 @@
+/// How the renderer hands draws to the recording thread and what it does around submissions (the C++ original: parts of
+/// vk_rasterizer.cpp). `r` is a `Vulkan::Rasterizer`, whose members stay C++'s.
+///
+/// Stage A, the thread that reads the game's packets, chooses a draw's pipeline and writes a packet: the registers that
+/// changed since the last one and the shaders' user data. Stage B, the recording thread, does the rest with its own copy
+/// of the registers. Whatever else touches the caches or the scheduler on stage A waits for stage B first
+/// (`rast_drain`), or is handed over in order (`rast_in_order`).
+namespace gpu
+
+/// The half of the rasterizer's variables for the files rast_state, rast_pipe, rast_memory, rast_clears and
+/// indirect_guard.
+const V_REST: u64 = V_RASTERIZER + 0x8000
+/// Settings: 1 off, 2 on, 0 not read yet.
+const REST_STATS: u64 = V_REST + 0
+const REST_EARLY: u64 = V_REST + 56
+const REST_LAG: u64 = V_REST + 68
+/// The thread that runs packets, and where its C++ thread variables are.
+const REST_B_TID: u64 = V_REST + 8
+const REST_B_REGS: u64 = V_REST + 16 // Rasterizer::stage_regs
+const REST_B_CS: u64 = V_REST + 24 // Rasterizer::stage_cs
+const REST_B_QUEUE: u64 = V_REST + 32 // Rasterizer::stage_queue
+const REST_B_SHADERS: u64 = V_REST + 40 // Shader::Info::ud_snapshots
+const REST_B_NUM_SHADERS: u64 = V_REST + 48
+const REST_VERIFY_REPORTS: u64 = V_REST + 72 // tables, then registers
+/// Whether C++ counts times (BbStats::enabled) as a setting, and counters of C++.
+const REST_TIMED: u64 = V_REST + 80
+const REST_FRAMES: u64 = V_REST + 88
+const REST_FAULT_TIME: u64 = V_REST + 96
+/// The submissions whose prepared draws stage B may still read: a ring of (position in the pipe, block).
+const REST_KEPT: u64 = V_REST + 0xc0
+/// For the lines of BB_FRAME_STATS: the time, cycles, packets, drains, cycles of drains, busy cycles of the last one.
+const REST_PIPE_LAST: u64 = V_REST + 0x400
+/// Where stage A waited: the name of a C++ function or 0, a line of the original, cycles.
+const REST_SITE_COUNT: u64 = V_REST + 0x440
+const REST_SITES: u64 = V_REST + 0x480
+const REST_SITE_BYTES: u64 = 24
+const REST_SITES_MOST: u64 = 64
+
+/// C++'s part (host/ported_gpu/vk_rasterizer_rest.cpp).
+@target(os: "windows")
+pub shareable extern service RestCpp {
+    fn tls(to: u64) = "bb_gpu_rest_tls";
+    fn stats(to: u64) -> u32 = "bb_gpu_rest_stats";
+    fn special(r: u64) = "bb_gpu_rest_special";
+    fn draw(r: u64, pipeline: u64, prepared: u64, indexed: u32, first: u32) = "bb_gpu_rest_draw";
+    fn draw_indirect(r: u64, pipeline: u64, indexed: u32, indirect: u64) = "bb_gpu_rest_draw_indirect";
+    fn dispatch(r: u64, pipeline: u64) = "bb_gpu_rest_dispatch";
+    fn dispatch_indirect(r: u64, pipeline: u64, args: u64, size: u32) = "bb_gpu_rest_dispatch_indirect";
+    fn walk(walker: u64, user: u64, flat: u64) -> u32 = "bb_gpu_rest_walk";
+    fn meta(c: u64, what: u32, address: u64, slice: u32) -> u32 = "bb_gpu_rest_meta";
+    fn description(to: u64) -> u32 = "bb_gpu_rest_description";
+    fn hash(at: u64, bytes: u64) -> u64 = "bb_gpu_rest_hash";
+    fn label(profiler: u64, key: u64, @ptr text: [u8], bytes: u64) -> u32 = "bb_gpu_rest_label";
+    fn guard_code(bytes: u64) -> u64 = "bb_gpu_rest_guard_code";
+    @indirect fn task(fp: u64, r: u64, data: u64);
+}
+pub bundle RestOs = { PipeOs, ProfOs, vk.Os, guest.Os, TexOutside, PagesOs, Ground, ImageCpp, RuntimeCpp, RuntimeOwn, FormatOs, CpOs, CopyOs, BuffersOut, RestCpp }
+pub bundle RestSys = { RestOs, std.Unsafe }
+
+/// Whether a setting is there (`is` 0) or starts with the letter `is`.
+@inline priv fn rest_setting(at: u64, name: [u8], is: u32) -> bool needs { RestSys } {
+    let v = guest.r32(at)
+    if v == 0 {
+        let now = sched_setting(name)
+        v = if now != 0 && (is == 0 || now & 0xff == is) { 2 } else { 1 }
+        guest.w32(at, v)
+    }
+    v == 2
+}
+@inline priv fn rest_stats() -> bool needs { RestSys } { rest_setting(REST_STATS, b"BB_FRAME_STATS\0", 0) }
+/// Whether C++ counts times; from then on REST_FRAMES and REST_FAULT_TIME are known.
+@inline priv fn rest_timed() -> bool needs { RestSys } {
+    if guest.r32(REST_TIMED) == 0 { guest.w32(REST_TIMED, RestCpp.stats(REST_FRAMES) + 1) }
+    guest.r32(REST_TIMED) == 2
+}
+
+// ---- threads and registers ----
+
+@inline priv fn rest_pipe(r: u64) -> u64 needs { std.Unsafe } { guest.r64(r + RAS_DRAW_PIPE) }
+@inline pub fn rast_on_stage_a(r: u64) -> bool needs { guest.Sys } { guest.Kernel.thread_id() == guest.r32(guest.r64(r + RAS_LIVERPOOL) + CP_GPU_TID) }
+/// Whether this thread is one of the GPU's own: their faults are handled in place.
+pub fn rast_gpu_side(r: u64) -> bool needs { guest.Sys } {
+    let me = guest.Kernel.thread_id()
+    let p = rest_pipe(r)
+    me == guest.r32(guest.r64(r + RAS_LIVERPOOL) + CP_GPU_TID) || p != 0 && me == guest.load32(p + PIPE_STAGE_B_TID)
+}
+/// The thread that alone uses the caches while it draws.
+pub fn rast_gpu_side_tid(r: u64, tid: u32) -> bool needs { guest.Sys } {
+    let p = rest_pipe(r)
+    tid == if p != 0 { guest.load32(p + PIPE_STAGE_B_TID) } else { guest.r32(guest.r64(r + RAS_LIVERPOOL) + CP_GPU_TID) }
+}
+
+/// The registers of the draw being recorded: on stage B its own copy, once it had a draw.
+@inline pub fn rast_regs(r: u64) -> u64 needs { guest.Sys } {
+    let own = if guest.Kernel.thread_id() == guest.r32(REST_B_TID) { guest.r64(guest.r64(REST_B_REGS)) } else { 0 }
+    if own != 0 { own } else { guest.r64(r + RAS_LIVERPOOL) + CP_REGS }
+}
+/// The sizes in use of the render targets, a word each, and the depth buffer's.
+priv fn rest_color_extents(r: u64, regs: u64) -> u64 needs { std.Unsafe } {
+    if regs == r + RAS_PIPE_REGS { r + RAS_PIPE_CB_EXTENT } else { guest.r64(r + RAS_LIVERPOOL) + CP_LAST_CB_EXTENT }
+}
+priv fn rest_depth_extent(r: u64, regs: u64) -> u32 needs { std.Unsafe } {
+    guest.r32(if regs == r + RAS_PIPE_REGS { r + RAS_PIPE_DB_EXTENT } else { guest.r64(r + RAS_LIVERPOOL) + CP_LAST_DB_EXTENT })
+}
+/// The registers of the dispatch being recorded.
+priv fn rest_cs_regs(r: u64) -> u64 needs { guest.Sys } {
+    let own = if guest.Kernel.thread_id() == guest.r32(REST_B_TID) { guest.r64(guest.r64(REST_B_CS)) } else { 0 }
+    if own != 0 { return own }
+    let cp = guest.r64(r + RAS_LIVERPOOL)
+    cp + CP_MAPPED_QUEUES + guest.r32(cp + CP_CURR_QID).to_u64() * CP_QUEUE_BYTES + CP_QUEUE_CS_STATE
+}
+
+/// BB_DRAW_PIPE, else from 8 processors on: stage B spins while draws come.
+pub fn rast_pipe_wanted() -> bool needs { RestSys } {
+    let v = sched_setting(b"BB_DRAW_PIPE\0")
+    if v & 0xff != 0 { v & 0xff == 0x31 } else { SchedCpp.cpus() >= 8 }
+}
+const REST_TOGGLE_PIPE: u64 = 1 << 37
+@inline pub fn rast_uses_pipe(r: u64) -> bool needs { std.Unsafe } {
+    rest_pipe(r) != 0 && guest.r8(r + RAS_HOST_MARKERS_ENABLED) == 0 && !sched_disabled(REST_TOGGLE_PIPE)
+}
+
+// ---- stage A waits ----
+
+/// On stage A, waits until stage B has recorded all it was given. `line`: that of the original, for the statistics.
+@inline pub fn rast_drain(r: u64, reason: u64, line: u32) needs { RestSys } { rest_drain(r, reason, line, 0) }
+/// `function`: the C++ caller's name, or 0 for a line of vk_rasterizer.cpp that is Blood.
+@inline priv fn rest_drain(r: u64, reason: u64, line: u32, function: u64) needs { RestSys } {
+    let p = rest_pipe(r)
+    if p == 0 || !rast_on_stage_a(r) { return }
+    if rest_stats() { rest_drain_counted(p, reason, line, function) } else { pipe_drain(p, reason) }
+}
+@cold @overflow(wrap) priv fn rest_drain_counted(p: u64, reason: u64, line: u32, function: u64) needs { RestSys } {
+    let before = guest.r64(p + PIPE_DRAIN_CYCLES)
+    pipe_drain(p, reason)
+    let waited = guest.r64(p + PIPE_DRAIN_CYCLES) - before
+    if waited == 0 { return }
+    let n = guest.r64(REST_SITE_COUNT)
+    let i: u64 = 0
+    while i < n {
+        let s = REST_SITES + i * REST_SITE_BYTES
+        if guest.r64(s) == function && guest.r32(s + 8) == line { break }
+        i += 1
+    }
+    if i == REST_SITES_MOST { return }
+    let site = REST_SITES + i * REST_SITE_BYTES
+    if i == n {
+        guest.w64(site, function)
+        guest.w32(site + 8, line)
+        guest.w64(site + 16, 0)
+        guest.w64(REST_SITE_COUNT, n + 1)
+    }
+    guest.w64(site + 16, guest.r64(site + 16) + waited)
+}
+/// The function of the original a drain here stands for.
+priv fn rest_site(line: u32) -> str {
+    match line {
+        715 => "RunInOrder", 1509 => "Flush", 1517 => "Finish", 1522 => "OnSubmit", 3209 => "FillBuffer", 3231 => "CopyBuffer",
+        3264 => "ReadDataFromGds", 3272 => "InvalidateMemory", 3286 => "OnWriteFault", 3313 => "ReadMemory", 3323 => "ProcessDownloadImages",
+        3354 => "UnmapMemory", 3657 => "ScopeMarkerBegin", 3669 => "ScopeMarkerEnd", 3679 => "ScopedMarkerInsert", 3692 => "ScopedMarkerInsertColor",
+        _ => "?",
+    }
+}
+
+const REST_REASONS: [str; 6] = ["ConstRam", "commands", "compute", "submission end", "draw", "rasterizer"]
+/// `PM4ItOpcode`'s names as far as magic_enum knows them, to 127.
+priv fn rest_opcode(op: u32) -> str {
+    match op {
+        0x10 => "Nop", 0x11 => "SetBase", 0x12 => "ClearState", 0x13 => "IndexBufferSize", 0x15 => "DispatchDirect", 0x16 => "DispatchIndirect",
+        0x1d => "AtomicGds", 0x1e => "Atomic", 0x1f => "OcclusionQuery", 0x20 => "SetPredication", 0x21 => "RegRmw", 0x22 => "CondExec",
+        0x23 => "PredExec", 0x24 => "DrawIndirect", 0x25 => "DrawIndexIndirect", 0x26 => "IndexBase", 0x27 => "DrawIndex2", 0x28 => "ContextControl",
+        0x2a => "IndexType", 0x2c => "DrawIndirectMulti", 0x2d => "DrawIndexAuto", 0x2f => "NumInstances", 0x30 => "DrawIndexMultiAuto",
+        0x33 => "IndirectBufferConst", 0x34 => "StrmoutBufferUpdate", 0x35 => "DrawIndexOffset2", 0x37 => "WriteData", 0x38 => "DrawIndexIndirectMulti",
+        0x39 => "MemSemaphore", 0x3c => "WaitRegMem", 0x3f => "IndirectBuffer", 0x40 => "CopyData", 0x41 => "CommandProcessorDma", 0x42 => "PfpSyncMe",
+        0x43 => "SurfaceSync", 0x45 => "CondWrite", 0x46 => "EventWrite", 0x47 => "EventWriteEop", 0x48 => "EventWriteEos", 0x49 => "ReleaseMem",
+        0x4a => "PreambleCntl", 0x50 => "DmaData", 0x51 => "ContextRegRmw", 0x58 => "AcquireMem", 0x59 => "Rewind", 0x5f => "LoadShReg",
+        0x60 => "LoadConfigReg", 0x61 => "LoadContextReg", 0x68 => "SetConfigReg", 0x69 => "SetContextReg", 0x73 => "SetContextRegIndirect",
+        0x76 => "SetShReg", 0x77 => "SetShRegOffset", 0x78 => "SetQueueReg", 0x79 => "SetUconfigReg",
+        _ => "(null)",
+    }
+}
+
+/// After each draw handed over: with BB_FRAME_STATS, every 5 seconds, how the two stages waited for each other.
+@inline pub fn rast_pipe_stats(r: u64) needs { RestSys } {
+    if rest_stats() && guest.r64(rest_pipe(r) + PIPE_PACKETS) & 1023 == 0 { rest_pipe_print(rest_pipe(r)) }
+}
+@cold @overflow(wrap) priv fn rest_pipe_print(p: u64) needs { RestSys } {
+    let now = sched_now()
+    let tsc = guest.tsc()
+    if guest.r64(REST_PIPE_LAST) == 0 {
+        guest.w64(REST_PIPE_LAST, now)
+        guest.w64(REST_PIPE_LAST + 8, tsc)
+    }
+    let ns = now - guest.r64(REST_PIPE_LAST)
+    if ns < 5_000_000_000 { return }
+    let seconds = ns.to_f64() / 1e9
+    let cycles = (tsc - guest.r64(REST_PIPE_LAST + 8)).to_f64()
+    let seen = [guest.r64(p + PIPE_PACKETS), guest.r64(p + PIPE_DRAINS), guest.r64(p + PIPE_DRAIN_CYCLES), guest.load64(p + PIPE_BUSY_CYCLES)]
+    let part = [0.0f64; 4]
+    for i in 0u64..4 { part[i] = (seen[i] - guest.r64(REST_PIPE_LAST + 16 + i * 8)).to_f64() }
+    let line = format("Draw pipe: %.0f draws/s pipelined, %.0f drains/s that waited, stage A waited %.1f%%, stage B busy %.1f%%\n",
+        [real(part[0] / seconds), real(part[1] / seconds), real(100.0 * part[2] / cycles), real(100.0 * part[3] / cycles)])
+    line.push("  drains by reason/s:")
+    for i in 0..PIPE_REASONS {
+        let n = guest.r64(p + PIPE_DRAINS_BY_REASON + i * 8)
+        if n == 0 { continue }
+        let share = 100.0 * guest.r64(p + PIPE_CYCLES_BY_REASON + i * 8).to_f64() / cycles
+        guest.w64(p + PIPE_CYCLES_BY_REASON + i * 8, 0)
+        guest.w64(p + PIPE_DRAINS_BY_REASON + i * 8, 0)
+        let name = if i < 256 { rest_opcode(i.to_u32()) } else { REST_REASONS[i - 256].clone() }
+        line.push(" $name")
+        line.push(format("=%.0f (%.1f%%)", [real(n.to_f64() / seconds), real(share)]))
+    }
+    line.push("\n  stage A waits over 0.5%:")
+    for i in 0..guest.r64(REST_SITE_COUNT) {
+        let s = REST_SITES + i * REST_SITE_BYTES
+        let waited = guest.r64(s + 16)
+        if (waited * 200).to_f64() > cycles {
+            let name = if guest.r64(s) != 0 { guest.text(guest.r64(s)) } else { rest_site(guest.r32(s + 8)) }
+            line.push(" $name:${guest.r32(s + 8)}")
+            line.push(format(" %.1f%%", [real(100.0 * waited.to_f64() / cycles)]))
+        }
+    }
+    device_print("$line\n")
+    guest.w64(REST_SITE_COUNT, 0)
+    guest.w64(REST_PIPE_LAST, now)
+    guest.w64(REST_PIPE_LAST + 8, tsc)
+    for i in 0u64..4 { guest.w64(REST_PIPE_LAST + 16 + i * 8, seen[i]) }
+}
+
+// ---- memory stage B is going to write ----
+
+/// Stage A: the work it hands over writes to `address`. Constants there cannot be copied before.
+@overflow(wrap) pub fn rast_pending_note(r: u64, address: u64, size: u64) needs { RestSys } {
+    let p = rest_pipe(r)
+    if p == 0 || size == 0 { return }
+    let end = address + size
+    let position = pipe_head(p)
+    let least = r + RAS_PENDING_MIN
+    let most = r + RAS_PENDING_MAX
+    if address < guest.r64(least) { guest.w64(least, address) }
+    if end > guest.r64(most) { guest.w64(most, end) }
+    // Draws write the same buffers over and over: a range that is known only moves on.
+    let w = vector_begin(r + RAS_PENDING_WRITES)
+    let stop = vector_end(r + RAS_PENDING_WRITES)
+    while w < stop {
+        if address <= guest.r64(w + PENDING_WRITE_END) && guest.r64(w + PENDING_WRITE_BEGIN) <= end {
+            guest.w64(w + PENDING_WRITE_BEGIN, std.num.min(guest.r64(w + PENDING_WRITE_BEGIN), address))
+            guest.w64(w + PENDING_WRITE_END, std.num.max(guest.r64(w + PENDING_WRITE_END), end))
+            guest.w64(w + PENDING_WRITE_POSITION, position)
+            return
+        }
+        w += PENDING_WRITE_BYTES
+    }
+    let new = vector_push(r + RAS_PENDING_WRITES, PENDING_WRITE_BYTES)
+    guest.w64(new + PENDING_WRITE_BEGIN, address)
+    guest.w64(new + PENDING_WRITE_END, end)
+    guest.w64(new + PENDING_WRITE_POSITION, position)
+}
+
+/// Whether stage B may still write to this memory.
+@inline @overflow(wrap) pub fn rast_pending_overlaps(r: u64, address: u64, size: u64) -> bool needs { RestSys } {
+    let v = r + RAS_PENDING_WRITES
+    if vector_begin(v) == vector_end(v) || address >= guest.r64(r + RAS_PENDING_MAX) || address + size <= guest.r64(r + RAS_PENDING_MIN) { return false }
+    rest_pending_look(r, address, address + size)
+}
+@overflow(wrap) priv fn rest_pending_look(r: u64, address: u64, end: u64) -> bool needs { RestSys } {
+    let p = rest_pipe(r)
+    let v = r + RAS_PENDING_WRITES
+    let checks = guest.r32(r + RAS_PENDING_CHECKS) + 1
+    guest.w32(r + RAS_PENDING_CHECKS, checks)
+    if checks & 63 == 0 { rest_pending_drop(r, p, v) }
+    let w = vector_begin(v)
+    let stop = vector_end(v)
+    while w < stop {
+        if address < guest.r64(w + PENDING_WRITE_END) && guest.r64(w + PENDING_WRITE_BEGIN) < end && !pipe_reached(p, guest.r64(w + PENDING_WRITE_POSITION)) { return true }
+        w += PENDING_WRITE_BYTES
+    }
+    false
+}
+/// Now and then: what stage B has written goes, and the bounds shrink.
+@overflow(wrap) priv fn rest_pending_drop(r: u64, p: u64, v: u64) needs { RestSys } {
+    let least = std.u64.MAX
+    let most: u64 = 0
+    let to = vector_begin(v)
+    let w = to
+    let stop = vector_end(v)
+    while w < stop {
+        let position = guest.r64(w + PENDING_WRITE_POSITION)
+        if !pipe_reached(p, position) {
+            let begin = guest.r64(w + PENDING_WRITE_BEGIN)
+            let end = guest.r64(w + PENDING_WRITE_END)
+            guest.w64(to + PENDING_WRITE_BEGIN, begin)
+            guest.w64(to + PENDING_WRITE_END, end)
+            guest.w64(to + PENDING_WRITE_POSITION, position)
+            to += PENDING_WRITE_BYTES
+            least = std.num.min(least, begin)
+            most = std.num.max(most, end)
+        }
+        w += PENDING_WRITE_BYTES
+    }
+    guest.w64(v + 8, to)
+    guest.w64(r + RAS_PENDING_MIN, least)
+    guest.w64(r + RAS_PENDING_MAX, most)
+}
+
+/// Stage A, at the end of a submission of the game: its prepared draws stay until stage B is past them.
+pub fn rast_retire(r: u64) needs { RestSys } {
+    let p = rest_pipe(r)
+    if p == 0 || !rast_on_stage_a(r) { return }
+    while ring_count(REST_KEPT) != 0 {
+        let first = ring_at(REST_KEPT, 0, 16)
+        if !pipe_reached(p, guest.r64(first)) { break }
+        prep_release(guest.r64(first + 8))
+        ring_pop(REST_KEPT)
+    }
+    let block = guest.r64(DPV_CURRENT)
+    if block == 0 || pipe_idle(p) { return }
+    prep_keep(block)
+    let last = ring_push(REST_KEPT, 16)
+    guest.w64(last, pipe_head(p))
+    guest.w64(last + 8, block)
+}
+
+// ---- packets ----
+
+const REST_TASK: u32 = 1
+const REST_DISPATCH: u32 = 2
+/// One `FilterDraw` handles itself.
+const REST_SPECIAL: u32 = 3
+const REST_INDIRECT: u32 = 4
+const REST_INDIRECT_DISPATCH: u32 = 5
+
+// A task: the kind, its bytes, the function, then the bytes.
+const REST_TASK_HEAD: u64 = 16
+// `DrawPacket`. After it: the numbers of the blocks of 32 registers that follow (16 bits each), the blocks, for each
+// shader a head, its bindings in the constants' ring, user data and flattened user data; then what the kind has.
+const REST_PACKET_PIPELINE: u64 = 8
+const REST_PACKET_PREPARED: u64 = 16
+const REST_PACKET_FIRST: u64 = 24
+const REST_PACKET_INDEXED: u64 = 28
+const REST_PACKET_RESET: u64 = 29
+const REST_PACKET_BLOCKS: u64 = 30
+const REST_PACKET_STAGES: u64 = 32
+const REST_PACKET_VERIFY: u64 = 36
+const REST_PACKET_CB: u64 = 40
+const REST_PACKET_DB: u64 = 72
+const REST_PACKET_RING: u64 = 80
+const REST_PACKET_QUEUE: u64 = 88
+const REST_PACKET_BYTES: u64 = 96
+// `PacketStage`: `Info`, the program's address, then how many of each.
+const REST_STAGE_USER: u64 = 16
+const REST_STAGE_FLAT: u64 = 20
+const REST_STAGE_RING: u64 = 24
+const REST_STAGE_BYTES: u64 = 32
+// `Info::UdSnapshot`.
+const REST_SHADER_BYTES: u64 = 48
+const REST_SHADER_USER: u64 = 8
+const REST_SHADER_USER_SIZE: u64 = 16
+const REST_SHADER_FLAT: u64 = 24
+const REST_SHADER_FLAT_SIZE: u64 = 32
+const REST_SHADER_BASE: u64 = 40
+const REST_SHADERS_MOST: u32 = 6
+
+@inline @overflow(wrap) priv fn rest_align(n: u64) -> u64 { (n + 7) & 0xffff_ffff_ffff_fff8 }
+
+/// Runs the C function `task(rasterizer, data)` in the order of the draws: on stage B with a copy of `data`, or here
+/// when draws are not handed over or the switch `toggle` is off. True when it was handed over.
+@overflow(wrap) pub fn rast_in_order(r: u64, task: u64, data: u64, size: u32, toggle: u64) -> bool needs { RestSys } {
+    if !rast_uses_pipe(r) || sched_disabled(toggle) {
+        rast_drain(r, PIPE_REASON_RASTERIZER, 715)
+        RestCpp.task(task, r, data)
+        return false
+    }
+    let p = rest_pipe(r)
+    let total = REST_TASK_HEAD + rest_align(size.to_u64())
+    let to = pipe_begin(p, total)
+    guest.w32(to, REST_TASK)
+    guest.w32(to + 4, size)
+    guest.w64(to + 8, task)
+    let _ = guest.Kernel.copy(to + REST_TASK_HEAD, data, size.to_u64())
+    pipe_commit(p, total.to_u32())
+    true
+}
+
+/// Stage B: a packet of `size` bytes.
+@overflow(wrap) pub fn rast_packet(r: u64, at: u64, size: u32) needs { RestSys } {
+    let kind = guest.r32(at)
+    if kind == REST_TASK {
+        RestCpp.task(guest.r64(at + 8), r, at + REST_TASK_HEAD)
+        return
+    }
+    let me = guest.Kernel.thread_id()
+    if guest.r32(REST_B_TID) != me {
+        RestCpp.tls(REST_B_REGS)
+        guest.w32(REST_B_TID, me)
+    }
+    let regs = r + RAS_PIPE_REGS
+    let blocks = guest.r16(at + REST_PACKET_BLOCKS).to_u64()
+    let numbers = at + REST_PACKET_BYTES
+    let next = numbers + rest_align(blocks * 2)
+    if guest.r8(at + REST_PACKET_RESET) != 0 { regs_defaults(regs) }
+    for i in 0..blocks { registers_copy(regs + guest.r16(numbers + i * 2).to_u64() * 128, next + i * 128) }
+    next += blocks * 128
+
+    let stages = guest.r32(at + REST_PACKET_STAGES)
+    if stages > REST_SHADERS_MOST { assert_failed("vk_rasterizer.cpp:747 RunDrawPacket", "") }
+    let shaders = guest.r64(REST_B_SHADERS)
+    for i in 0..stages.to_u64() {
+        let user = guest.r32(next + REST_STAGE_USER)
+        let flat = guest.r32(next + REST_STAGE_FLAT)
+        let ring = guest.r32(next + REST_STAGE_RING)
+        let to = r + RAS_RING_STAGES + i * RING_STAGE_BYTES
+        guest.w64(to + RING_STAGE_INFO, guest.r64(next))
+        guest.w64(to + RING_STAGE_BINDINGS, next + REST_STAGE_BYTES)
+        guest.w32(to + RING_STAGE_COUNT, ring)
+        let words = next + REST_STAGE_BYTES + ring.to_u64() * RING_BINDING_BYTES
+        let s = shaders + i * REST_SHADER_BYTES
+        guest.w64(s, guest.r64(next))
+        guest.w64(s + REST_SHADER_USER, words)
+        guest.w32(s + REST_SHADER_USER_SIZE, user)
+        guest.w64(s + REST_SHADER_FLAT, words + user.to_u64() * 4)
+        guest.w32(s + REST_SHADER_FLAT_SIZE, flat)
+        guest.w64(s + REST_SHADER_BASE, guest.r64(next + 8))
+        next = words + rest_align((user + flat).to_u64() * 4)
+    }
+    guest.w32(guest.r64(REST_B_NUM_SHADERS), stages)
+    guest.w32(r + RAS_NUM_RING_STAGES, stages)
+    let cs: u64 = 0
+    if kind == REST_DISPATCH || kind == REST_INDIRECT_DISPATCH {
+        cs = next
+        next += CS_BYTES
+    }
+    let indirect: u64 = 0
+    if kind == REST_INDIRECT || kind == REST_INDIRECT_DISPATCH {
+        indirect = next
+        next += INDIRECT_BYTES
+    }
+    if guest.r32(at + REST_PACKET_VERIFY) != 0 {
+        rest_verify(regs, shaders, stages, next)
+        next += REGS_BYTES
+    }
+    if next - at != size.to_u64() { assert_failed("vk_rasterizer.cpp:828 RunDrawPacket", "") }
+
+    guest.w64(guest.r64(REST_B_REGS), regs)
+    for i in 0u64..4 { guest.w64(r + RAS_PIPE_CB_EXTENT + i * 8, guest.r64(at + REST_PACKET_CB + i * 8)) }
+    guest.w32(r + RAS_PIPE_DB_EXTENT, guest.r32(at + REST_PACKET_DB))
+    let pipeline = guest.r64(at + REST_PACKET_PIPELINE)
+    let indexed = guest.r8(at + REST_PACKET_INDEXED).to_u32()
+    if kind == REST_SPECIAL { RestCpp.special(r) }
+    else if cs != 0 {
+        guest.w64(guest.r64(REST_B_CS), cs)
+        guest.w32(guest.r64(REST_B_QUEUE), guest.r32(at + REST_PACKET_QUEUE))
+        if indirect != 0 { RestCpp.dispatch_indirect(r, pipeline, guest.r64(indirect + INDIRECT_ARGS), guest.r32(indirect + INDIRECT_STRIDE)) }
+        else { RestCpp.dispatch(r, pipeline) }
+        guest.w64(guest.r64(REST_B_CS), 0)
+    } else if indirect != 0 { RestCpp.draw_indirect(r, pipeline, indexed, indirect) }
+    else { RestCpp.draw(r, pipeline, guest.r64(at + REST_PACKET_PREPARED), indexed, guest.r32(at + REST_PACKET_FIRST)) }
+    guest.w32(guest.r64(REST_B_NUM_SHADERS), 0)
+    guest.w32(r + RAS_NUM_RING_STAGES, 0)
+    let ring = guest.r64(r + RAS_CONSTANT_RING)
+    if ring != 0 { ring_stamp(ring, guest.r64(at + REST_PACKET_RING)) }
+}
+
+/// BB_PIPE_VERIFY: the copy of the registers must be `live`, those of stage A, and the shaders' tables must still read as
+/// they did there.
+@cold @overflow(wrap) priv fn rest_verify(regs: u64, shaders: u64, stages: u32, live: u64) needs { RestSys } {
+    for i in 0..stages.to_u64() {
+        let s = shaders + i * REST_SHADER_BYTES
+        let info = guest.r64(s)
+        let walker = guest.r64(info + SHADER_SRT_INFO_WALKER_FUNC)
+        let n = guest.r32(s + REST_SHADER_FLAT_SIZE).to_u64()
+        let user = guest.r32(s + REST_SHADER_USER_SIZE).to_u64()
+        // Without user data the choice of the pipeline did not read the tables again.
+        if guest.r32(REST_VERIFY_REPORTS) >= 32 || walker == 0 || n == 0 || user == 0 { continue }
+        let flat = guest.Kernel.calloc(n, 4)
+        if flat == 0 { continue }
+        let _ = guest.Kernel.copy(flat, guest.r64(s + REST_SHADER_USER), std.num.min(user, n) * 4)
+        // A pointer in them may be stale by now: a fault only ends this look.
+        if RestCpp.walk(walker, guest.r64(s + REST_SHADER_USER), flat) != 0 {
+            let old = guest.r64(s + REST_SHADER_FLAT)
+            let first: u64 = 0
+            let count: u64 = 0
+            for w in 0..n {
+                if guest.r32(flat + w * 4) != guest.r32(old + w * 4) {
+                    if count == 0 { first = w }
+                    count += 1
+                }
+            }
+            if count != 0 {
+                device_print(format("Draw pipe: resource tables of shader %016llx changed after the GPU thread read them (%u of %u words, first %u: %#x -> %#x, user data %u words)\n",
+                    [guest.r64(info + SHADER_PGM_HASH), count, n, first, guest.r32(old + first * 4).to_u64(), guest.r32(flat + first * 4).to_u64(), user]))
+                guest.w32(REST_VERIFY_REPORTS, guest.r32(REST_VERIFY_REPORTS) + 1)
+            }
+        }
+        guest.Kernel.free(flat)
+    }
+    for block in 0..REGS_BYTES / 128 {
+        if guest.r32(REST_VERIFY_REPORTS + 4) >= 32 { return }
+        for w in block * 32..block * 32 + 32 {
+            let have = guest.r32(regs + w * 4)
+            let want = guest.r32(live + w * 4)
+            if have != want {
+                device_print(format("Draw pipe: register copy differs at word %#x (%#x vs %#x)\n", [w, have.to_u64(), want.to_u64()]))
+                guest.w32(REST_VERIFY_REPORTS + 4, guest.r32(REST_VERIFY_REPORTS + 4) + 1)
+                break
+            }
+        }
+    }
+}
+
+// What `ColorControl` can ask for.
+const REST_MODE_DISABLE: u32 = 0
+const REST_MODE_CLEAR: u32 = 2
+const REST_MODE_RESOLVE: u32 = 3
+const REST_MODE_FMASK: u32 = 5
+
+/// Whether a draw is one: false when `FilterDraw` would drop it or make another pass of it (the end of a fast clear, a
+/// resolve, a copy of depth or stencil).
+pub fn rast_filter_passes(regs: u64) -> bool needs { std.Unsafe } {
+    let mode = (guest.r32(regs + REG_COLOR_CONTROL) >> 4) & 7
+    if mode == REST_MODE_CLEAR || mode == REST_MODE_FMASK || mode == REST_MODE_RESOLVE || guest.r32(regs + REG_PRIMITIVE_TYPE) == 0 { return false }
+    mode != REST_MODE_DISABLE || !rast_copies_depth(regs) && !rast_copies_stencil(regs)
+}
+
+// ---- submissions ----
+
+/// With BB_EARLY_SUBMIT, before each draw: a part of the frame goes to the GPU once it has 48 draws and took a
+/// millisecond to record.
+@inline pub fn rast_maybe_submit(r: u64) needs { RestSys } { if guest.r32(REST_EARLY) != 1 { rest_submit_early(r) } }
+@overflow(wrap) priv fn rest_submit_early(r: u64) needs { RestSys } {
+    if guest.r32(REST_EARLY) == 0 {
+        guest.w32(REST_EARLY, if rest_early(guest.r64(r + RAS_INSTANCE)) { 2 } else { 1 })
+        if guest.r32(REST_EARLY) == 1 { return }
+    }
+    let n = guest.r32(r + RAS_DRAWS_SINCE_SUBMIT) + 1
+    guest.w32(r + RAS_DRAWS_SINCE_SUBMIT, n)
+    if n < 48 || sched_now() < guest.r64(r + RAS_LAST_SUBMIT) + 1_000_000 { return }
+    let _ = rast_flush(r)
+}
+priv fn rest_early(instance: u64) -> bool needs { RestSys } {
+    let at = DeviceCpp.env(b"BB_EARLY_SUBMIT\0")
+    if at == 0 { return false }
+    let forced = guest.text(at) == "force"
+    if guest.r8(at) != 0x31 && !forced { return false }
+    // Slower on AMD, whose driver overlaps submissions itself.
+    if guest.r32(instance + INST_PROPERTIES + 8) == 0x1002 && !forced {
+        device_print("Early submit: off on AMD (slower there; BB_EARLY_SUBMIT=force turns it on)\n")
+        return false
+    }
+    device_print("Early submit: on\n")
+    true
+}
+
+/// Submits what is recorded; returns its tick.
+pub fn rast_flush(r: u64) -> u64 needs { RestSys } {
+    let s = guest.r64(r + RAS_SCHEDULER)
+    guest.w32(r + RAS_DRAWS_SINCE_SUBMIT, 0)
+    guest.w64(r + RAS_LAST_SUBMIT, sched_now())
+    rast_drain(r, PIPE_REASON_RASTERIZER, 1509)
+    let tick = sched_tick(s)
+    sched_flush(s)
+    tick
+}
+/// `wher`: C++'s std::source_location of the wait.
+pub fn rast_finish(r: u64, wher: u64) needs { RestSys } {
+    rast_drain(r, PIPE_REASON_RASTERIZER, 1517)
+    sched_finish(guest.r64(r + RAS_SCHEDULER), wher)
+}
+/// After each submission of the game: what the caches do once in a while.
+pub fn rast_on_submit(r: u64) needs { RestSys } {
+    rast_drain(r, PIPE_REASON_RASTERIZER, 1522)
+    if guest.r8(r + RAS_FAULT_PROCESS_PENDING) != 0 {
+        guest.w8(r + RAS_FAULT_PROCESS_PENDING, 0)
+        faults_process()
+    }
+    textures_downloads(r + RAS_TEXTURE_CACHE)
+    textures_collect(r + RAS_TEXTURE_CACHE)
+    arena_collect()
+    staging_tick(guest.r64(r + RAS_RUNTIME) + RUNTIME_STAGING_POOL)
+}
+
+/// Where the profiler's address is, for the tests.
+pub fn rest_profiler() -> u64 { PROF_OBJECT }
+
+/// The ticks at the start of the last 16 frames, then how often how many of them the GPU had not reached.
+const REST_LAG_TICKS: u64 = V_REST + 0xb00
+const REST_LAG_COUNTS: u64 = V_REST + 0xb80
+
+/// At the display pass. With BB_BUFFER_STATS=1, how many frames the GPU is behind.
+@overflow(wrap) pub fn rast_note_frame(r: u64) needs { RestSys } {
+    let profiler = guest.r64(PROF_OBJECT)
+    if profiler != 0 { prof_frame(profiler) }
+    let _ = rest_timed()
+    let frame = guest.add64(guest.r64(REST_FRAMES), 1) + 1
+    if !rest_setting(REST_LAG, b"BB_BUFFER_STATS\0", 0x31) { return }
+    let s = guest.r64(r + RAS_SCHEDULER)
+    let lag: u64 = 0
+    let back: u64 = 1
+    while back < 16 && back < frame {
+        let tick = guest.r64(REST_LAG_TICKS + (frame - back) % 16 * 8)
+        if tick != 0 && !sched_is_free(s, tick) { lag = back }
+        back += 1
+    }
+    guest.w64(REST_LAG_COUNTS + lag * 8, guest.r64(REST_LAG_COUNTS + lag * 8) + 1)
+    guest.w64(REST_LAG_TICKS + frame % 16 * 8, sched_tick(s))
+    if frame % 600 != 0 { return }
+    let line = "GPU lag at frame start (frames not finished: count):"
+    for i in 0u64..17 {
+        let n = guest.r64(REST_LAG_COUNTS + i * 8)
+        if n != 0 { line.push(" $i:$n") }
+        guest.w64(REST_LAG_COUNTS + i * 8, 0)
+    }
+    device_print("$line\n")
+}
