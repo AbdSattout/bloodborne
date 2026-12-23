@@ -8,7 +8,6 @@
 #include "video_core/host_shaders/fsr_easu_comp.h"
 #include "video_core/host_shaders/fsr_rcas_comp.h"
 #include "video_core/host_shaders/post_process_frag.h"
-#include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -108,7 +107,4 @@ void bb_gpu_presenter_new(Frontend::WindowSDL *window, AmdGpu::Liverpool *proces
     static std::unique_ptr<Vulkan::Presenter> presenter;
     presenter = std::make_unique<Vulkan::Presenter>(*window, processor);
 }
-// The rasterizer still tells the frame capture in C++.
-void bb_gpu_capture_display(u64 address) { Vulkan::FrameCapture::AddDisplayBuffer(address); }
-void bb_gpu_capture_flip(u64 address) { Vulkan::FrameCapture::OnFlip(address); }
 }

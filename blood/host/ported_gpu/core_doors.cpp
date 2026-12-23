@@ -20,7 +20,6 @@
 #include "video_core/host_shaders/tiling_micro_64_comp.h"
 #include "video_core/host_shaders/tiling_micro_8_comp.h"
 #include "video_core/host_shaders/tiling_micro_96_comp.h"
-#include "video_core/renderer_vulkan/vk_draw_prep.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include <xxhash.h>
 
@@ -67,43 +66,4 @@ const u32 *bb_gpu_shader_code(u32 which, u64 *bytes) noexcept {
 // Memory of the game that may not be there: 0 then, and `to` is empty.
 u32 bb_gpu_guest_read(void *to, u64 from, u64 bytes) noexcept { return BbGuest::Read(to, from, bytes); }
 u64 bb_gpu_hash(const void *at, u64 bytes, u64 seed) noexcept { return XXH3_64bits_withSeed(at, bytes, seed); }
-}
-
-// ---- the pipeline cache, for a thread that prepares draws (gpu/draw_prep.blood)
-namespace {
-struct Worker {
-    // HAND_ there.
-    struct Hand {
-        const void *key, *stages, *vertex, *attributes, *attributes_end;
-        const void *infos[6];
-    } hand{};
-    Vulkan::PipelineCache *cache{};
-    Vulkan::PipelineSelection sel{};
-    Vulkan::PrepWorker found{};
-};
-} // namespace
-extern "C" {
-Worker *bb_gpu_prep_worker(Vulkan::PipelineCache *cache, const AmdGpu::Regs *regs) noexcept {
-    auto *w = new Worker{.cache = cache};
-    w->sel.regs = regs;
-    w->sel.worker = &w->found;
-    return w;
-}
-u64 bb_gpu_prep_draw(Worker *w) noexcept {
-    auto &[hand, cache, sel, found] = *w;
-    found.stages.clear();
-    found.failed = false;
-    sel.draw_indirect_params = {};
-    if (!cache->PrepareGraphicsPipeline(sel)) return ~0ull;
-    hand.key = &sel.graphics_key;
-    hand.stages = found.stages.data();
-    for (size_t i = 0; i < found.stages.size(); ++i) hand.infos[i] = &found.infos.at(found.stages[i].program);
-    hand.vertex = sel.fetch_shader ? sel.infos[u32(Shader::SwStage::Vertex)] : nullptr;
-    if (hand.vertex) {
-        const auto &attributes = sel.fetch_shader->attributes;
-        hand.attributes = attributes.data();
-        hand.attributes_end = attributes.data() + attributes.size();
-    }
-    return found.stages.size();
-}
 }

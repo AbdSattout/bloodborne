@@ -16,7 +16,6 @@
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #undef private
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
-#include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -49,66 +48,8 @@ BLOOD(void, gpu_rast_update_state, (const Rasterizer *self, const GraphicsPipeli
 // ---- What Blood asks (RASD_ in gpu/rasterizer_outside.blood). No exception leaves a door: Blood's frames cannot be
 // unwound, and the original ended the game too.
 namespace {
-// An explicit instantiation may name a private member.
-template <auto *Member> struct OpenCapture {
-    friend auto *CaptureState() { return Member; }
-};
-auto *CaptureState();
-template struct OpenCapture<&FrameCapture::state>;
-
 template <typename F> u64 Door(F *f) { return reinterpret_cast<u64>(f); }
 template <typename T> u64 At(const T &x) { return reinterpret_cast<u64>(&x); }
-
-enum : u64 { NoteDraw, NoteDispatch, NotePass, NoteSampled, NoteBuffer, NoteConstants, NoteVertices };
-// What the frame capture writes down (BB_CAPTURE_TRIGGER).
-void Captured(u64 what, u64 a, u64 b, u64 c, u64 d, u64 e) noexcept {
-    const auto ptr = [](u64 at) { return reinterpret_cast<const void *>(at); };
-    auto &r = *reinterpret_cast<Rasterizer *>(a);
-    char note[192];
-    switch (what) {
-    case NoteDraw: {
-        const auto &p = *static_cast<const GraphicsPipeline *>(ptr(b));
-        const auto &regs = Rasterizer::stage_regs ? *Rasterizer::stage_regs : r.liverpool->regs;
-        const auto *ps = p.GetStages()[u32(Shader::SwStage::Fragment)];
-        FrameCapture::Draw(p.GetStage(Shader::SwStage::Vertex).pgm_hash, ps ? ps->pgm_hash : 0, regs.num_indices, regs.num_instances.NumInstances());
-        if (const auto &bc = regs.blend_control[0]; bc.enable && regs.color_buffers[0]) {
-            std::snprintf(note, 128, "\n  blend ps %08x idx %u: src %u dst %u func %u z %u%u", u32(ps ? ps->pgm_hash : 0), regs.num_indices, u32(bc.color_src_factor),
-                          u32(bc.color_dst_factor), u32(bc.color_func), u32(regs.depth_control.depth_enable), u32(regs.depth_control.depth_write_enable));
-            FrameCapture::Note(note);
-        }
-        break;
-    }
-    case NoteDispatch: FrameCapture::Dispatch(a, u32(b), u32(c), u32(d)); break;
-    case NotePass: {
-        std::array<const VideoCore::ImageInfo *, AmdGpu::NUM_COLOR_BUFFERS> colors{};
-        for (u32 cb = 0; cb < b; ++cb)
-            if (const auto id = r.cb_descs[cb].first) colors[cb] = &r.texture_cache.GetImage(id).info;
-        FrameCapture::BeginPass(colors.data(), u32(b), r.db_desc.first ? &r.texture_cache.GetImage(r.db_desc.first).info : nullptr);
-        break;
-    }
-    case NoteSampled: FrameCapture::Sampled(*static_cast<const VideoCore::ImageInfo *>(ptr(a)), b != 0); break;
-    case NoteBuffer: {
-        const auto &stage = *static_cast<const Shader::Info *>(ptr(b));
-        const auto &sharp = *static_cast<const AmdGpu::Buffer *>(ptr(d));
-        const u64 base = sharp.base_address;
-        if (!base || !r.memory->IsValidGpuMapping(base, 0)) break;
-        if (r.gbuffer_draw && stage.sw_stage == Shader::SwStage::Vertex) {
-            const auto *f = static_cast<const float *>(ptr(base));
-            std::snprintf(note, sizeof(note), "\n  gb vs %08x slot %u at %#llx size %u stride %u: %g %g %g %g", u32(stage.pgm_hash), u32(c), (unsigned long long)base,
-                          u32(sharp.GetSize()), u32(sharp.GetStride()), f[0], f[1], f[2], f[3]);
-            FrameCapture::Note(note);
-        }
-        if (sharp.GetSize()) FrameCapture::Buffer(stage.pgm_hash, u32(c), base, ptr(base), r.memory->ClampRangeSize(base, sharp.GetSize()));
-        break;
-    }
-    case NoteConstants: FrameCapture::Buffer(static_cast<const Shader::Info *>(ptr(b))->pgm_hash, u32(c), 0, ptr(d), e); break;
-    case NoteVertices:
-        for (const auto *vb = static_cast<const AmdGpu::Buffer *>(ptr(a)), *end = vb + b; vb != end; ++vb) {
-            std::snprintf(note, 128, "\n  gb vb at %#llx size %u stride %u", (unsigned long long)vb->base_address, u32(vb->GetSize()), u32(vb->GetStride()));
-            FrameCapture::Note(note);
-        }
-    }
-}
 
 // The vertices that a draw's indices name and a hash of the indices, for the object motion: vertices to `out` + 44,
 // hash to `out` + 24. Nothing when they are not all mapped.
@@ -138,7 +79,6 @@ void OpenDoors(Rasterizer *self, const Instance &instance) {
     alignas(64) static u8 room[128 << 10];
     const u64 doors[] = {
         At(runtime_disabled_optimizations),
-        reinterpret_cast<u64>(CaptureState()),
         At(BbStats::draws),
         At(BbStats::dispatches),
         At(BbStats::reduced_draws),
@@ -152,8 +92,6 @@ void OpenDoors(Rasterizer *self, const Instance &instance) {
             auto &c = r.buffer_cache;
             return which == 0 ? c.GetGdsBuffer() : which == 1 ? c.GetBdaPageTableBuffer() : which == 2 ? c.GetFaultBuffer() : c.GetNullIndexBuffer();
         }),
-        Door(+[](u64 address) noexcept -> u64 { return FrameCapture::IsDisplayBuffer(address); }),
-        Door(&Captured),
         Door(+[](Rasterizer &r) noexcept -> u64 {
             const char *file = std::getenv("BB_SCENE_DEBUG");
             r.scene_debug_frame = file && std::remove(file) == 0;
@@ -172,7 +110,7 @@ void OpenDoors(Rasterizer *self, const Instance &instance) {
         At(room),
         VerifyInterval(),
     };
-    static_assert(std::size(doors) == 26);
+    static_assert(std::size(doors) == 23);
     gpu_ras_open(self, doors);
 }
 } // namespace
