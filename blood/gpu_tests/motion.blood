@@ -1,0 +1,298 @@
+/// The motion vectors and the scaled scene. Functions of numbers and the draws' history: Blood's against C++'s on
+/// random input. What needs a GPU: ref/motion.cpp has scenarios that use the classes at random and write down what
+/// they see; it is in the original's DLL and in a bbhost.dll built for the test, where Blood is behind the classes:
+///   BB_GPU_OBJECTS=out/quick-ref/gpu_tests_ref_motion_cpp.o bash host/quick.sh
+/// Without that one only the first part runs. The C++ tests of the original (tests/) run on both too.
+namespace gpu_tests
+
+const MOTION_STATS_WORDS: u64 = 7
+
+@overflow(wrap) priv fn motion_random_draw(at: u64, mut r: Random) needs { std.Unsafe } {
+    guest.w64(at, r.below(3).to_u64())
+    guest.w64(at + 8, 0x1000 * r.below(6).to_u64())
+    guest.w64(at + 16, 0x9_0000_0000 + r.below(4).to_u64() * 64)
+    guest.w64(at + 24, r.below(3).to_u64())
+    guest.w32(at + 32, 3 * (1 + r.below(3)))
+    guest.w32(at + 36, if r.below(6) == 0 { r.below(5) } else { 1 })
+    guest.w32(at + 40, if r.below(10) == 0 { r.next() } else { 0 })
+    guest.w32(at + 44, if r.below(30) == 0 { 0x7fff_ff00 + r.below(400) } else { r.below(2) * 100 })
+    guest.w32(at + 48, if r.below(20) == 0 { r.next() } else { r.below(3) * 50 })
+}
+@overflow(wrap) priv fn motion_random_gate(at: u64, mut r: Random) needs { std.Unsafe } {
+    guest.w64(at, r.below(4).to_u64())
+    guest.w64(at + 8, r.below(8).to_u64() * 0x100)
+    guest.w64(at + 16, r.below(2).to_u64())
+    guest.w32(at + 24, 3)
+    guest.w32(at + 28, 1)
+    guest.w32(at + 32, 0)
+    guest.w32(at + 36, r.below(3))
+}
+
+priv fn motion_put_place(at: u64, p: gpu.MotionPlace) needs { std.Unsafe } {
+    guest.w32(at, p.store); guest.w32(at + 4, p.load); guest.w32(at + 8, p.vertices)
+    guest.w32(at + 12, p.instances); guest.w32(at + 16, p.first_vertex); guest.w32(at + 20, p.first_instance)
+}
+
+/// Both work on objects that C++ has made. On the second one C++ takes every third turn: the state must fit both.
+priv fn motion_histories(mut t: Test, mut r: Random) needs { Os, std.Unsafe } {
+    let next = t.original("motion_history_next")
+    let moving = t.original("motion_history_moving")
+    let draw = t.original("motion_history_draw")
+    let make = t.original("motion_history")
+    let input = room(256)
+    let ours = input + 128
+    let theirs = input + 160
+    for capacity in [32u64, 5000, 4 << 20] {
+        let a = Ref.call(make, capacity, 0, 0, 0, 0)
+        let b = Ref.call(make, capacity, 0, 0, 0, 0)
+        for step in 0u64..200_000 {
+            let guest_turn = step % 3 == 0 && capacity == 5000
+            match r.below(100) {
+                0 => {
+                    if guest_turn { let _ = Ref.call(next, a, 0, 0, 0, 0) } else { gpu.motion_next_frame(a) }
+                    let _ = Ref.call(next, b, 0, 0, 0, 0)
+                }
+                op if op < 40 => {
+                    motion_random_gate(input, mut r)
+                    let palette = r.below(3).to_u64()
+                    let x = if guest_turn { Ref.call(moving, a, input, palette, 0, 0) & 255 } else if gpu.motion_moving(a, input, palette) { 1u64 } else { 0 }
+                    t.same("moving, step $step", x, Ref.call(moving, b, input, palette, 0, 0) & 255)
+                }
+                _ => {
+                    motion_random_draw(input, mut r)
+                    if guest_turn { let _ = Ref.call(draw, a, input, ours, 0, 0) } else { motion_put_place(ours, gpu.motion_prepare(a, input)) }
+                    let _ = Ref.call(draw, b, input, theirs, 0, 0)
+                    t.same("draw, step $step: first word that differs", first_difference(ours, theirs, 3), 3)
+                }
+            }
+        }
+        t.same("history's statistics", first_difference(a, b, MOTION_STATS_WORDS), MOTION_STATS_WORDS)
+    }
+}
+
+priv fn motion_history_times(t: Test, mut r: Random) needs { Os, std.Unsafe } {
+    let next = t.original("motion_history_next")
+    let draws = t.original("motion_history_time")
+    let moves = t.original("motion_moving_time")
+    let make = t.original("motion_history")
+    let n = 1500u64
+    let input = room(n * 128)
+    for i in 0..n { motion_random_draw(input + i * 56, mut r); guest.w64(input + i * 56, i); guest.w32(input + i * 56 + 48, 100); guest.w32(input + i * 56 + 40, 0) }
+    let gates = input + n * 64
+    for i in 0..n { motion_random_gate(gates + i * 40, mut r); guest.w64(gates + i * 40, i) }
+    let a = Ref.call(make, 4 << 20, 0, 0, 0, 0)
+    let b = Ref.call(make, 4 << 20, 0, 0, 0, 0)
+    let best = [0xffff_ffff_ffffu64; 4]
+    let sum = 0u64
+    for _ in 0u32..60 {
+        gpu.motion_next_frame(a)
+        let _ = Ref.call(next, b, 0, 0, 0, 0)
+        let at = [0u64; 5]
+        at[0] = std.perf.now_ns()
+        for i in 0..n { sum += gpu.motion_prepare(a, input + i * 56).store.to_u64() }
+        at[1] = std.perf.now_ns()
+        sum += Ref.call(draws, b, input, n, 0, 0)
+        at[2] = std.perf.now_ns()
+        for i in 0..n { if gpu.motion_moving(a, gates + i * 40, i) { sum += 1 } }
+        at[3] = std.perf.now_ns()
+        sum += Ref.call(moves, b, gates, n, 0, 0)
+        at[4] = std.perf.now_ns()
+        for k in 0..4u64 { best[k] = std.num.min(best[k], at[k + 1] - at[k]) }
+    }
+    guest.say("  a draw's history: Blood ${tenths(best[0], n)} ns, C++ ${tenths(best[1], n)} ns; whether bones move: Blood ${tenths(best[2], n)} ns, C++ ${tenths(best[3], n)} ns${if sum == 1 { " " } else { "" }}")
+}
+
+@overflow(wrap) priv fn motion_ranges(mut t: Test, mut r: Random) needs { Os, std.Unsafe } {
+    let get = t.original("motion_ranges_get")
+    let trim = t.original("motion_ranges_trim")
+    let b = Ref.call(t.original("motion_ranges"), 0, 0, 0, 0, 0)
+    let a = room(gpu.RANGES_BYTES)
+    let c = room(64)
+    let out = room(64)
+    let frame = 1000u64
+    for step in 0u64..300_000 {
+        if r.below(200) == 0 { frame += if r.below(10) == 0 { 500 } else { 1 } }
+        if r.below(20_000) == 0 {
+            gpu.motion_range_trim(a, frame)
+            t.same("ranges after a trim", guest.r64(a + gpu.RANGES_SIZE), Ref.call(trim, b, frame, 0, 0, 0))
+        }
+        let key = gpu.IndexKey { address: 0x1000 * r.below(400).to_u64(), count: 3 * r.below(3), index_size: 2 + 2 * r.below(2), base_vertex: (r.below(3) * 100).to_i32() - 100, restart: r.below(2) == 1 }
+        // Sometimes the indices have changed.
+        let topology = key.address + (if r.below(50) == 0 { 7 } else { 0 })
+        guest.w64(c, key.address); guest.w32(c + 8, key.count); guest.w32(c + 12, key.index_size); guest.wi32(c + 16, key.base_vertex)
+        guest.w32(c + 20, if key.restart { 1 } else { 0 }); guest.w32(c + 24, 5); guest.w32(c + 28, 6); guest.w64(c + 32, topology)
+        let found = gpu.motion_range_look(a, key, frame)
+        if !found.1 { gpu.motion_range_scanned(a, found.0, frame, gpu.IndexResult { range: gpu.MotionRange { first: 5, count: 6 }, topology: topology }) }
+        let ours = gpu.motion_range_result(found.0)
+        t.same("index range $step: scanned", if found.1 { 0 } else { 1 }, Ref.call(get, b, c, frame, out, 0) & 255)
+        t.same("index range $step: topology", ours.topology, guest.r64(out + 32))
+        t.same("index range $step: vertices", ours.range.first.to_u64() | (ours.range.count.to_u64() << 32), guest.r64(out + 24))
+    }
+    t.same("index ranges: statistics", first_difference(a, b, 3), 3)
+}
+
+priv fn motion_c_name(s: str) -> Vec<u8> { let b = std.bytes.of_str(s); b.push(0); b }
+priv fn motion_flag(b: bool) -> u64 { if b { 1 } else { 0 } }
+priv fn motion_two(a: u32, b: u32) -> u64 { a.to_u64() | (b.to_u64() << 32) }
+priv fn motion_floats(p: (f32, f32)) -> u64 { motion_two(std.f32.to_bits(p.0), std.f32.to_bits(p.1)) }
+
+@overflow(wrap) priv fn motion_numbers(mut t: Test, mut r: Random) needs { Os, std.Unsafe } {
+    let range = t.original("motion_range")
+    let indices = room(0x1_0000)
+    for _ in 0u32..30_000 {
+        let n = r.below(40).to_u64()
+        let small = r.below(2) == 0
+        let restart = r.below(2) == 0
+        let base: i32 = match r.below(4) { 0 => 0, 1 => r.below(2000).to_i32() - 1000, 2 => 0x7fff_ffff, _ => -0x8000_0000 }
+        for i in 0..n {
+            let v = if r.below(8) == 0 { 0xffff_ffffu32 } else if r.below(20) == 0 { r.next() } else { 1000 + r.below(100) }
+            if small { guest.w16(indices + i * 2, (v & 0xffff).to_u16()) } else { guest.w32(indices + i * 4, v) }
+        }
+        let size = if small { 2u64 } else { 4 }
+        let ours = gpu.motion_indexed_range(indices, n, size, base, restart)
+        t.same("indexed range", motion_two(ours.first, ours.count), Ref.call(range, indices, n, size, (base.to_i64() & 0xffff_ffff).to_u64(), motion_flag(restart)))
+    }
+    let f = t.original("motion_number")
+    for i in 0u32..20_000 { t.same("buffer of $i bytes", gpu.motion_buffer_role(i).to_u64(), Ref.call(f, 0, i.to_u64(), 0, 0, 0)) }
+    for i in 0u32..20_000 {
+        let a = r.below(4000)
+        let b = r.below(8000)
+        t.same("jitter phases $a $b", gpu.motion_jitter_phases(a, b).to_u64(), Ref.call(f, 1, a.to_u64(), b.to_u64(), 0, 0))
+        let preset = r.below(8).to_i32() - 1
+        let s = gpu.scene_size_for(preset, gpu.SceneSize { width: b, height: a })
+        t.same("scene size $preset of ${b}x$a", motion_two(s.width, s.height), Ref.call(f, 2, (preset.to_i64() & 0xffff_ffff).to_u64(), b.to_u64(), a.to_u64(), 0))
+        let packed = if i == 0 { 0 } else { r.next() }
+        let u = gpu.scene_unpack(packed)
+        t.same("unpacked size", motion_two(u.width, u.height), Ref.call(f, 3, packed.to_u64(), 0, 0, 0))
+        t.same("packed size", gpu.scene_pack(gpu.SceneSize { width: a, height: b }).to_u64(), Ref.call(f, 4, a.to_u64(), b.to_u64(), 0, 0) & 0xffff_ffff)
+    }
+    for card in 0u32..0x1_0000 { t.same("SSBO on $card", motion_flag(gpu.motion_uses_ssbo(0x1002, card)), Ref.call(f, 5, 0x1002, card.to_u64(), 0, 0) & 255) }
+    t.same("SSBO on another's card", motion_flag(gpu.motion_uses_ssbo(0x10de, 0x73bf)), Ref.call(f, 5, 0x10de, 0x73bf, 0, 0) & 255)
+    for i in 0u32..16 { t.same("UI background $i", gpu.ui_background(i & 1 != 0, i & 2 != 0, i & 4 != 0, i & 8 != 0).to_u64(), Ref.call(f, 6, i.to_u64(), 0, 0, 0)) }
+    let movies = [0x34e8_a281u64, 0x81d3_36ce, 0x0995_7251, 0x2404_2a9b, 0xa400_228b, 0xbb4d_5f8c, 0xe94b_5b06, 0x9951_d199, 0x4407_2322, 0xa334_a845, 0, 1, 0x1_34e8_a281]
+    for m in movies { t.same("movie shader", motion_flag(gpu.ui_movie_shader(m)), Ref.call(f, 7, m & 0xffff_ffff, m >> 32, 0, 0) & 255) }
+}
+
+/// Run with BB_UI_RES too: C++ reads it once.
+@overflow(wrap) priv fn motion_ui(mut t: Test, mut r: Random) needs { Os, std.Unsafe } {
+    let f = t.original("motion_ui")
+    let c = room(64)
+    let canvas = gpu.ui_canvas()
+    t.same("UI canvas", motion_two(canvas.0, canvas.1), Ref.call(f, 0, c, 0, 0, 0))
+    t.same("UI stage's scale", std.f32.to_bits(gpu.ui_stage_scale()).to_u64(), Ref.call(f, 1, c, 0, 0, 0) & 0xffff_ffff)
+    t.same("sharp UI", motion_flag(gpu.ui_sharp()), Ref.call(f, 2, c, 0, 0, 0) & 255)
+    let widths = [1920u32, 2560, 3840, 1280, 960, canvas.0, 64, 0]
+    let heights = [1080u32, 1440, 2160, 720, 540, canvas.1, 64, 0]
+    for _ in 0u32..100_000 {
+        let i = r.below(8).to_u64()
+        let off = (r.below(5).to_f32() - 2.0) * 0.3 + (if r.below(8) == 0 { r.below(20).to_f32() - 10.0 } else { 0.0 })
+        let w = (widths[i].to_f32() + off) * (if r.below(4) == 0 { -1.0 } else { 1.0 })
+        let h = (heights[if r.below(6) == 0 { r.below(8).to_u64() } else { i }].to_f32() + off) * (if r.below(4) == 0 { -1.0 } else { 1.0 })
+        let g = r.below(5).to_u64()
+        let o = r.below(5).to_u64()
+        let window = r.below(4) == 0
+        let native = r.below(3) != 0
+        guest.wf32(c, w); guest.wf32(c + 4, h); guest.w32(c + 8, if window { 1 } else { 0 }); guest.w32(c + 12, if native { 1 } else { 0 })
+        guest.w32(c + 16, widths[g]); guest.w32(c + 20, heights[g]); guest.w32(c + 24, widths[o]); guest.w32(c + 28, heights[o])
+        t.same("native viewport $w $h", motion_flag(gpu.ui_native_viewport(w, h)), Ref.call(f, 3, c, 0, 0, 0) & 255)
+        t.same("UI scale", motion_floats(gpu.ui_scale(widths[g], heights[g], widths[o], heights[o], native)), Ref.call(f, 4, c, 0, 0, 0))
+        t.same("a draw's UI scale: $w $h", motion_floats(gpu.ui_draw_scale(w, h, window, native, widths[g], heights[g], widths[o], heights[o])), Ref.call(f, 5, c, 0, 0, 0))
+    }
+}
+
+/// The DLL with Blood behind the classes, or 0.
+priv fn motion_blood_doors() -> u64 needs { Os, std.Unsafe } {
+    let host = Ref.load(bridge.wide("bbhost.dll"))
+    if Ref.proc(host, motion_c_name("motion_scenario")) == 0 { 0 } else { host }
+}
+
+priv fn motion_setting(sides: [u64], line: str) needs { Os, std.Unsafe } {
+    let at = guest.cstr(line)
+    for s in sides { let _ = Ref.call(Ref.proc(s, motion_c_name("motion_env")), at, 0, 0, 0, 0) }
+}
+
+priv fn motion_scenario(mut t: Test, blood: u64, name: str, what: u64, seed: u64, steps: u64) needs { Os, std.Unsafe } {
+    let words = 0x80_0000u64
+    let a = room(words * 4)
+    let b = room(words * 4)
+    let door = motion_c_name("motion_scenario")
+    let theirs = Ref.call(Ref.proc(t.reference, door), what, b, words, seed, steps)
+    let ours = Ref.call(Ref.proc(blood, door), what, a, words, seed, steps)
+    t.same("$name: words written", ours, theirs)
+    t.same("$name: anything written", motion_flag(theirs != 0), 1)
+    let n = std.num.min(words, std.num.min(ours, theirs))
+    t.checks += n
+    let i = 0u64
+    let entry = 0u64
+    while i < n && guest.r32(a + i * 4) == guest.r32(b + i * 4) {
+        if guest.r32(a + i * 4) & 0xffff_ff00 == 0xabc0_0000 { entry = i }
+        i += 1
+    }
+    if i < n {
+        t.same("$name: word $i, in entry ${guest.r32(a + entry * 4) & 255} at $entry", guest.r32(a + i * 4).to_u64(), guest.r32(b + i * 4).to_u64())
+        let line = ""
+        for k in 0..16u64 { line.push(" ${std.text.fmt_hex_u64(guest.r32(b + (entry + k) * 4).to_u64(), 1)}") }
+        guest.say("    C++ has$line")
+    }
+    guest.say("  $name: $n words of what was seen")
+    let _ = bridge.Win.free(a, 0, 0x8000)
+    let _ = bridge.Win.free(b, 0, 0x8000)
+}
+
+priv fn motion_on_a_gpu(mut t: Test, blood: u64) needs { Os, std.Unsafe } {
+    let sides = [t.reference, blood]
+    let _ = Ref.call(Ref.proc(blood, motion_c_name("motion_blood")), gpu.DeviceOwn.ready().raw(), vk.TABLE, 0, 0, 0)
+    motion_setting(sides, "BB_OBJECT_MOTION=1")
+    motion_setting(sides, "BB_OBJECT_MOTION_CACHE=0")
+    motion_setting(sides, "BB_SCENE_STENCIL_BITS=0")
+    motion_scenario(mut t, blood, "camera", 5, 0xca3e7a, 600)
+    motion_scenario(mut t, blood, "scene", 0, 0x5ce7e, 1500)
+    motion_scenario(mut t, blood, "scene, recording thread", 1, 0x5ce7f, 1500)
+    motion_scenario(mut t, blood, "objects", 2, 0x0b1ec7, 60_000)
+    motion_setting(sides, "BB_SCENE_STENCIL_BITS=1")
+    motion_scenario(mut t, blood, "scene, stencil by bits", 0, 0x5ce80, 1500)
+    motion_setting(sides, "BB_OBJECT_MOTION_CACHE=1")
+    motion_scenario(mut t, blood, "objects, cached targets", 2, 0x0b1ec8, 60_000)
+    motion_scenario(mut t, blood, "objects, storage buffers", 3, 0x0b1ec9, 30_000)
+    motion_scenario(mut t, blood, "objects, recording thread", 4, 0x0b1eca, 60_000)
+    // The original's own tests: they stop the program, or give 1, when something is wrong.
+    let cache = motion_c_name("motion_cache_test")
+    for side in sides {
+        guest.say("  the tests of tests/ ${if side == blood { "on Blood" } else { "on C++" }}:")
+        for kind in ["tiny", "game", "churn", "destruct", "drain", "lru", "deferred", "budget", "oversized", "split-write", "late-view", "late-image"] {
+            t.same("cache test $kind", Ref.call(Ref.proc(side, cache), guest.cstr(kind), 0, 0, 0, 0) & 0xffff_ffff, 0)
+        }
+        for bits in ["0", "1"] {
+            motion_setting(sides, "BB_SCENE_STENCIL_BITS=$bits")
+            t.same("scene test", Ref.call(Ref.proc(side, motion_c_name("motion_scene_test")), 0, 0, 0, 0, 0) & 0xffff_ffff, 0)
+        }
+        motion_setting(sides, "BB_OBJECT_MOTION_CACHE=0")
+        t.same("cache test without the cache", Ref.call(Ref.proc(side, cache), guest.cstr("churn"), 0, 0, 0, 0) & 0xffff_ffff, 0)
+        motion_setting(sides, "BB_OBJECT_MOTION_CACHE=1")
+        let _ = Ref.call(Ref.proc(side, motion_c_name("motion_flush")), 0, 0, 0, 0, 0)
+    }
+    motion_setting(sides, "BB_SCENE_STENCIL_BITS=0")
+    motion_setting(sides, "BB_OBJECT_MOTION_CACHE=0")
+    let ours = room(128)
+    let theirs = room(128)
+    let times = motion_c_name("motion_times")
+    let _ = Ref.call(Ref.proc(t.reference, times), theirs, 0, 0, 0, 0)
+    let _ = Ref.call(Ref.proc(blood, times), ours, 0, 0, 0, 0)
+    let names = ["PrepareDraw", "Attachment", "SampleProxy", "ProxyCurrent", "PrepareSample", "Eligible, yes", "Eligible, no", "NativeAccess, a clean proxy", "NativeAccess, none", "OnConstants, the frame has one", "OnConstants, others", "Attach", "ClipTransforms"]
+    for i in 0..names.len() {
+        let a = guest.r32(ours + i * 4)
+        let b = guest.r32(theirs + i * 4)
+        guest.say("  ${names[i]}: Blood ${a / 10}.${a % 10} ns, C++ ${b / 10}.${b % 10} ns (through the class)")
+    }
+}
+
+pub fn motion(mut t: Test) needs { Os, std.Unsafe } {
+    let r = Random.new(0x3071_0e5e)
+    motion_histories(mut t, mut r)
+    motion_history_times(t, mut r)
+    motion_ranges(mut t, mut r)
+    motion_numbers(mut t, mut r)
+    motion_ui(mut t, mut r)
+    let blood = motion_blood_doors()
+    if blood != 0 { motion_on_a_gpu(mut t, blood) } else { guest.say("  bbhost.dll has no doors for the test: nothing on a GPU") }
+}
