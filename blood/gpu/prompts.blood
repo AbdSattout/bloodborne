@@ -31,6 +31,8 @@ const PROMPTS_READY: u64 = V_PROMPTS + 28
 // PROMPTS_FONT is at 32 (prompt_icons.blood).
 /// 0 not known yet, 1 off, 2 on.
 const PROMPTS_TRACE: u64 = V_PROMPTS + 36
+/// 0, or the address of a test's function that says which memory is mapped.
+pub const PROMPTS_MAPPED: u64 = V_PROMPTS + 40
 /// The pictures in the game's memory, a list: base, id, and the hash of what is there now (ours or the game's);
 /// anything else there means that the game reused the memory.
 const PROMPTS_ENTRIES: u64 = V_PROMPTS + 64
@@ -53,19 +55,20 @@ const SET_KEYBOARD: u32 = 1
 const SET_PADS: u32 = 2
 const SETS: u32 = 5
 
-/// What the glue has for this piece, beside the font.
 @target(os: "windows")
 pub shareable extern service PromptsC {
-    /// XXH3-64.
-    fn hash(at: u64, bytes: u64) -> u64 = "bb_gpu_prompts_hash";
-    fn mapped(at: u64, bytes: u64) -> i32 = "bb_gpu_prompts_mapped";
-    /// The texture cache forgets what it has of these bytes.
-    fn invalidate(at: u64, bytes: u64) = "bb_gpu_prompts_invalidate";
+    /// A test's own answer to `game_is_mapped` (PROMPTS_MAPPED).
+    @indirect fn mapped(door: u64, at: u64, bytes: u64) -> i32;
     fn file_open(path: u64, mode: u64) -> u64 = "fopen";
     fn file_write(from: u64, size: u64, n: u64, file: u64) -> u64 = "fwrite";
     fn file_close(file: u64) -> i32 = "fclose";
 }
-pub bundle Prompts = { guest.Sys, PromptsC, PromptFont }
+pub bundle Prompts = { AllSys }
+
+priv fn prompts_mapped(at: u64, bytes: u64) -> bool needs { guest.Sys, PromptsC } {
+    let door = guest.r64(PROMPTS_MAPPED)
+    if door == 0 { game_is_mapped(at, bytes) } else { PromptsC.mapped(door, at, bytes) != 0 }
+}
 
 /// Room for one more item in a list (address, count, room) and its address.
 priv fn prompts_more(list: u64, bytes: u64) -> u64 needs { guest.Sys } {
@@ -148,7 +151,7 @@ priv fn prompts_find(base: u64, id: u32) needs { Prompts } {
     let copy = guest.Kernel.calloc(1, PROMPT_BYTES)
     if copy == 0 { return }
     prompts_gather(base, id, copy)
-    if PromptsC.hash(copy, bytes) == PROMPT_HASH[id.to_u64()] {
+    if CountersC.hash(copy, bytes, 0) == PROMPT_HASH[id.to_u64()] {
         guest.Kernel.lock(PROMPTS_LOCK)
         if prompts_entry(base, id) == 0 {
             let _ = guest.Kernel.copy(prompts_keep(SET_GAME, id), copy, bytes)
@@ -170,7 +173,7 @@ pub fn prompts_upload(at: u64, bytes: u64, width: u32, height: u32, levels: u32,
     if prompts_tracing() && bytes <= 256 * 256 * 4 { prompts_trace(at, bytes, width, height, levels, bits) }
     if levels != 1 || bits != 128 { return }
     if width == PROMPT_SIZE && height == PROMPT_SIZE && bytes == PROMPT_BYTES {
-        let hash = PromptsC.hash(at, PROMPT_BYTES)
+        let hash = CountersC.hash(at, PROMPT_BYTES, 0)
         for id in 0u32..PROMPT_ICONS { if PROMPT_HASH[id.to_u64()] == hash { prompts_find(at, id) } }
         return
     }
@@ -193,7 +196,7 @@ priv fn prompts_tracing() -> bool needs { guest.Sys } {
 }
 /// BB_PROMPT_TRACE=1 logs every small texture once and saves its bytes, to find icons drawn from other textures.
 priv fn prompts_trace(at: u64, bytes: u64, width: u32, height: u32, levels: u32, bits: u32) needs { Prompts } {
-    let h = PromptsC.hash(at, bytes)
+    let h = CountersC.hash(at, bytes, 0)
     guest.Kernel.lock(PROMPTS_TRACE_LOCK)
     if prompts_first(PROMPTS_SEEN, h) {
         let hash = std.text.fmt_hex_u64(h, 16)
@@ -370,15 +373,15 @@ pub fn prompts_apply() needs { Prompts } {
     for e in entries {
         let bytes = prompts_bytes(e.id)
         let range = prompts_range(e.id)
-        let same = PromptsC.mapped(e.base + range.0, range.1) != 0
-        if same { prompts_gather(e.base, e.id, there); same = PromptsC.hash(there, bytes) == e.written }
+        let same = prompts_mapped(e.base + range.0, range.1)
+        if same { prompts_gather(e.base, e.id, there); same = CountersC.hash(there, bytes, 0) == e.written }
         // Unmapped, or the game put something else there.
         if !same { written.push(PromptEntry { written: 0, ..e }); continue }
         let target = targets + e.id.to_u64() * PROMPT_BYTES
-        let hash = PromptsC.hash(target, bytes)
+        let hash = CountersC.hash(target, bytes, 0)
         if hash == e.written { continue }
         for p in 0u32..(bytes / 16).to_u32() { let _ = guest.Kernel.copy(e.base + prompts_piece(e.id, p), target + p.to_u64() * 16, 16) }
-        PromptsC.invalidate(e.base + range.0, range.1)
+        game_changed(e.base + range.0, range.1)
         written.push(PromptEntry { written: hash, ..e })
     }
     guest.Kernel.free(targets)
@@ -394,45 +397,14 @@ pub fn prompts_apply() needs { Prompts } {
     guest.Kernel.unlock(PROMPTS_LOCK)
 }
 
-// What C++ still calls (host/ported_gpu/prompts.cpp).
-@target(os: "windows")
-@c_fn("bb_gpu_prompts_configure")
-pub fn prompts_configure_c(inputs: u64, count: i32) { provide { std.Unsafe } { provide { guest.Os, PromptsC, PromptFont } { prompts_configure(inputs, count) } } }
-@target(os: "windows")
-@c_fn("bb_gpu_prompts_configure_pad")
-pub fn prompts_configure_pad_c(buttons: u64, count: i32) { provide { std.Unsafe } { provide { guest.Os } { prompts_configure_pad(buttons, count) } } }
-@target(os: "windows")
-@c_fn("bb_gpu_prompts_input")
-pub fn prompts_input_c(device: u32) { provide { std.Unsafe } { provide { guest.Os } { prompts_input(device) } } }
-@target(os: "windows")
-@c_fn("bb_gpu_prompts_connected")
-pub fn prompts_connected_c(device: u32) { provide { std.Unsafe } { provide { guest.Os } { prompts_connected(device) } } }
+// What the texture cache calls (host/ported_gpu/prompts.cpp).
 @target(os: "windows")
 @c_fn("bb_gpu_prompts_upload")
 pub fn prompts_upload_c(at: u64, bytes: u64, width: u32, height: u32, levels: u32, bits: u32) {
-    provide { std.Unsafe } { provide { guest.Os, PromptsC, PromptFont } { prompts_upload(at, bytes, width, height, levels, bits) } }
-}
-@target(os: "windows")
-@c_fn("bb_gpu_prompts_apply")
-pub fn prompts_apply_c() { provide { std.Unsafe } { provide { guest.Os, PromptsC, PromptFont } { prompts_apply() } } }
-
-@target(os: "windows")
-pub shareable extern service PromptsOwn {
-    @c_symbol("bb_gpu_prompts_configure") fn configure() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_prompts_configure_pad") fn configure_pad() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_prompts_input") fn input() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_prompts_connected") fn connected() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_prompts_upload") fn upload() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_prompts_apply") fn apply() -> std.ffi.CFn<u64>;
+    provide { std.Unsafe } { provide { AllOs } { prompts_upload(at, bytes, width, height, levels, bits) } }
 }
 
-pub fn prompts_ports() -> Vec<guest.Port> needs { PromptsOwn } {
-    [
-        guest.Port { name: "gpu_prompts_configure", at: PromptsOwn.configure().raw() }
-        guest.Port { name: "gpu_prompts_configure_pad", at: PromptsOwn.configure_pad().raw() }
-        guest.Port { name: "gpu_prompts_input", at: PromptsOwn.input().raw() }
-        guest.Port { name: "gpu_prompts_connected", at: PromptsOwn.connected().raw() }
-        guest.Port { name: "gpu_prompts_upload", at: PromptsOwn.upload().raw() }
-        guest.Port { name: "gpu_prompts_apply", at: PromptsOwn.apply().raw() }
-    ]
-}
+@target(os: "windows")
+pub shareable extern service PromptsOwn { @c_symbol("bb_gpu_prompts_upload") fn upload() -> std.ffi.CFn<u64>; }
+
+pub fn prompts_ports() -> Vec<guest.Port> needs { PromptsOwn } { [guest.Port { name: "gpu_prompts_upload", at: PromptsOwn.upload().raw() }] }

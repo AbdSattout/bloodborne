@@ -1,6 +1,5 @@
 // video_core/cache_storage.cpp is gpu/cache_storage.blood now. C++'s vectors and the path stay here.
 #include "port_gpu.h"
-#include "common/elf_info.h"
 #include "video_core/cache_storage.h"
 namespace Storage {
 BLOOD(void, gpu_cache_open, (const char *serial, u64 length))
@@ -15,8 +14,7 @@ BLOOD(void, gpu_cache_each_end, (u64 each))
 BLOOD(const wchar_t *, gpu_cache_driver, ())
 void DataBase::Open() {
     if (opened) return;
-    const auto serial = Common::ElfInfo::Instance().GameSerial();
-    gpu_cache_open(serial.data(), serial.size());
+    gpu_cache_open(nullptr, 0); // the folder of the game that runs
     opened = true;
 }
 void DataBase::Close() { if (opened) { opened = false; gpu_cache_close(); } }

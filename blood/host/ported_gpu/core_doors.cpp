@@ -23,6 +23,11 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include <xxhash.h>
 
+namespace Vulkan {
+extern std::atomic<u64> g_bb_compile_ns;
+extern std::atomic<u32> g_bb_compiles;
+} // namespace Vulkan
+
 // For the recompiler's walk of a shader's tables, which leaves out what faults.
 namespace Common {
 BLOOD(u64, gpu_fault_context, (void *info, u32 what, u64 value))
@@ -43,7 +48,8 @@ void bb_gpu_counters(const void **out) noexcept {
         &Vulkan::Scheduler::direct_recordings, &tracker_faults, &hot_pages, &t_fault_region_wait, &t_gpu_region_wait, &t_upload_lock_held,
         &t_resident, &buffer_upload_bytes, &images_registered, &image_upload_bytes, &fault_tex_skips, &t_fault_tex_wait, &t_fault_tex, &t_refresh,
         &gpu_signal_faults, &write_faults, &t_write_faults, &read_faults, &t_read_faults, &t_protect, &protect_calls, &protect_pages,
-        &protect_revoke_calls, &protect_revoke_pages, wait_sites, &t_image_create,
+        &protect_revoke_calls, &protect_revoke_pages, wait_sites, &Vulkan::g_bb_compiles, &Vulkan::g_bb_compile_ns,
+        &t_image_create,
     };
     std::memcpy(out, all, sizeof(all));
 }

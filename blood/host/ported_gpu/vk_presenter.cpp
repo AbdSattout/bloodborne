@@ -8,6 +8,7 @@
 #include "video_core/host_shaders/fsr_easu_comp.h"
 #include "video_core/host_shaders/fsr_rcas_comp.h"
 #include "video_core/host_shaders/post_process_frag.h"
+#include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -95,7 +96,19 @@ Presenter::Presenter(Frontend::WindowSDL &window_, AmdGpu::Liverpool *liverpool_
     rasterizer->GetUpscaler().SetFrameGenerator(generator);
 }
 Presenter::~Presenter() {
-    rasterizer->GetUpscaler().SetFrameGenerator(nullptr);
+    // Video out's threads end here first: they use what follows.
     gpu_present_close();
+    rasterizer->GetUpscaler().SetFrameGenerator(nullptr);
 }
 } // namespace Vulkan
+
+extern "C" {
+/// The renderer, which lives until the program ends. `processor` is Blood's (gpu/queues.blood).
+void bb_gpu_presenter_new(Frontend::WindowSDL *window, AmdGpu::Liverpool *processor) {
+    static std::unique_ptr<Vulkan::Presenter> presenter;
+    presenter = std::make_unique<Vulkan::Presenter>(*window, processor);
+}
+// The rasterizer still tells the frame capture in C++.
+void bb_gpu_capture_display(u64 address) { Vulkan::FrameCapture::AddDisplayBuffer(address); }
+void bb_gpu_capture_flip(u64 address) { Vulkan::FrameCapture::OnFlip(address); }
+}

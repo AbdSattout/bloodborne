@@ -1,6 +1,6 @@
 /// The game's window: SDL's events for the menu, the controllers, the text dialog and the mouse. From shim/window.cpp.
-/// The object is still C++'s Frontend::WindowSDL, whose size, handle, focus and whether it is open the renderer reads
-/// through inline functions. All of it runs on the window's thread but what says otherwise.
+/// The object has the layout of the C++ class Frontend::WindowSDL, whose size, handle and focus the C++ of the renderer
+/// reads through inline functions. All of it runs on the window's thread but what says otherwise.
 namespace gpu
 
 /// The game's text dialog, under the object's text lock: address, length and room for each text.
@@ -96,20 +96,27 @@ pub shareable extern service WindowSdl {
     fn pad_type(id: u32) -> i32 = "SDL_GetGamepadTypeForID";
     fn pad_name(id: u32) -> u64 = "SDL_GetGamepadNameForID";
     fn pad_type_name(which: i32) -> u64 = "SDL_GetGamepadStringForType";
+    // A test's menu (WINDOW_DOORS).
+    @indirect fn door_entry(door: u64, active: i32, prompt: u64, prompt_bytes: u64, text: u64, bytes: u64);
+    @indirect fn door_area(door: u64, out: u64) -> i32;
+    @indirect fn door_text(door: u64, window: u64);
+    @indirect fn door_event(door: u64, event: u64) -> i32;
+    @indirect fn door_captures(door: u64) -> i32;
 }
-/// The menu, still C++ (host/ported_gpu/window.cpp).
-@target(os: "windows")
-pub shareable extern service WindowHost {
-    fn text_entry(active: i32, prompt: u64, prompt_bytes: u64, @ptr text: [u8], bytes: u64) = "host_window_text_entry";
-    /// x, y, width, height and cursor of the typed line, and the size of the picture they are in.
-    fn text_area(@ptr mut out: [f32]) -> i32 = "host_window_text_area";
-    fn menu_text(window: u64) = "host_window_menu_text";
-    fn menu_event(event: u64) -> i32 = "host_window_menu_event";
-    fn menu_captures() -> i32 = "host_window_menu_captures";
-    /// Sets a std::string.
-    fn string_set(string: u64, at: u64, bytes: u64) = "host_window_string_set";
+/// A test's own menu, or 0 for the one here (overlay.blood): the addresses of its text_entry, text_area, menu_text,
+/// menu_event and menu_captures, with the same arguments.
+pub const WINDOW_DOORS: u64 = V_WINDOW + 0x188
+/// x, y, width, height and cursor of the typed line, and the size of the picture they are in.
+const WINDOW_AREA: u64 = V_WINDOW + 0x1a0
+@inline priv fn window_door(which: u64) -> u64 needs { std.Unsafe } {
+    let doors = guest.r64(WINDOW_DOORS)
+    if doors == 0 { 0 } else { guest.r64(doors + which * 8) }
 }
-pub bundle WindowOs = { AimOs, FilesWin, MouseOs, WindowSdl, WindowHost, PromptsC, PromptFont }
+priv fn menu_captures() -> bool needs { std.Unsafe, WindowSdl } {
+    let door = window_door(4)
+    if door == 0 { overlay_captures() } else { WindowSdl.door_captures(door) != 0 }
+}
+pub bundle WindowOs = { AllOs }
 pub bundle WindowSys = { guest.Sys, WindowOs }
 
 priv fn window_z(s: str) -> Vec<u8> {
@@ -244,10 +251,14 @@ pub fn window_text_begin(this: u64, text: u64, n: u64, prompt: u64, prompt_n: u6
     window_set(this, WINDOW_TEXT_REQUESTED, true)
     guest.Kernel.unlock(this + WINDOW_TEXT_MUTEX)
 }
-/// 0 while typing, 1 accepted, 2 cancelled; `out` is a std::string.
-pub fn window_text_poll(this: u64, out: u64) -> i32 needs { guest.Sys, WindowHost } {
+/// 0 while typing, 1 accepted, 2 cancelled; the text goes to `to`, a C string, as far as it fits in `room` bytes.
+pub fn window_text_poll(this: u64, to: u64, room: u64) -> i32 needs { guest.Sys } {
     guest.Kernel.lock(this + WINDOW_TEXT_MUTEX)
-    WindowHost.string_set(out, guest.r64(WINDOW_TYPED), guest.r64(WINDOW_TYPED + 8))
+    if room != 0 {
+        let n = std.num.min(guest.r64(WINDOW_TYPED + 8), room - 1)
+        if n != 0 { let _ = guest.Kernel.copy(to, guest.r64(WINDOW_TYPED), n) }
+        guest.w8(to + n, 0)
+    }
     let state = guest.ri32(this + WINDOW_TEXT_STATE)
     guest.Kernel.unlock(this + WINDOW_TEXT_MUTEX)
     state
@@ -274,16 +285,25 @@ priv fn window_text_show(this: u64) needs { WindowSys } {
     title.push(0)
     let _ = WindowSdl.title(guest.r64(this + WINDOW_WINDOW), title)
     let n = shown.len()
-    shown.push(0)
-    WindowHost.text_entry(if active { 1 } else { 0 }, guest.r64(WINDOW_PROMPT), guest.r64(WINDOW_PROMPT + 8), shown, n)
+    let text = guest.Kernel.malloc(n + 1)
+    if text == 0 { guest.halt("no memory for the text dialog") }
+    guest.put_bytes(text, shown)
+    let door = window_door(0)
+    if door == 0 { overlay_text_entry(active, guest.r64(WINDOW_PROMPT), guest.r64(WINDOW_PROMPT + 8), text, n) }
+    else { WindowSdl.door_entry(door, if active { 1 } else { 0 }, guest.r64(WINDOW_PROMPT), guest.r64(WINDOW_PROMPT + 8), text, n) }
+    guest.Kernel.free(text)
 }
 
 /// Tells SDL where the typed line is, next to which an input method shows its list (Hanja, kanji).
 priv fn window_text_place(this: u64) needs { WindowSys } {
-    let a: [f32; 7] = [0.0f32; 7]
     let w: i32 = 0
     let h: i32 = 0
-    if WindowHost.text_area(mut a[0..7]) == 0 || a[5] <= 0.0 || a[6] <= 0.0 { return }
+    let door = window_door(1)
+    let there = if door == 0 { overlay_text_area(WINDOW_AREA) } else { WindowSdl.door_area(door, WINDOW_AREA) != 0 }
+    if !there { return }
+    let a: [f32; 7] = [0.0f32; 7]
+    for i in 0u64..7 { a[i] = guest.rf32(WINDOW_AREA + i * 4) }
+    if a[5] <= 0.0 || a[6] <= 0.0 { return }
     if WindowSdl.size(guest.r64(this + WINDOW_WINDOW), mut w, mut h) == 0 { return }
     // The box is drawn in the presented picture's pixels; SDL takes the window's.
     let sx = w.to_f32() / a[5]
@@ -479,17 +499,23 @@ priv fn window_event(this: u64, kind: u32, mut seen: WindowSeen) needs { WindowS
         if kind == EV_TEXT_INPUT || kind == EV_TEXT_EDITING || kind == EV_KEY_DOWN { window_text_event(this, kind); return }
         if kind == EV_PAD_DOWN && guest.r8(EV_PAD_INPUT) < 2 { window_text_button(this, guest.r8(EV_PAD_INPUT) == 0); return }
     }
-    if WindowHost.menu_event(WINDOW_EVENT) != 0 { return }
+    let door = window_door(3)
+    if if door == 0 { overlay_event(WINDOW_EVENT) } else { WindowSdl.door_event(door, WINDOW_EVENT) != 0 } { return }
     if kind == EV_PIXEL_SIZE || kind == EV_RESIZED { window_measure(this) }
     // HDR was switched in Windows, or the window moved to another display.
     if kind == EV_HDR { window_set(this, WINDOW_ON_HDR_DISPLAY, guest.r32(EV_WINDOW_DATA) != 0) }
     if kind == EV_QUIT || kind == EV_CLOSE { window_set(this, WINDOW_IS_OPEN, false) }
 }
 
+priv fn window_menu_text(window: u64) needs { WindowSys } {
+    let door = window_door(2)
+    if door == 0 { overlay_text_input(window) } else { WindowSdl.door_text(door, window) }
+}
+
 /// Handles what has come in; false once the player has closed the window.
 pub fn window_poll(this: u64) -> bool needs { WindowSys } {
     window_text_requests(this)
-    if window_flag(this, WINDOW_TEXT_ACTIVE) { window_text_place(this) } else { WindowHost.menu_text(guest.r64(this + WINDOW_WINDOW)) }
+    if window_flag(this, WINDOW_TEXT_ACTIVE) { window_text_place(this) } else { window_menu_text(guest.r64(this + WINDOW_WINDOW)) }
     let pads = this + WINDOW_PADS
     let seen = WindowSeen { pad_used: false, mouse_seen: false, pad_busy: pads_in_use(pads), pad_turning: pads_sticks(pads, PADS_TURNING) }
     while WindowSdl.poll(WINDOW_EVENT) != 0 { window_event(this, guest.r32(WINDOW_EVENT), mut seen) }
@@ -522,7 +548,7 @@ priv fn window_camera(this: u64) needs { WindowSys } {
 /// The mouse belongs to the game while the mouse mode is on, the window has the focus and neither the menu nor the
 /// text dialog is open.
 priv fn window_capture(this: u64) needs { WindowSys } {
-    let wants = window_flag(this, WINDOW_MOUSE_MODE_ON) && window_flag(this, WINDOW_WINDOW_FOCUSED) && WindowHost.menu_captures() == 0
+    let wants = window_flag(this, WINDOW_MOUSE_MODE_ON) && window_flag(this, WINDOW_WINDOW_FOCUSED) && !menu_captures()
     if wants == window_flag(this, WINDOW_MOUSE_CAPTURED_LAST) { return }
     window_set(this, WINDOW_MOUSE_CAPTURED_LAST, wants)
     let _ = WindowSdl.relative_mode(guest.r64(this + WINDOW_WINDOW), if wants { 1 } else { 0 })
@@ -594,66 +620,4 @@ pub fn window_reload(this: u64) -> i32 needs { guest.Sys } {
         if seen == old { return if old & 0xff != 0 { 1 } else { 0 } }
         old = seen
     }
-}
-
-// What C++ calls (host/ported_gpu/window.cpp).
-@target(os: "windows")
-@c_fn("bb_gpu_window_open")
-pub fn window_open_c(this: u64, w: i32, h: i32, title: u64) { provide { std.Unsafe } { provide { guest.Os, WindowOs } { window_open(this, w, h, title) } } }
-@target(os: "windows")
-@c_fn("bb_gpu_window_close")
-pub fn window_close_c(this: u64) { provide { std.Unsafe } { provide { guest.Os, WindowOs } { window_close(this) } } }
-@target(os: "windows")
-@c_fn("bb_gpu_window_poll")
-pub fn window_poll_c(this: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os, WindowOs } { if window_poll(this) { 1 } else { 0 } } } }
-@target(os: "windows")
-@c_fn("bb_gpu_window_text_begin")
-pub fn window_text_begin_c(this: u64, text: u64, n: u64, prompt: u64, prompt_n: u64) { provide { std.Unsafe } { provide { guest.Os } { window_text_begin(this, text, n, prompt, prompt_n) } } }
-@target(os: "windows")
-@c_fn("bb_gpu_window_text_poll")
-pub fn window_text_poll_c(this: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { guest.Os, WindowHost } { window_text_poll(this, out) } } }
-@target(os: "windows")
-@c_fn("bb_gpu_window_text_cancel")
-pub fn window_text_cancel_c(this: u64) { provide { std.Unsafe } { provide { guest.Os } { window_text_cancel(this) } } }
-@target(os: "windows")
-@c_fn("bb_gpu_window_mouse_take")
-pub fn window_mouse_take_c(this: u64, out: u64) { provide { std.Unsafe } { provide { guest.Os, WindowSdl } { window_mouse_take(this, out) } } }
-@target(os: "windows")
-@c_fn("bb_gpu_window_input")
-pub fn window_input_c(this: u64, available: u32, toggle: i32, reload: i32) { provide { std.Unsafe } { window_input(this, available != 0, toggle, reload) } }
-@target(os: "windows")
-@c_fn("bb_gpu_window_reload")
-pub fn window_reload_c(this: u64) -> i32 { provide { std.Unsafe } { provide { guest.Os } { window_reload(this) } } }
-
-@target(os: "windows")
-pub shareable extern service WindowFns {
-    @c_symbol("bb_gpu_window_open") fn open() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_window_close") fn close() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_window_poll") fn poll() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_window_text_begin") fn text_begin() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_window_text_poll") fn text_poll() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_window_text_cancel") fn text_cancel() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_window_mouse_take") fn mouse_take() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_window_input") fn input() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_window_reload") fn reload() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_aim_at") fn aim_at() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_aim_configure") fn aim_configure() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_aim_locked_on") fn aim_locked_on() -> std.ffi.CFn<u64>;
-}
-
-pub fn window_ports() -> Vec<guest.Port> needs { WindowFns } {
-    [
-        guest.Port { name: "gpu_window_open", at: WindowFns.open().raw() }
-        guest.Port { name: "gpu_window_close", at: WindowFns.close().raw() }
-        guest.Port { name: "gpu_window_poll", at: WindowFns.poll().raw() }
-        guest.Port { name: "gpu_window_text_begin", at: WindowFns.text_begin().raw() }
-        guest.Port { name: "gpu_window_text_poll", at: WindowFns.text_poll().raw() }
-        guest.Port { name: "gpu_window_text_cancel", at: WindowFns.text_cancel().raw() }
-        guest.Port { name: "gpu_window_mouse_take", at: WindowFns.mouse_take().raw() }
-        guest.Port { name: "gpu_window_input", at: WindowFns.input().raw() }
-        guest.Port { name: "gpu_window_reload", at: WindowFns.reload().raw() }
-        guest.Port { name: "gpu_aim_at", at: WindowFns.aim_at().raw() }
-        guest.Port { name: "gpu_aim_configure", at: WindowFns.aim_configure().raw() }
-        guest.Port { name: "gpu_aim_locked_on", at: WindowFns.aim_locked_on().raw() }
-    ]
 }
