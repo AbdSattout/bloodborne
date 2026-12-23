@@ -1,0 +1,412 @@
+/// The presenter's frames and how the game's picture gets into one, from vk_presenter.cpp: images in the window's size,
+/// used in turn, and those that frame generation makes to come before them.
+namespace gpu
+
+/// What frames are composed in: frame generation reads and writes it. The blit into the swapchain's format converts.
+const FRAME_FORMAT: u32 = vk.FORMAT_R8G8B8A8_UNORM
+const FRAME_USAGE: u32 = vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
+const MOST_GENERATED: u32 = 3
+/// Of a FRAME's generated ones.
+const GENERATED_BYTES: u64 = 24
+const GENERATED_ALLOCATION: u64 = 0
+const GENERATED_IMAGE: u64 = 8
+const GENERATED_VIEW: u64 = 16
+
+/// The game's formats of its display buffers.
+const VIDEO_A8B8G8R8_SRGB: u32 = 0x8000_2200
+const VIDEO_A8R8G8B8_SRGB: u32 = 0x8000_0000
+const VIDEO_A2R10G10B10: u32 = 0x8806_0000
+const VIDEO_A2R10G10B10_SRGB: u32 = 0x8800_0000
+const VIDEO_A2R10G10B10_PQ: u32 = 0x8874_0000
+
+// ---- frames
+
+/// The frame's own image and those generated for it.
+priv fn frame_free(frame: u64) needs { PrSys } {
+    frame_free_image(frame)
+    frame_free_generated(frame, 0)
+}
+@inline priv fn frame_free_image(frame: u64) needs { PrSys } {
+    if guest.r64(frame + FRAME_IMAGE_VIEW) != 0 { vk.destroy_image_view(device(), guest.r64(frame + FRAME_IMAGE_VIEW), 0) }
+    if guest.r64(frame + FRAME_IMAGE) != 0 { vk.Vma.destroy_image(allocator(), guest.r64(frame + FRAME_IMAGE), guest.r64(frame + FRAME_ALLOCATION)) }
+}
+
+/// Those after the first `keep`.
+priv fn frame_free_generated(frame: u64, keep: u32) needs { PrSys } {
+    for i in keep..MOST_GENERATED {
+        let at = frame + FRAME_GENERATED + i.to_u64() * GENERATED_BYTES
+        if guest.r64(at + GENERATED_VIEW) != 0 { vk.destroy_image_view(device(), guest.r64(at + GENERATED_VIEW), 0) }
+        if guest.r64(at + GENERATED_IMAGE) != 0 { vk.Vma.destroy_image(allocator(), guest.r64(at + GENERATED_IMAGE), guest.r64(at + GENERATED_ALLOCATION)) }
+        guest.w64(at + GENERATED_ALLOCATION, 0)
+        guest.w64(at + GENERATED_IMAGE, 0)
+        guest.w64(at + GENERATED_VIEW, 0)
+    }
+    guest.w32(frame + FRAME_GENERATED_COUNT, std.num.min(guest.r32(frame + FRAME_GENERATED_COUNT), keep))
+}
+
+priv fn frame_image_info(width: u32, height: u32, flags: u32, usage: u32) -> vk.ImageCreateInfo {
+    vk.ImageCreateInfo {
+        flags: flags
+        image_type: vk.IMAGE_TYPE_2D
+        format: FRAME_FORMAT
+        extent: vk.Extent3D { width: width, height: height, depth: 1 }
+        mip_levels: 1
+        array_layers: 1
+        samples: vk.SAMPLE_COUNT_1_BIT
+        usage: usage
+    }
+}
+priv fn frame_view(image: u64, why: str) -> u64 needs { PrSys } {
+    present_view(image, FRAME_FORMAT, vk.COMPONENT_SWIZZLE_IDENTITY, "vk_platform.h:69 Check", why)
+}
+
+/// Room for the first `count` generated ones, and not for more: at 4K each has 33 MB, and every frame has its own. The
+/// GPU is done with the others, for the frame's fence was waited for. Returns how many there are.
+priv fn frame_make_generated(frame: u64, count: u32) -> u32 needs { PrSys } {
+    let n = std.num.min(count, MOST_GENERATED)
+    frame_free_generated(frame, n)
+    for i in 0u32..n {
+        let at = frame + FRAME_GENERATED + i.to_u64() * GENERATED_BYTES
+        if guest.r64(at + GENERATED_IMAGE) != 0 { continue }
+        let s = vk.Scratch.new(256)
+        let info = s.put(frame_image_info(guest.r32(frame + FRAME_WIDTH), guest.r32(frame + FRAME_HEIGHT), 0,
+            vk.IMAGE_USAGE_STORAGE_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT))
+        let want = s.put(vk.VmaAllocationCreateInfo { usage: vk.VMA_AUTO_PREFER_DEVICE })
+        let image: [u64; 1] = [0]
+        let memory: [u64; 1] = [0]
+        let result = vk.Vma.create_image(allocator(), info, want, mut image, mut memory, 0)
+        guest.Kernel.free(info)
+        if result != vk.SUCCESS {
+            log_error("Render.Vulkan", "vk_presenter.cpp:246 EnsureGenerated", "Frame generation: no memory for the generated frames")
+            frame_free_generated(frame, i)
+            return i
+        }
+        guest.w64(at + GENERATED_ALLOCATION, memory[0])
+        guest.w64(at + GENERATED_IMAGE, image[0])
+        image_name(vk.OBJECT_TYPE_IMAGE, image[0], "Generated frame #${guest.r8(frame + FRAME_ID)}.$i")
+        guest.w64(at + GENERATED_VIEW, frame_view(image[0], "Failed to create generated frame view: vk::Result="))
+    }
+    n
+}
+
+/// Frame generation is off, or cannot take this output (HDR): its memory is given back. After it was switched off the
+/// other frames free theirs when they are next drawn; with HDR the rest is kept.
+priv fn frames_not_generated(mut s: PresentRoom, frame: u64) needs { PrSys, PresenterFns } {
+    frame_free_generated(frame, 0)
+    if present_wanted() { return }
+    if guest.r64(PR_HUDLESS + FRAME_IMAGE) != 0 {
+        // The commands of the frames before may still read it.
+        let words = s.put([guest.r64(PR_HUDLESS + FRAME_IMAGE_VIEW), guest.r64(PR_HUDLESS + FRAME_IMAGE), guest.r64(PR_HUDLESS + FRAME_ALLOCATION), 0u64])
+        let _ = pw_call(PW_LATER, pw(PW_DRAW), 0, PresenterFns.free_later().raw(), words)
+        let _ = guest.Kernel.fill(PR_HUDLESS, 0, FRAME_BYTES)
+    }
+    let _ = pw_call(PW_RELEASE, 0, 0, 0, 0)
+}
+/// Words: a view, and perhaps its image and the image's memory.
+priv fn present_free(words: u64) needs { PrSys } {
+    vk.destroy_image_view(device(), guest.r64(words), 0)
+    if guest.r64(words + 8) != 0 { vk.Vma.destroy_image(allocator(), guest.r64(words + 8), guest.r64(words + 16)) }
+}
+
+/// Another size, or HDR switched.
+priv fn frame_remake(frame: u64, width: u32, height: u32) needs { PrSys } {
+    frame_free(frame)
+    let s = vk.Scratch.new(256)
+    let info = s.put(frame_image_info(width, height, vk.IMAGE_CREATE_MUTABLE_FORMAT_BIT, FRAME_USAGE))
+    let want = s.put(vk.VmaAllocationCreateInfo { flags: vk.VMA_WITHIN_BUDGET, usage: vk.VMA_AUTO_PREFER_DEVICE })
+    let image: [u64; 1] = [0]
+    let memory: [u64; 1] = [0]
+    let result = vk.Vma.create_image(allocator(), info, want, mut image, mut memory, 0)
+    if result == vk.ERROR_OUT_OF_DEVICE_MEMORY {
+        // The texture cache fills the budget on cards with 4 to 8 GB. Past it then, in system memory if need be.
+        let _ = pw_call(PW_OVER_BUDGET, PRESENT_OVER_WITH, 0, 0, 0)
+        guest.w32(want, 0)
+        result = vk.Vma.create_image(allocator(), info, want, mut image, mut memory, 0)
+    }
+    guest.Kernel.free(info)
+    if result != vk.SUCCESS {
+        log(LOG_CRITICAL, "Render.Vulkan", "vk_presenter.cpp:359 RecreateFrame", "Failed allocating texture with error ${present_result(result)}")
+        unreachable("vk_presenter.cpp:360 RecreateFrame", "")
+    }
+    guest.w64(frame + FRAME_IMAGE, image[0])
+    guest.w64(frame + FRAME_ALLOCATION, memory[0])
+    image_name(vk.OBJECT_TYPE_IMAGE, image[0], "Frame image #${guest.r8(frame + FRAME_ID)}")
+    guest.w64(frame + FRAME_IMAGE_VIEW, frame_view(image[0], "Failed to create frame image view: vk::Result="))
+    guest.w32(frame + FRAME_WIDTH, width)
+    guest.w32(frame + FRAME_HEIGHT, height)
+    guest.w8(frame + FRAME_IS_HDR, if sc_hdr() { 1 } else { 0 })
+}
+
+/// A frame that is free, once there is one and the GPU has presented it, in the size that the window wants.
+priv fn frame_take() -> u64 needs { PrSys } {
+    guest.Kernel.lock(PR_LOCK)
+    while guest.r64(PR_FIRST) == guest.r64(PR_LAST) { let _ = guest.Kernel.sleep_on(PR_ARRIVED, PR_LOCK, 0xffff_ffff, 0) }
+    let first = guest.r64(PR_FIRST)
+    let left = guest.r64(PR_LAST) - first - 1
+    let frame = guest.r64(PR_FREE + first % PR_RING * 8)
+    guest.w64(PR_FIRST, first + 1)
+    if log_on(LOG_DEBUG) { log(LOG_DEBUG, "Render.Vulkan", "vk_presenter.cpp:1172 GetRenderFrame", "Got render frame, remaining $left") }
+    guest.Kernel.unlock(PR_LOCK)
+    loop {
+        let result = vk.wait_for_fences(device(), 1, frame + FRAME_PRESENT_DONE, 0, 0xffff_ffff_ffff_ffff)
+        if result == vk.SUCCESS { break }
+        if result == vk.ERROR_DEVICE_LOST {
+            let _ = pw_call(PW_LOST, PRESENT_LOST_AT, 0, 0, 0)
+            assert_failed("vk_presenter.cpp:1193 GetRenderFrame", "Device lost during waiting for a frame")
+        }
+    }
+    let width = guest.r32(PR_WIDTH)
+    let height = guest.r32(PR_HEIGHT)
+    if guest.r32(frame + FRAME_WIDTH) != width || guest.r32(frame + FRAME_HEIGHT) != height || (guest.r8(frame + FRAME_IS_HDR) != 0) != sc_hdr() {
+        frame_remake(frame, width, height)
+    }
+    frame
+}
+
+priv fn frame_give_back(frame: u64) needs { guest.Sys } {
+    guest.Kernel.lock(PR_LOCK)
+    let last = guest.r64(PR_LAST)
+    guest.w64(PR_FREE + last % PR_RING * 8, frame)
+    guest.w64(PR_LAST, last + 1)
+    guest.Kernel.wake(PR_ARRIVED)
+    guest.Kernel.unlock(PR_LOCK)
+}
+/// Every frame is in use: the thread that draws, and with it the game, would wait for the next one.
+priv fn frames_behind() -> bool needs { guest.Sys } {
+    guest.Kernel.lock(PR_LOCK)
+    let none = guest.r64(PR_FIRST) == guest.r64(PR_LAST)
+    guest.Kernel.unlock(PR_LOCK)
+    none
+}
+
+// ---- drawing a frame
+
+/// Before a frame is drawn over: what it held is not kept.
+const PRESENT_BEFORE: PresentUse = PresentUse { stage: vk.PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, access: vk.ACCESS_2_COLOR_ATTACHMENT_READ_BIT, layout: vk.IMAGE_LAYOUT_UNDEFINED }
+const PRESENT_UPSCALED: PresentUse = PresentUse { stage: vk.PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, access: vk.ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, layout: vk.IMAGE_LAYOUT_GENERAL }
+const PRESENT_TO_READ: PresentUse = PresentUse { stage: vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT, access: vk.ACCESS_2_SHADER_READ_BIT, layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }
+const PRESENT_HUDLESS_BEFORE: PresentUse = PresentUse { stage: vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT, access: vk.ACCESS_2_SHADER_READ_BIT, layout: vk.IMAGE_LAYOUT_UNDEFINED }
+
+priv fn present_format(format: u32) -> u32 needs { guest.Sys } {
+    match format {
+        VIDEO_A8B8G8R8_SRGB => vk.FORMAT_R8G8B8A8_SRGB,
+        VIDEO_A8R8G8B8_SRGB => vk.FORMAT_B8G8R8A8_SRGB,
+        VIDEO_A2R10G10B10 | VIDEO_A2R10G10B10_SRGB | VIDEO_A2R10G10B10_PQ => vk.FORMAT_A2R10G10B10_UNORM_PACK32,
+        _ => { unreachable("vk_presenter.cpp:456 GetFrameViewFormat", "Unknown format=$format"); 0 }
+    }
+}
+
+@inline priv fn present_commands(scheduler: u64) -> u64 needs { PrSys } { pw_call(PW_COMMANDS, scheduler, 0, 0, 0) }
+@inline priv fn present_submit(mut s: PresentRoom, scheduler: u64) needs { PrSys } { let _ = pw_call(PW_FLUSH, scheduler, s.put([0u64; 18]), 0, 0) }
+@inline priv fn frame_size(frame: u64) -> PresentSize needs { std.Unsafe } { PresentSize { width: guest.r32(frame + FRAME_WIDTH), height: guest.r32(frame + FRAME_HEIGHT) } }
+
+/// The game's display buffer at `address`, which the attribute group describes, as a frame to present: the thread that
+/// draws records it and submits.
+pub fn present_prepare(group: u64, address: u64) -> u64 needs { PrSys, PresenterFns } {
+    let s = present_room(PRESENT_ROOM_DRAW)
+    let trigger = guest.r64(PR_DUMP)
+    let dump = trigger != 0 && PresentC.remove(trigger) == 0
+    let draw = pw(PW_DRAW)
+    // The upscaler draws the display buffer itself for outputs other than the game's. Both ways: an image or its view,
+    // and its size.
+    let found = s.room(16)
+    let upscaled = pw_call(PW_DISPLAY, address, found, 0, 0) != 0
+    let number = if upscaled { 0 } else { pw_call(PW_FIND, group, address, 0, 0) }
+    let frame = frame_take()
+    let _ = pw_call(PW_END_RENDERING, draw, 0, 0, 0)
+    let commands = present_commands(draw)
+    present_wait_for(mut s, commands, PRESENT_BEFORE, PRESENT_DRAWN, guest.r64(frame + FRAME_IMAGE), PRESENT_ALL_LAYERS)
+    let game_format = guest.r32(group + PORT_GROUP_ATTRIB + PORT_ATTRIBUTE_PIXEL_FORMAT)
+    let format = present_format(game_format)
+    let view: u64 = 0
+    if upscaled {
+        let image = guest.r64(found)
+        // Its alpha is not to blend with the UI.
+        view = present_view(image, format, vk.COMPONENT_SWIZZLE_ONE, "vk_platform.h:66 Check", "vk::Result=")
+        let _ = pw_call(PW_LATER, draw, 0, PresenterFns.free_later().raw(), s.put([view, 0u64, 0, 0]))
+        present_wait_for(mut s, commands, PRESENT_UPSCALED, PRESENT_TO_READ, image, PRESENT_COLOR)
+    } else {
+        if dump {
+            let _ = pw_call(PW_TO_COPY, number, found, 0, 0)
+            present_dump(mut s, commands, guest.r64(found), vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, present_size(guest.r64(found + 8)), "display")
+        }
+        let _ = pw_call(PW_TO_READ, number, format.to_u64(), found, 0)
+        view = guest.r64(found)
+    }
+    let size = present_size(guest.r64(found + 8))
+    guest.wf32(PR_SHAPE, size.width.to_f32() / size.height.to_f32())
+    let hdr = guest.r8(frame + FRAME_IS_HDR) != 0
+    view = fsr_draw(mut s, commands, view, size, frame_size(frame), hdr)
+    // Vulkan has no sRGB kind of the format with 10 bits: such a buffer comes still encoded, and the pass decodes it.
+    guest.w32(PP_SRGB_INPUT, if game_format == VIDEO_A2R10G10B10_SRGB { 1 } else { 0 })
+    // The game is SDR: with HDR on in Windows the desktop decodes the window as sRGB, which the pass makes gamma 2.2.
+    guest.w32(PP_SDR_ON_HDR, if pw_call(PW_ON_HDR_DISPLAY, 0, 0, 0, 0) != 0 && pw_flag(PRESENT_WANT_HDR_GAMMA) { 1 } else { 0 })
+    pp_draw(mut s, commands, view, frame)
+
+    guest.w32(frame + FRAME_GENERATED_COUNT, 0)
+    guest.w8(frame + FRAME_DETACHED_OUTPUT, 0)
+    put_b(SETTINGS_FRAME_GEN_HDR, hdr)
+    if hdr || !present_wanted() {
+        frames_not_generated(mut s, frame)
+        let _ = pw_call(PW_SKIP, 0, 0, 0, 0)
+    } else { commands = present_generate(mut s, commands, frame, format, size) }
+    if dump { present_dump_frame(mut s, commands, frame) }
+
+    let tick = pw_call(PW_TICK, draw, 0, 0, 0)
+    // Generation may finish the frame on another queue.
+    let ticket = s.put([0u64; 2])
+    let _ = pw_call(PW_TICKET, ticket, 0, 0, 0)
+    let detached = guest.r64(ticket) != 0
+    guest.w8(frame + FRAME_DETACHED_OUTPUT, if detached { 1 } else { 0 })
+    guest.w64(frame + FRAME_READY_SEMAPHORE, if detached { guest.r64(ticket) } else { pw_call(PW_SEMAPHORE, draw, 0, 0, 0) })
+    guest.w64(frame + FRAME_READY_TICK, if detached { guest.r64(ticket + 8) } else { tick })
+    present_submit(mut s, draw)
+    present_stay_near(tick)
+    frame
+}
+
+/// The game's commands run at most BB_FRAMES_AHEAD (1) frames ahead of the GPU: where the GPU is the slower one it
+/// finishes frames evenly, and without this bound the commands ran ahead and then stopped wherever something ran out, so
+/// that flips, and the game's time, came in bursts of 12.5 and 25 ms at 80 FPS. 0: no bound.
+priv fn present_stay_near(tick: u64) needs { PrSys } {
+    let ahead = guest.r64(PR_AHEAD)
+    if ahead == 0 { return }
+    let last = guest.r64(PR_TICKS_LAST)
+    let first = guest.r64(PR_TICKS_FIRST)
+    guest.w64(PR_TICKS + last % PR_RING * 8, tick)
+    guest.w64(PR_TICKS_LAST, last + 1)
+    if last + 1 - first <= ahead { return }
+    guest.w64(PR_TICKS_FIRST, first + 1)
+    let _ = pw_call(PW_WAIT, pw(PW_DRAW), guest.r64(PR_TICKS + first % PR_RING * 8), 0, 0)
+}
+
+/// `PresentGenerate` of present_world.h.
+@repr(C) @derive(Copy)
+struct PresentGenerate { commands: u64, color: u64, color_view: u64, hudless: u64, hudless_view: u64, color_usage: u32, width: u32, height: u32, count: u32 }
+
+/// The frames between the one before and this one. Returns the commands to go on with.
+priv fn present_generate(mut s: PresentRoom, commands: u64, frame: u64, format: u32, size: PresentSize) -> u64 needs { PrSys } {
+    // No more than the display can show between two of the game's: Mailbox drops others, and V-Sync would slow the game.
+    let count = std.num.min(frame_make_generated(frame, present_wanted_count()), guest.load32(PR_LIMIT))
+    let whole = frame_size(frame)
+    // The picture before the UI, which goes the same way as the frame. Generation that overlaps with the next frame
+    // still reads it then, so each frame has its own.
+    let target = if pw_call(PW_OVERLAPS, 0, 0, 0, 0) != 0 { guest.r64(PR_HUDLESS_EACH) + guest.r8(frame + FRAME_ID).to_u64() * FRAME_BYTES } else { PR_HUDLESS }
+    let its_size = s.put(0u64)
+    let source = pw_call(PW_HUDLESS, format.to_u64(), its_size, 0, 0)
+    let its = present_size(guest.r64(its_size))
+    let with = count != 0 && source != 0 && its.width == size.width && its.height == size.height
+    if with {
+        if guest.r32(target + FRAME_WIDTH) != whole.width || guest.r32(target + FRAME_HEIGHT) != whole.height || guest.r64(target + FRAME_IMAGE) == 0 {
+            // The commands of the frames before may still read the old one.
+            let _ = pw_call(PW_WAIT_SUBMITTED, pw(PW_DRAW), 0, 0, 0)
+            frame_remake(target, whole.width, whole.height)
+        }
+        present_wait_for(mut s, commands, PRESENT_HUDLESS_BEFORE, PRESENT_DRAWN, guest.r64(target + FRAME_IMAGE), PRESENT_COLOR)
+        let scaled = fsr_draw(mut s, commands, source, its, frame_size(frame), guest.r8(frame + FRAME_IS_HDR) != 0)
+        pp_draw(mut s, commands, scaled, target)
+    }
+    // Also for none: a frame without any begins the sequence anew.
+    let what = s.put(PresentGenerate {
+        commands: commands
+        color: guest.r64(frame + FRAME_IMAGE)
+        color_view: guest.r64(frame + FRAME_IMAGE_VIEW)
+        hudless: if with { guest.r64(target + FRAME_IMAGE) } else { 0 }
+        hudless_view: if with { guest.r64(target + FRAME_IMAGE_VIEW) } else { 0 }
+        color_usage: FRAME_USAGE
+        width: whole.width
+        height: whole.height
+        count: count
+    })
+    // Image and view of each.
+    let outputs = s.put([0u64; 6])
+    for i in 0u64..count.to_u64() {
+        let own = frame + FRAME_GENERATED + i * GENERATED_BYTES
+        guest.w64(outputs + i * 16, guest.r64(own + GENERATED_IMAGE))
+        guest.w64(outputs + i * 16 + 8, guest.r64(own + GENERATED_VIEW))
+    }
+    guest.w32(frame + FRAME_GENERATED_COUNT, (pw_call(PW_GENERATE, what, outputs, 0, 0) & 0xffff_ffff).to_u32())
+    guest.r64(what)
+}
+
+/// A black frame.
+pub fn present_blank(on_present_thread: bool) -> u64 needs { PrSys } {
+    let s = present_room(if on_present_thread { PRESENT_ROOM_SHOW } else { PRESENT_ROOM_DRAW })
+    let frame = frame_take()
+    guest.w32(frame + FRAME_GENERATED_COUNT, 0)
+    guest.w8(frame + FRAME_DETACHED_OUTPUT, 0)
+    let scheduler = pw(if on_present_thread { PW_PRESENT } else { PW_DRAW })
+    let _ = pw_call(PW_END_RENDERING, scheduler, 0, 0, 0)
+    let commands = present_commands(scheduler)
+    let image = guest.r64(frame + FRAME_IMAGE)
+    present_wait_for(mut s, commands, PRESENT_BEFORE, PRESENT_DRAWN, image, PRESENT_COLOR)
+    vk.cmd_begin_rendering(commands, pass_target(mut s, frame))
+    vk.cmd_end_rendering(commands)
+    present_wait_for(mut s, commands, PRESENT_DRAWN, PRESENT_DRAWN_READ, image, PRESENT_COLOR)
+    guest.w64(frame + FRAME_READY_SEMAPHORE, pw_call(PW_SEMAPHORE, scheduler, 0, 0, 0))
+    guest.w64(frame + FRAME_READY_TICK, pw_call(PW_TICK, scheduler, 0, 0, 0))
+    present_submit(mut s, scheduler)
+    frame
+}
+
+// ---- for looking into: BB_FRAME_DUMP_TRIGGER=<file>. When it is there it is removed, and this frame's display buffer,
+// generated frames and output are written to BB_DUMP_DIR (out/dump) as raw 32-bit pixels.
+
+/// The record of one: buffer, memory, where the CPU sees it, its size, and the file's name.
+const DUMP_BUFFER: u64 = 0
+const DUMP_ALLOCATION: u64 = 8
+const DUMP_AT: u64 = 16
+const DUMP_SIZE: u64 = 24
+const DUMP_PATH: u64 = 32
+/// The original's room for a name, with its end.
+const DUMP_PATH_BYTES: u64 = 512
+
+priv fn present_dump(mut s: PresentRoom, commands: u64, image: u64, layout: u32, size: PresentSize, name: str) needs { PrSys, PresenterFns } {
+    let bytes = size.width.to_u64() * size.height.to_u64() * 4
+    let info = s.put(vk.BufferCreateInfo { size: bytes, usage: vk.BUFFER_USAGE_TRANSFER_DST_BIT })
+    let want = s.put(vk.VmaAllocationCreateInfo { flags: vk.VMA_MAPPED | vk.VMA_HOST_RANDOM, usage: vk.VMA_AUTO_PREFER_HOST })
+    let got = s.put(vk.VmaAllocationInfo {})
+    let buffer: [u64; 1] = [0]
+    let memory: [u64; 1] = [0]
+    if vk.Vma.create_buffer(allocator(), info, want, mut buffer, mut memory, got) != vk.SUCCESS { return }
+    let whole = s.put(vk.BufferImageCopy {
+        image_subresource: vk.ImageSubresourceLayers { aspect_mask: vk.IMAGE_ASPECT_COLOR_BIT, layer_count: 1 }
+        image_extent: vk.Extent3D { width: size.width, height: size.height, depth: 1 }
+    })
+    vk.cmd_copy_image_to_buffer(commands, image, layout, buffer[0], 1, whole)
+    let folder = guest.env("BB_DUMP_DIR") ?? ""
+    let path = std.bytes.of_str("${if folder.is_empty() { "out/dump" } else { folder }}/${name}_${format("%03d", [guest.r32(PR_DUMPS).to_u64()])}_${size.width}x${size.height}.raw")
+    let record = guest.Kernel.calloc(1, DUMP_PATH + DUMP_PATH_BYTES)
+    guest.w64(record + DUMP_BUFFER, buffer[0])
+    guest.w64(record + DUMP_ALLOCATION, memory[0])
+    guest.w64(record + DUMP_AT, vk.get<vk.VmaAllocationInfo>(got).p_mapped_data)
+    guest.w64(record + DUMP_SIZE, bytes)
+    guest.put_bytes(record + DUMP_PATH, path[0..std.num.min(path.len(), DUMP_PATH_BYTES - 1)])
+    let _ = pw_call(PW_LATER, pw(PW_DRAW), 1, PresenterFns.dump_later().raw(), s.put([record, 0u64, 0, 0]))
+}
+priv fn present_dump_write(record: u64) needs { PrSys } {
+    let _ = vk.Vma.invalidate(allocator(), guest.r64(record + DUMP_ALLOCATION), 0, 0xffff_ffff_ffff_ffff)
+    let file = PresentC.open(record + DUMP_PATH, PRESENT_WRITE)
+    if file != 0 {
+        let _ = PresentC.write(guest.r64(record + DUMP_AT), 1, guest.r64(record + DUMP_SIZE), file)
+        let _ = PresentC.close(file)
+    }
+    vk.Vma.destroy_buffer(allocator(), guest.r64(record + DUMP_BUFFER), guest.r64(record + DUMP_ALLOCATION))
+    guest.Kernel.free(record)
+}
+
+/// The generated frames, and the one after them as it will be shown.
+priv fn present_dump_frame(mut s: PresentRoom, commands: u64, frame: u64) needs { PrSys, PresenterFns } {
+    let done = s.put(vk.MemoryBarrier2 {
+        src_stage_mask: vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT
+        src_access_mask: vk.ACCESS_2_MEMORY_WRITE_BIT
+        dst_stage_mask: vk.PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+        dst_access_mask: vk.ACCESS_2_TRANSFER_READ_BIT
+    })
+    vk.cmd_pipeline_barrier2(commands, s.put(vk.DependencyInfo { memory_barrier_count: 1, p_memory_barriers: done }))
+    for i in 0u64..guest.r32(frame + FRAME_GENERATED_COUNT).to_u64() {
+        present_dump(mut s, commands, guest.r64(frame + FRAME_GENERATED + i * GENERATED_BYTES + GENERATED_IMAGE), vk.IMAGE_LAYOUT_GENERAL, frame_size(frame), "generated$i")
+    }
+    present_dump(mut s, commands, guest.r64(frame + FRAME_IMAGE), vk.IMAGE_LAYOUT_GENERAL, frame_size(frame), "output")
+    guest.w32(PR_DUMPS, guest.r32(PR_DUMPS) + 1)
+}

@@ -1,0 +1,519 @@
+/// The game's finished pictures on their way to the window, from vk_presenter.cpp: a frame gets the picture in the
+/// window's size on the thread that draws (present_draw.blood), then goes to a swapchain image with the menu over it on
+/// the one that presents, after the frames that frame generation made to come before it. C++ still has the schedulers,
+/// the texture cache, the upscaler, frame generation and the menu (present_world.blood).
+///
+/// Not here: `PrepareLastFrame`, which nothing calls.
+namespace gpu
+
+/// What a game frame's size on the window would be, for the shape of the last picture (f32).
+const PR_SHAPE: u64 = PRESENTER
+const PR_WIDTH: u64 = PRESENTER + 4
+const PR_HEIGHT: u64 = PRESENTER + 8
+/// The FRAMEs, how many, and for each the picture before the UI while generation overlaps; else there is one for all.
+const PR_COUNT: u64 = PRESENTER + 12
+const PR_FRAMES: u64 = PRESENTER + 16
+const PR_HUDLESS_EACH: u64 = PRESENTER + 24
+/// Frames that are neither being drawn nor presented: a ring, its ends counted up for good.
+const PR_LOCK: u64 = PRESENTER + 32
+const PR_ARRIVED: u64 = PRESENTER + 40
+const PR_FIRST: u64 = PRESENTER + 48
+const PR_LAST: u64 = PRESENTER + 56
+/// How many frames the GPU may be behind, and the ticks of the last ones, a ring like that.
+const PR_AHEAD: u64 = PRESENTER + 64
+const PR_TICKS_FIRST: u64 = PRESENTER + 72
+const PR_TICKS_LAST: u64 = PRESENTER + 80
+/// The number of the game frame whose last image is being presented, for the latency's measure.
+const PR_LATENCY_ID: u64 = PRESENTER + 88
+/// Of the presenting thread: when the last game frame came, and the usual time between two in milliseconds (f64).
+const PR_LAST_GAME: u64 = PRESENTER + 96
+const PR_GAME_MS: u64 = PRESENTER + 104
+/// How many generated frames the display can show for each of the game's. The drawing thread reads it.
+const PR_LIMIT: u64 = PRESENTER + 112
+/// Whether the swapchain was made for generated frames.
+const PR_GENERATES: u64 = PRESENTER + 116
+/// The share of a frame's time that presenting takes (f64); how long generation pauses when that is too much, until when.
+const PR_BUSY: u64 = PRESENTER + 120
+const PR_HOLD_SECONDS: u64 = PRESENTER + 128
+const PR_HOLD_UNTIL: u64 = PRESENTER + 136
+/// The current second and its game frames, and the seconds in a row with room for one more generated frame.
+const PR_SECOND: u64 = PRESENTER + 144
+const PR_SECOND_FRAMES: u64 = PRESENTER + 152
+const PR_SECONDS_UP: u64 = PRESENTER + 156
+const PR_HUDLESS: u64 = PRESENTER + 0x100
+const PR_FREE: u64 = PRESENTER + 0x200
+const PR_TICKS: u64 = PRESENTER + 0x400
+const PR_RING: u64 = 64
+
+/// BB_FRAME_DUMP_TRIGGER, a C string or 0, and the number of the next dump.
+const PR_DUMP: u64 = PRESENTER_LASTING
+const PR_DUMPS: u64 = PRESENTER_LASTING + 8
+/// BB_FPS_LOG=1: frame generation's pace. Its sums since when, of the game's frames, those made and those shown, and
+/// of milliseconds (f64) of all and of the last images.
+const PR_TRACE: u64 = PRESENTER_LASTING + 12
+const PR_TRACE_SINCE: u64 = PRESENTER_LASTING + 16
+const PR_TRACE_FRAMES: u64 = PRESENTER_LASTING + 24
+const PR_TRACE_MADE: u64 = PRESENTER_LASTING + 28
+const PR_TRACE_SHOWN: u64 = PRESENTER_LASTING + 32
+const PR_TRACE_BUSY: u64 = PRESENTER_LASTING + 40
+const PR_TRACE_LAST: u64 = PRESENTER_LASTING + 48
+
+/// Vulkan::SubmitInfo: up to four semaphores to wait for with their values, and to signal, and a fence.
+const SUBMIT_WAITS: u64 = 0
+const SUBMIT_WAIT_VALUES: u64 = 32
+const SUBMIT_SIGNALS: u64 = 64
+const SUBMIT_SIGNAL_VALUES: u64 = 96
+const SUBMIT_WAIT_COUNT: u64 = 136
+const SUBMIT_SIGNAL_COUNT: u64 = 140
+
+// ---- the beginning and the end
+
+/// After `swapchain_open` and once C++ has its schedulers: the frames and the passes. Returns the format of the
+/// swapchain's images, and their number << 32, for the menu.
+pub fn presenter_open() -> u64 needs { PrSys } {
+    guest.wf32(PR_SHAPE, 1920.0f32 / 1080.0f32)
+    guest.w32(PR_WIDTH, 1920)
+    guest.w32(PR_HEIGHT, 1080)
+    present_wf(PR_GAME_MS, 16.7)
+    guest.w32(PR_HOLD_SECONDS, 5)
+    let ahead: u64 = 1
+    if ll_text("BB_FRAMES_AHEAD") is .Some(v) { ahead = std.num.max(FilesWin.number(v, 0, 10), 0).to_u64() }
+    // Only as many frames as the swapchain has images are on their way: more ahead than fit here is no limit.
+    guest.w64(PR_AHEAD, std.num.min(ahead, PR_RING - 1))
+    guest.w64(PR_DUMP, if guest.env("BB_FRAME_DUMP_TRIGGER") is .Some(path) { guest.cstr(path) } else { 0 })
+    guest.w32(PR_TRACE, if ll_flag("BB_FPS_LOG") { 1 } else { 0 })
+    let count = guest.r32(SC_COUNT)
+    guest.w32(PR_COUNT, count)
+    guest.w64(PR_FRAMES, guest.Kernel.calloc(count.to_u64(), FRAME_BYTES))
+    guest.w64(PR_HUDLESS_EACH, guest.Kernel.calloc(count.to_u64(), FRAME_BYTES))
+    let s = present_room(PRESENT_ROOM_DRAW)
+    let signaled = s.put(vk.FenceCreateInfo { flags: vk.FENCE_CREATE_SIGNALED_BIT })
+    for i in 0u32..count {
+        let frame = guest.r64(PR_FRAMES) + i.to_u64() * FRAME_BYTES
+        guest.w8(frame + FRAME_ID, i.to_u8())
+        present_check(vk.create_fence(device(), signaled, 0, frame + FRAME_PRESENT_DONE), "create present done fence")
+        frame_give_back(frame)
+    }
+    fsr_open(mut s, count)
+    pp_open(mut s, FRAME_FORMAT)
+    guest.r32(SC_FORMAT).to_u64() | count.to_u64() << 32
+}
+/// Once C++ has frame generation.
+pub fn presenter_ready() needs { PrSys } { guest.w32(PR_GENERATES, if present_wanted() { 1 } else { 0 }) }
+
+/// When the upscaler no longer uses frame generation. `swapchain_close` and `passes_close` come after it.
+pub fn presenter_close() needs { PrSys } {
+    let _ = pw_call(PW_FINISH, pw(PW_DRAW), 0, 0, 0)
+    let _ = pw_call(PW_DRAIN, 0, 0, 0, 0)
+    let _ = pw_call(PW_FINISH, pw(PW_PRESENT), 0, 0, 0)
+    let _ = pw_call(PW_FINISH, pw(PW_FLIP), 0, 0, 0)
+    for which in [PW_DRAW, PW_PRESENT, PW_FLIP] {
+        let result = vk.reset_command_buffer(present_commands(pw(which)), 0)
+        if result != vk.SUCCESS { image_failed("vk_platform.h:56 Check", "vk::Result=", result) }
+    }
+    for i in 0u64..guest.r32(PR_COUNT).to_u64() {
+        let frame = guest.r64(PR_FRAMES) + i * FRAME_BYTES
+        frame_free(frame)
+        vk.destroy_fence(device(), guest.r64(frame + FRAME_PRESENT_DONE), 0)
+        frame_free(guest.r64(PR_HUDLESS_EACH) + i * FRAME_BYTES)
+    }
+    frame_free(PR_HUDLESS)
+    guest.Kernel.free(guest.r64(PR_FRAMES))
+    guest.Kernel.free(guest.r64(PR_HUDLESS_EACH))
+}
+pub fn passes_close() needs { PrSys } {
+    pp_close()
+    fsr_close()
+}
+
+@inline priv fn present_wanted() -> bool needs { PrSys } { pw_call(PW_WANTED, 0, 0, 0, 0) != 0 }
+@inline priv fn present_wanted_count() -> u32 needs { PrSys } { (pw_call(PW_WANTED_COUNT, 0, 0, 0, 0) & 0xffff_ffff).to_u32() }
+
+// ---- showing a frame
+
+/// The game's HDR, where the display and the settings have it.
+pub fn present_set_hdr(on: bool) needs { PrSys } {
+    if guest.r32(SC_HAS_HDR) == 0 { return }
+    if on != sc_hdr() {
+        guest.Kernel.lock(pw(PW_SUBMIT_LOCK))
+        swapchain_set_hdr(on)
+        guest.Kernel.unlock(pw(PW_SUBMIT_LOCK))
+    }
+    guest.w32(PP_HDR, if on { 1 } else { 0 })
+}
+
+/// A new swapchain waits for the whole device, and no other thread may submit to one of its queues meanwhile.
+priv fn present_remake() needs { PrSys } {
+    guest.Kernel.lock(pw(PW_SUBMIT_LOCK))
+    swapchain_remake(present_window())
+    guest.Kernel.unlock(pw(PW_SUBMIT_LOCK))
+}
+
+/// The thread that presents: shows the frame, after those generated for it, evenly over the time between two of the
+/// game's. `again`: it was shown before and stays in use. `of_game`: not a blank one.
+pub fn present_frame(frame: u64, again: bool, of_game: bool) needs { PrSys } {
+    let present = pw(PW_PRESENT)
+    let _ = pw_call(PW_SET_QUEUE, present, pw(if guest.r8(frame + FRAME_DETACHED_OUTPUT) != 0 { PW_PRESENT_QUEUE } else { PW_GRAPHICS_QUEUE }), 0, 0)
+    // A minimized window has no pixels; the swapchain stays until it is back.
+    let window = present_window()
+    if window.width == 0 || window.height == 0 {
+        if !again { frame_give_back(frame) }
+        return
+    }
+    // Another size, or frame generation was switched, which wants one more image.
+    let generates = present_wanted()
+    if window.width != guest.r32(SC_SIZE) || window.height != guest.r32(SC_SIZE + 4) || generates != (guest.r32(PR_GENERATES) != 0) {
+        guest.w32(PR_GENERATES, if generates { 1 } else { 0 })
+        present_remake()
+    }
+
+    let counts = of_game && !again
+    let generated = if again { 0 } else { guest.r32(frame + FRAME_GENERATED_COUNT) }
+    let start = present_now()
+    if counts {
+        let ms = present_ms(start - guest.ri64(PR_LAST_GAME))
+        let usual = present_rf(PR_GAME_MS)
+        if ms > 1.0 && ms < 100.0 { present_wf(PR_GAME_MS, usual + (ms - usual) * 0.1) }
+        guest.wi64(PR_LAST_GAME, start)
+    }
+    // The game never waits for generated frames: they are dropped when every frame is in use.
+    if generated != 0 && frames_behind() { generated = 0 }
+    let step = (present_rf(PR_GAME_MS) / (generated + 1).to_f64() * 1000000.0).to_i64()
+    let shown: u32 = 0
+    while shown < generated {
+        if shown > 0 {
+            if frames_behind() { break }
+            present_wait_until(start + step * shown.to_i64())
+        }
+        let _ = present_image(frame, guest.r64(frame + FRAME_GENERATED + shown.to_u64() * GENERATED_BYTES + GENERATED_IMAGE), false)
+        shown += 1
+    }
+    if shown != 0 && !frames_behind() { present_wait_until(start + step * shown.to_i64()) }
+    let its_own = present_now()
+    let id = if counts { guest.r64(frame + FRAME_LATENCY_ID) } else { 0 }
+    guest.w64(PR_LATENCY_ID, id)
+    ll_watch(id, guest.r64(frame + FRAME_READY_SEMAPHORE), guest.r64(frame + FRAME_READY_TICK))
+    let presented = present_image(frame, guest.r64(frame + FRAME_IMAGE), true)
+    guest.w64(PR_LATENCY_ID, 0)
+    if !presented {
+        // The frame's fence was not reset, so it does not tell when the generated ones were copied.
+        if shown != 0 { let _ = pw_call(PW_FINISH, present, 0, 0, 0) }
+        if !again { frame_give_back(frame) }
+        return
+    }
+    if counts {
+        present_limit(generates, present_ms(present_now() - start))
+        if guest.r32(PR_TRACE) != 0 { present_trace(frame, start, its_own, shown) }
+    }
+    if !again { frame_give_back(frame) }
+    if counts { let _ = pw_call(PW_NEXT_FRAME, 0, 0, 0, 0) }
+}
+
+/// A line every 5 seconds.
+priv fn present_trace(frame: u64, start: i64, its_own: i64, shown: u32) needs { PrSys } {
+    if guest.r64(PR_TRACE_SINCE) == 0 { guest.wi64(PR_TRACE_SINCE, start) }
+    let frames = guest.r32(PR_TRACE_FRAMES) + 1
+    let made = guest.r32(PR_TRACE_MADE) + guest.r32(frame + FRAME_GENERATED_COUNT)
+    let all = guest.r32(PR_TRACE_SHOWN) + shown
+    let end = present_now()
+    let busy = present_rf(PR_TRACE_BUSY) + present_ms(end - start)
+    let last = present_rf(PR_TRACE_LAST) + present_ms(end - its_own)
+    let elapsed = present_seconds(end - guest.ri64(PR_TRACE_SINCE))
+    if elapsed >= 5.0 {
+        let n = frames.to_f64()
+        guest.say(format("Frame generation pacing: %.1f game frames/s, %u generated, %u shown, Present %.2f ms/frame (last image %.2f ms), interval %.2f ms",
+            [real(n / elapsed), made.to_u64(), all.to_u64(), real(busy / n), real(last / n), guest.r64(PR_GAME_MS)]))
+        guest.wi64(PR_TRACE_SINCE, end)
+        frames = 0
+        made = 0
+        all = 0
+        busy = 0.0
+        last = 0.0
+    }
+    guest.w32(PR_TRACE_FRAMES, frames)
+    guest.w32(PR_TRACE_MADE, made)
+    guest.w32(PR_TRACE_SHOWN, all)
+    present_wf(PR_TRACE_BUSY, busy)
+    present_wf(PR_TRACE_LAST, last)
+}
+@inline priv fn present_seconds(ns: i64) -> f64 { ns.to_f64() / 1000000000.0 }
+
+/// After a game frame that took `took` ms to present: how many generated frames the display can show for each of the
+/// game's, and with V-Sync at how many frames the game must stop for them.
+priv fn present_limit(generates: bool, took: f64) needs { PrSys } {
+    let interval = present_rf(PR_GAME_MS)
+    put_f(SETTINGS_GAME_FPS, (1000.0 / interval).to_f32())
+    if !generates {
+        guest.store32(PR_LIMIT, 0)
+        guest.store32(SETTINGS + SETTINGS_FRAME_GEN_NOW, 0)
+        guest.store32(SETTINGS + SETTINGS_FRAME_GEN_FLIP_LIMIT, 0)
+        present_wf(PR_BUSY, 0.0)
+        return
+    }
+    let hz = (pw_call(PW_REFRESH_HZ, 0, 0, 0, 0) & 0xffff_ffff).to_u32()
+    let now = present_now()
+    let before = guest.r32(PR_LIMIT)
+    let limit = before
+    // 60 FPS on 144 Hz have room for one generated frame, on 240 Hz for three. Decided once a second from that
+    // second's game frames, so that single slow ones do not count: down at once when 10% are short, up after two
+    // seconds with 5% to spare.
+    let frames = guest.r32(PR_SECOND_FRAMES) + 1
+    guest.w32(PR_SECOND_FRAMES, frames)
+    let seconds = present_seconds(now - guest.ri64(PR_SECOND))
+    if seconds >= 1.0 {
+        let ratio = hz.to_f64() * seconds / frames.to_f64()
+        guest.wi64(PR_SECOND, now)
+        guest.w32(PR_SECOND_FRAMES, 0)
+        // Not the first one, nor after the game paused.
+        if seconds < 2.0 {
+            let up: u32 = 0
+            if limit > 0 && ratio < (limit + 1).to_f64() * 0.9 {
+                while limit > 0 && ratio < (limit + 1).to_f64() * 0.9 { limit -= 1 }
+            } else if limit < MOST_GENERATED && ratio >= (limit + 2).to_f64() * 0.95 {
+                up = guest.r32(PR_SECONDS_UP) + 1
+                if up >= 2 {
+                    limit += 1
+                    up = 0
+                }
+            }
+            guest.w32(PR_SECONDS_UP, up)
+        }
+    }
+    let fits = set_b(SETTINGS_FRAME_GEN_FIT_DISPLAY)
+    let waits = sc_waits()
+    // As many as chosen, past what the display shows, which is then the newest at each refresh. V-Sync limits the game.
+    if !fits || waits { limit = MOST_GENERATED }
+    // Near 1 presenting holds the game back (V-Sync on a display slower than measured, a GPU too slow): a pause, longer
+    // each time. A frame counts for 1.2 at most: a single hitch is not that, ten slow frames in a row are.
+    let busy = present_rf(PR_BUSY)
+    busy += (pacer_min(took / interval, 1.2) - busy) * 0.1
+    if before != 0 && busy > 0.97 {
+        let hold = if now - guest.ri64(PR_HOLD_UNTIL) > 60_000_000_000 { 5 } else { std.num.min(guest.r32(PR_HOLD_SECONDS) * 2, 120u32) }
+        guest.w32(PR_HOLD_SECONDS, hold)
+        guest.wi64(PR_HOLD_UNTIL, now + hold.to_i64() * 1_000_000_000)
+        guest.say(format("Frame generation: paused for %d s, presenting does not keep up (%.1f of %.1f ms per game frame; FIFO present mode or a slower display?)",
+            [hold.to_u64(), real(took), real(interval)]))
+        busy = 0.0
+    }
+    present_wf(PR_BUSY, busy)
+    if now < guest.ri64(PR_HOLD_UNTIL) { limit = 0 }
+    if limit != before && fits {
+        guest.say(format("Frame generation: %u generated per game frame (display %u Hz, game %.0f FPS)", [limit.to_u64(), hz.to_u64(), real(1000.0 / interval)]))
+    }
+    // V-Sync shows `hz` images a second at most, and each more is one more wait: the game gets as many as leave room
+    // for the generated ones, 72 FPS for twice as many on 144 Hz. Video out keeps it.
+    let stop: u32 = 0
+    if waits && limit != 0 {
+        let count = std.num.min(present_wanted_count(), limit)
+        if count != 0 { stop = hz / (count + 1) }
+    }
+    if guest.swap32(SETTINGS + SETTINGS_FRAME_GEN_FLIP_LIMIT, stop) != stop && stop != 0 {
+        guest.say("Frame generation: V-Sync (FIFO) at $hz Hz: the game is capped at $stop FPS so its frames and the generated ones fit")
+    }
+    guest.store32(PR_LIMIT, limit)
+    guest.store32(SETTINGS + SETTINGS_FRAME_GEN_NOW, limit)
+    guest.store32(SETTINGS + SETTINGS_FRAME_GEN_DISPLAY_HZ, hz)
+}
+
+/// How an image is used around the copy into the window's, for the older kind of barrier.
+@derive(Copy)
+struct PresentCopy { access: u32, layout: u32 }
+const COPY_WRITTEN: PresentCopy = PresentCopy { access: vk.ACCESS_TRANSFER_WRITE_BIT, layout: vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL }
+const COPY_READ: PresentCopy = PresentCopy { access: vk.ACCESS_TRANSFER_READ_BIT, layout: vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL }
+const COPY_DRAWN: PresentCopy = PresentCopy { access: vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT, layout: vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL }
+const COPY_SHOWN: PresentCopy = PresentCopy { access: 0, layout: vk.IMAGE_LAYOUT_PRESENT_SRC_KHR }
+
+@inline priv fn present_barrier(from: PresentCopy, to: PresentCopy, image: u64) -> vk.ImageMemoryBarrier {
+    vk.ImageMemoryBarrier {
+        src_access_mask: from.access
+        dst_access_mask: to.access
+        old_layout: from.layout
+        new_layout: to.layout
+        src_queue_family_index: 0xffff_ffff
+        dst_queue_family_index: 0xffff_ffff
+        image: image
+        subresource_range: PRESENT_ALL_LAYERS
+    }
+}
+
+/// Where a frame goes in the window: as large as fits, in its middle.
+@overflow(wrap) priv fn present_fit(frame: PresentSize, width: u32, height: u32) -> vk.Rect2D {
+    let shape = frame.width.to_f32() / frame.height.to_f32()
+    let wide = width
+    let high = height
+    if shape > width.to_f32() / height.to_f32() { high = (width.to_f32() / shape).to_u32() } else { wide = (height.to_f32() * shape).to_u32() }
+    vk.Rect2D {
+        offset: vk.Offset2D { x: ((width - wide) / 2).to_i32(), y: ((height - high) / 2).to_i32() }
+        extent: vk.Extent2D { width: wide, height: high }
+    }
+}
+
+/// Copies `image`, which is in the General layout, into an image of the window, draws the menu over it and presents that.
+/// `last`: it is the frame itself, whose fence tells when all of its images are done. False when the window gave no image.
+priv fn present_image(frame: u64, image: u64, last: bool) -> bool needs { PrSys } {
+    if !swapchain_acquire() {
+        present_remake()
+        if !swapchain_acquire() {
+            // The window changes its size faster than the GPU follows.
+            log_warning("Render.Vulkan", "vk_presenter.cpp:1014 PresentImage", "Skipping frame!")
+            return false
+        }
+    }
+    let s = present_room(PRESENT_ROOM_SHOW)
+    // Only now: a frame that is skipped keeps its fence signaled, for the wait before it is drawn again.
+    if last {
+        let result = vk.reset_fences(device(), 1, frame + FRAME_PRESENT_DONE)
+        if result != vk.SUCCESS { image_failed("vk_presenter.cpp:1026 PresentImage", "Unexpected error resetting present done fence: ", result) }
+    }
+    let scheduler = pw(PW_PRESENT)
+    let commands = present_commands(scheduler)
+    present_label(mut s, commands, PRESENT_LABEL_SHOW)
+    let own = guest.r64(SC_IMAGES + sc_image())
+    let extent = guest.r64(SC_EXTENT)
+    present_expect(present_size(extent))
+    let copying = vk.PIPELINE_STAGE_TRANSFER_BIT
+    let within = vk.DEPENDENCY_BY_REGION_BIT
+    let before = s.put([
+        present_barrier(PresentCopy { access: 0, layout: vk.IMAGE_LAYOUT_UNDEFINED }, COPY_WRITTEN, own)
+        present_barrier(PresentCopy { access: vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT | vk.ACCESS_SHADER_WRITE_BIT, layout: vk.IMAGE_LAYOUT_GENERAL }, COPY_READ, image)
+    ])
+    vk.cmd_pipeline_barrier(commands, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, copying, within, 0, 0, 0, 0, 2, before)
+    vk.cmd_clear_color_image(commands, own, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, s.put([0.0f32, 0.0, 0.0, 1.0]), 1, s.put(PRESENT_ALL_LAYERS))
+    let cleared = s.put(vk.MemoryBarrier { src_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT, dst_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT })
+    vk.cmd_pipeline_barrier(commands, copying, copying, within, 1, cleared, 0, 0, 0, 0)
+    vk.cmd_blit_image(commands, image, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, own, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, present_blit(mut s, frame_size(frame), present_size(extent)), vk.FILTER_LINEAR)
+    let _ = pw_call(PW_OVERLAY_PRESENTED, 0, 0, 0, 0)
+    let menu = pw_call(PW_OVERLAY_VISIBLE, 0, 0, 0, 0) != 0
+    let after = s.put([
+        present_barrier(COPY_WRITTEN, if menu { PresentCopy { access: vk.ACCESS_COLOR_ATTACHMENT_READ_BIT | vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT, layout: vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL } } else { COPY_SHOWN }, own)
+        present_barrier(COPY_READ, PresentCopy { access: vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT, layout: vk.IMAGE_LAYOUT_GENERAL }, image)
+    ])
+    vk.cmd_pipeline_barrier(commands, copying, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, within, 0, 0, 0, 0, 2, after)
+    if menu {
+        let _ = pw_call(PW_OVERLAY_DRAW, commands, guest.r64(SC_VIEWS + sc_image()), extent, 0)
+        let done = s.put(present_barrier(COPY_DRAWN, COPY_SHOWN, own))
+        vk.cmd_pipeline_barrier(commands, vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk.PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, within, 0, 0, 0, 0, 1, done)
+    }
+    present_label_end(commands)
+
+    let info = s.put([0u64; 18])
+    guest.w64(info + SUBMIT_WAITS, guest.r64(SC_FREE + guest.r32(SC_FRAME).to_u64() * 8))
+    guest.w64(info + SUBMIT_WAIT_VALUES, 1)
+    guest.w64(info + SUBMIT_WAITS + 8, guest.r64(frame + FRAME_READY_SEMAPHORE))
+    guest.w64(info + SUBMIT_WAIT_VALUES + 8, guest.r64(frame + FRAME_READY_TICK))
+    guest.w32(info + SUBMIT_WAIT_COUNT, 2)
+    guest.w64(info + SUBMIT_SIGNALS, guest.r64(SC_READY + sc_image()))
+    guest.w64(info + SUBMIT_SIGNAL_VALUES, 1)
+    guest.w32(info + SUBMIT_SIGNAL_COUNT, 1)
+    // It also covers the generated frames, submitted before on this queue.
+    if last { guest.w64(info + SUBMIT_FENCE, guest.r64(frame + FRAME_PRESENT_DONE)) }
+    let _ = pw_call(PW_FLUSH, scheduler, info, 0, 0)
+
+    let id = if last { guest.r64(PR_LATENCY_ID) } else { 0 }
+    guest.Kernel.lock(pw(PW_SUBMIT_LOCK))
+    ll_present_start(id)
+    if !swapchain_present(mut s, pw_call(PW_QUEUE, scheduler, 0, 0, 0), id) {
+        let size = present_window()
+        if size.width != 0 && size.height != 0 { swapchain_remake(size) }
+    }
+    ll_present_end(id)
+    guest.Kernel.unlock(pw(PW_SUBMIT_LOCK))
+    true
+}
+
+priv fn present_blit(mut s: PresentRoom, frame: PresentSize, window: PresentSize) -> u64 needs { guest.Sys } {
+    let from = vk.Offset3D { x: frame.width.to_i32(), y: frame.height.to_i32(), z: 1 }
+    let place = present_fit(frame, window.width, window.height)
+    let x = place.offset.x
+    let y = place.offset.y
+    let layers = vk.ImageSubresourceLayers { aspect_mask: vk.IMAGE_ASPECT_COLOR_BIT, layer_count: 1 }
+    s.put(vk.ImageBlit {
+        src_subresource: layers
+        src_offsets: [vk.Offset3D {}, from]
+        dst_subresource: layers
+        dst_offsets: [vk.Offset3D { x: x, y: y }, vk.Offset3D { x: x + place.extent.width.to_i32(), y: y + place.extent.height.to_i32(), z: 1 }]
+    })
+}
+
+/// The size the next frames are drawn in: as large as fits the window, in the shape of the game's last picture. Without
+/// a surface, minimized, it stays.
+priv fn present_expect(window: PresentSize) needs { std.Unsafe } {
+    let width = window.width
+    let height = window.height
+    if width == 0 || height == 0 { return }
+    let shape = guest.rf32(PR_SHAPE)
+    if width.to_f32() / height.to_f32() > shape { width = (height.to_f32() * shape).to_u32() } else { height = (width.to_f32() / shape).to_u32() }
+    guest.w32(PR_WIDTH, width)
+    guest.w32(PR_HEIGHT, height)
+}
+
+// ---- for C++
+
+@target(os: "windows")
+@c_fn("bb_gpu_swapchain_open")
+pub fn swapchain_open_c(world: u64) { provide { std.Unsafe } { provide { PrOs } { swapchain_open(world) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_swapchain_close")
+pub fn swapchain_close_c() {
+    provide { std.Unsafe } { provide { PrOs } {
+        swapchain_close()
+        passes_close()
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_present_open")
+pub fn present_open_c() -> u64 { provide { std.Unsafe } { provide { PrOs } { presenter_open() } } }
+@target(os: "windows")
+@c_fn("bb_gpu_present_ready")
+pub fn present_ready_c() { provide { std.Unsafe } { provide { PrOs } { presenter_ready() } } }
+@target(os: "windows")
+@c_fn("bb_gpu_present_close")
+pub fn present_close_c() { provide { std.Unsafe } { provide { PrOs } { presenter_close() } } }
+@target(os: "windows")
+@c_fn("bb_gpu_present_hdr")
+pub fn present_hdr_c(on: u32) { provide { std.Unsafe } { provide { PrOs } { present_set_hdr(on != 0) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_present_prepare")
+pub fn present_prepare_c(group: u64, address: u64) -> u64 { provide { std.Unsafe } { provide { PrOs, PresenterFns } { present_prepare(group, address) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_present_blank")
+pub fn present_blank_c(on_present_thread: u32) -> u64 { provide { std.Unsafe } { provide { PrOs } { present_blank(on_present_thread != 0) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_present_frame")
+pub fn present_frame_c(frame: u64, again: u32, of_game: u32) { provide { std.Unsafe } { provide { PrOs } { present_frame(frame, again != 0, of_game != 0) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_present_free_later")
+pub fn present_free_later_c(words: u64) { provide { std.Unsafe } { provide { PrOs } { present_free(words) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_present_dump_later")
+pub fn present_dump_later_c(words: u64) { provide { std.Unsafe } { provide { PrOs } { present_dump_write(guest.r64(words)) } } }
+
+@target(os: "windows")
+pub shareable extern service PresenterFns {
+    @c_symbol("bb_gpu_swapchain_open") fn swapchain_open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_swapchain_close") fn swapchain_close() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_present_open") fn open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_present_ready") fn ready() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_present_close") fn close() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_present_hdr") fn hdr() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_present_prepare") fn prepare() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_present_blank") fn blank() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_present_frame") fn frame() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_present_free_later") fn free_later() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_present_dump_later") fn dump_later() -> std.ffi.CFn<u64>;
+}
+
+/// gpu_tests gives the same functions to the original's rig, in this order.
+pub fn presenter_ports() -> Vec<guest.Port> needs { PresenterFns } {
+    [
+        guest.Port { name: "gpu_swapchain_open", at: PresenterFns.swapchain_open().raw() }
+        guest.Port { name: "gpu_swapchain_close", at: PresenterFns.swapchain_close().raw() }
+        guest.Port { name: "gpu_present_open", at: PresenterFns.open().raw() }
+        guest.Port { name: "gpu_present_ready", at: PresenterFns.ready().raw() }
+        guest.Port { name: "gpu_present_close", at: PresenterFns.close().raw() }
+        guest.Port { name: "gpu_present_hdr", at: PresenterFns.hdr().raw() }
+        guest.Port { name: "gpu_present_prepare", at: PresenterFns.prepare().raw() }
+        guest.Port { name: "gpu_present_blank", at: PresenterFns.blank().raw() }
+        guest.Port { name: "gpu_present_frame", at: PresenterFns.frame().raw() }
+    ]
+}
