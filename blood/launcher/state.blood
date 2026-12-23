@@ -1,0 +1,192 @@
+/// What the window knows, and what happens when something is pressed.
+namespace launcher
+
+@derive(Copy, Eq) pub enum Page { Home, Settings }
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Go { page: Page }
+    PickGame
+    Install
+    Play
+    Update
+    Check
+    Fullscreen { on: bool }
+    /// A `bbport.ini` value: which setting, and which of its choices.
+    Choose { setting: u64, choice: u64 }
+    OpenSaves
+    OpenLog
+    Dismiss
+}
+
+/// A setting in `bbport.ini`, as a row of choices.
+pub struct Choices { pub key: str, pub title: str, pub otherwise: str, pub labels: Vec<str>, pub values: Vec<str> }
+
+pub fn all_choices() -> Vec<Choices> {
+    [
+        Choices {
+            key: "output_res", title: "Resolution", otherwise: "1920x1080"
+            labels: ["720p", "1080p", "1440p", "4K", "Ultrawide 1440p"], values: ["1280x720", "1920x1080", "2560x1440", "3840x2160", "3440x1440"]
+        }
+        Choices { key: "fps_mode", title: "Frame rate", otherwise: "60", labels: ["30", "60", "90", "Unlocked"], values: ["30", "60", "90", "uncap"] }
+        Choices { key: "upscaler", title: "Upscaler", otherwise: "fsr3", labels: ["DLSS", "FSR 4", "FSR 3.1", "None"], values: ["dlss", "fsr4", "fsr3", "taa"] }
+        Choices { key: "preset", title: "Upscaler quality", otherwise: "1", labels: ["Native", "Quality", "Balanced", "Performance"], values: ["0", "1", "2", "3"] }
+        Choices { key: "show_fps", title: "Frame rate counter", otherwise: "1", labels: ["Off", "On"], values: ["0", "1"] }
+    ]
+}
+
+pub struct State {
+    pub host: u64 = 0
+    pub window: u64 = 0
+    pub data: str
+    pub settings: Settings = Settings {}
+    pub ini: Ini = Ini { lines: [] }
+    pub page: Page = .Home
+    /// The game's title and version, once its folder is known and right.
+    pub game: str = ""
+    pub has_port: bool = false
+    pub installing: bool = false
+    pub art: ui.ImageId = ui.ImageId.none()
+    pub art_w: u32 = 16
+    pub art_h: u32 = 9
+    pub version: str = ""
+    pub release: Option<Release> = .None
+    pub updating: bool = false
+    pub got: u64 = 0
+    /// The running preparation steps, and whether the game itself has been entered.
+    pub process: u64 = 0
+    /// How the steps ended; they can end a moment before the mutex is free.
+    pub ended: u32 = 0
+    pub playing: bool = false
+    pub entered: bool = false
+    pub notice: str = ""
+    pub notice_log: bool = false
+    pub looked: u64 = 0
+    pub checked: u64 = 0
+    pub messages: Vec<Msg> = []
+    pub dirty: bool = false
+    pub quitting: bool = false
+}
+
+pub fn open_state() -> State needs { win.Os, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let data = data_folder()
+    let s = State { data: data.clone(), version: installed(), has_port: has_port(data) }
+    s.settings = try { std.json.decode<Settings>(read_text("${data}\\launcher.json"))? } catch { std.json.Bad { .. } => Settings {} }
+    s.read_ini()
+    first_choices(mut s.ini, win.Api.system_metric(0), win.Api.system_metric(1), win.graphics_cards())
+    s.game = try { look_at_game(s.settings.game)? } catch { Trouble { .. } => "" }
+    s.playing = playing()
+    s.entered = s.playing
+    s
+}
+
+/// Takes over what the menu in the game wrote.
+priv fn State.read_ini(mut s: State) needs { std.sys.Fs } {
+    let text = read_text("${s.data}\\bbport.ini")
+    if text != "" { s.ini = Ini.parse(text) }
+}
+
+priv fn State.save(mut s: State) needs { std.sys.Fs } {
+    let there = try { std.sys.Fs.make_dir_all(s.data)?; true } catch { std.sys.IoError { .. } => false }
+    if !there || !write_text("${s.data}\\launcher.json", std.json.encode(s.settings)) || !write_text("${s.data}\\bbport.ini", s.ini.text()) {
+        s.say("Could not save the settings.")
+    }
+}
+
+priv fn State.say(mut s: State, text: str) { s.notice = text.clone(); s.notice_log = false }
+
+pub fn State.on(mut s: State, d: Desk, msg: Msg) needs { win.Os, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    match msg {
+        .Go(page) => { s.read_ini(); s.page = page; s.notice = "" }
+        .PickGame => {
+            let folder = win.pick_folder(s.window)
+            if folder == "" { return }
+            let found = try { look_at_game(folder)? } catch { Trouble { why } => { s.say(why); return } }
+            s.settings.game = folder.clone()
+            s.game = found
+            s.notice = ""
+            s.save()
+            d.add(.Art { game: folder })
+            if !s.has_port { s.install(d) }
+        }
+        .Install => s.install(d)
+        .Play => {
+            if s.playing || s.installing || s.updating { return }
+            s.notice = ""
+            s.read_ini()
+            s.save()
+            s.process = try { start_game(s.data, s.settings, s.ini)? } catch { Trouble { why } => { s.say(why); return } }
+            s.playing = true
+            s.entered = false
+            s.ended = 0
+        }
+        .Update => if !s.updating && !s.playing && !s.installing { if s.release is .Some(r) { d.add(.Fetch { release: r.clone() }); s.updating = true; s.got = 0 } }
+        .Check => { d.add(.Check { asked: true }); s.say("Checking for updates") }
+        .Fullscreen(on) => { s.settings.fullscreen = on; s.save() }
+        .Choose { setting, choice } => { let c = all_choices(); s.ini.set(c[setting].key, c[setting].values[choice]); s.save() }
+        .OpenSaves => { let f = "${s.data}\\user\\savedata"; let _ = try { std.sys.Fs.make_dir_all(f)?; true } catch { std.sys.IoError { .. } => false }; win.open_path(f, "") }
+        .OpenLog => win.open_path("notepad.exe", "\"${s.data}\\run.log\"")
+        .Dismiss => s.notice = ""
+    }
+}
+
+priv fn State.install(mut s: State, d: Desk) needs { win.Os } {
+    if s.installing { return }
+    s.installing = true
+    s.got = 0
+    s.notice = ""
+    d.add(.Port { data: s.data.clone() })
+}
+
+/// How long the window may sleep, in milliseconds.
+pub fn State.patience(s: State) -> u64 { if s.installing || s.updating || !s.settled() { 50 } else { 250 } }
+
+/// The picture still has to arrive.
+priv fn State.settled(s: State) -> bool { s.game == "" || !s.art.is_none() }
+
+const HALF_HOUR: u64 = 1_800_000
+
+/// Looks at what changed since the last turn.
+pub fn State.tick(mut s: State, d: Desk) needs { win.Os, std.Unsafe, std.sys.Fs, ui.WindowHost } {
+    let now = win.Api.tick()
+    if now - s.checked > HALF_HOUR && !s.updating { s.checked = now; d.add(.Check { asked: false }) }
+    if now - s.looked > 500 { s.looked = now; s.look_at_process() }
+    let (done, got) = d.inbox.with { mut i => (std.mem.take(mut i.done), i.got) }
+    if got != s.got || done.len() > 0 { s.dirty = true }
+    s.got = got
+    for r in move done { s.take(move r) }
+}
+
+priv fn State.look_at_process(mut s: State) needs { win.Os, std.sys.Fs } {
+    if s.process != 0 && win.Api.wait(s.process, 0) == 0 {
+        let _ = win.Api.exit_code(s.process, mut s.ended)
+        let _ = win.Api.close(s.process)
+        s.process = 0
+    }
+    // A restart from the game's menu starts new steps, which hold the same mutex.
+    let on = s.process != 0 || playing()
+    if on && !s.entered && read_text("${s.data}\\run.log").contains("Entering original x86-64 code") { s.entered = true; s.dirty = true }
+    if on == s.playing { return }
+    s.playing = on
+    s.dirty = true
+    if !on && s.ended != 0 { s.say(if s.entered { "The game stopped unexpectedly." } else { "The game did not start." }); s.notice_log = true }
+}
+
+priv fn State.take(mut s: State, move r: Done) needs { win.Os, std.sys.Fs, ui.WindowHost } {
+    match move r {
+        .Checked { release, asked } => {
+            let found = release.is_some()
+            s.release = move release
+            if asked { s.say(if found { "An update is ready: go back and press Update." } else if s.version == "" { "This is a development copy; it does not update." } else { "This is the newest version." }) }
+        }
+        .Fetched(package) => { install(package); s.quitting = true }
+        .PortReady => { s.installing = false; s.has_port = true }
+        .Art { w, h, rgba } => {
+            s.art = ui.ImageId { raw: ui.WindowHost.image(s.host, s.art.raw.to_u64(), rgba.view_of(), w.to_u64(), h.to_u64()).to_u32() }
+            s.art_w = w
+            s.art_h = h
+        }
+        .Failed(why) => { s.installing = false; s.updating = false; s.say(why) }
+        .Nothing => {}
+    }
+}

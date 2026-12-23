@@ -1,0 +1,373 @@
+/// Starts Bloodborne: `bb-blood.exe boot.bin [--app0 dir] [--user dir] [--patches file] [...]`.
+namespace loader
+
+/// The guest's main thread runs on this program's loader thread. Guest code has no stack probes, so
+/// all of its stack is committed.
+const MAIN_STACK: u64 = 0x100_0000
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { Os, std.sys.Host } {
+        if std.os.args().len() == 0 {
+            std.sys.Stdio.eprintln("Usage: bb-blood boot.bin [--cpu-only] [--strict-imports] [--content-profile file] [--app0 dir] [--user dir] [--patches file] [--timeout seconds]")
+            return 1
+        }
+        if !bridge.claim_range() {
+            std.sys.Stdio.eprintln("ERROR: the PS4 address range is taken in this process")
+            return 21
+        }
+        if bridge.Win.alloc(STATE, PAGE, 0x3000, 4) != STATE { stop("cannot place the loader's state") }
+        let _ = bridge.Win.wait(bridge.Win.thread(0, MAIN_STACK, Own.main_thread(), 0, 0, 0), 0xffff_ffff)
+        1
+    } }
+}
+
+struct Options {
+    boot: str
+    cpu_only: bool = false
+    strict: bool = false
+    content: str = ""
+    app0: str = ""
+    user: str = "user"
+    patches: str = ""
+}
+
+fn options() -> Options needs { Os, std.sys.Host } {
+    let args = std.os.args()
+    let o = Options { boot: args[0].clone() }
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--cpu-only" { o.cpu_only = true; i += 1; continue }
+        if a == "--strict-imports" { o.strict = true; i += 1; continue }
+        let value = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        match a {
+            "--content-profile" => { o.content = value },
+            "--app0" => { o.app0 = value },
+            "--user" => { o.user = value },
+            "--patches" => { o.patches = value },
+            "--timeout" => {},
+            _ => stop("unknown option: $a"),
+        }
+        i += 2
+    }
+    o
+}
+
+fn read_file(path: str, what: str) -> Vec<u8> needs { Os, std.sys.Host } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { stop("cannot open $what: $path"); [] } }
+}
+
+@target(os: "windows")
+@c_fn("bb_main_thread")
+pub fn main_thread(_arg: u64) -> u32 {
+    provide { std.Unsafe } { provide { Os, std.sys.Host } { run() } }
+    1
+}
+
+fn run() needs { Os, std.sys.Host, std.Unsafe } {
+    // The C side prints through stdio: unbuffered, so its lines and Blood's keep their order.
+    let _ = Host.setvbuf(Host.iob(1), 0, 4, 0)
+    say("Loader: written in Blood")
+    let o = options()
+    Host.memory_reserve()
+    let tcb_offset = Host.tcb_offset()
+    Host.set_restart(Own.restart())
+
+    if o.content != "" {
+        let d = read_file(o.content, "content profile")
+        if d.len() != 28 || !d[0..8].eq(b"BBCONT01") { stop("invalid content profile") }
+        let words: Vec<u32> = [std.bytes.load_u32_le(d, 8 + i * 4) for i in 0..5]
+        Host.content(words)
+    }
+    let sfo_data: Vec<u8> = if o.app0 == "" { [] } else { std.sys.Fs.read("${o.app0}/sce_sys/param.sfo") catch { std.sys.IoError { .. } => [] } }
+    let user = cstr(o.user)
+    if o.app0 != "" {
+        let app0 = cstr(o.app0)
+        Host.files(app0, user)
+        let serial = sfo_text(sfo_data, "TITLE_ID", "")
+        let saves = sfo_text(sfo_data, "INSTALL_DIR_SAVEDATA", serial)
+        if saves != "" { Host.saves(cstr(saves)) }
+        Host.net_configure(app0, cstr(serial), cstr(sfo_text(sfo_data, "TITLE", "")), cstr(sfo_text(sfo_data, "APP_VER", "")))
+    }
+    Host.gpu_register_kernel()
+    let _ = bridge.Win.on_fault(1, Own.fault())
+    let _ = bridge.Win.on_unhandled(Own.unhandled())
+
+    let file = read_file(o.boot, "boot file; run prepare.py first")
+    let boot = parse(file, o.strict) catch { BadBoot { why } => { stop(why); return } }
+    Host.start(if o.strict { 0 } else { boot.capabilities })
+
+    // The image, below the PS4 range so that the game's 40-bit pointers reach it.
+    let image = Host.low_map(round_page(boot.size), 3)
+    if image == 0 { stop("cannot place the game image") }
+    let _ = bridge.Win.copy_in(image, file[boot.image_at..boot.image_at + boot.size], boot.size)
+    set_state(S_IMAGE_SIZE, boot.size)
+    set_state(S_IMAGE, image)
+    let names = Host.calloc(boot.bindings.len() + 1, NAME_BYTES)
+    let _ = bridge.Win.copy_in(names, file[boot.names_at..boot.names_at + boot.bindings.len() * NAME_BYTES], boot.bindings.len() * NAME_BYTES)
+    set_state(S_NAMES, names)
+    set_state(S_IMPORTS, boot.bindings.len())
+    set_state(S_MODULES, boot.modules.len())
+    for i in 0..boot.modules.len() {
+        set_state(S_MODULES + 1 + i * 2, boot.modules[i].base)
+        set_state(S_MODULES + 2 + i * 2, boot.modules[i].size)
+    }
+    Host.rebirth_image(image)
+    Host.gpu_menu_image(image)
+    Host.discord_start(image)
+    if !o.cpu_only { start_gpu(boot, sfo_data, image, user) }
+
+    // Adapters, then one trap per import for those nobody provides.
+    let code = bridge.Win.alloc(0, 0x1_0000, 0x3000, 4)
+    let at = code
+    let enter = bridge.put(mut at, bridge.host_to_guest())
+    let guest_exit = bridge.put(mut at, bridge.guest_to_host("", Own.guest_exit().raw()))
+    let unresolved = bridge.put(mut at, bridge.guest_to_host_variadic(Own.unresolved().raw()))
+    let linked = link(boot, file, image, unresolved)
+    protect(code, 0x1_0000, 5)
+
+    // The hang check reads the game's code before the patches change it.
+    Host.gpu_hang_image(image, boot.size)
+    if o.patches != "" {
+        apply_patches(read_file(o.patches, "patch file"), boot, image) catch { BadBoot { why } => stop(why) }
+    }
+    Host.gpu_frame_rate(image, boot.size)
+    Host.gpu_menu_prepare(image)
+    Host.chalice_prepare(image, boot.size)
+    say("Guest TCB loads redirected to the TEB TLS slot: ${redirect_tcb(boot, image, tcb_offset.to_u64())}")
+    protect_image(boot, image)
+    say("Mapped ${boot.size} bytes, ${boot.segments.len()} segments; applied ${boot.relocs.len()} relocations; ${linked} imports found")
+
+    if boot.linked {
+        for m in boot.modules {
+            if m.tls_module != 0 { Host.module_tls(m.tls_module, image + m.tls_address, m.tls_filesz, m.tls_memsz) }
+        }
+        let t = boot.main_tls
+        Host.main_tls(image + t.address, t.filesz, t.memsz, t.align)
+        Host.attach_main()
+        Host.procparam(image + boot.procparam)
+        // Dependencies start in link order, libc first, as the PS4's dynamic linker does.
+        for i in 0..boot.modules.len() {
+            let init = boot.modules[i].init
+            say("Starting linked module $i at image offset 0x${hex(init)}; native bindings=${boot.bound}")
+            let regs: [u64; 11] = [0u64; 11]
+            let result = Own.enter(enter, image + init, mut regs[0..11]) & 0xffff_ffff
+            say("Module $i initializer returned $result")
+            if result != 0 { stop("module initializer failed") }
+        }
+    }
+    Host.net_start()
+    say("Entering original x86-64 code at guest offset 0x${hex(boot.entry)}, from Blood")
+    set_state(S_ENTERED, 1)
+    // The PS4's start parameters: argc, then argv.
+    let params = Host.calloc(3, 8)
+    let _ = bridge.Win.poke(params, [1, cstr("/app0/eboot.bin"), 0], 24)
+    let regs: [u64; 11] = [0u64; 11]
+    regs[0] = params
+    regs[1] = guest_exit
+    let _ = Own.enter(enter, image + boot.entry, mut regs[0..11])
+    stop("entry unexpectedly returned")
+}
+
+fn start_gpu(boot: Boot, sfo_data: Vec<u8>, image: u64, user: u64) needs { Os, std.sys.Host } {
+    let attributes = match sfo(sfo_data, "ATTRIBUTE") { .Some(v) => if v.len() >= 4 { std.bytes.load_u32_le(v, 0).to_u64() } else { 0 }, .None => 0 }
+    // procparam: size, magic, count, then the SDK version.
+    let sdk = [0u64; 1]
+    let _ = bridge.Win.peek(mut sdk[0..1], image + boot.procparam + 16, 8)
+    let version = sdk[0] & 0xffff_ffff
+    // BbGpuConfig: title, serial, user folder, SDK and attributes, window size.
+    let config = Host.calloc(5, 8)
+    let title = cstr(sfo_text(sfo_data, "TITLE", "Bloodborne"))
+    let serial = cstr(sfo_text(sfo_data, "TITLE_ID", "UNKNOWN"))
+    let _ = bridge.Win.poke(config, [title, serial, user, version | (attributes << 32), 1920u64 | (1080u64 << 32)], 40)
+    set_state(S_GPU, 1)
+    if Host.gpu_init(config) != 0 { stop("GPU initialization failed") }
+    say("GPU: window and Vulkan presenter ready; SDK 0x${hex(version)}, ${Host.gpu_symbols()} HLE symbols")
+}
+
+/// Segment flags (1 execute, 2 write, 4 read) as Windows page protection.
+fn protect(at: u64, bytes: u64, flags: u64) needs { Os, std.sys.Host } {
+    let mode: u32 = if (flags & 1) != 0 { if (flags & 2) != 0 { 0x40 } else { 0x20 } } else if (flags & 2) != 0 { 4 } else if (flags & 4) != 0 { 2 } else { 1 }
+    let old: u32 = 0
+    if bridge.Win.protect(at, bytes, mode, mut old) == 0 { stop("VirtualProtect failed") }
+    let _ = bridge.Win.flush_code(bridge.Win.this_process(), at, bytes)
+}
+
+/// Fills in every relocation. An import comes from the host side first, then from the linked modules,
+/// and otherwise from a trap that names it. Returns how many imports the host side provides.
+fn link(boot: Boot, file: Vec<u8>, image: u64, unresolved: u64) -> u64 needs { Os, std.sys.Host } {
+    let n = boot.bindings.len()
+    let traps = Host.low_map(round_page((n + 1) * 32), 3)
+    let data_traps = Host.low_map((n + 1) * PAGE, 3)
+    if traps == 0 || data_traps == 0 { stop("cannot place the import traps") }
+    protect(data_traps, (n + 1) * PAGE, 0)
+    let stubs: Vec<u8> = Vec.with_capacity(n * 32)
+    for i in 0..n {
+        // mov rsi, rdi; mov edi, index; mov rax, unresolved; jmp rax
+        for b in b"\x48\x89\xfe\xbf" { stubs.push(b) }
+        for k in 0..4 { stubs.push(((i >> (k * 8)) & 255).to_u8()) }
+        stubs.push(0x48)
+        stubs.push(0xb8)
+        for k in 0..8 { stubs.push(((unresolved >> (k * 8)) & 255).to_u8()) }
+        stubs.push(0xff)
+        stubs.push(0xe0)
+        while stubs.len() % 32 != 0 { stubs.push(0xcc) }
+    }
+    let _ = bridge.Win.copy_in(traps, stubs, stubs.len())
+    // Each import is looked up once for each kind: 1 function, 2 data.
+    let found: Vec<u64> = [0u64 for _ in 0..n * 2]
+    let asked: Vec<bool> = [false for _ in 0..n * 2]
+    let provided: u64 = 0
+    for r in boot.relocs {
+        let value = image + r.value
+        if r.kind != 0 {
+            let slot = r.value * 2 + r.kind - 1
+            if !asked[slot] {
+                asked[slot] = true
+                let name = boot.names_at + r.value * NAME_BYTES
+                found[slot] = Host.resolve(file[name..name + NAME_BYTES], if r.kind == 2 { 1 } else { 0 })
+                if found[slot] != 0 { provided += 1 }
+            }
+            let b = boot.bindings[r.value]
+            if found[slot] != 0 { value = found[slot] + r.addend }
+            else if boot.linked && b.address != 0 {
+                if b.kind != r.kind || !mapped(boot.segments, b.address, r.addend + 1) { stop("native export kind/range mismatch") }
+                value = image + b.address + r.addend
+            }
+            else if r.kind == 2 { value = data_traps + r.value * PAGE + r.addend }
+            else { value = traps + r.value * 32 }
+        }
+        let _ = bridge.Win.poke(image + r.target, [value], 8)
+    }
+    protect(traps, round_page((n + 1) * 32), 5)
+    provided
+}
+
+/// BBPATCH2 (patches.py): byte writes at image offsets. One may replace a whole pointer slot; the
+/// patch holds the address at the patches' own image base, moved here to the real one.
+fn apply_patches(d: Vec<u8>, boot: Boot, image: u64) needs { Os, std.sys.Host } fails { BadBoot } {
+    check(d.len() >= 24 && d[0..8].eq(b"BBPATCH2"), "invalid patch file")?
+    let r = Reader { at: 8 }
+    let base = r.u64(d)?
+    let count = r.u64(d)?
+    let bytes: u64 = 0
+    let rebased: u64 = 0
+    for _ in 0..count {
+        let offset = r.u64(d)?
+        let length = r.u64(d)?
+        check(length != 0 && length <= 4096 && patchable(boot.segments, offset, length) && r.at + length <= d.len(), "bad patch entry")?
+        let _ = bridge.Win.copy_in(image + offset, d[r.at..r.at + length], length)
+        for x in boot.relocs {
+            if !(x.target < offset + length && offset < x.target + 8) { continue }
+            check(x.kind == 0 && x.target >= offset && x.target + 8 <= offset + length, "patch overlaps a relocation")?
+            let value = std.bytes.load_u64_le(d, r.at + x.target - offset)
+            check(value >= base && patchable(boot.segments, value - base, 1), "patch writes a pointer outside the image")?
+            let _ = bridge.Win.poke(image + x.target, [image + (value - base)], 8)
+            rebased += 1
+        }
+        r.at += length
+        bytes += length
+    }
+    check(r.at == d.len(), "trailing data in patch file")?
+    say("Patches: $count writes, $bytes bytes applied, $rebased pointers rebased")
+}
+
+/// Guest code finds its thread block with `mov rax, gs:[0]`. On Windows that is the thread
+/// information block, so the load goes to the TLS slot where the thread module keeps the guest's.
+fn redirect_tcb(boot: Boot, image: u64, offset: u64) -> u64 needs { Os } {
+    let load = b"\x65\x48\x8b\x04\x25\0\0\0\0"
+    let patched: u64 = 0
+    for s in boot.segments {
+        if (s.flags & 1) == 0 || s.size < 9 { continue }
+        let code: Vec<u8> = [0u8 for _ in 0..s.size]
+        let _ = bridge.Win.copy_out(mut code, image + s.address, s.size)
+        let i: u64 = 0
+        while i + 9 <= s.size {
+            if code[i] == 0x65 && code[i..i + 9].eq(load) {
+                let b: Vec<u8> = [((offset >> (k * 8)) & 255).to_u8() for k in 0..4]
+                let _ = bridge.Win.copy_in(image + s.address + i + 5, b, 4)
+                patched += 1
+                i += 9
+            } else { i += 1 }
+        }
+    }
+    patched
+}
+
+/// Each page goes straight to its final protection; a later segment wins.
+fn protect_image(boot: Boot, image: u64) needs { Os, std.sys.Host } {
+    let pages = round_page(boot.size) / PAGE
+    let flags: Vec<u8> = [0u8 for _ in 0..pages]
+    for s in boot.segments {
+        for p in s.address / PAGE..std.num.min(round_page(s.address + round_page(s.size)) / PAGE, pages) { flags[p] = s.flags.to_u8() }
+    }
+    let p: u64 = 0
+    while p < pages {
+        let run = p
+        while run < pages && flags[run] == flags[p] { run += 1 }
+        protect(image + p * PAGE, (run - p) * PAGE, flags[p].to_u64())
+        p = run
+    }
+}
+
+/// The game called an import nobody provides: says which, and ends.
+@target(os: "windows")
+@c_fn("bb_unresolved")
+pub fn unresolved(frame: u64) -> u64 {
+    provide { std.Unsafe } { provide { Os, std.sys.Host } {
+        let index = std.ffi.Ptr.from_raw<u64>(frame - 8).read() & 0xffff_ffff
+        let argument = std.ffi.Ptr.from_raw<u64>(frame - 16).read()
+        let caller = std.ffi.Ptr.from_raw<u64>(frame + 8).read().wrapping_sub(state(S_IMAGE))
+        if index >= state(S_IMPORTS) { stop("bad import trap index") }
+        let name = state(S_NAMES) + index * NAME_BYTES
+        say("STOP: first unsupported PS4 import: ${text_at(name)} (index $index)")
+        say("API: ${text_at(Host.import_name(name))}")
+        say("Caller return offset: 0x${hex(caller)}; first argument: 0x${hex(argument)}")
+        for m in 0..state(S_MODULES) {
+            let base = state(S_MODULES + 1 + m * 2)
+            if caller >= base && caller - base < state(S_MODULES + 2 + m * 2) { say("Caller in linked module $m: +0x${hex(caller - base)}") }
+        }
+        Host.report()
+        say(if state(S_ENTERED) != 0 { "Original guest entry instructions executed; game initialization is incomplete." } else { "Native libc initialization is incomplete; game entry has not run." })
+        let _ = Host.flush(0)
+        // No destructors: GPU, audio and guest threads are still running.
+        Host.exit_now(20)
+        0
+    } }
+}
+
+@c_fn("bb_guest_exit")
+pub fn guest_exit() {
+    provide { std.sys.Host } { say("Runtime: process finalizer callback reached") }
+}
+
+/// Restarts the game (the settings menu): run.py put its command line in `BB_RESTART_COMMAND`. Only the
+/// output handles are inherited, not the game's sockets.
+@target(os: "windows")
+@c_fn("bb_restart")
+pub fn restart() {
+    provide { std.Unsafe } { provide { Os, std.sys.Host } {
+        let _ = Host.flush(0)
+        say("Runtime: restarting through run.py")
+        let command = std.os.env("BB_RESTART_COMMAND") catch { std.NotFound {} => "" }
+        if command == "" { stop("runtime_restart: BB_RESTART_COMMAND is not set") }
+        let handles: Vec<u64> = []
+        for which in [0xffff_fff6u32, 0xffff_fff5, 0xffff_fff4] {
+            let h = bridge.Spawn.std_handle(which)
+            if h != 0 && h != std.u64.MAX && !handles.contains(h) && bridge.Spawn.inheritable(h, 1, 1) != 0 { handles.push(h) }
+        }
+        let units = bridge.wide(command)
+        let line = Host.calloc(units.len(), 2)
+        let raw: Vec<u8> = []
+        for u in units { raw.push((u & 255).to_u8()); raw.push((u >> 8).to_u8()) }
+        let _ = bridge.Win.copy_in(line, raw, raw.len())
+        // The new start claims its own range.
+        let _ = bridge.Spawn.set_env(bridge.wide("BB_RANGE_RESERVED"), 0)
+        let info: [u64; 3] = [0u64; 3]
+        // PROC_THREAD_ATTRIBUTE_HANDLE_LIST. The first process's job ends with this game, so leave it.
+        if !bridge.start(line, true, 0x20002, handles, bridge.BREAKAWAY, mut info[0..3]) && !bridge.start(line, true, 0x20002, handles, 0, mut info[0..3]) {
+            stop("runtime_restart: CreateProcess failed (${bridge.Win.last_error()})")
+        }
+        let _ = bridge.Spawn.kill(bridge.Win.this_process(), 0)
+    } }
+}

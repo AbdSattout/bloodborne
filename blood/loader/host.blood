@@ -1,0 +1,112 @@
+/// The C and C++ side: graphics, network and the runtime modules Blood has not taken over yet.
+namespace loader
+
+@target(os: "windows")
+pub shareable extern service Host {
+    fn set_restart(callback: std.ffi.CFn<u64>) = "host_set_restart";
+    fn fault_recover() -> u64 = "host_fault_recover";
+    @c_symbol("bb_longjmp") fn longjmp() -> std.ffi.CFn<u64>;
+
+    fn gpu_register_kernel() = "bbgpu_register_kernel";
+    fn gpu_init(config: u64) -> i32 = "bbgpu_init";
+    fn gpu_symbols() -> u32 = "bbgpu_symbol_count";
+    fn gpu_fault(info: u64, at: u64) -> i32 = "bbgpu_handle_fault";
+    fn gpu_dump_writes(info: u64) = "bbgpu_dump_guest_writes";
+    fn gpu_hang_image(image: u64, size: u64) = "bbgpu_hang_set_image";
+    fn gpu_frame_rate(image: u64, size: u64) = "bbgpu_frame_rate_patch";
+    fn gpu_menu_image(image: u64) = "bbgpu_pc_menu_set_image";
+    fn gpu_menu_prepare(image: u64) = "bbgpu_pc_menu_prepare";
+    fn net_configure(app0: u64, serial: u64, title: u64, version: u64) = "bbnet_configure";
+    fn net_start() = "bbnet_initialize";
+    fn chalice_prepare(image: u64, size: u64) = "lc_prepare";
+
+    fn start(capabilities: u64) = "runtime_start";
+    fn resolve(@ptr name: [u8], data: i32) -> u64 = "runtime_resolve";
+    fn report() = "runtime_report";
+    fn import_name(name: u64) -> u64 = "runtime_import_name";
+    fn memory_reserve() = "runtime_memory_reserve";
+    fn low_map(bytes: u64, protect: i32) -> u64 = "runtime_low_map";
+    fn tcb_offset() -> u32 = "runtime_thread_tcb_offset";
+    fn attach_main() = "runtime_thread_attach_main";
+    fn main_tls(data: u64, filesz: u64, memsz: u64, align: u64) = "runtime_set_main_tls";
+    fn module_tls(module: u64, data: u64, filesz: u64, memsz: u64) = "runtime_set_module_tls";
+    fn procparam(at: u64) = "runtime_set_procparam";
+    fn content(@ptr values: [u32]) = "runtime_content_configure";
+    fn files(app0: u64, user: u64) = "runtime_file_configure";
+    fn saves(title: u64) = "runtime_savedata_configure";
+    fn rebirth_image(image: u64) = "runtime_rebirth_set_image";
+    fn discord_start(image: u64) = "runtime_discord_start";
+
+    fn calloc(n: u64, bytes: u64) -> u64 = "calloc";
+    fn strlen(text: u64) -> u64 = "strlen";
+    fn iob(which: u32) -> u64 = "__acrt_iob_func";
+    fn setvbuf(file: u64, buffer: u64, mode: i32, bytes: u64) -> i32 = "setvbuf";
+    fn flush(file: u64) -> i32 = "fflush";
+    fn exit(code: i32) = "exit";
+    fn exit_now(code: i32) = "_exit";
+}
+
+/// This program's own callbacks, and calls into guest code.
+@target(os: "windows")
+pub shareable extern service Own {
+    @c_symbol("bb_main_thread") fn main_thread() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_fault") fn fault() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_unhandled") fn unhandled() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_unresolved") fn unresolved() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_guest_exit") fn guest_exit() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_restart") fn restart() -> std.ffi.CFn<u64>;
+    @indirect fn enter(fp: u64, guest: u64, @ptr mut regs: [u64]) -> u64;
+}
+
+pub bundle Os = { bridge.Win, bridge.Spawn, Host, Own }
+
+/// What callbacks need to know. Blood has no global variables, so it is a page at a fixed address,
+/// below everything the original's memory module places.
+pub const STATE: u64 = 0x7_0000_0000
+pub const S_IMAGE: u64 = 0
+pub const S_IMAGE_SIZE: u64 = 1
+pub const S_GPU: u64 = 2
+pub const S_FATAL_THREAD: u64 = 3
+pub const S_ENTERED: u64 = 4
+pub const S_NAMES: u64 = 5
+pub const S_IMPORTS: u64 = 6
+/// Module count, then base and size of up to 16 modules.
+pub const S_MODULES: u64 = 8
+
+pub fn state(slot: u64) -> u64 needs { bridge.Win } {
+    let v: [u64; 1] = [0u64; 1]
+    let _ = bridge.Win.peek(mut v[0..1], STATE + slot * 8, 8)
+    v[0]
+}
+
+pub fn set_state(slot: u64, value: u64) needs { bridge.Win } {
+    let v: [u64; 1] = [0u64; 1]
+    v[0] = value
+    let _ = bridge.Win.poke(STATE + slot * 8, v[0..1], 8)
+}
+
+/// A C string that lives as long as the program.
+pub fn cstr(s: str) -> u64 needs { Os } {
+    let at = Host.calloc(s.len() + 1, 1)
+    let b = std.bytes.of_str(s)
+    let _ = bridge.Win.copy_in(at, b.view_of(), b.len())
+    at
+}
+
+/// The text of the C string at `at`.
+pub fn text_at(at: u64) -> str needs { Os } {
+    let n = Host.strlen(at)
+    let b: Vec<u8> = [0u8 for _ in 0..n]
+    let _ = bridge.Win.copy_out(mut b, at, n)
+    std.text.from_utf8(b) catch { std.Malformed { .. } => "?" }
+}
+
+pub fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of()) }
+
+/// Ends the program with an error, as the original does.
+pub fn stop(message: str) needs { Os, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("ERROR: $message")
+    Host.exit(1)
+}
+
+pub fn hex(v: u64) -> str { std.text.fmt_hex_u64(v, 1) }

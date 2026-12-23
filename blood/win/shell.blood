@@ -1,0 +1,155 @@
+/// Text, folders, programs and the folder picker.
+namespace win
+
+/// A failed Windows call: what was being done, and the error code.
+pub struct Error { pub what: str, pub code: u32 }
+
+@repr(C) @derive(Copy, Eq) pub struct Guid { pub lo: u64, pub hi: u64 }
+
+const CLSID_FILE_OPEN: Guid = Guid { lo: 0x4ddee88adc1c5a9cu64, hi: 0xf7ae202af860a1a5u64 }
+const IID_FILE_OPEN: Guid = Guid { lo: 0x4768d4add57c7288u64, hi: 0x60d93295969d02beu64 }
+pub const FOLDER_LOCAL: Guid = Guid { lo: 0x4fcf_6fba_f1b3_2785u64, hi: 0x9170_157f_8e7b_559du64 }
+pub const FOLDER_SYSTEM: Guid = Guid { lo: 0x4e5d_02e7_1ac1_4e77u64, hi: 0xb798_51ae_b12e_44b7u64 }
+
+pub fn rd64(p: u64, off: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p + off).read() }
+pub fn wr64(p: u64, off: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p + off).write(v) }
+pub fn wr32(p: u64, off: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p + off).write(v) }
+
+priv fn method(obj: u64, slot: u64) -> u64 needs { std.Unsafe } { rd64(rd64(obj, 0), slot * 8) }
+priv fn release(obj: u64) needs { Os, std.Unsafe } { let _ = Call.i0(method(obj, 2), obj) }
+
+pub fn wide(s: str) -> Vec<u16> {
+    let v = std.utf16.utf8_to_utf16(s)
+    v.push(0)
+    v
+}
+
+/// The text before the first NUL.
+pub fn narrow(units: [u16]) -> str {
+    let n: u64 = 0
+    while n < units.len() && units[n] != 0 { n += 1 }
+    std.utf16.utf16_to_utf8_lossy(units[0..n])
+}
+
+/// The NUL-terminated UTF-16 text at `p`.
+pub fn narrow_at(p: u64) -> str needs { Os, std.Unsafe } {
+    if p == 0 { return "" }
+    let units: Vec<u16> = []
+    for i in 0..Api.wcslen(p) { units.push(std.ffi.Ptr.from_raw<u16>(p).read_at(i)) }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+pub fn known_folder(id: Guid) -> str needs { Os, std.Unsafe } {
+    let p: u64 = 0
+    if Api.known_folder([id], 0, 0, mut p) < 0 { return "" }
+    let s = narrow_at(p)
+    Api.co_free(p)
+    s
+}
+
+/// This program's own path.
+pub fn program_path() -> str needs { Os } {
+    let name = Vec.filled(1024, 0u16)
+    let _ = Api.module_file_name(0, mut name.view_of_mut(), 1024)
+    narrow(name.view_of())
+}
+
+/// Opens a file, folder or program the way Explorer would.
+pub fn open_path(path: str, args: str) needs { Os } {
+    let _ = Api.shell_execute(0, wide("open").view_of(), wide(path).view_of(), wide(args).view_of(), 0, 5)
+}
+
+/// The window of a class with this exact title, or 0.
+pub fn window_titled(class: str, title: str) -> u64 needs { Os } {
+    let hwnd: u64 = 0
+    loop {
+        hwnd = Api.find_window(0, hwnd, wide(class).view_of(), 0)
+        if hwnd == 0 { return 0 }
+        let text = Vec.filled(256, 0u16)
+        let _ = Api.window_text(hwnd, mut text.view_of_mut(), 256)
+        if narrow(text.view_of()) == title { return hwnd }
+    }
+}
+
+/// Gives a window the program's own icon, for its title bar and the taskbar.
+pub fn set_window_icon(hwnd: u64) needs { Os } {
+    let icon = Api.load_icon(Api.module_handle(0), 1)
+    if icon == 0 { return }
+    for size in 0..2u64 { let _ = Api.send_message(hwnd, 0x80, size, icon) }
+}
+
+/// The graphics cards' names.
+pub fn graphics_cards() -> Vec<str> needs { Os, std.Unsafe } {
+    let names: Vec<str> = []
+    // DISPLAY_DEVICEW: its size, the device's name (32 units), then its description (128 units).
+    let d = Api.calloc(1, 840)
+    let i: u32 = 0
+    wr32(d, 0, 840)
+    while i < 16 && Api.display_device(0, i, d, 0) != 0 {
+        let name = narrow_at(d + 68)
+        if !names.contains(name) { names.push(name) }
+        i += 1
+    }
+    Api.mem_free(d)
+    names
+}
+
+/// Asks for a folder. Empty when the user changes their mind.
+pub fn pick_folder(owner: u64) -> str needs { Os, std.Unsafe } {
+    let d: u64 = 0
+    if Api.co_create([CLSID_FILE_OPEN], 0, 0x17, [IID_FILE_OPEN], mut d) < 0 { return "" }
+    defer release(d)
+    // SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM), Show, GetResult
+    let _ = Call.i1(method(d, 9), d, 0x60)
+    if Call.i1(method(d, 3), d, owner) != 0 { return "" }
+    let item: u64 = 0
+    if Call.out1(method(d, 20), d, mut item) < 0 { return "" }
+    let name: u64 = 0
+    // GetDisplayName(SIGDN_FILESYSPATH)
+    let hr = Call.out2(method(item, 5), item, 0x8005_8000, mut name)
+    release(item)
+    if hr < 0 { return "" }
+    let path = narrow_at(name)
+    Api.co_free(name)
+    path
+}
+
+/// Starts a program without a window. Its output goes to the file `log`, or nowhere when that is
+/// empty. Returns its process handle.
+pub fn start(program: str, args: str, dir: str, log: str) -> u64 needs { Os, std.Unsafe } fails { Error } {
+    // SECURITY_ATTRIBUTES with inheritance on.
+    let sec = Api.calloc(1, 24)
+    wr32(sec, 0, 24)
+    wr32(sec, 16, 1)
+    let out = Api.create_file(wide(if log == "" { "NUL" } else { log }).view_of(), 0x4000_0000, 3, sec, if log == "" { 3 } else { 2 }, 0x80, 0)
+    Api.mem_free(sec)
+    if out == std.u64.MAX { fail Error { what: "write ${log}", code: Api.last_error() } }
+    // STARTUPINFOW with STARTF_USESTDHANDLES, and PROCESS_INFORMATION.
+    let startup = Api.calloc(1, 104)
+    let info = Api.calloc(1, 24)
+    wr32(startup, 0, 104)
+    wr32(startup, 60, 0x100)
+    wr64(startup, 88, out)
+    wr64(startup, 96, out)
+    let line = wide("\"${program}\" ${args}")
+    // CREATE_NO_WINDOW
+    let ok = Api.create_process(wide(program).view_of(), mut line.view_of_mut(), 0, 0, 1, 0x800_0000, 0, wide(dir).view_of(), startup, info)
+    let code = Api.last_error()
+    let process = rd64(info, 0)
+    if ok != 0 { let _ = Api.close(rd64(info, 8)) }
+    let _ = Api.close(out)
+    Api.mem_free(startup)
+    Api.mem_free(info)
+    if ok == 0 { fail Error { what: "start ${program}", code } }
+    process
+}
+
+pub fn set_env(name: str, value: str) needs { Os } { let _ = Api.set_env(wide(name).view_of(), wide(value).view_of()) }
+
+/// Whether a named mutex exists: some other program holds it.
+pub fn mutex_exists(name: str) -> bool needs { Os } {
+    // SYNCHRONIZE
+    let h = Api.open_mutex(0x10_0000, 0, wide(name).view_of())
+    if h != 0 { let _ = Api.close(h) }
+    h != 0
+}

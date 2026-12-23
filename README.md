@@ -1,3 +1,8 @@
+> [!NOTE]
+> This fork rewrites the port in [Blood](https://blood-lang.org), for fun. What that means, how far it
+> is and the installer: **[blood/README.md](blood/README.md)**. Everything below is the original port's own
+> description; for playing the game, use [the original](https://github.com/Supermedo/bloodborne_pc).
+
 # Bloodborne for Windows
 <a href="https://trendshift.io/repositories/306163?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-306163" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/306163/daily?language=C%2B%2B" alt="Supermedo%2Funcharted_pc | Trendshift" width="250" height="55"/></a>
 

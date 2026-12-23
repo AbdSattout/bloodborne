@@ -1,0 +1,175 @@
+/// Faults. Page faults on memory the graphics library watches are normal and resolved here; a real
+/// crash is reported with registers and call chain. All of it may run on a broken thread, so it
+/// allocates nothing.
+namespace loader
+
+const CONTINUE: i32 = -1
+const SEARCH: i32 = 0
+const ACCESS_VIOLATION: u64 = 0xC000_0005
+// CONTEXT offsets.
+const C_RCX: u64 = 0x80
+const C_RDX: u64 = 0x88
+const C_RSP: u64 = 0x98
+const C_RBP: u64 = 0xA0
+const C_RIP: u64 = 0xF8
+
+priv fn peek1(at: u64) -> u64 needs { bridge.Win } {
+    let v: [u64; 1] = [0u64; 1]
+    let _ = bridge.Win.peek(mut v[0..1], at, 8)
+    v[0]
+}
+
+priv fn poke1(at: u64, value: u64) needs { bridge.Win } {
+    let v: [u64; 1] = [0u64; 1]
+    v[0] = value
+    let _ = bridge.Win.poke(at, v[0..1], 8)
+}
+
+@target(os: "windows")
+@c_fn("bb_fault", signal_safe: true)
+pub fn fault(info: u64) -> i32 needs { bridge.Win, bridge.Spawn, Host } {
+    let record = peek1(info)
+    let context = peek1(info + 8)
+    let code = peek1(record) & 0xffff_ffff
+    if code == ACCESS_VIOLATION && (peek1(record + 24) & 0xffff_ffff) >= 2 {
+        // GPU page tracking (write-protected guest pages) comes first.
+        if state(S_GPU) != 0 && Host.gpu_fault(info, peek1(record + 40)) != 0 { return CONTINUE }
+        let slot = Host.fault_recover()
+        let buffer = peek1(slot)
+        if buffer != 0 {
+            // A speculative guest read by the graphics library: the thread goes on in bb_longjmp.
+            poke1(slot, 0)
+            poke1(context + C_RSP, ((peek1(context + C_RSP) - 128) & 0xffff_ffff_ffff_fff0u64) - 40)
+            poke1(context + C_RCX, buffer)
+            poke1(context + C_RDX, 1)
+            poke1(context + C_RIP, Host.longjmp().raw())
+            return CONTINUE
+        }
+    }
+    // Access violation, illegal and privileged instruction, stack overflow, division, misalignment.
+    if code == ACCESS_VIOLATION || code == 0xC000_001D || code == 0xC000_0096 || code == 0xC000_00FD || code == 0xC000_0094 || code == 0x8000_0002 {
+        if ours(peek1(context + C_RIP)) { return report_crash(info) }
+    }
+    SEARCH
+}
+
+@target(os: "windows")
+@c_fn("bb_unhandled", signal_safe: true)
+pub fn unhandled(info: u64) -> i32 needs { bridge.Win, bridge.Spawn, Host } { report_crash(info) }
+
+priv fn module_of(at: u64) -> u64 needs { bridge.Win } {
+    let module: u64 = 0
+    if bridge.Win.module_at(6, at, mut module) == 0 { 0 } else { module }
+}
+
+/// Guest code, this program, its DLL, the C runtime, or no module at all. Drivers and system
+/// libraries may handle their own exceptions.
+priv fn ours(rip: u64) -> bool needs { bridge.Win, Host } {
+    if in_image(rip) { return true }
+    let m = module_of(rip)
+    m == 0 || m == bridge.Win.module_named(UCRT[0..13]) || m == module_of(Host.longjmp().raw()) || m == bridge.Win.this_module(0)
+}
+/// "ucrtbase.dll"
+const UCRT: [u16; 13] = [117, 99, 114, 116, 98, 97, 115, 101, 46, 100, 108, 108, 0]
+
+priv fn in_image(at: u64) -> bool needs { bridge.Win } {
+    let image = state(S_IMAGE)
+    image != 0 && at >= image && at - image < state(S_IMAGE_SIZE)
+}
+
+priv fn put_text(t: [u8]) needs { bridge.Win, bridge.Spawn } {
+    let done: u32 = 0
+    let _ = bridge.Win.write_file(bridge.Spawn.std_handle(0xffff_fff4), t, t.len().to_u32(), mut done, 0)
+}
+
+priv fn put_hex(v: u64) needs { bridge.Win, bridge.Spawn } {
+    let t: [u8; 18] = [48u8; 18]
+    t[1] = 'x'
+    for i in 0..16 {
+        let n = ((v >> (60 - i * 4)) & 15).to_u8()
+        t[i + 2] = if n < 10 { '0' + n } else { 'a' + n - 10 }
+    }
+    put_text(t[0..18])
+}
+
+/// "guest offset 0x..." or "name.dll+0x...".
+priv fn put_address(at: u64) needs { bridge.Win, bridge.Spawn } {
+    if in_image(at) {
+        put_text(b"guest offset ")
+        put_hex(at - state(S_IMAGE))
+        return
+    }
+    let m = module_of(at)
+    if m != 0 {
+        let name: [u8; 260] = [0u8; 260]
+        let n = bridge.Win.module_file(m, mut name[0..260], 260).to_u64()
+        let from: u64 = 0
+        for i in 0..n { if name[i] == '\\' { from = i + 1 } }
+        put_text(name[from..n])
+        put_text(b"+")
+        put_hex(at - m)
+    } else {
+        put_hex(at)
+    }
+}
+
+@overflow(wrap)
+priv fn report_crash(info: u64) -> i32 needs { bridge.Win, bridge.Spawn, Host } {
+    let me = bridge.Win.this_process()
+    let thread = bridge.Win.thread_id().to_u64()
+    let reporting = state(S_FATAL_THREAD)
+    if reporting != 0 {
+        // A fault in the report itself would wait for itself.
+        if reporting == thread { let _ = bridge.Spawn.kill(me, 3) }
+        bridge.Win.sleep(0xffff_ffff)
+    }
+    set_state(S_FATAL_THREAD, thread)
+    let record = peek1(info)
+    let c = peek1(info + 8)
+    let code = peek1(record) & 0xffff_ffff
+    put_text(b"Fault: ")
+    if code == ACCESS_VIOLATION {
+        let how = peek1(record + 32)
+        if how == 1 { put_text(b"write") } else if how == 8 { put_text(b"execute") } else { put_text(b"read") }
+        put_text(b" access to ")
+        put_hex(peek1(record + 40))
+    } else {
+        put_text(b"exception ")
+        put_hex(code)
+    }
+    put_text(b" at ")
+    put_address(peek1(c + C_RIP))
+    put_text(b"\n  rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8-r15:")
+    for i in 0..16 {
+        if i % 4 == 0 { put_text(b"\n  ") } else { put_text(b" ") }
+        put_hex(peek1(c + 0x78 + i * 8))
+    }
+    put_text(b"\n")
+    if state(S_GPU) != 0 { Host.gpu_dump_writes(info) }
+    // Return addresses near the top of the stack, then the rbp chain.
+    let shown: u64 = 0
+    let v: [u64; 2] = [0u64; 2]
+    let got: u64 = 0
+    for slot in 0..1024 {
+        if shown >= 24 { break }
+        if bridge.Win.read_memory(me, peek1(c + C_RSP) + slot * 8, mut v[0..1], 8, mut got) == 0 { break }
+        if !in_image(v[0]) && module_of(v[0]) == 0 { continue }
+        put_text(b"  [rsp+")
+        put_hex(slot * 8)
+        put_text(b"] ")
+        put_address(v[0])
+        put_text(b"\n")
+        shown += 1
+    }
+    let rbp = peek1(c + C_RBP)
+    for _ in 0..24 {
+        if rbp == 0 || bridge.Win.read_memory(me, rbp, mut v[0..2], 16, mut got) == 0 || v[0] <= rbp { break }
+        put_text(b"  frame ")
+        put_address(v[1])
+        put_text(b"\n")
+        rbp = v[0]
+    }
+    let _ = Host.flush(0)
+    let _ = bridge.Spawn.kill(me, 3)
+    SEARCH
+}

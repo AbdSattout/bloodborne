@@ -1,0 +1,98 @@
+/// Claims the PS4's address range. With high-entropy address randomization, which Blood's linker always
+/// asks for, Windows puts stacks and heaps there before `main` runs. So the program starts itself again
+/// with that turned off, suspended, and reserves the range before anything else is in it. Stacks and
+/// heaps of the second process are also low, as on the PS4, whose code packs pointers into 40 bits.
+namespace bridge
+
+@target(os: "windows")
+pub shareable extern service Spawn {
+    fn set_env(@ptr name: [u16], value: u64) -> i32 = "SetEnvironmentVariableW";
+    fn set_env_text(@ptr name: [u16], @ptr value: [u16]) -> i32 = "SetEnvironmentVariableW";
+    fn get_env(@ptr name: [u16], @ptr mut out: [u16], n: u32) -> u32 = "GetEnvironmentVariableW";
+    fn command_line() -> u64 = "GetCommandLineW";
+    fn std_handle(which: u32) -> u64 = "GetStdHandle";
+    fn create(app: u64, line: u64, psec: u64, tsec: u64, inherit: i32, flags: u32, env: u64, dir: u64, @ptr startup: [u64], @ptr mut info: [u64]) -> i32 = "CreateProcessW";
+    fn attributes_new(@ptr mut list: [u64], n: u32, flags: u32, mut bytes: u64) -> i32 = "InitializeProcThreadAttributeList";
+    fn attributes_set(@ptr mut list: [u64], flags: u32, which: u64, value: u64, bytes: u64, old: u64, size: u64) -> i32 = "UpdateProcThreadAttribute";
+    fn calloc(n: u64, bytes: u64) -> u64 = "calloc";
+    fn resume(thread: u64) -> u32 = "ResumeThread";
+    fn kill(process: u64, code: u32) -> i32 = "TerminateProcess";
+    fn process_code(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess";
+    fn job_new(sec: u64, name: u64) -> u64 = "CreateJobObjectW";
+    fn job_set(job: u64, class: u32, @ptr info: [u64], n: u32) -> i32 = "SetInformationJobObject";
+    fn job_add(job: u64, process: u64) -> i32 = "AssignProcessToJobObject";
+    fn inheritable(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation";
+    fn query(at: u64, @ptr mut out: [u64], n: u64) -> u64 = "VirtualQuery";
+    fn exit(code: u32) = "ExitProcess";
+}
+
+const RESERVED: str = "BB_RANGE_RESERVED"
+/// `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY`, and its "high-entropy ASLR always off".
+const MITIGATION_POLICY: u64 = 0x20007
+const HIGH_ENTROPY_OFF: u64 = 0x20_0000
+
+pub fn wide(s: str) -> Vec<u16> {
+    let v = std.utf16.utf8_to_utf16(s)
+    v.push(0)
+    v
+}
+
+/// Whether the whole range is one reservation starting at `USER_MIN`.
+pub fn range_is_ours() -> bool needs { Spawn } {
+    let info: [u64; 6] = [0u64; 6]
+    Spawn.query(USER_MIN, mut info[0..6], 48) != 0 && info[1] == USER_MIN && info[3] == USER_MAX - USER_MIN && (info[4] & 0xffff_ffff) == 0x2000
+}
+
+/// True in the process that has the range. The first process never returns: it runs the second, and
+/// ends with its exit code. False when the range cannot be had. `BB_RANGE_RESERVED` stays set, which
+/// tells the original's memory module to adopt the reservation.
+pub fn claim_range() -> bool needs { Win, Spawn } {
+    let name = wide(RESERVED)
+    let value: [u16; 4] = [0u16; 4]
+    if Spawn.get_env(name.view_of(), mut value[0..4], 4) != 0 { return range_is_ours() }
+    let _ = Spawn.set_env_text(name.view_of(), wide("1").view_of())
+    let info: [u64; 3] = [0u64; 3]
+    if !start(Spawn.command_line(), true, MITIGATION_POLICY, [HIGH_ENTROPY_OFF], SUSPENDED, mut info[0..3]) { return false }
+    if Win.alloc2(info[0], USER_MIN, USER_MAX - USER_MIN, 0x42000, 1, 0, 0) != USER_MIN {
+        let _ = Spawn.kill(info[0], 21)
+        return false
+    }
+    // The second process ends with this one, but a restart of the game may leave the job.
+    let job = Spawn.job_new(0, 0)
+    let limits: [u64; 18] = [0u64; 18]
+    limits[2] = 0x2800
+    let _ = Spawn.job_set(job, 9, limits[0..18], 144)
+    let _ = Spawn.job_add(job, info[0])
+    let _ = Spawn.resume(info[1])
+    let _ = Win.wait(info[0], 0xffff_ffff)
+    let code: u32 = 21
+    let _ = Spawn.process_code(info[0], mut code)
+    Spawn.exit(code)
+    false
+}
+
+pub const SUSPENDED: u32 = 4
+pub const BREAKAWAY: u32 = 0x100_0000
+
+/// Starts `line` with this program's standard handles and one process attribute. `info` gets the
+/// process and thread handles.
+pub fn start(line: u64, inherit: bool, attribute: u64, value: [u64], flags: u32, mut info: [u64]) -> bool needs { Win, Spawn } {
+    // The attribute list keeps the address of the value, so both live in C memory.
+    let kept_value = Spawn.calloc(value.len(), 8)
+    let _ = Win.poke(kept_value, value, value.len() * 8)
+    let bytes: u64 = 256
+    let list: [u64; 32] = [0u64; 32]
+    if Spawn.attributes_new(mut list[0..32], 1, 0, mut bytes) == 0 { return false }
+    if Spawn.attributes_set(mut list[0..32], 0, attribute, kept_value, value.len() * 8, 0, 0) == 0 { return false }
+    let kept = Spawn.calloc(1, 256)
+    let _ = Win.poke(kept, list[0..32], 256)
+    // STARTUPINFOEXW.
+    let startup: [u64; 14] = [0u64; 14]
+    startup[0] = 112
+    startup[7] = 0x100u64 << 32
+    startup[10] = Spawn.std_handle(0xffff_fff6)
+    startup[11] = Spawn.std_handle(0xffff_fff5)
+    startup[12] = Spawn.std_handle(0xffff_fff4)
+    startup[13] = kept
+    Spawn.create(0, line, 0, 0, if inherit { 1 } else { 0 }, flags | 0x80000, 0, 0, startup[0..14], mut info) != 0
+}

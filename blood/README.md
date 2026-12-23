@@ -1,0 +1,38 @@
+# Bloodborne in Blood
+
+[Supermedo's Bloodborne port](https://github.com/Supermedo/bloodborne_pc), piece by piece rewritten in
+[Blood](https://blood-lang.org). For fun: to play the game, the original is the better choice.
+
+**[Download the installer](https://github.com/bentsignal/bloodborne-blood/releases/latest/download/BloodborneBlood-Setup.exe)**
+(Windows 10 or 11, 64-bit). It is not signed, so Windows asks first: *More info*, then *Run anyway*.
+Choose your own game folder, press **Install** once and then **Play**. New versions appear in the
+launcher as an **Update** button. No game files are included.
+
+It keeps its saves, settings and caches in `%LOCALAPPDATA%\Bloodborne in Blood`, apart from every
+other installation of the port.
+
+## What is Blood so far
+
+| Part | Written in |
+| --- | --- |
+| Launcher: window, settings, downloads, updates | Blood |
+| Loader: maps the game, links its imports, handles faults, starts and restarts it | Blood |
+| Calls between the PlayStation's and Windows' conventions | Blood, writing the machine code |
+| The system's services: threads, files, sound, pads, saves | C, from the original port, next |
+| Graphics | C++, from the original port |
+| Preparing the game's files | Python, from the original port |
+| Vulkan, SDL, FFmpeg, DLSS and FSR | libraries |
+
+The game itself is the PlayStation 4 program. Its machine code runs as it is.
+
+## Building
+
+`host/build.sh` builds what is not Blood yet into `bbhost.dll`, in the MSYS2 setup the original port
+describes. `tools/release.sh --pack 0.0.1` then builds and packs the rest.
+
+    host/ported.cmake    the C files that Blood has replaced
+    bridge/              machine code between the two calling conventions, and the memory it lives in
+    loader/              bb-blood.exe, which replaces src/probe.c
+    launcher/            BloodborneBlood.exe
+    win/                 the Windows calls the launcher needs
+    abi_probe/           a small test of calls and faults across the languages

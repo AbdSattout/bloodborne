@@ -1,0 +1,137 @@
+/// Machine-code adapters between the PS4's calling convention (System V) and Windows x64. Blood has
+/// no inline assembly and no attribute for a foreign convention, so the adapters are bytes that
+/// Blood writes into executable memory.
+namespace bridge
+
+pub struct Code { pub bytes: Vec<u8> }
+
+priv fn Code.op(mut c: Code, bytes: [u8]) { for b in bytes { c.bytes.push(b) } }
+priv fn Code.d32(mut c: Code, v: u64) { for i in 0..4 { c.bytes.push(((v >> (i * 8)) & 255).to_u8()) } }
+priv fn Code.d64(mut c: Code, v: u64) { for i in 0..8 { c.bytes.push(((v >> (i * 8)) & 255).to_u8()) } }
+
+/// `-x` as a 32-bit displacement.
+priv fn below(x: u64) -> u64 { 0x1_0000_0000u64 - x }
+
+/// Prologue shared by the guest-to-host adapters: a frame of `112 + out` bytes with the six integer
+/// argument registers at `[rbp-8]..[rbp-48]` and the eight float ones at `[rbp-56]..[rbp-112]`.
+priv fn Code.spill(mut c: Code, out: u64) {
+    c.op(b"\x55\x48\x89\xe5\x48\x81\xec")
+    c.d32((112 + out + 15) & 0xffff_fff0u64)
+    c.op(b"\x48\x89\x7d\xf8\x48\x89\x75\xf0\x48\x89\x55\xe8\x48\x89\x4d\xe0\x4c\x89\x45\xd8\x4c\x89\x4d\xd0")
+    for k in 0..8 {
+        c.op(b"\xf2\x0f\x11")
+        c.bytes.push((0x45 + k * 8).to_u8())
+        c.bytes.push((256 - 56 - k * 8).to_u8())
+    }
+}
+
+/// `mov rax, target; call rax; leave; ret`
+priv fn Code.call_leave(mut c: Code, target: u64) {
+    c.op(b"\x48\xb8")
+    c.d64(target)
+    c.op(b"\xff\xd0\xc9\xc3")
+}
+
+/// Guest calls it, host function `target` runs. `sig` has one letter per argument: `i` for an
+/// integer or pointer, `f` for a `float` or `double`. Results need no work: both conventions
+/// return in `rax` or `xmm0`.
+pub fn guest_to_host(sig: str, target: u64) -> Code {
+    let c = Code { bytes: [] }
+    let n = sig.len()
+    c.spill(32 + (if n > 4 { (n - 4) * 8 } else { 0 }))
+    let ints: u64 = 0
+    let floats: u64 = 0
+    let stack: u64 = 0
+    for i in 0..n {
+        let float = sig.byte(i) == 'f'
+        let from: u64 = 0
+        if float && floats < 8 { from = below(56 + floats * 8); floats += 1 }
+        else if !float && ints < 6 { from = below(8 + ints * 8); ints += 1 }
+        else { from = 16 + stack * 8; stack += 1 }
+        c.op(b"\x48\x8b\x85")
+        c.d32(from)
+        if i >= 4 {
+            c.op(b"\x48\x89\x84\x24")
+            c.d32(32 + (i - 4) * 8)
+        } else if float {
+            c.op(b"\x66\x48\x0f\x6e")
+            c.bytes.push((0xc0 + i * 8).to_u8())
+        } else {
+            match i {
+                0 => c.op(b"\x48\x89\xc1"),
+                1 => c.op(b"\x48\x89\xc2"),
+                2 => c.op(b"\x49\x89\xc0"),
+                _ => c.op(b"\x49\x89\xc1"),
+            }
+        }
+    }
+    c.call_leave(target)
+    c
+}
+
+/// For variadic guest calls such as `printf`: `target` gets the frame address, and finds integer
+/// argument `j` at `frame - 8 - 8j`, float `k` at `frame - 56 - 8k`, stack arguments from `frame + 16`.
+pub fn guest_to_host_variadic(target: u64) -> Code {
+    let c = Code { bytes: [] }
+    c.spill(32)
+    c.op(b"\x48\x89\xe9")
+    c.call_leave(target)
+    c
+}
+
+/// `enter(fn, regs)`, called by the host: runs guest `fn` with `regs[0..6]` as integer and
+/// `regs[6..10]` as float arguments. Returns `rax` and leaves `xmm0` in `regs[10]`. Keeps `rdi`, `rsi` and
+/// `xmm6`-`xmm15`, which guest code may destroy and Windows code may not.
+pub fn host_to_guest() -> Code {
+    let c = Code { bytes: [] }
+    c.op(b"\x55\x48\x89\xe5\x57\x56\x48\x81\xec")
+    c.d32(176)
+    c.xmm_saves(0x11)
+    c.op(b"\x49\x89\xd2\x4c\x89\x94\x24")
+    c.d32(160)
+    c.op(b"\x48\x89\xc8")
+    c.op(b"\x49\x8b\x3a\x49\x8b\x72\x08\x49\x8b\x52\x10\x49\x8b\x4a\x18\x4d\x8b\x42\x20\x4d\x8b\x4a\x28")
+    for k in 0..4 {
+        c.op(b"\xf2\x41\x0f\x10")
+        c.bytes.push((0x42 + k * 8).to_u8())
+        c.bytes.push((48 + k * 8).to_u8())
+    }
+    c.op(b"\xff\xd0\x4c\x8b\x94\x24")
+    c.d32(160)
+    c.op(b"\xf2\x41\x0f\x11\x42\x50")
+    c.xmm_saves(0x10)
+    c.op(b"\x48\x81\xc4")
+    c.d32(176)
+    c.op(b"\x5e\x5f\x5d\xc3")
+    c
+}
+
+/// `movups` of `xmm6`-`xmm15` to (`0x11`) or from (`0x10`) `[rsp]`.
+priv fn Code.xmm_saves(mut c: Code, opcode: u8) {
+    for k in 0..10 {
+        let reg = 6 + k
+        if reg >= 8 { c.bytes.push(0x44) }
+        c.bytes.push(0x0f)
+        c.bytes.push(opcode)
+        c.bytes.push((0x84 + (reg & 7) * 8).to_u8())
+        c.bytes.push(0x24)
+        c.d32(k * 16)
+    }
+}
+
+/// `try_read(at, out) -> failed`: reads 8 bytes that may not be there. The fault handler resumes a
+/// fault on its first instruction at `TRY_READ_FAILED`.
+pub fn try_read() -> Code {
+    let c = Code { bytes: [] }
+    c.op(b"\x48\x8b\x01\x48\x89\x02\x31\xc0\xc3\xb8\x01\x00\x00\x00\xc3")
+    c
+}
+pub const TRY_READ_FAILED: u64 = 9
+
+/// Writes `code` at `at` and moves `at` past it. Returns where it went.
+pub fn put(mut at: u64, code: Code) -> u64 needs { Win } {
+    let here = at
+    let _ = Win.copy_in(here, code.bytes.view_of(), code.bytes.len())
+    at = (at + code.bytes.len() + 15) & 0xffff_ffff_ffff_fff0u64
+    here
+}

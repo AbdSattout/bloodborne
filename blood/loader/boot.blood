@@ -1,0 +1,182 @@
+/// The boot file `scripts/prepare.py` makes from the game: the linked image with its segments,
+/// relocations and imports. Every offset is checked before use.
+namespace loader
+
+pub struct BadBoot { pub why: str }
+
+@derive(Copy)
+pub struct Segment { pub address: u64, pub size: u64, pub flags: u64 }
+@derive(Copy)
+pub struct Reloc { pub target: u64, pub kind: u64, pub value: u64, pub addend: u64 }
+@derive(Copy)
+pub struct Module { pub base: u64, pub size: u64, pub init: u64, pub tls_address: u64, pub tls_memsz: u64, pub tls_filesz: u64, pub tls_module: u64 }
+@derive(Copy)
+pub struct Tls { pub address: u64, pub filesz: u64, pub memsz: u64, pub align: u64 }
+/// An import that a linked module exports: its address, or 0; kind 1 is a function and 2 is data.
+@derive(Copy)
+pub struct Binding { pub address: u64, pub kind: u64 }
+
+pub struct Boot {
+    pub size: u64
+    pub entry: u64
+    pub capabilities: u64
+    pub linked: bool
+    pub procparam: u64
+    pub main_tls: Tls
+    pub modules: Vec<Module>
+    pub bindings: Vec<Binding>
+    pub bound: u64
+    pub segments: Vec<Segment>
+    pub relocs: Vec<Reloc>
+    /// Where the import names (128 bytes each) and the image start in the file.
+    pub names_at: u64
+    pub image_at: u64
+}
+
+pub const PAGE: u64 = 4096
+pub const NAME_BYTES: u64 = 128
+
+struct Reader { at: u64 }
+
+fn Reader.u64(mut r: Reader, d: [u8]) -> u64 fails { BadBoot } {
+    if r.at + 8 > d.len() { fail BadBoot { why: "truncated boot file" } }
+    let v = std.bytes.load_u64_le(d, r.at)
+    r.at += 8
+    v
+}
+
+fn check(ok: bool, why: str) fails { BadBoot } { if !ok { fail BadBoot { why: why.clone() } } }
+
+/// Whether `bytes` from `address` lie in one segment.
+pub fn mapped(segments: [Segment], address: u64, bytes: u64) -> bool {
+    for s in segments {
+        if address >= s.address && bytes <= s.size && address - s.address <= s.size - bytes { return true }
+    }
+    false
+}
+
+/// `mapped`, or in an executable segment's unused tail up to its page boundary: patch code that does
+/// not fit in place goes there (quit_menu.py).
+pub fn patchable(segments: [Segment], address: u64, bytes: u64) -> bool {
+    if mapped(segments, address, bytes) { return true }
+    for s in segments {
+        let end = s.address + s.size
+        let tail = round_page(end)
+        if (s.flags & 1) != 0 && address >= end && bytes <= tail - end && address - end <= tail - end - bytes { return true }
+    }
+    false
+}
+
+pub fn round_page(n: u64) -> u64 { (n + PAGE - 1) & 0xffff_ffff_ffff_f000u64 }
+
+pub fn executable(segments: [Segment], address: u64) -> bool {
+    for s in segments {
+        if (s.flags & 1) != 0 && address >= s.address && address - s.address < s.size { return true }
+    }
+    false
+}
+
+/// Reads the newest format, BBPROBE5, which is the only one the port's scripts write now.
+pub fn parse(d: [u8], strict: bool) -> Boot fails { BadBoot } {
+    check(d.len() > 64 && d[0..8].eq(b"BBPROBE5"), "bad boot file signature")?
+    let r = Reader { at: 8 }
+    let size = r.u64(d)?
+    let entry = r.u64(d)?
+    let ns = r.u64(d)?
+    let nr = r.u64(d)?
+    let ni = r.u64(d)?
+    let capabilities = r.u64(d)?
+    check((capabilities & 0xffff_ffff_ffff_fffeu64) == 0, "unknown runtime capabilities")?
+    check(size != 0 && size <= 0x2000_0000 && entry < size && ns != 0 && ns <= 64 && nr <= 1_000_000 && ni <= 100_000, "boot file limits exceeded")?
+    let procparam = r.u64(d)?
+    let tls = Tls { address: r.u64(d)?, filesz: r.u64(d)?, memsz: r.u64(d)?, align: r.u64(d)? }
+    let nm = r.u64(d)?
+    check(nm != 0 && nm <= 16, "invalid module count")?
+    let modules: Vec<Module> = []
+    for _ in 0..nm {
+        modules.push(Module { base: r.u64(d)?, size: r.u64(d)?, init: r.u64(d)?, tls_address: r.u64(d)?, tls_memsz: r.u64(d)?, tls_filesz: r.u64(d)?, tls_module: r.u64(d)? })
+    }
+    let bound = r.u64(d)?
+    check(tls.filesz <= tls.memsz && tls.memsz <= 0x10_0000 && tls.address <= size && tls.filesz <= size - tls.address && tls.align <= 4096 && (tls.align == 0 || (tls.align & (tls.align - 1)) == 0), "invalid eboot TLS metadata")?
+    for m in modules {
+        check(m.base < size && m.size != 0 && m.size <= size - m.base && m.init >= m.base && m.init - m.base < m.size, "invalid linked module metadata")?
+        if m.tls_module != 0 {
+            check(m.tls_address < size && m.tls_memsz <= size - m.tls_address && m.tls_memsz <= 0x10_0000 && m.tls_filesz <= m.tls_memsz && m.tls_module >= 2 && m.tls_module <= 7, "invalid linked module metadata")?
+        }
+    }
+    check(bound <= ni, "invalid binding count")?
+    let bindings: Vec<Binding> = [Binding { address: 0, kind: 0 } for _ in 0..ni]
+    for _ in 0..bound {
+        let index = r.u64(d)?
+        let address = r.u64(d)?
+        let kind = r.u64(d)?
+        let inside = for m in modules { if address >= m.base && address - m.base < m.size { break true } } else { false }
+        check(index < ni && inside && (kind == 1 || kind == 2), "invalid native binding")?
+        check(bindings[index].address == 0, "invalid native binding")?
+        bindings[index] = Binding { address, kind }
+    }
+    let segments: Vec<Segment> = []
+    for _ in 0..ns {
+        let s = Segment { address: r.u64(d)?, size: r.u64(d)?, flags: r.u64(d)? }
+        check(s.address <= size && s.size <= size - s.address && s.address % PAGE == 0 && s.flags <= 7, "bad segment")?
+        segments.push(s)
+    }
+    let names_at = r.at
+    r.at += ni * NAME_BYTES
+    check(r.at <= d.len(), "truncated import names")?
+    for i in 0..ni {
+        let name = d[names_at + i * NAME_BYTES..names_at + (i + 1) * NAME_BYTES]
+        check(for b in name { if b == 0 { break true } } else { false }, "unterminated import name")?
+    }
+    let relocs: Vec<Reloc> = Vec.with_capacity(nr)
+    for _ in 0..nr {
+        let x = Reloc { target: r.u64(d)?, kind: r.u64(d)?, value: r.u64(d)?, addend: r.u64(d)? }
+        check(mapped(segments, x.target, 8) && x.kind <= 2 && (x.kind == 0 || x.value < ni) && (x.kind == 2 || x.addend == 0) && x.addend < PAGE, "bad relocation")?
+        relocs.push(x)
+    }
+    for m in modules {
+        check(mapped(segments, m.init, 1) && (m.tls_module == 0 || mapped(segments, m.tls_address, m.tls_memsz)), "unmapped module metadata")?
+        check(executable(segments, m.init), "module init is not executable")?
+    }
+    check(mapped(segments, procparam, 64), "unmapped procparam")?
+    for b in bindings {
+        if b.address != 0 {
+            check(mapped(segments, b.address, 1), "unmapped native export")?
+            check(b.kind != 1 || executable(segments, b.address), "native function is not executable")?
+        }
+    }
+    check(executable(segments, entry), "entry is not executable")?
+    check(d.len() == r.at + size, "incorrect memory image size")?
+    Boot { size, entry, capabilities, linked: !strict && (capabilities & 1) != 0, procparam, main_tls: tls, modules, bindings, bound, segments, relocs, names_at, image_at: r.at }
+}
+
+/// `param.sfo`: the bytes of `key`'s value, or none.
+pub fn sfo(d: [u8], key: str) -> Option<Vec<u8>> {
+    if d.len() < 20 || !d[0..4].eq(b"\0PSF") { return .None }
+    let keys = std.bytes.load_u32_le(d, 8).to_u64()
+    let values = std.bytes.load_u32_le(d, 12).to_u64()
+    let count = std.bytes.load_u32_le(d, 16).to_u64()
+    let want = std.bytes.of_str(key)
+    for i in 0..count {
+        let e = 20 + i * 16
+        if e + 16 > d.len() { break }
+        let k = keys + std.bytes.load_u16_le(d, e).to_u64()
+        let n = std.bytes.load_u32_le(d, e + 4).to_u64()
+        let v = values + std.bytes.load_u32_le(d, e + 12).to_u64()
+        if k + want.len() >= d.len() || v + n > d.len() { continue }
+        if d[k..k + want.len()].eq(want.view_of()) && d[k + want.len()] == 0 {
+            let out: Vec<u8> = []
+            for b in d[v..v + n] { out.push(b) }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+/// `sfo` as text, without its NUL.
+pub fn sfo_text(d: [u8], key: str, missing: str) -> str {
+    let .Some(v) = sfo(d, key) else { return missing.clone() }
+    let out: Vec<u8> = []
+    for b in v { if b == 0 { break } else { out.push(b) } }
+    std.text.from_utf8(out) catch { std.Malformed { .. } => missing.clone() }
+}
