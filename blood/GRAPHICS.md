@@ -89,7 +89,7 @@ direct; whoever is second does it.
     # in blood/, after the exports of PORTING.md
     (cd .. && $MAIN/.local/toolchain/sh.sh "BB_BUILT=$BB bash blood/host/quick.sh")          # out/bin/bbhost.dll
     (cd .. && $MAIN/.local/toolchain/sh.sh "BB_BUILT=$BB bash blood/host/quick.sh gpuref")   # out/ref/bbgpuref.dll
-    blood build gpu_tests.main -o out/bin/gpu-tests.exe --release --lto full
+    blood build gpu_tests.main -o out/bin/gpu-tests.exe --release --lto thin
     (cd out/bin && ./gpu-tests.exe ../ref/bbgpuref.dll x)
 
 ## Vulkan
