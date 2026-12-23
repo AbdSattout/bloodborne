@@ -1009,3 +1009,5 @@ REF void ref_up_time(u64 *out) {
     }
     listen.End();
 }
+
+#include "../ref/frame_gen.h"
