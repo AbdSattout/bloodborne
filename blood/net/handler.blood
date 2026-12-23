@@ -1,0 +1,833 @@
+/// Signs the player in at the shadNet server, keeps them signed in, and hands on what comes from there: from
+/// np/np_handler/np_handler.cpp, np_handler_friends.cpp and np_handler_trophy.cpp. There is one player, HANDLER_USER.
+///
+/// A connection that drops is made again by the worker thread. The game hears of the drop only when that takes longer
+/// than HANDLER_GRACE_MS, from the other thread, as the worker may be busy connecting.
+///
+/// Locks, in this order: H_SIGN_LOCK (a sign-in or -out and what the game is told of it), H_PENDING_LOCK (requests that
+/// wait for a reply), H_CLIENTS_LOCK (the client: whoever uses it holds this, as another thread may end it). What the
+/// other pieces do with a reply is called with none of them held.
+namespace net
+
+/// The number of the player in the game.
+pub const HANDLER_USER: i32 = 1
+
+/// 1 from `handler_start` to `handler_stop`.
+const H_ON: u64 = V_HANDLER + 0
+/// 1 when the server is not for us: no more online play in this session.
+pub const H_OFF: u64 = V_HANDLER + 4
+const H_SIGN_LOCK: u64 = V_HANDLER + 8
+const H_CLIENTS_LOCK: u64 = V_HANDLER + 16
+/// The client that is signed in, or was before its connection dropped.
+const H_CLIENT: u64 = V_HANDLER + 24
+/// The player's OrbisNpId, once they were signed in.
+const H_NAME_KNOWN: u64 = V_HANDLER + 32
+const H_ID: u64 = V_HANDLER + 40
+/// A client that is not signed in yet.
+const H_JOINING: u64 = V_HANDLER + 80
+/// Whether a dropped connection is to be made again; whether the game was told of the drop; pause, time of the next
+/// attempt and time to tell the game, in ms.
+const H_AGAIN: u64 = V_HANDLER + 88
+const H_TOLD: u64 = V_HANDLER + 92
+const H_PAUSE: u64 = V_HANDLER + 96
+const H_NEXT: u64 = V_HANDLER + 104
+const H_TELL_AT: u64 = V_HANDLER + 112
+const H_PENDING_LOCK: u64 = V_HANDLER + 120
+/// The requests that wait: a list of `HP_...`.
+const H_PENDING: u64 = V_HANDLER + 128
+const H_RUN_LOCK: u64 = V_HANDLER + 136
+/// Wakes who pauses when it ends.
+const H_RUN_CONDITION: u64 = V_HANDLER + 144
+const H_WORKER: u64 = V_HANDLER + 160
+const H_GRACE: u64 = V_HANDLER + 168
+/// The client whose news of rooms and players count: from the end of its sign-in.
+const H_LIVE: u64 = V_HANDLER + 176
+
+const HP_NEXT: u64 = 0
+const HP_NUMBER: u64 = 8
+const HP_LOOKUP: u64 = 16
+/// The scores' or the lookup's block.
+const HP_ASKED: u64 = 24
+/// The name that is looked up, a C string.
+const HP_NAME: u64 = 32
+const HP_BYTES: u64 = 40
+
+const HANDLER_PORT: u16 = 31313
+const HANDLER_PROBE_MS: u32 = 3000
+const HANDLER_ROUND_MS: u64 = 500
+const HANDLER_GRACE_MS: u64 = 20_000
+const HANDLER_PAUSE_MS: u64 = 2000
+const HANDLER_PAUSE_MOST_MS: u64 = 30_000
+/// Seconds between attempts while the server says that the player is signed in already: the game that this one replaces,
+/// or the session a dropped connection left behind. Long enough for a server that closes a silent one after 30 s.
+const HANDLER_ALREADY_IN_S: [u64; 6] = [5, 10, 15, 20, 30, 40]
+
+const HANDLER_SIGNED_OUT: u32 = 0x8055_0006
+const HANDLER_NO_LOGIN: u32 = 0x8055_0705
+const HANDLER_BAD_ARGUMENT: u32 = 0x8055_0704
+const HANDLER_BAD_REPLY: u32 = 0x8055_0708
+const HANDLER_NO_SUCH_NAME: u32 = 0x8055_081b
+
+const HANDLER_LOOKUP: u16 = 41
+const HANDLER_UNLOCK_TROPHY: u16 = 301
+
+/// What is still C++ around it (host/ported_net/handler.cpp).
+@target(os: "windows")
+pub shareable extern service HandlerCpp {
+    /// About the game: 0 its serial, 1 its title, 2 the communication id `index`. The length, or -1 when there is none;
+    /// written when it fits. 3: how many communication ids there are.
+    fn game(what: u32, index: u32, @ptr mut to: [u8], room: u64) -> i32 = "host_handler_game";
+    /// H_OFF is set.
+    fn off() = "host_handler_off";
+    /// Whether other players matter at all, and whether to look for a router (UPnP).
+    fn router(rooms: u32, start: u32) = "host_handler_router";
+    /// An event for the web API, as in client.blood.
+    fn push(@ptr fields: [u8], n: u64) = "host_handler_push";
+    /// What C++ has asked to run in the game's `sceNpCheckCallback`.
+    fn run_callbacks() = "host_handler_run_callbacks";
+    /// Opens a socket for the other players, asks it one thing and closes it: the result, above it 1 without a socket.
+    fn echo() -> u64 = "host_handler_echo";
+}
+@target(os: "windows")
+pub shareable extern service HandlerOwn {
+    @c_symbol("bb_net_handler_worker") fn worker() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_handler_grace") fn grace() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_handler_account") fn account() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_handler_bearer") fn bearer() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_handler_id") fn id() -> std.ffi.CFn<u64>;
+}
+
+pub fn handler_ports() -> Vec<guest.Port> needs { HandlerOwn } {
+    [
+        guest.Port { name: "net_handler_account", at: HandlerOwn.account().raw() },
+        guest.Port { name: "net_handler_bearer", at: HandlerOwn.bearer().raw() },
+        guest.Port { name: "net_handler_id", at: HandlerOwn.id().raw() },
+    ]
+}
+@target(os: "windows")
+@c_fn("bb_net_handler_account")
+pub fn handler_account_c(user: i32) -> u64 { provide { std.Unsafe } { provide { guest.Os } { handler_account_of(user) } } }
+@target(os: "windows")
+@c_fn("bb_net_handler_id")
+pub fn handler_id_c(user: i32, to: u64) { provide { std.Unsafe } { provide { guest.Os } { handler_id_of(user, to) } } }
+/// Its length; written only when there is room.
+@target(os: "windows")
+@c_fn("bb_net_handler_bearer")
+pub fn handler_bearer_c(user: i32, to: u64, room: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let b = handler_bearer(user)
+        if b.len() <= room { guest.put_bytes(to, b) }
+        b.len()
+    } }
+}
+
+priv fn handler_log(level: u32, at: str, message: str) needs { guest.Sys } { log(level, "NpHandler", "np_handler.cpp:$at", message) }
+priv fn handler_ms() -> u64 needs { guest.Sys } { signaling_now() / 1000 }
+/// Shown to the player some day; the console window has it for now.
+priv fn handler_tell(tag: str, text: str) needs { guest.Sys } { guest.say("Co-op: $tag: $text") }
+
+/// Whether this launch is to be online, and still can be.
+pub fn handler_wanted() -> bool needs { guest.Sys } { guest.load32(H_OFF) == 0 && online() }
+priv fn handler_turn_off() needs { Online } {
+    guest.store32(H_OFF, 1)
+    HandlerCpp.off()
+}
+priv fn handler_runs() -> bool needs { guest.Sys } { guest.load32(H_ON) != 0 }
+/// False as soon as it ends.
+priv fn handler_pause(ms: u64) -> bool needs { guest.Sys } {
+    let until = handler_ms() + ms
+    guest.Kernel.lock(H_RUN_LOCK)
+    defer guest.Kernel.unlock(H_RUN_LOCK)
+    loop {
+        if !handler_runs() { return false }
+        let now = handler_ms()
+        if now >= until { return true }
+        let _ = guest.Kernel.sleep_on(H_RUN_CONDITION, H_RUN_LOCK, (until - now).to_u32(), 0)
+    }
+}
+
+// --- Start and end ---------------------------------------------------------------------------------------------------
+
+/// Once, before the game runs: signs in, which can take a while.
+pub fn handler_start() needs { Online } {
+    if guest.swap32(H_ON, 1) != 0 { handler_log(LOG_WARNING, "140 Initialize", "Initialize called more than once"); return }
+    if !handler_wanted() { handler_log(LOG_INFO, "145 Initialize", "shadNet disabled globally we are in offline mode"); return }
+    let (host, port) = handler_server()
+    let p = probe(host, port, HANDLER_PROBE_MS)
+    if p.result != PROBE_OK {
+        handler_turn_off()
+        let off = "disabling shadNet for this run (saved setting unchanged)"
+        match p.result {
+            PROBE_OTHER_VERSION => {
+                let versions = "protocol version mismatch (server v${p.version}, emulator v$PROTOCOL_VERSION)"
+                handler_log(LOG_WARNING, "159 Initialize", "shadNet server $host:$port $versions; $off")
+                handler_tell("Info", "shadNet $versions. Please update shadPS4. Online features are disabled for this session.")
+            },
+            PROBE_NO_SENSE => {
+                handler_log(LOG_WARNING, "171 Initialize", "shadNet server $host:$port sent an invalid ServerInfo handshake; $off")
+                handler_tell("Info", "shadNet server ($host:$port) uses an incompatible protocol. Online features are disabled for this session.")
+            },
+            _ => {
+                handler_log(LOG_WARNING, "182 Initialize", "shadNet server $host:$port is offline/unreachable; $off")
+                handler_tell("Info", "shadNet server ($host:$port) is offline. Online features are disabled for this session.")
+            },
+        }
+        return
+    }
+    if !handler_connect() { handler_log(LOG_WARNING, "205 Initialize", "no users connected to shadNet"); return }
+    guest.w64(H_WORKER, ClientOwn.thread(0, 0, HandlerOwn.worker(), 0, 0, 0))
+    guest.w64(H_GRACE, ClientOwn.thread(0, 0, HandlerOwn.grace(), 0, 0, 0))
+}
+
+/// Signs out and ends the threads. A process may also end without: nothing of this has a destructor.
+pub fn handler_stop() needs { Online } {
+    if guest.swap32(H_ON, 0) == 0 { return }
+    guest.Kernel.lock(H_RUN_LOCK)
+    guest.Kernel.wake_all(H_RUN_CONDITION)
+    guest.Kernel.unlock(H_RUN_LOCK)
+    guest.Kernel.lock(H_CLIENTS_LOCK)
+    guest.w32(H_AGAIN, 0)
+    if guest.r64(H_JOINING) != 0 { client_give_up(guest.r64(H_JOINING)) }
+    guest.Kernel.unlock(H_CLIENTS_LOCK)
+    handler_disconnect(true)
+    for at in [H_WORKER, H_GRACE] {
+        let t = guest.r64(at)
+        if t == 0 { continue }
+        let _ = guest.Kernel.wait(t, 0xffff_ffff)
+        let _ = guest.Kernel.close(t)
+        guest.w64(at, 0)
+    }
+    // The worker may have found the connection gone in between.
+    guest.w32(H_AGAIN, 0)
+    p2p_stop()
+    handler_log(LOG_INFO, "242 Shutdown", "Shutdown complete")
+}
+
+/// Host and port from BB_SHADNET_SERVER.
+priv fn handler_server() -> (str, u16) needs { guest.Sys } {
+    let at = guest.env("BB_SHADNET_SERVER") ?? ""
+    if at == "" {
+        handler_log(LOG_ERROR, "82 ParseServerAddress", "shadNet server address is empty,set the shadNet server field in settings. Connection will fail.")
+        return ("", HANDLER_PORT)
+    }
+    let b = std.bytes.of_str(at)
+    let i = b.len()
+    while i > 0 && b[i - 1] != ':' { i -= 1 }
+    if i == 0 { return (at, HANDLER_PORT) }
+    let host = std.text.from_utf8_lossy(b[0..i - 1])
+    if handler_number(b[i..b.len()]) is .Some(n) { return (host, n) }
+    handler_log(LOG_WARNING, "95 ParseServerAddress",
+        "shadNet server port '${std.text.from_utf8_lossy(b[i..b.len()])}' is not a valid number; using default $HANDLER_PORT")
+    (host, HANDLER_PORT)
+}
+/// The lowest 16 bits of the number at the start, as `std::stoi` reads it.
+priv fn handler_number(b: [u8]) -> Option<u16> {
+    let i: u64 = 0
+    while i < b.len() && (b[i] == 32 || b[i] >= 9 && b[i] <= 13) { i += 1 }
+    let minus = i < b.len() && b[i] == '-'
+    if i < b.len() && (b[i] == '-' || b[i] == '+') { i += 1 }
+    let first = i
+    let v: i64 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        v = v * 10 + (b[i] - '0').to_i64()
+        if v > 0x8000_0000 { return .None }
+        i += 1
+    }
+    if i == first || v == 0x8000_0000 && !minus { return .None }
+    .Some(((if minus { 0 - v } else { v }) & 0xffff).to_u16())
+}
+
+// --- Signing in and out ----------------------------------------------------------------------------------------------
+
+/// Whether the player is signed in now and was not before.
+priv fn handler_connect() -> bool needs { Online } {
+    if !handler_wanted() { return false }
+    guest.Kernel.lock(H_CLIENTS_LOCK)
+    let there = guest.r64(H_CLIENT) != 0
+    guest.Kernel.unlock(H_CLIENTS_LOCK)
+    if there { return false }
+    let name = guest.env("BB_SHADNET_NPID") ?? ""
+    let password = guest.env("BB_SHADNET_PASSWORD") ?? ""
+    if name == "" || password == "" {
+        let user = guest.env("BB_USER_NAME") ?? ""
+        if user == "" { user = "Hunter" }
+        if name == "" { handler_log(LOG_DEBUG, "116 ConnectUserById", "user_id=$HANDLER_USER ('$user') shadNet disabled,skipping") }
+        else { handler_log(LOG_WARNING, "121 ConnectUserById", "user_id=$HANDLER_USER ('$user') shadNet enabled but credentials missing,skipping") }
+        return false
+    }
+    let (host, port) = handler_server()
+    handler_sign_in(host, port, name, password)
+}
+
+/// A client on its way, for `handler_stop` to see; 0 when it is over.
+priv fn handler_join(host: str, port: u16, name: str, password: str) -> u64 needs { Online } {
+    let token = guest.env("BB_SHADNET_TOKEN") ?? ""
+    let serial = std.text.from_utf8_lossy(handler_game(0, 0) ?? [])
+    let title = std.text.from_utf8_lossy(handler_game(1, 0) ?? [])
+    let c = client_new(0, 0)
+    guest.Kernel.lock(H_CLIENTS_LOCK)
+    let runs = handler_runs()
+    if runs {
+        guest.w64(H_JOINING, c)
+        client_start(c, host, port, name, password, token, serial, title)
+    }
+    guest.Kernel.unlock(H_CLIENTS_LOCK)
+    if runs { return c }
+    client_end(c)
+    0
+}
+priv fn handler_drop(c: u64) needs { Online } {
+    guest.Kernel.lock(H_CLIENTS_LOCK)
+    guest.w64(H_JOINING, 0)
+    guest.Kernel.unlock(H_CLIENTS_LOCK)
+    client_end(c)
+}
+priv fn handler_game(what: u32, index: u32) -> Option<Vec<u8>> needs { Online } {
+    let b: Vec<u8> = Vec.zeroed_u8(256)
+    let said = HandlerCpp.game(what, index, mut b, 256)
+    if said < 0 { return .None }
+    let n = said.to_u64()
+    if n > 256 {
+        b = Vec.zeroed_u8(n)
+        let _ = HandlerCpp.game(what, index, mut b, n)
+    }
+    b.truncate(n)
+    .Some(b)
+}
+
+/// A server of another version, or that makes no sense, is not asked again.
+priv fn handler_gives_up(c: u64, state: u32) needs { Online } {
+    if state != CLIENT_BAD_PROTOCOL { return }
+    let version = guest.load32(c + CLIENT_C_SERVER_VERSION)
+    handler_turn_off()
+    if version != 0 {
+        let versions = "shadNet protocol version mismatch (server v$version, emulator v$PROTOCOL_VERSION)"
+        handler_log(LOG_ERROR, "304 operator()", "$versions; disabling shadNet for this run (saved setting unchanged)")
+        handler_tell("Info", "$versions. Please update shadPS4. Online features are disabled for this session.")
+    } else {
+        handler_log(LOG_ERROR, "313 operator()", "shadNet protocol error during handshake; disabling shadNet for this run (saved setting unchanged)")
+        handler_tell("Info", "shadNet server uses an incompatible protocol. Online features are disabled for this session.")
+    }
+}
+
+priv fn handler_sign_in(host: str, port: u16, name: str, password: str) -> bool needs { Online } {
+    let at = "ConnectUser"
+    handler_log(LOG_INFO, "248 $at", "Connecting user_id=$HANDLER_USER npid='$name' to $host:$port (timeout ${CLIENT_CONNECT_MS / 1000}s)")
+    let c = handler_join(host, port, name, password)
+    if c == 0 { return false }
+    let state = client_wait(c, false)
+    // A client that `handler_stop` gave up says CLIENT_OK.
+    if !handler_runs() { handler_drop(c); return false }
+    if state != CLIENT_OK {
+        handler_log(LOG_ERROR, "324 $at", "user_id=$HANDLER_USER connection failed (state=$state)")
+        handler_gives_up(c, state)
+        handler_drop(c)
+        return false
+    }
+    state = client_wait(c, true)
+    for i in 0u64..6 {
+        if state != CLIENT_ALREADY_IN || !handler_runs() { break }
+        let pause = HANDLER_ALREADY_IN_S[i]
+        handler_log(LOG_WARNING, "342 $at", "user_id=$HANDLER_USER already signed in elsewhere; asking again in $pause s (${i + 1}/6)")
+        handler_drop(c)
+        if !handler_pause(pause * 1000) { return false }
+        c = handler_join(host, port, name, password)
+        if c == 0 { return false }
+        state = client_wait(c, false)
+        if state == CLIENT_OK { state = client_wait(c, true) }
+    }
+    if !handler_runs() { handler_drop(c); return false }
+    if state != CLIENT_OK {
+        handler_log(LOG_ERROR, "357 $at", "user_id=$HANDLER_USER authentication failed (state=$state)")
+        handler_gives_up(c, state)
+        handler_drop(c)
+        return false
+    }
+    handler_log(LOG_INFO, "364 $at", "user_id=$HANDLER_USER signed in npid='$name' accountId=${guest.load64(c + CLIENT_C_USER)}")
+    handler_rooms(c, host, port)
+    // The client, the decision and what the game is told under one lock, as in `handler_tell_late`: the game never ends
+    // on "signed out" while it is signed in, nor hears the two in the wrong order.
+    guest.Kernel.lock(H_SIGN_LOCK)
+    guest.Kernel.lock(H_CLIENTS_LOCK)
+    let runs = handler_runs()
+    // After a short drop the game never heard "signed out", so it does not hear this either.
+    let knows = guest.r32(H_AGAIN) == 0 || guest.r32(H_TOLD) != 0
+    if runs {
+        let _ = guest.Kernel.fill(H_ID, 0, NP_ID_BYTES)
+        let b = std.bytes.of_str(name)
+        guest.put_bytes(H_ID + NP_ID_HANDLE, b[0..std.num.min(b.len(), NP_NAME_MOST)])
+        guest.w32(H_NAME_KNOWN, 1)
+        guest.w64(H_JOINING, 0)
+        guest.w64(H_CLIENT, c)
+    }
+    guest.Kernel.unlock(H_CLIENTS_LOCK)
+    if runs && knows { np_event(HANDLER_USER, NP_STATE_IN) }
+    guest.Kernel.unlock(H_SIGN_LOCK)
+    if !runs { handler_drop(c) }
+    runs
+}
+
+/// Rooms, signaling and the transport for other players learn which server they have now.
+priv fn handler_rooms(c: u64, host: str, tcp: u16) needs { Online } {
+    let on = guest.load32(c + CLIENT_C_ROOMS) != 0
+    HandlerCpp.router(if on { 1 } else { 0 }, if on && pc_flag("BB_UPNP") { 1 } else { 0 })
+    let address = guest.load32(c + CLIENT_C_SERVER_ADDRESS)
+    if address == 0 { address = room_address(host) }
+    // Its UDP port is the one after the TCP port.
+    let port = if on { room_port((tcp.to_u32() + 1) & 0xffff) } else { 0 }
+    requests_server(on, address, port.to_u32())
+    signaling_live(on, address, port, guest.load32(c + CLIENT_C_ADDRESS))
+    p2p_relay(address.to_u64() | (port.to_u64() << 32))
+    if !on { signaling_stop() }
+    guest.store64(H_LIVE, c)
+}
+
+priv fn handler_disconnect(tell_game: bool) needs { Online } {
+    guest.Kernel.lock(H_CLIENTS_LOCK)
+    let c = guest.r64(H_CLIENT)
+    guest.w64(H_CLIENT, 0)
+    guest.Kernel.unlock(H_CLIENTS_LOCK)
+    if c == 0 { return }
+    guest.store64(H_LIVE, 0)
+    client_end(c)
+    // Its reading thread is gone: no reply can come any more.
+    handler_fail_all(HANDLER_SIGNED_OUT)
+    if tell_game { np_event(HANDLER_USER, NP_STATE_OUT) }
+    handler_log(LOG_INFO, "475 DisconnectUser", "user_id=$HANDLER_USER disconnected")
+}
+
+// --- The two threads -------------------------------------------------------------------------------------------------
+
+@target(os: "windows")
+@c_fn("bb_net_handler_worker")
+pub fn handler_worker(_nothing: u64) -> u32 {
+    provide { std.Unsafe } { provide { OnlineOs } {
+        while handler_pause(HANDLER_ROUND_MS) {
+            handler_look()
+            handler_reconnect()
+        }
+        0
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_net_handler_grace")
+pub fn handler_grace(_nothing: u64) -> u32 {
+    provide { std.Unsafe } { provide { OnlineOs } {
+        while handler_pause(HANDLER_ROUND_MS) { handler_tell_late() }
+        0
+    } }
+}
+
+/// Whether the connection is still there.
+priv fn handler_look() needs { Online } {
+    guest.Kernel.lock(H_CLIENTS_LOCK)
+    let c = guest.r64(H_CLIENT)
+    let dropped = c != 0 && guest.load32(c + CLIENT_C_CONNECTED) == 0
+    guest.Kernel.unlock(H_CLIENTS_LOCK)
+    if !dropped { return }
+    let again = handler_wanted()
+    handler_log(LOG_WARNING, "518 WorkerThread",
+        "user_id=$HANDLER_USER connection dropped (network); ${if again { "will retry" } else { "online is off for this session" }}")
+    handler_disconnect(!again)
+    if !again { return }
+    if !handler_wanted() { np_event(HANDLER_USER, NP_STATE_OUT); return }
+    let now = handler_ms()
+    guest.Kernel.lock(H_CLIENTS_LOCK)
+    guest.w64(H_PAUSE, HANDLER_PAUSE_MS)
+    guest.w64(H_NEXT, now + HANDLER_PAUSE_MS)
+    guest.w64(H_TELL_AT, now + HANDLER_GRACE_MS)
+    guest.w32(H_TOLD, 0)
+    guest.w32(H_AGAIN, 1)
+    guest.Kernel.unlock(H_CLIENTS_LOCK)
+}
+
+/// No more attempts. Whether the game still believes that the player is signed in. Under H_CLIENTS_LOCK.
+priv fn handler_no_more() -> bool needs { guest.Sys } {
+    let untold = guest.r32(H_AGAIN) != 0 && guest.r32(H_TOLD) == 0
+    guest.w32(H_AGAIN, 0)
+    untold
+}
+
+priv fn handler_reconnect() needs { Online } {
+    guest.Kernel.lock(H_CLIENTS_LOCK)
+    let due = guest.r32(H_AGAIN) != 0 && (guest.r64(H_CLIENT) != 0 || handler_ms() >= guest.r64(H_NEXT))
+    guest.Kernel.unlock(H_CLIENTS_LOCK)
+    if !due || !handler_runs() { return }
+    if !handler_wanted() {
+        guest.Kernel.lock(H_CLIENTS_LOCK)
+        let untold = handler_no_more()
+        guest.Kernel.unlock(H_CLIENTS_LOCK)
+        if untold { np_event(HANDLER_USER, NP_STATE_OUT) }
+        return
+    }
+    let there = handler_connect()
+    guest.Kernel.lock(H_CLIENTS_LOCK)
+    defer guest.Kernel.unlock(H_CLIENTS_LOCK)
+    if there || guest.r64(H_CLIENT) != 0 {
+        let told = guest.r32(H_AGAIN) != 0 && guest.r32(H_TOLD) != 0
+        guest.w32(H_AGAIN, 0)
+        // A warning, so that the usual log has it: that of a drop would end with the first failed attempt.
+        handler_log(LOG_WARNING, "580 TryReconnect", "user_id=$HANDLER_USER reconnected to shadNet${if told { "" } else { " before the game noticed" }}")
+    } else if guest.r32(H_AGAIN) != 0 {
+        let pause = std.num.min(guest.r64(H_PAUSE) * 2, HANDLER_PAUSE_MOST_MS)
+        guest.w64(H_PAUSE, pause)
+        guest.w64(H_NEXT, handler_ms() + pause)
+        handler_log(LOG_DEBUG, "585 TryReconnect", "user_id=$HANDLER_USER reconnect failed; next attempt in ${pause}ms")
+    }
+}
+
+/// Tells the game of a drop that lasts.
+priv fn handler_tell_late() needs { Online } {
+    guest.Kernel.lock(H_SIGN_LOCK)
+    defer guest.Kernel.unlock(H_SIGN_LOCK)
+    guest.Kernel.lock(H_CLIENTS_LOCK)
+    let late = guest.r32(H_AGAIN) != 0 && guest.r32(H_TOLD) == 0 && guest.r64(H_CLIENT) == 0 && handler_ms() >= guest.r64(H_TELL_AT)
+    if late { guest.w32(H_TOLD, 1) }
+    guest.Kernel.unlock(H_CLIENTS_LOCK)
+    if !late { return }
+    handler_log(LOG_WARNING, "612 TellOverdueSignedOut", "user_id=$HANDLER_USER still not reconnected after ${HANDLER_GRACE_MS / 1000} s; the game is told")
+    np_event(HANDLER_USER, NP_STATE_OUT)
+}
+
+// --- For the other pieces --------------------------------------------------------------------------------------------
+
+/// The user's client, 0 for none. Under H_CLIENTS_LOCK, which stays held while it is used.
+priv fn handler_client(user: i32) -> u64 needs { guest.Sys } { if user == HANDLER_USER { guest.r64(H_CLIENT) } else { 0 } }
+
+/// 0 not connected, 1 not signed in, 2 signed in.
+pub fn handler_state(user: i32) -> u32 needs { guest.Sys } {
+    guest.Kernel.lock(H_CLIENTS_LOCK)
+    defer guest.Kernel.unlock(H_CLIENTS_LOCK)
+    let c = handler_client(user)
+    if c == 0 { 0 } else if client_signed_in(c) { 2 } else { 1 }
+}
+pub fn handler_signed_in(user: i32) -> bool needs { guest.Sys } { handler_state(user) == 2 }
+
+/// NP_ID_BYTES to `to`, zeros for a user who never was signed in.
+pub fn handler_id_of(user: i32, to: u64) needs { guest.Sys } {
+    guest.Kernel.lock(H_CLIENTS_LOCK)
+    if user == HANDLER_USER && guest.r32(H_NAME_KNOWN) != 0 { let _ = guest.Kernel.copy(to, H_ID, NP_ID_BYTES) }
+    else { let _ = guest.Kernel.fill(to, 0, NP_ID_BYTES) }
+    guest.Kernel.unlock(H_CLIENTS_LOCK)
+}
+/// The user with this online id, also after signing out, or -1.
+pub fn handler_user_of(online_id: u64) -> i32 needs { guest.Sys } {
+    guest.Kernel.lock(H_CLIENTS_LOCK)
+    defer guest.Kernel.unlock(H_CLIENTS_LOCK)
+    if guest.r32(H_NAME_KNOWN) != 0 && np_same_name(H_ID + NP_ID_HANDLE, online_id) { HANDLER_USER } else { -1 }
+}
+pub fn handler_account_of(user: i32) -> u64 needs { guest.Sys } {
+    guest.Kernel.lock(H_CLIENTS_LOCK)
+    defer guest.Kernel.unlock(H_CLIENTS_LOCK)
+    let c = handler_client(user)
+    if c == 0 { 0 } else { guest.load64(c + CLIENT_C_USER) }
+}
+/// The web API's password for this session.
+pub fn handler_bearer(user: i32) -> Vec<u8> needs { guest.Sys } {
+    guest.Kernel.lock(H_CLIENTS_LOCK)
+    defer guest.Kernel.unlock(H_CLIENTS_LOCK)
+    let c = handler_client(user)
+    if c == 0 { [] } else { client_bearer(c) }
+}
+
+/// The communication id that every score request begins with, 12 bytes. False when the game has none (npbind.dat).
+pub fn handler_com_id(label: i32, mut to: Vec<u8>) -> bool needs { Online } {
+    let none: [u8; 1] = [0u8; 1]
+    let n = HandlerCpp.game(3, 0, mut none[0..1], 0)
+    to = Vec.zeroed_u8(12)
+    if n <= 0 { return false }
+    let there = label >= 0 && label < n
+    if !there { handler_log(LOG_WARNING, "737 GetNpCommId", "service_label=$label >= npbind entry count $n — falling back to index 0") }
+    let id = handler_game(2, if there { label.to_u32() } else { 0 }) ?? []
+    let good = false
+    for i in 0..std.num.min(id.len(), 12) {
+        to[i] = id[i]
+        if id[i] != 0 { good = true }
+    }
+    good
+}
+
+/// The packet's number, 0 when the user is gone.
+pub fn handler_submit(user: i32, command: u16, body: [u8]) -> u64 needs { Online } {
+    guest.Kernel.lock(H_CLIENTS_LOCK)
+    defer guest.Kernel.unlock(H_CLIENTS_LOCK)
+    let c = handler_client(user)
+    if c == 0 { 0 } else { client_submit(c, command, body) }
+}
+
+// --- Requests that wait ----------------------------------------------------------------------------------------------
+
+/// Under H_PENDING_LOCK, which is held from before the packet goes: neither its reply nor the end of the connection can
+/// miss it.
+priv fn handler_pend(number: u64, lookup: bool, asked: u64, name: u64) needs { guest.Sys } {
+    let p = guest.Kernel.calloc(1, HP_BYTES)
+    guest.w64(p + HP_NEXT, guest.r64(H_PENDING))
+    guest.w64(p + HP_NUMBER, number)
+    guest.w64(p + HP_LOOKUP, if lookup { 1 } else { 0 })
+    guest.w64(p + HP_ASKED, asked)
+    guest.w64(p + HP_NAME, name)
+    guest.w64(H_PENDING, p)
+}
+/// Takes it off the list; 0 when nobody waits. To be freed, with its name.
+priv fn handler_pended(number: u64, lookup: bool) -> u64 needs { guest.Sys } {
+    guest.Kernel.lock(H_PENDING_LOCK)
+    defer guest.Kernel.unlock(H_PENDING_LOCK)
+    let at = H_PENDING
+    while guest.r64(at) != 0 {
+        let p = guest.r64(at)
+        if guest.r64(p + HP_NUMBER) == number && (guest.r64(p + HP_LOOKUP) != 0) == lookup {
+            guest.w64(at, guest.r64(p + HP_NEXT))
+            return p
+        }
+        at = p + HP_NEXT
+    }
+    0
+}
+priv fn handler_fail_all(error: u32) needs { Online } {
+    guest.Kernel.lock(H_PENDING_LOCK)
+    let p = guest.r64(H_PENDING)
+    guest.w64(H_PENDING, 0)
+    guest.Kernel.unlock(H_PENDING_LOCK)
+    let failed: u32 = 0
+    while p != 0 {
+        let asked = guest.r64(p + HP_ASKED)
+        if guest.r64(p + HP_LOOKUP) != 0 { lookup_found(asked, error, []) } else { score_fail(asked, error) }
+        let next = guest.r64(p + HP_NEXT)
+        guest.Kernel.free(guest.r64(p + HP_NAME))
+        guest.Kernel.free(p)
+        p = next
+        failed += 1
+    }
+    if failed != 0 { handler_log(LOG_WARNING, "451 FailPendingRequests", "user_id=$HANDLER_USER failed $failed pending request(s) with ${np_hex(error.to_u64())}") }
+}
+
+/// Sends a request of score.blood's: `asked` comes back in `score_reply` or `score_fail`, once. The packet's number; 0
+/// when the user is gone, then `asked` is forgotten.
+pub fn handler_score(user: i32, command: u16, body: [u8], asked: u64) -> u64 needs { Online } {
+    guest.Kernel.lock(H_PENDING_LOCK)
+    defer guest.Kernel.unlock(H_PENDING_LOCK)
+    let number = handler_submit(user, command, body)
+    if number != 0 { handler_pend(number, false, asked, 0) }
+    number
+}
+
+/// Asks the server for the name at `name`, a C string. The answer goes to `lookup_found`, once, perhaps before this
+/// returns.
+pub fn handler_lookup(user: i32, name: u64, request: u64) needs { Online } {
+    let text = guest.text(name)
+    let number: u64 = 0
+    let failed: u32 = 0
+    guest.Kernel.lock(H_PENDING_LOCK)
+    guest.Kernel.lock(H_CLIENTS_LOCK)
+    let c = handler_client(user)
+    if c == 0 { failed = HANDLER_SIGNED_OUT }
+    else if !client_signed_in(c) { failed = HANDLER_NO_LOGIN }
+    else if text == "" { failed = HANDLER_NO_SUCH_NAME }
+    else { number = client_about(c, HANDLER_LOOKUP, text) }
+    guest.Kernel.unlock(H_CLIENTS_LOCK)
+    if failed == 0 {
+        let n = guest.Kernel.strlen(name)
+        let copy = guest.Kernel.calloc(1, n + 1)
+        let _ = guest.Kernel.copy(copy, name, n)
+        handler_pend(number, true, request, copy)
+    }
+    guest.Kernel.unlock(H_PENDING_LOCK)
+    if failed == 0 { handler_log(LOG_INFO, "804 ResolveOnlineId", "user_id=$user onlineId='$text' pkt_id=$number"); return }
+    if failed == HANDLER_SIGNED_OUT { handler_log(LOG_WARNING, "773 ResolveOnlineId", "No shadNet session for user_id=$user") }
+    if failed == HANDLER_NO_LOGIN { handler_log(LOG_WARNING, "782 ResolveOnlineId", "user_id=$user not authenticated") }
+    lookup_found(request, failed, [])
+}
+
+priv fn handler_looked_up(number: u64, error: u8, body: [u8]) needs { Online } {
+    let p = handler_pended(number, true)
+    if p == 0 { return }
+    let request = guest.r64(p + HP_ASKED)
+    let asked = guest.bytes(guest.r64(p + HP_NAME), guest.Kernel.strlen(guest.r64(p + HP_NAME)))
+    guest.Kernel.free(guest.r64(p + HP_NAME))
+    guest.Kernel.free(p)
+    let at = "OnLookupReply"
+    match error {
+        0 => {},
+        26 => {
+            handler_log(LOG_INFO, "826 $at", "LookupOnlineId: user_id=$HANDLER_USER pkt_id=$number -> not found")
+            lookup_found(request, HANDLER_NO_SUCH_NAME, [])
+            return
+        },
+        3 => { lookup_found(request, HANDLER_BAD_ARGUMENT, []); return },
+        // A server that has no lookup: an online id is its own NpId there, so the answer is what was asked.
+        2 => { lookup_found(request, 0, asked); return },
+        _ => {
+            handler_log(LOG_WARNING, "842 $at", "LookupOnlineId failed: error=$error")
+            lookup_found(request, HANDLER_BAD_REPLY, [])
+            return
+        },
+    }
+    let wrong = ""
+    let r = LookupOnlineIdReply {}
+    if body.len() < 4 { wrong = "truncated reply"; handler_log(LOG_WARNING, "849 $at", "LookupOnlineId: $wrong") }
+    else if std.bytes.load_u32_le(body, 0).to_u64() > body.len() - 4 { wrong = "reply shorter than declared blob"; handler_log(LOG_WARNING, "856 $at", "LookupOnlineId: $wrong") }
+    else {
+        r = try { LookupOnlineIdReply.decode(client_unblob(body, 0), MESSAGE_LIMITS)? } catch { proto.Error { .. } => { wrong = "could not parse reply"; LookupOnlineIdReply {} } }
+        if wrong != "" { handler_log(LOG_WARNING, "863 $at", "LookupOnlineId: $wrong") }
+    }
+    if wrong != "" { lookup_found(request, HANDLER_BAD_REPLY, []); return }
+    handler_log(LOG_INFO, "869 $at", "LookupOnlineId: user_id=$HANDLER_USER pkt_id=$number -> accountId=${r.account_id} npid='${r.npid}'")
+    lookup_found(request, 0, std.bytes.of_str(r.npid))
+}
+
+// --- What comes from the server --------------------------------------------------------------------------------------
+
+/// The fields of an event of client.blood's, one after the other.
+priv struct HandlerFields { b: Vec<u8>, at: u64 }
+priv fn HandlerFields.number(mut f: HandlerFields) -> u64 {
+    if f.at + 8 > f.b.len() { return 0 }
+    let v = std.bytes.load_u64_le(f.b, f.at)
+    f.at += 8
+    v
+}
+priv fn HandlerFields.bytes(mut f: HandlerFields) -> Vec<u8> {
+    let n = f.number()
+    if n > f.b.len() - f.at { return [] }
+    let b: Vec<u8> = []
+    b.push_bytes(f.b[f.at..f.at + n])
+    f.at += n
+    b
+}
+priv fn HandlerFields.text(mut f: HandlerFields) -> str { std.text.from_utf8_lossy(f.bytes()) }
+/// Skips a list of texts and says how many there are.
+priv fn HandlerFields.texts(mut f: HandlerFields) -> u64 {
+    let n = f.number()
+    for _ in 0..n {
+        if f.at >= f.b.len() { break }
+        let _ = f.bytes()
+    }
+    n
+}
+
+/// On the client's reading thread. True: it was for somebody.
+fn handler_event(c: u64, event: u32, fields: [u8]) -> bool needs { Online } {
+    if event == CLIENT_WEB_API_EVENT { HandlerCpp.push(fields, fields.len()); return true }
+    let all: Vec<u8> = []
+    all.push_bytes(fields)
+    let f = HandlerFields { b: move all, at: 0 }
+    match event {
+        CLIENT_REPLY => {
+            let command = (f.number() & 0xffff).to_u16()
+            let number = f.number()
+            let error = (f.number() & 0xff).to_u8()
+            let body = f.bytes()
+            handler_reply(command, number, error, body)
+        },
+        CLIENT_LOGIN_RESULT => handler_logged_in(mut f),
+        CLIENT_FRIEND_QUERY => {
+            let from = f.text()
+            handler_friend(LOG_INFO, "27 OnFriendQuery", "FriendQuery from '$from'")
+            handler_tell("Friend request", "Friend request from $from")
+        },
+        CLIENT_FRIEND_NEW => {
+            let who = f.text()
+            let there = f.number() != 0
+            handler_friend(LOG_INFO, "40 OnFriendNew", "FriendNew '$who' (${if there { "online" } else { "offline" }})")
+            handler_tell("Friend", "$who is now your friend")
+        },
+        CLIENT_FRIEND_LOST => {
+            let who = f.text()
+            handler_friend(LOG_INFO, "60 OnFriendLost", "FriendLost '$who'")
+            handler_tell("Friend", "$who removed you as a friend")
+        },
+        CLIENT_FRIEND_STATUS => {
+            let who = f.text()
+            let there = f.number() != 0
+            handler_friend(LOG_DEBUG, "72 OnFriendStatus", "FriendStatus '$who' is ${if there { "online" } else { "offline" }}")
+            if there { handler_tell("Online", "$who is online") }
+        },
+        CLIENT_ROOM_MESSAGE => {
+            let context = (f.number() & 0xffff).to_u16()
+            let room = f.number()
+            if guest.load64(H_LIVE) == c { room_message(context, room) }
+        },
+        CLIENT_PEER_WANTS => {
+            let who = f.bytes()
+            let address = room_address(f.text())
+            let port = room_port((f.number() & 0xffff).to_u32())
+            if guest.load64(H_LIVE) == c { signaling_wanted(who, address, port) }
+        },
+        CLIENT_SERVICE_REFUSED => {
+            let which = f.number()
+            let reason = f.number()
+            let used = f.number()
+            let most = f.number()
+            handler_refused(which, reason, used, most)
+        },
+        CLIENT_REJECTED => {
+            let reason = f.number()
+            let message = f.text()
+            let version = f.text()
+            handler_rejected(reason, message, version)
+        },
+        _ => {},
+    }
+    true
+}
+/// The one event that comes as its message.
+fn handler_room_event(c: u64, m: NotifyRoomEvent) needs { Online } { if guest.load64(H_LIVE) == c { room_changed(m) } }
+
+priv fn handler_reply(command: u16, number: u64, error: u8, body: [u8]) needs { Online } {
+    if command >= 100 && command <= 200 { request_answered(command, number, error, body); return }
+    // Files of the title (TUS): the game has no such request.
+    if command > 200 && command <= 300 { return }
+    if command > 300 && command <= 400 {
+        if command == HANDLER_UNLOCK_TROPHY && error != 0 {
+            log(LOG_WARNING, "NpHandler", "np_handler_trophy.cpp:100 OnTrophyReply", "UnlockTrophy rejected by server: error=$error")
+        }
+        return
+    }
+    if command == HANDLER_LOOKUP { handler_looked_up(number, error, body); return }
+    let p = handler_pended(number, false)
+    let asked = if p == 0 { 0 } else { guest.r64(p + HP_ASKED) }
+    guest.Kernel.free(p)
+    score_reply(asked, HANDLER_USER, number, command, error, body)
+}
+
+priv fn handler_friend(level: u32, at: str, message: str) needs { guest.Sys } { log(level, "NpHandler", "np_handler_friends.cpp:$at", "user_id=$HANDLER_USER $message") }
+/// Nobody asks for the lists; only how many there are is told.
+priv fn handler_logged_in(mut f: HandlerFields) needs { guest.Sys } {
+    if f.number() != 0 { return }
+    let _ = f.bytes()
+    let _ = f.number()
+    let friends = f.number()
+    for _ in 0..friends {
+        if f.at >= f.b.len() { break }
+        let _ = f.bytes()
+        let _ = f.number()
+    }
+    let sent = f.texts()
+    let received = f.texts()
+    let blocked = f.texts()
+    handler_friend(LOG_INFO, "106 OnLoginResult", "friend state seeded: $friends friends, $received received, $sent sent, $blocked blocked")
+    if received != 0 { handler_tell("Friend request", "$received pending friend request(s)") }
+}
+
+/// The server does not want this program: the connection ends, and none is made again.
+priv fn handler_rejected(reason: u64, message: str, version: str) needs { Online } {
+    handler_turn_off()
+    guest.Kernel.lock(H_CLIENTS_LOCK)
+    let untold = handler_no_more()
+    guest.Kernel.unlock(H_CLIENTS_LOCK)
+    if untold { np_event(HANDLER_USER, NP_STATE_OUT) }
+    handler_log(LOG_ERROR, "889 OnClientRejected", "user_id=$HANDLER_USER signed out by the server (reason $reason, version '$version'): $message")
+    let why = if message == "" { "The shadNet server doesn't accept this shadPS4 build." } else { message.clone() }
+    handler_tell("Warning", "$why Online features are off for this session.")
+}
+
+priv fn handler_refused(which: u64, reason: u64, used: u64, most: u64) needs { guest.Sys } {
+    if which != 1 { handler_log(LOG_INFO, "897 OnServiceUnavailable", "user_id=$HANDLER_USER server refused service $which (reason $reason)"); return }
+    let text = match reason {
+        1 => "Online matchmaking is full right now${if most > 0 { " ($used/$most players)" } else { "" }}. Try again in a few minutes.",
+        2 => "Your shadNet account isn't allowed to use online matchmaking.",
+        3 => "Online matchmaking is turned off on this shadNet server.",
+        _ => "The shadNet server refused online matchmaking.",
+    }
+    handler_log(LOG_WARNING, "918 OnServiceUnavailable", "user_id=$HANDLER_USER matchmaking unavailable: $text")
+    handler_tell("Warning", text)
+}
