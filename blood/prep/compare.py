@@ -35,6 +35,7 @@ def game_files():
 def snapshot(args):
     out = Path(os.environ['PREP_SNAPSHOT'])
     ids = game_files()
+    folder = Path(os.environ['BB_GAME_DIR'])
     view = Path(args[args.index('--app0') + 1])
     entries = {}
 
@@ -49,7 +50,7 @@ def snapshot(args):
             else:
                 known = ids.get(str(os.stat(entry.path).st_ino))
                 entries[name] = ['game', known] if known else ['file', hashlib.sha256(Path(entry.path).read_bytes()).hexdigest()]
-    if view.resolve() != GAME.resolve():
+    if view.resolve() != folder.resolve():
         walk(view, '')
     env = {k: v for k, v in os.environ.items() if k.startswith(('BB_', 'BBSC_', 'SHADPS4'))}
     out.write_text(json.dumps({'args': args, 'env': env, 'view': entries}, indent=1), encoding='utf-8')
@@ -122,6 +123,103 @@ def with_saves(data):
         put(data / f'user/save-backups/20200101-0000{n:02}/savedata/x', 'x')
 
 
+def game(data, change):
+    """A game folder of links to the real one, changed. Never the real one: `change` only removes and writes here."""
+    root = WORK / 'game'
+    remove(root)
+    root.mkdir()
+    for entry in os.scandir(GAME):
+        if entry.is_dir() and entry.name not in ('sce_sys', 'sce_module'):
+            subprocess.run(['cmd', '/c', 'mklink', '/J', str(root / entry.name), entry.path], check=True, stdout=subprocess.DEVNULL)
+        elif entry.is_dir():
+            shutil.copytree(entry.path, root / entry.name)
+        else:
+            os.link(entry.path, root / entry.name)
+    change(root)
+    return {'BB_GAME_DIR': str(root)}
+
+
+def replace(path, data):
+    """Never writes through a link."""
+    path.unlink(missing_ok=True)
+    path.write_bytes(data)
+
+
+def folder_of_links(root, path):
+    """Makes the linked folder `path` below the game a folder of its own, of links; so one file can be another."""
+    at = root
+    for name in Path(path).parts:
+        at = at / name
+        if os.path.isjunction(at):
+            source = os.readlink(at)
+            os.rmdir(at)
+            at.mkdir()
+            for entry in os.scandir(source):
+                if entry.is_dir():
+                    subprocess.run(['cmd', '/c', 'mklink', '/J', str(at / entry.name), entry.path], check=True, stdout=subprocess.DEVNULL)
+                else:
+                    os.link(entry.path, at / entry.name)
+    return at
+
+
+def eboot_changed(root, patch):
+    """The executable with one built-in patch's first bytes changed, so that patch does not fit."""
+    data = bytearray((GAME / 'eboot.bin').read_bytes())
+    xml = (PORT / 'patches/Bloodborne.xml').read_text(encoding='utf-8')
+    part = xml[xml.index(f'Name="{patch}"'):]
+    address = int(re.search(r'Address="0x(\w+)"', part).group(1), 16)
+    import struct
+    base = 0
+    # The code segment: the first one that is loaded, whose data the file keeps at its own offset in the SELF.
+    elf = data.index(b'\x7fELF')
+    offset, count = struct.unpack_from('<Q', data, elf + 32)[0], struct.unpack_from('<H', data, elf + 56)[0]
+    entries = struct.unpack_from('<H', data, 24)[0]
+    for i in range(count):
+        kind, _, _, virtual, _, size = struct.unpack_from('<IIQQQQ', data, elf + offset + i * 56)
+        if kind == 1 and virtual <= address - 0x400000 < virtual + size:
+            for k in range(entries):
+                flags, at, _, _ = struct.unpack_from('<QQQQ', data, 32 + k * 32)
+                if flags & 0x800 and flags >> 20 & 0xfff == i:
+                    data[at + address - 0x400000 - virtual] ^= 1
+                    base = 1
+    assert base, 'the segment was not found'
+    replace(root / 'eboot.bin', data)
+
+
+def sc0(root):
+    (root / 'sce_sys').rename(root / 'Sc0')
+
+
+def sc0_beside(root):
+    remove(WORK / 'Sc0')
+    shutil.move(root / 'sce_sys', WORK / 'Sc0')
+
+
+def other_version(root):
+    path = root / 'sce_sys/param.sfo'
+    path.write_bytes(path.read_bytes().replace(b'01.09', b'01.03'))
+    eboot_changed(root, '60 FPS++')
+    data = bytearray((root / 'eboot.bin').read_bytes())
+    replace(root / 'eboot.bin', data)
+
+
+def broken_menu(root):
+    replace(folder_of_links(root, 'dvdroot_ps4/msg/engus') / 'menu.msgbnd.dcx', b'DCX\0' + bytes(100))
+
+
+def broken_params(root):
+    replace(folder_of_links(root, 'dvdroot_ps4/param/gameparam') / 'gameparam.parambnd.dcx', b'DCX\0' + bytes(100))
+
+
+def broken_trophies(root):
+    for path in (root / 'sce_sys').rglob('*.trp'):
+        path.write_bytes(path.read_bytes()[:3000])
+
+
+def conflict(data):
+    put(data / 'mods/Bad/dvdroot_ps4/msg', 'a file where the game has a folder')
+
+
 CASES = {
     # name: (bbport.ini, more environment, files to make first)
     'plain': (None, {}, no_files),
@@ -142,12 +240,46 @@ CASES = {
     'live': (dict(QHD, live_resolution='1'), {}, no_files),
     'live-auto': (dict(QHD, live_resolution='auto', effect_dof='0'), {}, no_files),
     'small-card': (dict(upscaler='fsr3', preset='3'), {'BB_LOW_VRAM': '1'}, no_files),
+    'small-card-four': (dict(upscaler='dlss', preset='2'), {'BB_LOW_VRAM': '1', 'BB_LIVE_RES': '1'}, no_files),
     'mods': (dict(QHD), {}, with_mods),
     'mods-off': (dict(QHD), {'BB_MODS_ENABLED': '0'}, with_mods),
     'patches': (dict(QHD), {}, with_patches),
     'own-speed': (dict(QHD), {}, with_own_speed),
     'saves': (dict(QHD), {'PREP_EXIT': '7'}, with_saves),
     'pal': (dict(QHD), {'BB_CONTENT_SKU': 'trial', 'BB_PATCHES': 'Unlock Game Region'}, no_files),
+    # Unusual folders and errors.
+    'twice': (dict(QHD, fov='60'), {}, with_mods),
+    'upgrade': (dict(QHD, fov='60'), {}, with_mods),
+    'interrupted': (dict(QHD, fov='60'), {}, with_mods),
+    'sc0': (dict(QHD), {}, lambda data: game(data, sc0)),
+    'sc0-beside': (dict(QHD, quit_to_desktop='0', pc_menu='0', rebirth='0'), {}, lambda data: game(data, sc0_beside)),
+    'one-patch-less': (dict(QHD), {}, lambda data: game(data, lambda root: eboot_changed(root, '60 FPS++'))),
+    'other-version': (dict(QHD), {}, lambda data: game(data, other_version)),
+    'broken-menu': (dict(QHD), {}, lambda data: game(data, broken_menu)),
+    'broken-params': (dict(QHD, fov='60'), {}, lambda data: game(data, broken_params)),
+    'broken-trophies': (dict(QHD), {}, lambda data: game(data, broken_trophies)),
+    'broken-eboot': (dict(QHD), {}, lambda data: game(data, lambda root: replace(root / 'eboot.bin', (GAME / 'eboot.bin').read_bytes()[:5000000]))),
+    'no-libc': (dict(QHD), {}, lambda data: game(data, lambda root: (root / 'sce_module/libc.prx').unlink())),
+    'no-modules': (dict(QHD), {}, lambda data: game(data, lambda root: (shutil.rmtree(root / 'sce_module'), shutil.rmtree(root / 'sce_sys')))),
+    'no-eboot': (dict(QHD), {}, lambda data: game(data, lambda root: (root / 'eboot.bin').unlink())),
+    'no-game': (dict(QHD), {'BB_GAME_DIR': 'S:\\not there'}, no_files),
+    'no-saves-folder': (dict(QHD), {'BB_USER_DIR': 'Q:\\saves'}, no_files),
+    'mod-conflict': (dict(QHD), {}, conflict),
+    'bad-lists': (dict(QHD), {}, lambda data: (with_mods(data), put(data / 'mods.json', '{"order": ['))[0]),
+}
+
+# What differs on purpose: shown, but no fault.
+LINKED = 'the original does not count replaced files when the game folder is made of links'
+ON_PURPOSE = {
+    'interrupted': "the starts that were ended had already made the pictures and the field of view",
+    'sc0': 'the trophies are found in Sc0 too; ' + LINKED, 'sc0-beside': 'the trophies are found in Sc0 too; ' + LINKED,
+    'one-patch-less': LINKED, 'other-version': LINKED,
+    'broken-menu': "the original's script stops in a window; here the game starts without those menus",
+    'broken-params': 'other words; ' + LINKED,
+    'broken-trophies': 'the file is refused as a whole, with the reason; ' + LINKED,
+    'broken-eboot': 'the executable is read first', 'no-libc': 'other words, and the pictures are made at the same time',
+    'mod-conflict': 'the original starts the game without its texts; here the mod is named and the game does not start',
+    'bad-lists': 'other words, and the image is made at the same time',
 }
 
 
@@ -165,6 +297,9 @@ def environment(data, extra, mode):
     return env
 
 
+ORIGINAL = [str(PORT / 'Bloodborne.exe'), '--run']
+
+
 def run(name, mode):
     """One preparation, always in the same folder, then moved away."""
     ini, extra, files = CASES[name]
@@ -174,11 +309,37 @@ def run(name, mode):
     (data / 'user').mkdir(parents=True)
     if ini is not None:
         put(data / 'bbport.ini', ''.join(f'{k}={v}\n' for k, v in ini.items()))
-    files(data)
-    program = [str(PORT / 'Bloodborne.exe'), '--run'] if mode == 'original' else [str(PREP)]
+    extra = {**extra, **(files(data) or {})}
+    program = ORIGINAL if mode == 'original' else [str(PREP)]
     began = time.perf_counter()
-    with open(data / 'run.log', 'wb') as log:
-        code = subprocess.run(program, env=environment(data, extra, mode), cwd=PORT, stdin=subprocess.DEVNULL, stdout=log, stderr=log).returncode
+    def start(program, mode, log):
+        with open(data / log, 'wb') as log:
+            game = subprocess.Popen(program, env=environment(data, extra, mode), cwd=PORT, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+            try:
+                return game.wait(60)
+            except subprocess.TimeoutExpired:
+                # One of the original's scripts failed in a way it did not expect: its program shows a window then.
+                subprocess.run(['taskkill', '/PID', str(game.pid), '/F', '/T'], stdout=subprocess.DEVNULL)
+                time.sleep(1)
+                return 'stuck in a window'
+    if name in ('twice', 'upgrade'):
+        # On what a start before left; in the second case that was the original's.
+        start(ORIGINAL if name == 'upgrade' else program, 'original' if name == 'upgrade' else mode, 'run.log')
+        program = program + ['--after', '999996']
+        began = time.perf_counter()
+    if name == 'interrupted' and mode == 'blood':
+        # Ended by force at many moments; what those starts left must not be taken for good.
+        for step in range(16):
+            game = subprocess.Popen(program, env=environment(data, extra, mode), cwd=PORT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.05 + step * 0.1)
+            subprocess.run(['taskkill', '/PID', str(game.pid), '/F', '/T'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            game.wait()
+        began = time.perf_counter()
+    code = start(program, mode, 'run.log')
+    if name == 'interrupted':
+        # Views are only taken away while no game runs, not even another installation's.
+        for view in (data / 'out').glob('mod-game-*'):
+            remove(view)
     seconds = time.perf_counter() - began
     (data / 'result.json').write_text(json.dumps({'code': code, 'seconds': seconds}))
     kept.parent.mkdir(parents=True, exist_ok=True)
@@ -238,9 +399,10 @@ def said(path):
     twice = 'CPU compatibility: replaced BMI1 strlen in the generated libc image'
     if lines.count(twice) == 2:
         lines.remove(twice)
-    # The original writes this one to the other stream, so its place in the log is by chance.
+    # The original writes these to the other stream, so their place in the log is by chance.
     broken = [line for line in lines if line.startswith('Patches: broken.xml: ')]
-    return [line for line in lines if line not in broken] + ['Patches: broken.xml' for _ in broken]
+    skipped = [line for line in lines if line.startswith('Patches: skipped ')]
+    return [line for line in lines if line not in broken + skipped] + skipped + ['Patches: broken.xml' for _ in broken]
 
 
 def compare(name):
@@ -256,6 +418,9 @@ def compare(name):
     if results[0]['code'] != results[1]['code']:
         wrong.append(f'exit code: {results[0]["code"]} and {results[1]["code"]}')
     shots = [json.loads((r / 'snapshot.json').read_text(encoding='utf-8')) if (r / 'snapshot.json').exists() else {} for r in (a, b)]
+    if bool(shots[0]) != bool(shots[1]):
+        wrong.append(f'only {"the original" if shots[0] else "Blood"} started the game')
+        shots = [{}, {}]
     for part in ('args', 'env', 'view'):
         x, y = (json.loads(plain(json.dumps(s.get(part, {})))) for s in shots)
         if part == 'args':
@@ -278,6 +443,16 @@ def compare(name):
     return wrong, sum(map(len, left.values())), len(shots[0].get('view', {}))
 
 
+def shortened(wrong):
+    """Many files or links with the same fault as one line."""
+    groups = {}
+    for line in wrong:
+        found = re.match(r'(view|out/\w+/)(.*): (.*)', line)
+        key = (found[1], re.sub(r'\w+$', '', found[3]) if found[1] == 'view' else found[3]) if found else line
+        groups.setdefault(key, []).append(line)
+    return [lines[0] if len(lines) == 1 else f'{len(lines)} like: {lines[0]}' for lines in groups.values()]
+
+
 def main():
     sys.stdout.reconfigure(encoding='utf-8')
     args = sys.argv[1:]
@@ -289,7 +464,9 @@ def main():
     stand_in = WORK / 'bin'
     stand_in.mkdir(parents=True, exist_ok=True)
     (stand_in / 'probe.cmd').write_text(f'@"{sys.executable}" "{Path(__file__).resolve()}" --game %*\n')
-    shutil.copy2(PORT / 'bin' / 'bb-gpu-capabilities.exe', stand_in)
+    for file in [PORT / 'bin' / 'bb-gpu-capabilities.exe', *(PORT / 'bin').glob('*.dll')]:
+        if not (stand_in / file.name).exists():
+            os.link(file, stand_in / file.name)
     game_files()
     bad = 0
     for name in names:
@@ -300,10 +477,12 @@ def main():
         seconds = run(name, 'blood')
         wrong, files, seen = compare(name)
         before = json.loads((WORK / 'original' / name / 'result.json').read_text())['seconds']
-        print(f'{"DIFFERS" if wrong else "same":8}{name:18}{files:5} files, {seen:5} in the view   original {before:6.2f} s, Blood {seconds:6.2f} s', flush=True)
-        for line in wrong[:40]:
+        print(f'{"same" if not wrong else "meant" if name in ON_PURPOSE else "DIFFERS":8}{name:18}{files:5} files, {seen:5} in the view   original {before:6.2f} s, Blood {seconds:6.2f} s', flush=True)
+        if wrong and name in ON_PURPOSE:
+            print('    ' + ON_PURPOSE[name])
+        for line in shortened(wrong):
             print('    ' + line[:400])
-        bad += bool(wrong)
+        bad += bool(wrong) and name not in ON_PURPOSE
         if not keep and not wrong:
             remove(WORK / 'blood' / name)
     return bad

@@ -29,6 +29,7 @@ else
 fi
 blood check
 blood test launcher
+blood test prep
 
 work="dist/$version"
 [[ ! -e "$work" ]] || { echo "$work is already there." >&2; exit 1; }
@@ -38,6 +39,8 @@ blood build launcher.main -o "$work/app/BloodborneBlood.exe" --release
 python tools/finish.py "$work/app/BloodborneBlood.exe" "blood-borne" "$version" --window
 blood build loader.main -o "$work/app/game/bb-blood.exe" --release
 python tools/finish.py "$work/app/game/bb-blood.exe" "blood-borne: the game" "$version"
+blood build prep.main -o "$work/app/game/bb-prep.exe" --release
+python tools/finish.py "$work/app/game/bb-prep.exe" "blood-borne: preparing the game" "$version"
 cp -- out/bin/*.dll "$work/app/game/"
 
 # Blood programs need Microsoft's C runtime, which a fresh Windows does not have.
@@ -45,7 +48,7 @@ runtime=("/c/Program Files (x86)/Microsoft Visual Studio/"*/*/VC/Redist/MSVC/*/x
 cp -- "${runtime[-1]}" "$work/app/"
 cp -- "${runtime[-1]}" "$work/app/game/"
 cp -- ../LICENSE "$work/app/LICENSE.txt"
-for f in "$work/app/BloodborneBlood.exe" "$work/app/game/bb-blood.exe" "$work/app/game/bbhost.dll"; do
+for f in "$work/app/BloodborneBlood.exe" "$work/app/game/bb-blood.exe" "$work/app/game/bb-prep.exe" "$work/app/game/bbhost.dll"; do
   powershell -NoProfile -ExecutionPolicy Bypass -File "$sign" -NoCache -Path "$f"
 done
 
@@ -59,7 +62,7 @@ vpk pack -u BloodborneBlood -v "$version" -p "$work/app" -e BloodborneBlood.exe 
 out="$work/release"
 cp -- "$work"/packed/*Setup.exe "$out/blood-borne-Setup.exe"
 cp -- "$work"/packed/*-full.nupkg "$work/packed/releases.win.json" "$out/"
-for f in "$out/blood-borne-Setup.exe" "$work/app/BloodborneBlood.exe" "$work/app/game/bb-blood.exe" "$work/app/game/bbhost.dll"; do
+for f in "$out/blood-borne-Setup.exe" "$work/app/BloodborneBlood.exe" "$work/app/game/bb-blood.exe" "$work/app/game/bb-prep.exe" "$work/app/game/bbhost.dll"; do
   powershell -NoProfile -Command "if ((Get-AuthenticodeSignature -LiteralPath '$f').Status -ne 'Valid') { exit 1 }" \
     || { echo "$f is not signed." >&2; exit 1; }
 done
