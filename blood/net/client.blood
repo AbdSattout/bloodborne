@@ -1,0 +1,1003 @@
+/// The connection to a shadNet server: from shadnet/client.cpp. It signs in, sends requests and hands on what comes.
+/// Three threads for each connection: one connects (up to 4 attempts) and logs in, one reads and calls the owner in
+/// place, one sends the queue.
+///
+/// A client is a block of memory of its own, and its address is its handle. What comes goes to the owner's function
+/// (`sink`) as an event: CLIENT_... and its fields in a row, numbers in 8 bytes, texts and lists behind their length.
+/// It says whether anybody wanted it.
+/// Until the owners are Blood that function is in host/ported_net/client.cpp and calls the original's callbacks.
+///
+///     let c = client_new(sink, owner)
+///     client_start(c, host, port, name, password, token, title_id, title)
+///     if client_wait(c, false) == CLIENT_OK && client_wait(c, true) == CLIENT_OK { let number = client_submit(c, command, body) }
+///     client_end(c)
+namespace net
+
+// Commands that this file sends itself. The other pieces have their own.
+const CLIENT_LOGIN: u16 = 0
+const CLIENT_GET_FEATURES: u16 = 12
+const CLIENT_SET_VERSION: u16 = 13
+const CLIENT_GET_TOKEN: u16 = 39
+const CLIENT_APPEAR_OFFLINE: u16 = 40
+const CLIENT_UNLOCK_TROPHY: u16 = 301
+const CLIENT_SYNC_TROPHIES: u16 = 302
+
+// What `client_wait` says, as the original's ShadNetState.
+pub const CLIENT_OK: u32 = 0
+const CLIENT_NOT_RESOLVED: u32 = 2
+const CLIENT_NOT_CONNECTED: u32 = 3
+const CLIENT_NO_SERVER_INFO: u32 = 4
+const CLIENT_NOT_ADMITTED: u32 = 5
+const CLIENT_ALREADY_IN: u32 = 6
+const CLIENT_BAD_NAME: u32 = 7
+const CLIENT_BAD_PASSWORD: u32 = 8
+const CLIENT_BAD_TOKEN: u32 = 9
+const CLIENT_BAD_PROTOCOL: u32 = 10
+const CLIENT_FAILED: u32 = 11
+
+// Events. Those from 5 to 100 are the server's notifications and have their numbers.
+pub const CLIENT_LOGIN_RESULT: u32 = 1
+/// Command, number, error, then the rest of the reply.
+pub const CLIENT_REPLY: u32 = 2
+pub const CLIENT_FRIEND_QUERY: u32 = 5
+pub const CLIENT_FRIEND_NEW: u32 = 6
+pub const CLIENT_FRIEND_LOST: u32 = 7
+pub const CLIENT_FRIEND_STATUS: u32 = 8
+pub const CLIENT_ROOM_EVENT: u32 = 10
+pub const CLIENT_ROOM_MESSAGE: u32 = 11
+pub const CLIENT_WEB_API_EVENT: u32 = 17
+pub const CLIENT_SERVICE_REFUSED: u32 = 18
+pub const CLIENT_REJECTED: u32 = 19
+pub const CLIENT_PEER_WANTS: u32 = 100
+
+const CLIENT_CONNECT_MS: u32 = 10_000
+const CLIENT_LOGIN_MS: u32 = 30_000
+const CLIENT_ATTEMPTS: u32 = 4
+const CLIENT_KEEPALIVE_IDLE_MS: u32 = 60_000
+const CLIENT_KEEPALIVE_EVERY_MS: u32 = 10_000
+const CLIENT_FOREVER: u32 = 0xffff_ffff
+
+// The client's block.
+const C_SINK: u64 = 0
+const C_OWNER: u64 = 8
+const C_SOCKET: u64 = 16
+/// Of who sends, of the queue, and of the token.
+const C_SEND_LOCK: u64 = 24
+const C_QUEUE_LOCK: u64 = 32
+const C_TEXT_LOCK: u64 = 40
+const C_QUEUE_FILLED: u64 = 48
+/// The queue: packets as next, length, bytes.
+const C_FIRST: u64 = 56
+const C_LAST: u64 = 64
+/// Semaphores: connected or given up; signed in or given up.
+const C_CONNECTED_SIGN: u64 = 72
+const C_SIGNED_IN_SIGN: u64 = 80
+const C_CONNECT_THREAD: u64 = 88
+const C_READ_THREAD: u64 = 96
+const C_WRITE_THREAD: u64 = 104
+/// The next packet's number.
+const C_NUMBER: u64 = 112
+const C_USER: u64 = 120
+/// Texts (`client_keep`).
+const C_HOST: u64 = 128
+const C_NAME: u64 = 136
+const C_PASSWORD: u64 = 144
+const C_TOKEN: u64 = 152
+const C_TITLE_ID: u64 = 160
+const C_TITLE: u64 = 168
+const C_BEARER: u64 = 176
+/// 32 bits each.
+const C_PORT: u64 = 184
+const C_STOPPING: u64 = 188
+const C_CONNECTED: u64 = 192
+const C_SIGNED_IN: u64 = 196
+const C_STATE: u64 = 200
+const C_APPEAR_OFFLINE: u64 = 204
+const C_ADDRESS: u64 = 208
+const C_SERVER_ADDRESS: u64 = 212
+const C_SERVER_VERSION: u64 = 216
+const C_ROOMS: u64 = 220
+const C_TROPHIES: u64 = 224
+const C_BYTES: u64 = 256
+
+/// A thread local that is 1 on the threads that read. The slot's number plus one, 0 while there is none yet.
+const CLIENT_READER_SLOT: u64 = V_CLIENT + 0
+
+@target(os: "windows")
+pub shareable extern service ClientOwn {
+    fn semaphore(security: u64, first: i32, most: i32, name: u64) -> u64 = "CreateSemaphoreW";
+    fn signal(semaphore: u64, by: i32, before: u64) -> i32 = "ReleaseSemaphore";
+    fn thread(security: u64, stack: u64, entry: std.ffi.CFn<u64>, argument: u64, flags: u32, id: u64) -> u64 = "CreateThread";
+    fn describe(thread: u64, @ptr name: [u16]) -> i32 = "SetThreadDescription";
+    fn thread_of(handle: u64) -> u32 = "GetThreadId";
+    fn handle_flags(handle: u64, which: u32, value: u32) -> i32 = "SetHandleInformation";
+    fn peer(s: u64, @ptr mut address: [u8], mut n: i32) -> i32 = "getpeername";
+    fn ioctl(s: u64, code: u32, @ptr input: [u32], bytes: u32, output: u64, room: u32, mut written: u32, overlapped: u64, done: u64) -> i32 = "WSAIoctl";
+    @indirect fn sink(fp: u64, owner: u64, event: u32, @ptr fields: [u8], n: u64) -> u32;
+
+    @c_symbol("bb_net_client_connector") fn connector() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_client_reader") fn reader() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_client_writer") fn writer() -> std.ffi.CFn<u64>;
+
+    @c_symbol("bb_net_client_new") fn c_new() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_client_end") fn c_end() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_client_start") fn c_start() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_client_stop") fn c_stop() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_client_wait") fn c_wait() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_client_get") fn c_get() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_client_bearer") fn c_bearer() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_client_submit") fn c_submit() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_client_about") fn c_about() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_client_appear_offline") fn c_appear_offline() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_client_trophies") fn c_trophies() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_client_reading") fn c_reading() -> std.ffi.CFn<u64>;
+}
+/// What a client needs.
+pub bundle ClientSys = { ClientOwn, SockSys }
+
+pub fn client_ports() -> Vec<guest.Port> needs { ClientOwn } {
+    [
+        guest.Port { name: "net_client_new", at: ClientOwn.c_new().raw() },
+        guest.Port { name: "net_client_end", at: ClientOwn.c_end().raw() },
+        guest.Port { name: "net_client_start", at: ClientOwn.c_start().raw() },
+        guest.Port { name: "net_client_stop", at: ClientOwn.c_stop().raw() },
+        guest.Port { name: "net_client_wait", at: ClientOwn.c_wait().raw() },
+        guest.Port { name: "net_client_get", at: ClientOwn.c_get().raw() },
+        guest.Port { name: "net_client_bearer", at: ClientOwn.c_bearer().raw() },
+        guest.Port { name: "net_client_submit", at: ClientOwn.c_submit().raw() },
+        guest.Port { name: "net_client_about", at: ClientOwn.c_about().raw() },
+        guest.Port { name: "net_client_appear_offline", at: ClientOwn.c_appear_offline().raw() },
+        guest.Port { name: "net_client_trophies", at: ClientOwn.c_trophies().raw() },
+        guest.Port { name: "net_client_reading", at: ClientOwn.c_reading().raw() },
+    ]
+}
+
+// ---- for the C++ that still has a ShadNetClient ----
+
+@target(os: "windows")
+@c_fn("bb_net_client_new")
+pub fn client_new_c(sink: u64, owner: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, ClientOwn } { client_new(sink, owner) } }
+}
+@target(os: "windows")
+@c_fn("bb_net_client_end")
+pub fn client_end_c(c: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, ClientOwn } { client_end(c); 0 } }
+}
+/// `texts` are 6 times an address and a length: host, name, password, token, title id, title.
+@target(os: "windows")
+@c_fn("bb_net_client_start")
+pub fn client_start_c(c: u64, texts: u64, port: u16) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, ClientOwn } {
+        client_start(c, client_text(texts), port, client_text(texts + 16), client_text(texts + 32), client_text(texts + 48), client_text(texts + 64),
+            client_text(texts + 80))
+        0
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_net_client_stop")
+pub fn client_stop_c(c: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, ClientOwn } { let _ = client_stop(c); 0 } }
+}
+@target(os: "windows")
+@c_fn("bb_net_client_wait")
+pub fn client_wait_c(c: u64, signed_in: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, ClientOwn } { client_wait(c, signed_in != 0) } }
+}
+/// 0 connected, 1 signed in, 2 state, 3 own address, 4 the server's, 5 its version, 6 rooms, 7 trophies, 8 account.
+@target(os: "windows")
+@c_fn("bb_net_client_get")
+pub fn client_get_c(c: u64, what: u32) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        match what {
+            0 => guest.load32(c + C_CONNECTED).to_u64(),
+            1 => guest.load32(c + C_SIGNED_IN).to_u64(),
+            2 => guest.load32(c + C_STATE).to_u64(),
+            3 => guest.load32(c + C_ADDRESS).to_u64(),
+            4 => guest.load32(c + C_SERVER_ADDRESS).to_u64(),
+            5 => guest.load32(c + C_SERVER_VERSION).to_u64(),
+            6 => guest.load32(c + C_ROOMS).to_u64(),
+            7 => guest.load32(c + C_TROPHIES).to_u64(),
+            _ => guest.load64(c + C_USER),
+        }
+    } }
+}
+/// Its length; written only when there is room.
+@target(os: "windows")
+@c_fn("bb_net_client_bearer")
+pub fn client_bearer_c(c: u64, to: u64, room: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let b = client_bearer(c)
+        if b.len() <= room { guest.put_bytes(to, b) }
+        b.len()
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_net_client_submit")
+pub fn client_submit_c(c: u64, command: u16, body: u64, n: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, ClientOwn } { client_submit(c, command, guest.bytes(body, n)) } }
+}
+@target(os: "windows")
+@c_fn("bb_net_client_about")
+pub fn client_about_c(c: u64, command: u16, name: u64, n: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, ClientOwn } { client_about(c, command, std.text.from_utf8_lossy(guest.bytes(name, n))) } }
+}
+@target(os: "windows")
+@c_fn("bb_net_client_appear_offline")
+pub fn client_appear_offline_c(c: u64, on: u32) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, ClientOwn } { client_appear_offline(c, on != 0) } }
+}
+/// `list` is `n` times a trophy and its time, 64 bits each. `sync` compares them all; without it the first is new.
+@target(os: "windows")
+@c_fn("bb_net_client_trophies")
+pub fn client_trophies_c(c: u64, id: u64, id_n: u64, list: u64, n: u64, sync: u32) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, ClientOwn } {
+        let all: Vec<TrophyEntry> = []
+        for i in 0..n { all.push(TrophyEntry { trophyId: guest.ri32(list + i * 16), timestamp: guest.r64(list + i * 16 + 8) }) }
+        if sync != 0 { client_sync_trophies(c, guest.bytes(id, id_n), move all) } else { client_unlock_trophy(c, guest.bytes(id, id_n), all[0]) }
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_net_client_reading")
+pub fn client_reading_c() -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { if client_reading() { 1 } else { 0 } } }
+}
+
+// ---- for the other pieces ----
+
+pub fn client_new(sink: u64, owner: u64) -> u64 needs { ClientSys } {
+    sock_start()
+    client_reader_slot()
+    let c = guest.Kernel.calloc(1, C_BYTES)
+    guest.w64(c + C_SINK, sink)
+    guest.w64(c + C_OWNER, owner)
+    guest.w64(c + C_SOCKET, NO_SOCKET)
+    guest.w64(c + C_NUMBER, 1)
+    guest.w64(c + C_CONNECTED_SIGN, ClientOwn.semaphore(0, 0, 0x7fff_ffff, 0))
+    guest.w64(c + C_SIGNED_IN_SIGN, ClientOwn.semaphore(0, 0, 0x7fff_ffff, 0))
+    c
+}
+
+/// Stops it and frees all of it.
+pub fn client_end(c: u64) needs { ClientSys } {
+    // On one of its own threads, which still needs it, the block stays.
+    if !client_stop(c) { return }
+    client_queue_free(guest.r64(c + C_FIRST))
+    for at in [C_HOST, C_NAME, C_PASSWORD, C_TOKEN, C_TITLE_ID, C_TITLE, C_BEARER] { guest.Kernel.free(guest.r64(c + at)) }
+    let _ = guest.Kernel.close(guest.r64(c + C_CONNECTED_SIGN))
+    let _ = guest.Kernel.close(guest.r64(c + C_SIGNED_IN_SIGN))
+    guest.Kernel.free(c)
+}
+
+/// Begins to connect. Once for each client.
+pub fn client_start(c: u64, host: str, port: u16, name: str, password: str, token: str, title_id: str, title: str) needs { ClientSys } {
+    client_keep(c + C_HOST, host)
+    client_keep(c + C_NAME, name)
+    client_keep(c + C_PASSWORD, password)
+    client_keep(c + C_TOKEN, token)
+    client_keep(c + C_TITLE_ID, title_id)
+    client_keep(c + C_TITLE, title)
+    guest.w32(c + C_PORT, port.to_u32())
+    guest.store32(c + C_STOPPING, 0)
+    guest.w64(c + C_CONNECT_THREAD, ClientOwn.thread(0, 0, ClientOwn.connector(), c, 0, 0))
+}
+
+/// Ends the connection and waits for its threads; false when this is one of them.
+pub fn client_stop(c: u64) -> bool needs { ClientSys } {
+    guest.store32(c + C_STOPPING, 1)
+    client_signal(c, C_CONNECTED_SIGN)
+    client_signal(c, C_SIGNED_IN_SIGN)
+    guest.Kernel.lock(c + C_QUEUE_LOCK)
+    guest.Kernel.wake_all(c + C_QUEUE_FILLED)
+    guest.Kernel.unlock(c + C_QUEUE_LOCK)
+    client_hang_up(c)
+    let gone = true
+    // The first one starts the other two.
+    for at in [C_CONNECT_THREAD, C_READ_THREAD, C_WRITE_THREAD] {
+        let t = guest.r64(c + at)
+        if t == 0 { continue }
+        if ClientOwn.thread_of(t) == guest.Kernel.thread_id() { gone = false; continue }
+        let _ = guest.Kernel.wait(t, CLIENT_FOREVER)
+        let _ = guest.Kernel.close(t)
+        guest.w64(c + at, 0)
+    }
+    // A socket that was made after the first look.
+    client_hang_up(c)
+    gone
+}
+
+/// Waits until it is connected, or signed in, or has given up, and says which: CLIENT_OK or why not.
+pub fn client_wait(c: u64, signed_in: bool) -> u32 needs { ClientSys } {
+    let flag = c + (if signed_in { C_SIGNED_IN } else { C_CONNECTED })
+    if guest.load32(flag) != 0 { return CLIENT_OK }
+    if !signed_in {
+        let _ = guest.Kernel.wait(guest.r64(c + C_CONNECTED_SIGN), CLIENT_FOREVER)
+    } else if guest.Kernel.wait(guest.r64(c + C_SIGNED_IN_SIGN), CLIENT_LOGIN_MS) != 0 {
+        client_log(LOG_ERROR, 120, "WaitForAuthenticated", "No login reply from ${client_server(c)} in ${CLIENT_LOGIN_MS / 1000} s")
+        return CLIENT_FAILED
+    }
+    if guest.load32(flag) != 0 { CLIENT_OK } else { guest.load32(c + C_STATE) }
+}
+
+pub fn client_signed_in(c: u64) -> bool needs { guest.Atom } { guest.load32(c + C_SIGNED_IN) != 0 }
+
+/// For the web API's requests.
+pub fn client_bearer(c: u64) -> Vec<u8> needs { guest.Sys } {
+    guest.Kernel.lock(c + C_TEXT_LOCK)
+    defer guest.Kernel.unlock(c + C_TEXT_LOCK)
+    client_kept_bytes(c + C_BEARER)
+}
+
+/// Queues a request and returns its number, which its reply will have.
+pub fn client_submit(c: u64, command: u16, body: [u8]) -> u64 needs { ClientSys } {
+    let number = guest.add64(c + C_NUMBER, 1)
+    let b = packet(PACKET_REQUEST, command, number, body)
+    let n = guest.Kernel.malloc(16 + b.len())
+    guest.w64(n, 0)
+    guest.w64(n + 8, b.len())
+    guest.put_bytes(n + 16, b)
+    guest.Kernel.lock(c + C_QUEUE_LOCK)
+    if guest.r64(c + C_FIRST) == 0 { guest.w64(c + C_FIRST, n) } else { guest.w64(guest.r64(c + C_LAST), n) }
+    guest.w64(c + C_LAST, n)
+    guest.Kernel.unlock(c + C_QUEUE_LOCK)
+    guest.Kernel.wake_all(c + C_QUEUE_FILLED)
+    number
+}
+
+/// A request that has one player's name: friends and blocked players (8 to 11), or the account of a name (41).
+pub fn client_about(c: u64, command: u16, name: str) -> u64 needs { ClientSys } {
+    client_submit(c, command, client_blob(FriendCommandRequest { npid: name.clone() }.encode()))
+}
+
+/// Said at once when signed in (else 0 is returned), and with every login.
+pub fn client_appear_offline(c: u64, on: bool) -> u64 needs { ClientSys } {
+    guest.store32(c + C_APPEAR_OFFLINE, if on { 1 } else { 0 })
+    if !client_signed_in(c) { return 0 }
+    client_submit(c, CLIENT_APPEAR_OFFLINE, client_blob(SetAppearOfflineRequest { appear_offline: on }.encode()))
+}
+
+/// `id` is the game's communication id, 12 bytes.
+pub fn client_unlock_trophy(c: u64, id: [u8], one: TrophyEntry) -> u64 needs { ClientSys } {
+    client_submit(c, CLIENT_UNLOCK_TROPHY, client_with_id(id, UnlockTrophyRequest { trophyId: one.trophyId, timestamp: one.timestamp }.encode()))
+}
+pub fn client_sync_trophies(c: u64, id: [u8], move all: Vec<TrophyEntry>) -> u64 needs { ClientSys } {
+    client_submit(c, CLIENT_SYNC_TROPHIES, client_with_id(id, SyncTrophiesRequest { trophies: move all }.encode()))
+}
+
+/// Whether this thread reads a client's replies: it must not wait for one.
+pub fn client_reading() -> bool needs { guest.Sys } {
+    let slot = guest.load32(CLIENT_READER_SLOT)
+    slot != 0 && guest.Kernel.tls_get(slot - 1) != 0
+}
+
+/// Most bodies: a message behind its length.
+pub fn client_blob(message: [u8]) -> Vec<u8> { client_with_id([], message) }
+/// Scores and trophies have the communication id before that.
+pub fn client_with_id(id: [u8], message: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(id.len() + 4 + message.len())
+    b.push_bytes(id)
+    b.push_u32_le(message.len().to_u32())
+    b.push_bytes(message)
+    b
+}
+/// The bytes at `at` behind their length; none when that says more than there is.
+pub fn client_unblob(b: [u8], at: u64) -> [u8] {
+    if at + 4 > b.len() { return b[0..0] }
+    let n = std.bytes.load_u32_le(b, at).to_u64()
+    if n > b.len() - at - 4 { return b[0..0] }
+    b[at + 4..at + 4 + n]
+}
+
+// ---- texts ----
+
+priv fn client_text(at: u64) -> str needs { guest.Sys } { std.text.from_utf8_lossy(guest.bytes(guest.r64(at), guest.r64(at + 8))) }
+priv fn client_keep(at: u64, s: str) needs { guest.Sys } {
+    let to = guest.Kernel.malloc(8 + s.len())
+    guest.w64(to, s.len())
+    guest.put_bytes(to + 8, std.bytes.of_str(s))
+    guest.Kernel.free(guest.r64(at))
+    guest.w64(at, to)
+}
+priv fn client_kept_bytes(at: u64) -> Vec<u8> needs { guest.Sys } {
+    let from = guest.r64(at)
+    if from == 0 { return [] }
+    guest.bytes(from + 8, guest.r64(from))
+}
+priv fn client_kept(at: u64) -> str needs { guest.Sys } { std.text.from_utf8_lossy(client_kept_bytes(at)) }
+priv fn client_server(c: u64) -> str needs { guest.Sys } { "${client_kept(c + C_HOST)}:${guest.r32(c + C_PORT)}" }
+
+priv fn client_log(level: u32, line: u32, at: str, message: str) needs { guest.Sys } { log(level, "ShadNet", "client.cpp:$line $at", message) }
+
+priv fn client_reader_slot() needs { guest.Sys } {
+    if guest.load32(CLIENT_READER_SLOT) != 0 { return }
+    let slot = guest.Kernel.tls_new()
+    // Of two threads here at once the later one's slot stays unused.
+    if slot != 0xffff_ffff { let _ = guest.cas32(CLIENT_READER_SLOT, 0, slot + 1) }
+}
+
+priv fn client_signal(c: u64, sign: u64) needs { ClientSys } { let _ = ClientOwn.signal(guest.r64(c + sign), 1, 0) }
+
+// ---- connecting ----
+
+@target(os: "windows")
+@c_fn("bb_net_client_connector")
+pub fn client_connector(c: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, ClientOwn } { client_connect(c); 0 } }
+}
+
+const CLIENT_THIS_THREAD: u64 = 0xffff_ffff_ffff_fffe
+priv fn client_stopping(c: u64) -> bool needs { guest.Atom } { guest.load32(c + C_STOPPING) != 0 }
+
+priv fn client_connect(c: u64) needs { ClientSys } {
+    let _ = ClientOwn.describe(CLIENT_THIS_THREAD, guest.wide("ShadNet:Connect"))
+    let connected = false
+    let pause: u32 = 1000
+    for attempt in 1u32..=CLIENT_ATTEMPTS {
+        if client_stopping(c) { break }
+        if client_connect_once(c) { connected = true; break }
+        if guest.load32(c + C_STATE) == CLIENT_BAD_PROTOCOL || client_stopping(c) || attempt == CLIENT_ATTEMPTS { break }
+        client_log(LOG_WARNING, 187, "ConnectThread",
+            "ShadNet: connect attempt $attempt/$CLIENT_ATTEMPTS to ${client_server(c)} failed, retrying in $pause ms")
+        for _ in 0..pause / 100 { if !client_stopping(c) { guest.Kernel.sleep(100) } }
+        pause = std.num.min(pause * 2, 8000)
+    }
+    if !connected {
+        client_signal(c, C_CONNECTED_SIGN)
+        client_signal(c, C_SIGNED_IN_SIGN)
+        return
+    }
+    guest.w64(c + C_READ_THREAD, ClientOwn.thread(0, 0, ClientOwn.reader(), c, 0, 0))
+    guest.w64(c + C_WRITE_THREAD, ClientOwn.thread(0, 0, ClientOwn.writer(), c, 0, 0))
+    client_signal(c, C_CONNECTED_SIGN)
+
+    let name = client_kept(c + C_NAME)
+    let login = LoginRequest {
+        npid: name.clone(), password: client_kept(c + C_PASSWORD), token: client_kept(c + C_TOKEN), title_id: client_kept(c + C_TITLE_ID),
+        title_name: client_kept(c + C_TITLE), appear_offline: guest.load32(c + C_APPEAR_OFFLINE) != 0,
+    }
+    let number = guest.add64(c + C_NUMBER, 1)
+    if !client_send(c, packet(PACKET_REQUEST, CLIENT_LOGIN, number, client_blob(login.encode()))) {
+        client_log(LOG_ERROR, 218, "ConnectThread", "ShadNet: Failed to send Login packet")
+        guest.store32(c + C_STATE, CLIENT_FAILED)
+        return
+    }
+    client_log(LOG_INFO, 222, "ConnectThread", "Login packet sent for '$name'")
+}
+
+priv fn client_refuse(c: u64, state: u32, line: u32, why: str) -> bool needs { ClientSys } {
+    client_log(LOG_ERROR, line, "DoConnect", why)
+    client_hang_up(c)
+    guest.store32(c + C_STATE, state)
+    false
+}
+
+/// One attempt, with the server's greeting.
+priv fn client_connect_once(c: u64) -> bool needs { ClientSys } {
+    guest.store32(c + C_STATE, CLIENT_OK)
+    let server = client_server(c)
+    let to: [u8; 16] = [0u8; 16]
+    if sock_lookup(client_kept(c + C_HOST), (guest.r32(c + C_PORT) & 0xffff).to_u16()) is .Some(a) { to = a } else {
+        return client_refuse(c, CLIENT_NOT_RESOLVED, 311, "DNS resolution failed for '${client_kept(c + C_HOST)}'")
+    }
+    let s = Sock.socket(AF_INET, SOCK_STREAM, 6)
+    guest.store64(c + C_SOCKET, s)
+    if s == NO_SOCKET { guest.store32(c + C_STATE, CLIENT_NOT_CONNECTED); return false }
+    // Not for a process this one starts (the restart in the game): a copy there kept the session open after this process
+    // had ended, and the server refused the next login.
+    let _ = ClientOwn.handle_flags(s, 1, 0)
+    if !client_reach(c, s, to) { return client_refuse(c, CLIENT_NOT_CONNECTED, 365, "connect() timed out or failed for $server") }
+    client_keep_alive(s)
+    let a: [u8; 16] = [0u8; 16]
+    let n: i32 = 16
+    if Sock.name(s, mut a[0..16], mut n) == 0 { guest.store32(c + C_ADDRESS, std.bytes.load_u32_le(a[0..16], 4)) }
+    n = 16
+    if ClientOwn.peer(s, mut a[0..16], mut n) == 0 { guest.store32(c + C_SERVER_ADDRESS, std.bytes.load_u32_le(a[0..16], 4)) }
+    client_log(LOG_INFO, 396, "DoConnect", "TCP connected to $server")
+
+    sock_patience(s, CLIENT_CONNECT_MS)
+    let result: i32 = 0
+    let error: i32 = 0
+    let head = client_receive(c, PACKET_HEADER, mut result, mut error) ?? []
+    if head.is_empty() { return client_refuse(c, CLIENT_NO_SERVER_INFO, 412, "Timeout reading ServerInfo header") }
+    let p = Packet.read(head)
+    if p.kind != PACKET_SERVER_INFO {
+        return client_refuse(c, CLIENT_NO_SERVER_INFO, 418, "Expected ServerInfo, got packet type ${std.text.fmt_hex_u64(p.kind.to_u64(), 2)}")
+    }
+    let size = std.num.max(p.size.to_u64(), PACKET_HEADER) - PACKET_HEADER
+    let body: Vec<u8> = []
+    if size != 0 {
+        // The original waits for up to 4 GB here.
+        if p.size <= PACKET_MOST { body = client_receive(c, size, mut result, mut error) ?? [] }
+        if body.is_empty() { return client_refuse(c, CLIENT_NO_SERVER_INFO, 427, "Timeout reading ServerInfo payload") }
+    }
+    if body.len() >= 4 {
+        let version = std.bytes.load_u32_le(body, 0)
+        guest.store32(c + C_SERVER_VERSION, version)
+        if version != PROTOCOL_VERSION {
+            return client_refuse(c, CLIENT_BAD_PROTOCOL, 437, "Protocol version mismatch server=$version client=$PROTOCOL_VERSION")
+        }
+    }
+    client_log(LOG_INFO, 443, "DoConnect", "ServerInfo OK (protocol v$PROTOCOL_VERSION)")
+    sock_patience(s, 0)
+    guest.store32(c + C_CONNECTED, 1)
+    true
+}
+
+/// Connects, or gives up after 10 s or when the client is stopped. A server that refuses is known at once; the
+/// original's select() sat out the 10 s.
+priv fn client_reach(c: u64, s: u64, to: [u8; 16]) -> bool needs { ClientSys } {
+    let on: u32 = 1
+    let _ = Sock.control(s, FIONBIO, mut on)
+    if Sock.connect(s, to[0..16], 16) != 0 {
+        if Sock.last_error() != 10035 { return false }
+        let list: [u64; 2] = [s, POLL_OUT]
+        let ready: i32 = 0
+        for _ in 0..CLIENT_CONNECT_MS / 100 {
+            ready = Sock.poll(mut list[0..2], 1, 100)
+            if ready != 0 || client_stopping(c) { break }
+        }
+        let error: u32 = 0
+        let n: i32 = 4
+        if ready <= 0 || Sock.option(s, SOL_SOCKET, SO_ERROR, mut error, mut n) != 0 || error != 0 { return false }
+    }
+    let off: u32 = 0
+    Sock.control(s, FIONBIO, mut off) == 0
+}
+
+/// Asks the other side for a sign of life after a minute without traffic, then every 10 s: a router dropped the silent
+/// connection of a player who did nothing, and nobody noticed.
+priv fn client_keep_alive(s: u64) needs { ClientSys } {
+    let _ = Sock.set_option(s, SOL_SOCKET, 8, [1u32], 4)
+    let written: u32 = 0
+    if ClientOwn.ioctl(s, 0x9800_0004, [1u32, CLIENT_KEEPALIVE_IDLE_MS, CLIENT_KEEPALIVE_EVERY_MS], 12, 0, 0, mut written, 0, 0) != 0 {
+        client_log(LOG_WARNING, 480, "EnableKeepalive", "Keepalive timing not set (error ${Sock.last_error()})")
+    }
+}
+
+priv fn client_hang_up(c: u64) needs { ClientSys } {
+    let s = guest.swap64(c + C_SOCKET, NO_SOCKET)
+    if s == NO_SOCKET { return }
+    let _ = Sock.shutdown(s, 2)
+    let _ = Sock.close(s)
+}
+
+/// Exactly `n` bytes. When it fails: what recv said and its error, 0 when the server ended the connection.
+priv fn client_receive(c: u64, n: u64, mut result: i32, mut error: i32) -> Option<Vec<u8>> needs { ClientSys } {
+    let b: Vec<u8> = Vec.zeroed_u8(n)
+    let got: u64 = 0
+    while got < n {
+        if client_stopping(c) { return .None }
+        let r = Sock.recv(guest.load64(c + C_SOCKET), mut b[got..n], (n - got).to_i32(), 0)
+        if r <= 0 {
+            result = r
+            error = if r < 0 { Sock.last_error() } else { 0 }
+            return .None
+        }
+        got += r.to_u64()
+    }
+    .Some(move b)
+}
+
+priv fn client_send(c: u64, b: [u8]) -> bool needs { ClientSys } {
+    guest.Kernel.lock(c + C_SEND_LOCK)
+    let sent = sock_write(guest.load64(c + C_SOCKET), b)
+    if !sent { client_log(LOG_ERROR, 523, "SendAll", "send() failed") }
+    guest.Kernel.unlock(c + C_SEND_LOCK)
+    sent
+}
+
+// ---- sending ----
+
+@target(os: "windows")
+@c_fn("bb_net_client_writer")
+pub fn client_writer(c: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, ClientOwn } {
+        let _ = ClientOwn.describe(CLIENT_THIS_THREAD, guest.wide("ShadNet:Writer"))
+        while client_write_queue(c) {}
+        0
+    } }
+}
+
+/// Waits for packets and sends them; false at the end.
+priv fn client_write_queue(c: u64) -> bool needs { ClientSys } {
+    guest.Kernel.lock(c + C_QUEUE_LOCK)
+    while !client_stopping(c) && guest.r64(c + C_FIRST) == 0 { let _ = guest.Kernel.sleep_on(c + C_QUEUE_FILLED, c + C_QUEUE_LOCK, CLIENT_FOREVER, 0) }
+    let all = guest.r64(c + C_FIRST)
+    guest.w64(c + C_FIRST, 0)
+    guest.w64(c + C_LAST, 0)
+    guest.Kernel.unlock(c + C_QUEUE_LOCK)
+    defer client_queue_free(all)
+    if client_stopping(c) { return false }
+    let n = all
+    while n != 0 && guest.load32(c + C_CONNECTED) != 0 {
+        if !client_send(c, guest.bytes(n + 16, guest.r64(n + 8))) {
+            client_log(LOG_ERROR, 294, "WriterThread", "WriterThread send failed")
+            return false
+        }
+        n = guest.r64(n)
+    }
+    true
+}
+
+priv fn client_queue_free(first: u64) needs { guest.Sys } {
+    let n = first
+    while n != 0 {
+        let next = guest.r64(n)
+        guest.Kernel.free(n)
+        n = next
+    }
+}
+
+// ---- reading ----
+
+@target(os: "windows")
+@c_fn("bb_net_client_reader")
+pub fn client_reader(c: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, ClientOwn } { client_read(c); 0 } }
+}
+
+priv fn client_read(c: u64) needs { ClientSys } {
+    let _ = ClientOwn.describe(CLIENT_THIS_THREAD, guest.wide("ShadNet:Reader"))
+    let slot = guest.load32(CLIENT_READER_SLOT)
+    if slot != 0 { let _ = guest.Kernel.tls_set(slot - 1, 1) }
+    while !client_stopping(c) && client_read_one(c) {}
+    if !client_signed_in(c) {
+        let _ = guest.cas32(c + C_STATE, CLIENT_OK, CLIENT_FAILED)
+        client_signal(c, C_SIGNED_IN_SIGN)
+    }
+    guest.store32(c + C_CONNECTED, 0)
+    guest.store32(c + C_SIGNED_IN, 0)
+    client_log(LOG_INFO, 277, "ReaderThread", "ReaderThread exiting")
+}
+
+/// Reads a packet and does what it asks; false when the connection is of no use any more.
+priv fn client_read_one(c: u64) -> bool needs { ClientSys } {
+    let result: i32 = 0
+    let error: i32 = 0
+    let head = client_receive(c, PACKET_HEADER, mut result, mut error) ?? []
+    if head.is_empty() {
+        // Not when a refused login has just closed the socket.
+        if !client_stopping(c) && guest.load64(c + C_SOCKET) != NO_SOCKET {
+            client_log(LOG_WARNING, 243, "ReaderThread", "Reader header recv failed (recv $result, error $error), disconnecting")
+        }
+        return false
+    }
+    let p = Packet.read(head)
+    if !p.sound() {
+        client_log(LOG_ERROR, 252, "ReaderThread", "Corrupt packet (total_sz=${p.size})")
+        guest.store32(c + C_STATE, CLIENT_BAD_PROTOCOL)
+        return false
+    }
+    if client_receive(c, p.size.to_u64() - PACKET_HEADER, mut result, mut error) is .Some(body) {
+        client_packet(c, p, body)
+        return true
+    }
+    if !client_stopping(c) { client_log(LOG_WARNING, 263, "ReaderThread", "Reader payload recv failed (recv $result, error $error)") }
+    false
+}
+
+priv fn client_packet(c: u64, p: Packet, body: [u8]) needs { ClientSys } {
+    match p.kind {
+        PACKET_REPLY => match p.command {
+            CLIENT_LOGIN => client_logged_in(c, body),
+            CLIENT_GET_TOKEN => client_got_token(c, body),
+            CLIENT_GET_FEATURES => client_got_features(c, body),
+            _ => {
+                // Every reply begins with an error; 1 is that it makes no sense.
+                let e: Vec<u8> = Vec.with_capacity<u8>(body.len() + 32)
+                e.push_u64_le(p.command.to_u64())
+                e.push_u64_le(p.number)
+                e.push_u64_le(if body.is_empty() { 1 } else { body[0].to_u64() })
+                client_push(mut e, body[std.num.min(1u64, body.len())..body.len()])
+                if !client_told(c, CLIENT_REPLY, e) { client_log(LOG_DEBUG, 692, "DispatchPacket", "Unhandled reply cmd=${p.command} pkt_id=${p.number}") }
+            },
+        },
+        PACKET_NOTIFICATION => client_notified(c, p.command, body),
+        PACKET_SERVER_INFO => client_log(LOG_DEBUG, 701, "DispatchPacket", "ServerInfo update received"),
+        PACKET_REQUEST => client_log(LOG_WARNING, 704, "DispatchPacket", "Unexpected Request from server"),
+        _ => {},
+    }
+}
+
+// ---- events ----
+
+priv fn client_told(c: u64, event: u32, fields: [u8]) -> bool needs { ClientSys } {
+    ClientOwn.sink(guest.r64(c + C_SINK), guest.r64(c + C_OWNER), event, fields, fields.len()) != 0
+}
+priv fn client_tell(c: u64, event: u32, fields: [u8]) needs { ClientSys } { let _ = client_told(c, event, fields) }
+priv fn client_push(mut e: Vec<u8>, b: [u8]) {
+    e.push_u64_le(b.len())
+    e.push_bytes(b)
+}
+priv fn client_push_text(mut e: Vec<u8>, s: str) {
+    e.push_u64_le(s.len())
+    e.push_str(s)
+}
+priv fn client_push_bool(mut e: Vec<u8>, b: bool) { e.push_u64_le(if b { 1 } else { 0 }) }
+priv fn client_push_texts(mut e: Vec<u8>, all: Vec<str>) {
+    e.push_u64_le(all.len())
+    for s in all { client_push_text(mut e, s) }
+}
+priv fn client_push_attributes(mut e: Vec<u8>, all: Vec<MatchingBinAttr>) {
+    e.push_u64_le(all.len())
+    for a in all {
+        e.push_u64_le(a.attr_id.to_u64())
+        e.push_u64_le(a.update_date)
+        e.push_u64_le(a.update_member_id.to_u64())
+        client_push(mut e, a.data)
+    }
+}
+
+// ---- signing in ----
+
+/// The event has: error, picture, account, friends (name, online), requests sent, received, blocked.
+priv fn client_logged_in(c: u64, body: [u8]) needs { ClientSys } {
+    let at = "HandleLoginReply"
+    if body.is_empty() {
+        client_log(LOG_ERROR, 716, at, "Empty Login reply")
+        client_no_login(c, 1)
+        return
+    }
+    if body[0] != 0 {
+        let state = match body[0] { 6 => CLIENT_ALREADY_IN, 7 => CLIENT_BAD_NAME, 8 => CLIENT_BAD_PASSWORD, 9 => CLIENT_BAD_TOKEN, _ => CLIENT_NOT_ADMITTED }
+        guest.store32(c + C_STATE, state)
+        client_log(LOG_ERROR, 785, at, "Login rejected error code ${body[0]}")
+        client_signal(c, C_SIGNED_IN_SIGN)
+        client_hang_up(c)
+        client_no_login(c, body[0].to_u64())
+        return
+    }
+    let message = client_unblob(body, 1)
+    let good = !message.is_empty()
+    let r = try { LoginReply.decode(message, MESSAGE_LIMITS)? } catch { proto.Error { .. } => { good = false; LoginReply {} } }
+    if !good {
+        client_log(LOG_ERROR, 762, at, "Failed to parse LoginReply proto")
+        guest.store32(c + C_STATE, CLIENT_BAD_PROTOCOL)
+        client_signal(c, C_SIGNED_IN_SIGN)
+        client_hang_up(c)
+        client_no_login(c, 1)
+        return
+    }
+    guest.store64(c + C_USER, r.user_id)
+    guest.store32(c + C_SIGNED_IN, 1)
+    client_log(LOG_INFO, 749, at, "Logged in npid='${client_kept(c + C_NAME)}' userId=${r.user_id} friends=${r.friends.len()}")
+    let number = client_submit(c, CLIENT_GET_TOKEN, [])
+    client_log(LOG_DEBUG, 759, at, "GetToken request fired pkt_id=$number")
+    let e: Vec<u8> = []
+    e.push_u64_le(0)
+    client_push_text(mut e, r.avatar_url)
+    e.push_u64_le(r.user_id)
+    e.push_u64_le(r.friends.len())
+    for f in r.friends {
+        client_push_text(mut e, f.npid)
+        client_push_bool(mut e, f.online)
+    }
+    client_push_texts(mut e, r.friend_requests_sent)
+    client_push_texts(mut e, r.friend_requests_received)
+    client_push_texts(mut e, r.blocked)
+    client_tell(c, CLIENT_LOGIN_RESULT, e)
+}
+/// The event with nothing but an error.
+priv fn client_no_login(c: u64, error: u64) needs { ClientSys } {
+    let e: Vec<u8> = []
+    e.push_u64_le(error)
+    for _ in 0..6 { e.push_u64_le(0) }
+    client_tell(c, CLIENT_LOGIN_RESULT, e)
+}
+
+priv fn client_got_token(c: u64, body: [u8]) needs { ClientSys } {
+    client_take_token(c, body)
+    let number = client_submit(c, CLIENT_GET_FEATURES, [])
+    client_log(LOG_DEBUG, 661, "RequestServerFeatures", "GetServerFeatures request fired pkt_id=$number")
+}
+priv fn client_take_token(c: u64, body: [u8]) needs { ClientSys } {
+    let at = "HandleGetTokenReply"
+    if body.is_empty() { client_log(LOG_ERROR, 797, at, "Empty GetToken reply"); return }
+    if body[0] != 0 { client_log(LOG_WARNING, 804, at, "GetToken returned error=${body[0]} — WebAPI calls will be unauthenticated"); return }
+    let message = client_unblob(body, 1)
+    let good = !message.is_empty()
+    let r = try { GetTokenReply.decode(message, MESSAGE_LIMITS)? } catch { proto.Error { .. } => { good = false; GetTokenReply {} } }
+    if !good { client_log(LOG_ERROR, 811, at, "Failed to parse GetTokenReply proto"); return }
+    guest.Kernel.lock(c + C_TEXT_LOCK)
+    client_keep(c + C_BEARER, r.token)
+    guest.Kernel.unlock(c + C_TEXT_LOCK)
+    client_log(LOG_INFO, 820, at, "Bearer token captured (${r.token.len()} chars) for accountID=${r.user_id} canonical npid='${r.npid}'")
+}
+
+/// The last answer of a sign-in; without a good one there are no rooms and no trophies.
+priv fn client_got_features(c: u64, body: [u8]) needs { ClientSys } {
+    let at = "HandleServerFeaturesReply"
+    let good = false
+    let r = ServerFeaturesReply {}
+    if !body.is_empty() && body[0] != 0 {
+        client_log(LOG_WARNING, 842, at, "GetServerFeatures returned error=${body[0]} - assuming Matching2 disabled")
+    } else if !body.is_empty() {
+        let message = client_unblob(body, 1)
+        good = !message.is_empty()
+        r = try { ServerFeaturesReply.decode(message, MESSAGE_LIMITS)? } catch { proto.Error { .. } => { good = false; ServerFeaturesReply {} } }
+    }
+    guest.store32(c + C_ROOMS, if r.matching2_enabled { 1 } else { 0 })
+    guest.store32(c + C_TROPHIES, if r.trophies_enabled { 1 } else { 0 })
+    let version = guest.env("BB_CLIENT_VERSION") ?? ""
+    if version == "" { version = "shadPS4 Awakenchan/v0.20.0" }
+    let _ = client_submit(c, CLIENT_SET_VERSION, client_blob(SetClientVersionRequest { version: move version }.encode()))
+    client_log(LOG_INFO, 852, at,
+        "Server features: matching2_enabled=${r.matching2_enabled} trophies_enabled=${r.trophies_enabled}${if good { "" } else { " (defaulted)" }}")
+    client_signal(c, C_SIGNED_IN_SIGN)
+}
+
+// ---- notifications ----
+
+priv fn client_note(level: u32, line: u32, message: str) needs { guest.Sys } { client_log(level, line, "HandleNotification", message) }
+
+priv fn client_notified(c: u64, kind: u16, body: [u8]) needs { ClientSys } {
+    let event = kind.to_u32()
+    if event == CLIENT_WEB_API_EVENT { client_web_api_event(c, body); return }
+    let message = client_unblob(body, 0)
+    if message.is_empty() { client_note(LOG_WARNING, 865, "Empty notification payload type=$kind"); return }
+    let e: Vec<u8> = []
+    let known = false
+    let good = true
+    try { known = client_notification(event, message, mut e)? } catch { proto.Error { .. } => { good = false } }
+    if known { client_tell(c, event, e) }
+    if good { return }
+    let (line, name): (u32, str) = match event {
+        CLIENT_FRIEND_QUERY => (873, "FriendQuery"),
+        CLIENT_FRIEND_NEW => (886, "FriendNew"),
+        CLIENT_FRIEND_LOST => (900, "FriendLost"),
+        CLIENT_FRIEND_STATUS => (913, "FriendStatus"),
+        CLIENT_ROOM_EVENT => (928, "RoomEvent"),
+        CLIENT_ROOM_MESSAGE => (980, "RoomMessage"),
+        CLIENT_SERVICE_REFUSED => (1061, "ServiceUnavailable"),
+        CLIENT_REJECTED => (1078, "ClientRejected"),
+        _ => (1094, "SignalingHelper"),
+    }
+    client_note(LOG_WARNING, line, "$name parse error")
+}
+
+/// The event's fields, in the order of the original's structures (shadnet/client.h). False when nobody knows its kind.
+priv fn client_notification(event: u32, message: [u8], mut e: Vec<u8>) -> bool needs { guest.Sys } fails { proto.Error } {
+    match event {
+        CLIENT_FRIEND_QUERY => {
+            let m = NotifyFriendQuery.decode(message, MESSAGE_LIMITS)?
+            client_note(LOG_DEBUG, 878, "FriendQuery from '${m.from_npid}'")
+            client_push_text(mut e, m.from_npid)
+        },
+        CLIENT_FRIEND_NEW => {
+            let m = NotifyFriendNew.decode(message, MESSAGE_LIMITS)?
+            client_note(LOG_DEBUG, 892, "FriendNew '${m.npid}' (${if m.online { "online" } else { "offline" }})")
+            client_push_text(mut e, m.npid)
+            client_push_bool(mut e, m.online)
+        },
+        CLIENT_FRIEND_LOST => {
+            let m = NotifyFriendLost.decode(message, MESSAGE_LIMITS)?
+            client_note(LOG_DEBUG, 905, "FriendLost '${m.npid}'")
+            client_push_text(mut e, m.npid)
+        },
+        CLIENT_FRIEND_STATUS => {
+            let m = NotifyFriendStatus.decode(message, MESSAGE_LIMITS)?
+            client_note(LOG_DEBUG, 920, "FriendStatus '${m.npid}' is ${if m.online { "online" } else { "offline" }}")
+            client_push_text(mut e, m.npid)
+            client_push_bool(mut e, m.online)
+            e.push_u64_le(m.timestamp)
+        },
+        CLIENT_ROOM_EVENT => client_room_event(NotifyRoomEvent.decode(message, MESSAGE_LIMITS)?, mut e),
+        CLIENT_ROOM_MESSAGE => {
+            let m = NotifyRoomMessage.decode(message, MESSAGE_LIMITS)?
+            e.push_u64_le(m.ctx_id.to_u64())
+            e.push_u64_le(m.room_id)
+            e.push_u64_le(m.src_member_id.to_u64())
+            e.push_u64_le(m.event.to_u64())
+            e.push_u64_le(m.cast_type.to_u64())
+            e.push_u64_le(m.dst_member_ids.len())
+            for id in m.dst_member_ids { e.push_u64_le(id.to_u64()) }
+            client_push_text(mut e, m.src_npid)
+            e.push_u64_le(m.src_account_id)
+            e.push_u64_le(m.src_platform.to_u64())
+            client_push(mut e, m.msg)
+            client_note(LOG_DEBUG, 997,
+                "RoomMessage room_id=${m.room_id} src=${m.src_member_id} event=0x${std.text.fmt_hex_u64(m.event.to_u64(), 1)} bytes=${m.msg.len()}")
+        },
+        CLIENT_SERVICE_REFUSED => {
+            let m = NotifyServiceUnavailable.decode(message, MESSAGE_LIMITS)?
+            for v in [m.r#service, m.reason, m.in_use, m.limit] { e.push_u64_le(v.to_u64()) }
+            client_note(LOG_INFO, 1070, "ServiceUnavailable service=${m.r#service} reason=${m.reason} in_use=${m.in_use} limit=${m.limit}")
+        },
+        CLIENT_REJECTED => {
+            let m = NotifyClientRejected.decode(message, MESSAGE_LIMITS)?
+            e.push_u64_le(m.reason.to_u64())
+            client_push_text(mut e, m.message)
+            client_push_text(mut e, m.version)
+            client_note(LOG_ERROR, 1086, "Server rejected this client (reason=${m.reason}, version='${m.version}'): ${m.message}")
+        },
+        CLIENT_PEER_WANTS => {
+            let m = RequestSignalingInfosReply.decode(message, MESSAGE_LIMITS)?
+            let port = m.target_port & 0xffff
+            client_push_text(mut e, m.target_npid)
+            client_push_text(mut e, m.target_ip)
+            e.push_u64_le(port.to_u64())
+            client_note(LOG_INFO, 1102, "SignalingHelper: '${m.target_npid}' at ${m.target_ip}:$port wants to connect")
+        },
+        _ => { client_note(LOG_DEBUG, 1108, "Unknown notification type $event"); return false },
+    }
+    true
+}
+
+priv fn client_room_event(m: NotifyRoomEvent, mut e: Vec<u8>) needs { guest.Sys } {
+    e.push_u64_le(m.ctx_id.to_u64())
+    e.push_u64_le(m.room_id)
+    e.push_u64_le(m.event.to_u64())
+    e.push_u64_le(m.event_cause.to_u64())
+    e.push_u64_le((m.error_code.to_i64() & 0xffff_ffff).to_u64())
+    e.push_u64_le(m.flags.to_u64())
+    client_push_bool(mut e, m.has_passwd_mask)
+    e.push_u64_le(m.passwd_slot_mask)
+    if m.member is .Some(one) { client_push_member(mut e, one) } else { client_push_member(mut e, MatchingRoomMemberData {}) }
+    client_push_attributes(mut e, m.bin_attrs)
+    client_note(LOG_DEBUG, 972, "RoomEvent room_id=${m.room_id} event=0x${std.text.fmt_hex_u64(m.event.to_u64(), 1)} cause=${m.event_cause}")
+}
+priv fn client_push_member(mut e: Vec<u8>, m: MatchingRoomMemberData) {
+    client_push_text(mut e, m.npid)
+    e.push_u64_le(m.account_id)
+    for v in [m.platform, m.member_id, m.team_id] { e.push_u64_le(v.to_u64()) }
+    client_push_bool(mut e, m.is_owner)
+    e.push_u64_le(m.join_date)
+    for v in [m.nat_type, m.flag_attr, m.group_id] { e.push_u64_le(v.to_u64()) }
+    client_push_text(mut e, m.addr)
+    e.push_u64_le(m.port.to_u64())
+    client_push_attributes(mut e, m.bin_attrs_internal)
+}
+
+/// No message but fields in a row: service, label, type, data, from, to; then, from newer servers, pairs of texts and
+/// the two accounts. What is missing at the end is empty.
+priv fn client_web_api_event(c: u64, b: [u8]) needs { ClientSys } {
+    let at: u64 = 0
+    let name = client_next(b, mut at)
+    let label: u64 = 0
+    if at + 4 <= b.len() { label = std.bytes.load_u32_le(b, at).to_u64(); at += 4 }
+    let kind = client_next(b, mut at)
+    let data = client_next(b, mut at)
+    let from = client_next(b, mut at)
+    let to = client_next(b, mut at)
+    let pairs: Vec<u8> = []
+    let count: u64 = 0
+    let from_account: u64 = 0
+    let to_account: u64 = 0
+    if at + 4 <= b.len() {
+        let said = std.bytes.load_u32_le(b, at)
+        at += 4
+        let whole = said <= 256
+        for _ in 0..std.num.min(said, 256) {
+            if at + 4 > b.len() { whole = false; break }
+            let key = client_next(b, mut at)
+            if at + 4 > b.len() { whole = false; break }
+            client_push(mut pairs, key)
+            client_push(mut pairs, client_next(b, mut at))
+            count += 1
+        }
+        if whole && at + 16 <= b.len() {
+            from_account = std.bytes.load_u64_le(b, at)
+            to_account = std.bytes.load_u64_le(b, at + 8)
+        }
+    }
+    let e: Vec<u8> = Vec.with_capacity<u8>(b.len() + 128)
+    client_push(mut e, name)
+    e.push_u64_le(label)
+    for f in [kind, data, from, to] { client_push(mut e, f) }
+    e.push_u64_le(count)
+    e.push_bytes(pairs)
+    e.push_u64_le(from_account)
+    e.push_u64_le(to_account)
+    if log_on(LOG_INFO) {
+        let texts = "svc='${std.text.from_utf8_lossy(name)}' type='${std.text.from_utf8_lossy(kind)}'"
+        let who = "from='${std.text.from_utf8_lossy(from)}'($from_account) to='${std.text.from_utf8_lossy(to)}'($to_account)"
+        client_note(LOG_INFO, 1053, "WebApiPushEvent $texts $who bytes=${data.len()} extd=$count")
+    }
+    client_tell(c, CLIENT_WEB_API_EVENT, e)
+}
+/// The field at `at`, which goes on to the next one.
+priv fn client_next(b: [u8], mut at: u64) -> [u8] {
+    let f = client_unblob(b, at)
+    at += 4 + f.len()
+    f
+}

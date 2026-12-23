@@ -34,6 +34,8 @@ in the launcher, and before it a real evening of two people playing: no test her
 | `net/layout_game.blood` | where the fields of the 162 structures lie that cross to the game (`NET_...`, `CTL_...`, `HTTP_...`, `NP_...`, `M2_...` for matching, `SIG_...`, `SCORE_...`, `WEB_...`), from the compiler, by `tools/layout.py net/layouts/game.txt` |
 | `net/packet.blood`, `net/sock.blood` | shadNet's packet header; Windows' sockets with what a client needs |
 | `net/probe.blood` | the example, a whole file moved: `shadnet/server_probe.cpp`, with `host/ported_net/probe.cpp`, `net_tests/probe.blood`, `net_tests/ref/probe.cpp` |
+| `net/client.blood` | piece 10, the connection to the shadNet server, whole; `host/ported_net/client.cpp` keeps the class and its callbacks. Other pieces use `client_submit` and its like |
+| `net_tests/talk.blood` | the shadNet server of the tests: plays a script, notes what it hears, serves several at once. Its header says how to use it |
 | `net_tests/` | Blood and C++ on the same input in one process, with servers on 127.0.0.1 (`loopback.blood`); compares results and log lines |
 | `host/quick.sh netref`, `tools/cut.py`, `host/CMakeLists.txt` | know `host/ported_net/`, and give its files the compiler flags of `bbnet` |
 
@@ -258,8 +260,10 @@ IPv6, Linux and macOS branches go. UPnP: decide in piece 5; without it players u
 ## Differences known
 
 - `probe` answers at once when a server refuses the connection; the original waited out its 3 s.
-- Blood's `proto` refuses a message with a number of more than 64 bits, or a field number of more than 29; protobuf drops the
-  upper bits. No encoder writes such.
+- The client answers at once too: it gives up on a server that refuses after 15 s instead of 47 s. It refuses a greeting of
+  more than 8 MiB. A web API event with a length of 2 GB or more crashed the original; here the field is empty.
+- Blood's `proto` refuses a message with a number of more than 64 bits, a field number of more than 29, or a field of the
+  wrong kind; protobuf drops the upper bits, or keeps the field as unknown. No encoder writes such.
 
 ## How these numbers were made
 
