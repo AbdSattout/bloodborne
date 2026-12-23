@@ -11,7 +11,7 @@
 #include "video_core/texture_cache/image.h"
 
 namespace Vulkan {
-BLOOD(void, gpu_runtime_open, (void *self))
+BLOOD(void, gpu_runtime_new, (Runtime * self, const Instance *instance, Scheduler *scheduler))
 BLOOD(u32, gpu_runtime_is_accessed, (void *self, const void *buffer, u64 offset, u64 size, u32 written))
 BLOOD(void, gpu_runtime_access, (void *self, const void *buffer, u64 offset, u64 size, u64 stage, u64 access))
 BLOOD(void, gpu_runtime_flush_barriers, (void *self))
@@ -28,12 +28,8 @@ using VideoCore::Buffer;
 using VideoCore::Image;
 using VideoCore::SubresourceRange;
 
-Runtime::Runtime(const Instance &instance_, Scheduler &scheduler_) : instance{instance_}, scheduler{scheduler_}, staging_pool{instance_, scheduler_} {
-    blit_helper = std::make_unique<VideoCore::BlitHelper>(instance, scheduler);
-    // Blood reads the vector's address and size as its first two words.
-    ASSERT(reinterpret_cast<void **>(&image_barriers)[0] == image_barriers.data() && reinterpret_cast<u64 *>(&image_barriers)[2] == image_barriers.capacity());
-    gpu_runtime_open(this);
-}
+extern "C" void RuntimeMake(Runtime *self, const Instance &instance, Scheduler &scheduler) asm("_ZN6Vulkan7RuntimeC1ERKNS_8InstanceERNS_9SchedulerE");
+extern "C" void RuntimeMake(Runtime *self, const Instance &instance, Scheduler &scheduler) { gpu_runtime_new(self, &instance, &scheduler); }
 void Runtime::TickFrame() { staging_pool.TickFrame(); }
 void Runtime::CopyBuffer(const Buffer *src, const Buffer *dst, std::span<const vk::BufferCopy> copies) {
     gpu_runtime_copy_buffer(this, src, dst, copies.data(), copies.size());

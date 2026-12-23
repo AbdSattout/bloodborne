@@ -21,9 +21,11 @@ for f in ../src/runtime*.c; do [[ -z $ref && -f host/ported/$(basename "$f") ]] 
 [[ -z $ref && -f host/ported/local_chalice.c ]] || files+=(../src/local_chalice.cpp ../src/lc_desc.cpp ../src/lc_platform.cpp ../src/offline_slot.cpp)
 for f in host/ported/*.c; do [[ -z $ref && -f $f ]] && files+=("$f"); done
 objects=(); jobs=()
+room() { while (($(jobs -rp | wc -l) >= 6)); do sleep .1; done; }
 for f in "${files[@]}"; do
     o=$obj/$(echo "$f" | tr '/.' '__').o; objects+=("$o")
     if [[ ! $o -nt $f || ! $o -nt host/port.h || ! $o -nt ../src/runtime.h ]]; then
+        room
         case $f in *.cpp) clang++ "${flags[@]}" -c "$f" -o "$o" & ;; *) clang -std=gnu11 "${flags[@]}" -c "$f" -o "$o" & ;; esac
         jobs+=($!)
     fi
@@ -39,6 +41,7 @@ for f in "${gpu[@]}"; do
     old=; for i in $(grep -hoE '#include "(\.\./[^"]+|[a-z_]+\.cpp)"' "$f" | cut -d'"' -f2); do [[ $o -nt $(dirname "$f")/$i ]] || old=1; done
     if [[ -n $old || ! $o -nt $f || ! $o -nt host/ported_gpu/port_gpu.h || $f == net_tests/* && ! $o -nt net_tests/ref/ref.h ]]; then
         gpu_flags "$built" "$f" "$o.flags"
+        room
         clang++ "@$o.flags" -w -Ihost/ported_gpu -Igpu_tests/glue -Iout -c "$f" -o "$o" & jobs+=($!)
     fi
 done

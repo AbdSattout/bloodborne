@@ -13,6 +13,9 @@
 #include "video_core/host_shaders/depth_stencil_resample_frag.h"
 #include "video_core/host_shaders/fault_buffer_process_comp.h"
 #include "video_core/host_shaders/fs_tri_vert.h"
+#include "video_core/host_shaders/fsr_easu_comp.h"
+#include "video_core/host_shaders/fsr_rcas_comp.h"
+#include "video_core/host_shaders/post_process_frag.h"
 #include "video_core/host_shaders/indirect_dispatch_guard_comp.h"
 #include "video_core/host_shaders/ms_image_blit_frag.h"
 #include "video_core/host_shaders/ms_image_blit_msaa_frag.h"
@@ -33,8 +36,9 @@
 #include <xxhash.h>
 
 namespace Vulkan {
-extern std::atomic<u64> g_bb_compile_ns;
-extern std::atomic<u32> g_bb_compiles;
+// How long compiling took on the GPU's thread, for BB_FRAME_STATS.
+std::atomic<u64> g_bb_compile_ns;
+std::atomic<u32> g_bb_compiles;
 } // namespace Vulkan
 
 // For the recompiler's walk of a shader's tables, which leaves out what faults.
@@ -69,7 +73,7 @@ const u32 *bb_gpu_shader_code(u32 which, u64 *bytes) noexcept {
         TILING_MICRO_8_COMP, TILING_MICRO_16_COMP, TILING_MICRO_32_COMP, TILING_MICRO_64_COMP, TILING_MICRO_96_COMP, TILING_MICRO_128_COMP,
         TILING_MACRO_8_COMP, TILING_MACRO_16_COMP, TILING_MACRO_32_COMP, TILING_MACRO_64_COMP, TILING_MACRO_96_COMP, TILING_MACRO_128_COMP,
         INDIRECT_DISPATCH_GUARD_COMP, FAULT_BUFFER_PROCESS_COMP, BUFFER_MULTI_COPY_COMP, CAMERA_MOTION_COMP, CAMERA_MOTION_DEBUG_COMP,
-        DEPTH_RESAMPLE_FRAG, DEPTH_STENCIL_RESAMPLE_FRAG, DEPTH_STENCIL_BITS_FRAG};
+        DEPTH_RESAMPLE_FRAG, DEPTH_STENCIL_RESAMPLE_FRAG, DEPTH_STENCIL_BITS_FRAG, POST_PROCESS_FRAG, FSR_EASU_COMP, FSR_RCAS_COMP};
     *bytes = all[which].size_bytes();
     return all[which].data();
 }

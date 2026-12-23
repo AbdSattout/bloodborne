@@ -1,0 +1,462 @@
+/// The renderer's objects and how they are made, once, when the game starts: the device, three schedulers, the
+/// swapchain, the runtime, the rasterizer with all it has, and frame generation (C++'s). They live as long as the
+/// program. An object is memory at the offsets of layout_*.blood; what is not set here is 0 at first.
+namespace gpu
+
+const WORLD_TICKS_BYTES: u64 = 8
+const WORLD_STREAM_BYTES: u64 = 128 << 20
+const WORLD_GDS_BYTES: u64 = 64 << 10
+/// A list of page faults for each of the frames that may be on their way.
+const WORLD_FAULT_LIST_BYTES: u64 = 8 * 1024 * 8
+const WORLD_RING_BYTES: u64 = 32 << 20
+/// vk::UniqueHandle of an instance's child: where its handle is.
+const WORLD_HANDLE: u64 = 24
+/// vk::UniqueInstance's.
+const WORLD_INSTANCE_HANDLE: u64 = 16
+/// std::condition_variable_any: where the pointer to its own lock is.
+const WORLD_CV_LOCK: u64 = 8
+/// VK_STRUCTURE_TYPE_MEMORY_BARRIER_2.
+const WORLD_MEMORY_BARRIER: u32 = 1000314000
+const WORLD_DOORS: u64 = 75
+/// FsrSupportCode: not known yet.
+const WORLD_NOT_ASKED: u32 = 5
+
+/// `PresentWorld`, then the addresses that motion_shared wants.
+const WORLD: u64 = V_SHIM + 0x3400
+const WORLD_PRESENT: u64 = WORLD
+const WORLD_ROOM: u64 = WORLD + 0x200
+/// The thread of the bind helper.
+const WORLD_HELPER_TID: u64 = WORLD + 0x280
+
+@target(os: "windows")
+pub shareable extern service WorldC {
+    /// The functions of `world` for frame generation, which use what `generation` makes later.
+    fn generation_doors(world: u64) = "bb_gpu_generation_doors";
+    fn generation(instance: u64, scheduler: u64) -> u64 = "bb_gpu_generation_new";
+    /// The SDKs of FSR, DLSS and frame generation, and the upscaler's shaders: 75 words by the UP_ constants.
+    fn upscaler_doors(out: u64) = "bb_gpu_upscaler_doors";
+}
+@target(os: "windows")
+pub shareable extern service WorldOwn {
+    @c_symbol("bb_gpu_world_map") fn map() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_world_unmap") fn unmap() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_world_invalidate") fn invalidate() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_world_pipe") fn pipe() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_world_helper") fn helper() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_world_join") fn join() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_rasterizer_new") fn rasterizer() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_runtime_new") fn runtime() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_scheduler_new") fn scheduler() -> std.ffi.CFn<u64>;
+}
+
+priv fn world_room(bytes: u64) -> u64 needs { guest.Sys } {
+    let at = guest.Kernel.calloc(1, bytes)
+    if at == 0 { guest.halt("no memory for the graphics") }
+    at
+}
+priv fn world_buffer(bytes: u64, kind: u32, name: str) -> u64 needs { AllSys } {
+    let b = world_room(BUFFER_BYTES)
+    buffer_new(b, 0, bytes, kind, name)
+    b
+}
+priv fn world_shader(which: u32) -> (u64, u64) needs { AllSys } {
+    let bytes: u64 = 0
+    let code = CountersC.shader_code(which, mut bytes)
+    (code, bytes)
+}
+
+// The objects are zeros when these begin.
+
+/// `queue`: another one than the graphics', or 0. `threaded`: commands are recorded on a thread of its own.
+pub fn scheduler_new(s: u64, instance: u64, threaded: bool, queue: u64) needs { AllSys } {
+    guest.w64(s + SCHED_INSTANCE, instance)
+    guest.w64(s + SCHED_EXECUTION_QUEUE, if queue != 0 { queue } else { guest.r64(instance + INST_GRAPHICS_QUEUE) })
+    semaphore_new(s + SCHED_WORK_SEMAPHORE, instance)
+    command_pool_new(s + SCHED_COMMAND_POOL, instance, s + SCHED_WORK_SEMAPHORE, guest.r32(instance + INST_QUEUE_FAMILY_INDEX))
+    guest.w64(s + SCHED_DEFERRED_SIGNALS_DONE, world_room(WORLD_TICKS_BYTES))
+    // C++'s header still puts work into its two queues, with locks that are not 0 at first.
+    SchedCpp.section(s + SCHED_PENDING_OPS_MUTEX)
+    guest.w64(s + SCHED_PRIORITY_PENDING_OPS_CV + WORLD_CV_LOCK, world_room(WORLD_TICKS_BYTES))
+    sched_open(s, threaded)
+}
+
+pub fn runtime_new(r: u64, instance: u64, scheduler: u64) needs { AllSys } {
+    guest.w64(r + RUNTIME_INSTANCE, instance)
+    guest.w64(r + RUNTIME_SCHEDULER, scheduler)
+    staging_new(r + RUNTIME_STAGING_POOL, instance, scheduler)
+    guest.w64(r + RUNTIME_BLIT_HELPER, world_room(BLITTER_BYTES))
+    world_blitter(guest.r64(r + RUNTIME_BLIT_HELPER), instance, scheduler)
+    tracker_new(r + RUNTIME_BARRIER_TRACKER)
+    small_open(r + RUNTIME_IMAGE_BARRIERS, 32)
+    guest.w32(r + RUNTIME_ACCESS_EPOCH, 1)
+    guest.w32(r + RUNTIME_MEMORY_BARRIER, WORLD_MEMORY_BARRIER)
+    runtime_open(r)
+}
+priv fn world_blitter(b: u64, instance: u64, scheduler: u64) needs { AllSys } {
+    guest.w64(b + BLITTER_INSTANCE, instance)
+    guest.w64(b + BLITTER_SCHEDULER, scheduler)
+    blit_open(b)
+}
+
+/// `textures` is made after it.
+priv fn buffers_new(b: u64, instance: u64, scheduler: u64, runtime: u64, liverpool: u64, textures: u64) needs { AllSys } {
+    guest.w64(b + BUFFER_CACHE_INSTANCE, instance)
+    guest.w64(b + BUFFER_CACHE_SCHEDULER, scheduler)
+    guest.w64(b + BUFFER_CACHE_RUNTIME, runtime)
+    guest.w64(b + BUFFER_CACHE_STAGING_POOL, runtime + RUNTIME_STAGING_POOL)
+    guest.w64(b + BUFFER_CACHE_LIVERPOOL, liverpool)
+    guest.w64(b + BUFFER_CACHE_TEXTURE_CACHE, textures)
+    let stream = b + BUFFER_CACHE_STREAM_BUFFER
+    stream_new(stream, scheduler, STREAM, WORLD_STREAM_BYTES)
+    buffer_new(b + BUFFER_CACHE_GDS_BUFFER, 0, WORLD_GDS_BYTES, STREAM, "GDS Buffer")
+    semaphore_new(b + BUFFER_CACHE_MEMORY_SEMAPHORE, instance)
+
+    // No functions: Blood's own.
+    let _ = guest.Kernel.fill(BUFFERS_OUTSIDE, 0, BUFFERS_OUTSIDE_BYTES)
+    guest.w64(BUFFERS_SCHEDULER, scheduler)
+    guest.w64(BUFFERS_RUNTIME, runtime)
+    guest.w64(BUFFERS_POOL, runtime + RUNTIME_STAGING_POOL)
+    guest.w64(BUFFERS_LIVERPOOL, liverpool)
+    guest.w64(BUFFERS_TEXTURES, textures)
+    guest.w64(BUFFERS_INSTANCE, instance)
+    guest.w64(BUFFERS_QUEUE, guest.r64(instance + INST_GRAPHICS_QUEUE))
+    guest.w64(BUFFERS_READBACK_QUEUE, guest.r64(instance + INST_READBACK_QUEUE))
+    guest.w64(BUFFERS_QUEUE_FAMILY, guest.r32(instance + INST_QUEUE_FAMILY_INDEX).to_u64())
+    guest.w64(BUFFERS_TIMELINE, semaphore_handle(scheduler + SCHED_WORK_SEMAPHORE))
+    let properties = vk.get<vk.PhysicalDeviceProperties>(instance + INST_PROPERTIES)
+    guest.w64(BUFFERS_MAX_BYTES, vk.get<vk.PhysicalDeviceVulkan13Properties>(instance + INST_VK13_PROPS).max_buffer_size)
+    guest.w64(BUFFERS_INTEGRATED, if properties.device_type == vk.PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU { 1 } else { 0 })
+    guest.w64(BUFFERS_UNIFORM_STEP, properties.limits.min_uniform_buffer_offset_alignment)
+    guest.w64(BUFFERS_STORAGE_STEP, properties.limits.min_storage_buffer_offset_alignment)
+    guest.w64(BUFFERS_READBACKS, emu_readbacks().to_u64())
+    guest.w64(BUFFERS_OFF, counter(N_TOGGLES))
+    guest.w64(BUFFERS_TIMED, counter(N_COUNTING))
+    guest.w64(BUFFERS_S_TRACKER_FAULTS, counter(N_TRACKER_FAULTS))
+    guest.w64(BUFFERS_S_HOT_PAGES, counter(N_HOT_PAGES))
+    guest.w64(BUFFERS_S_FAULT_WAIT, counter(N_FAULT_REGION_WAIT_NS))
+    guest.w64(BUFFERS_S_GPU_WAIT, counter(N_GPU_REGION_WAIT_NS))
+    guest.w64(BUFFERS_S_UPLOAD_HELD, counter(N_UPLOAD_HELD_NS))
+    guest.w64(BUFFERS_S_RESIDENT, counter(N_RESIDENT_NS))
+    guest.w64(BUFFERS_S_UPLOADED, counter(N_BUFFER_BYTES))
+    buffers_open(b, stream)
+
+    // One bit for each page the GPU may miss, and what it missed. Then an address for each page.
+    let f = world_room(FAULT_MANAGER_BYTES)
+    guest.w64(b + BUFFER_CACHE_FAULT_MANAGER, f)
+    guest.w64(f + FAULT_MANAGER_SCHEDULER, scheduler)
+    guest.w64(f + FAULT_MANAGER_BUFFER_CACHE, b)
+    let bits = f + FAULT_MANAGER_FAULT_BUFFER
+    let lists = f + FAULT_MANAGER_DOWNLOAD_BUFFER
+    buffer_new(bits, 0, arena_table_bytes() / 64, DEVICE_LOCAL, "")
+    buffer_new(lists, 0, WORLD_FAULT_LIST_BYTES, HOST_CACHED, "")
+    name_object(vk.OBJECT_TYPE_BUFFER, buffer_handle(bits), "Fault Buffer")
+    let (code, bytes) = world_shader(SHADER_FAULTS)
+    faults_open(bits, lists, code, bytes)
+    let table = world_buffer(arena_table_bytes(), DEVICE_LOCAL, "BDA Page Table Buffer")
+    guest.w64(b + BUFFER_CACHE_BDA_PAGETABLE_BUFFER, table)
+    arena_ready(table, b + BUFFER_CACHE_MEMORY_SEMAPHORE)
+    // For draws without indices where the driver cannot bind none.
+    if guest.r8(instance + INST_MAINTENANCE_6) == 0 {
+        let none = world_buffer(16, DEVICE_LOCAL, "Null Index Buffer")
+        guest.w64(b + BUFFER_CACHE_NULL_INDEX_BUFFER, none)
+        runtime_fill_buffer(runtime, none, 0, 16, 0)
+    }
+}
+
+priv fn textures_new(c: u64, instance: u64, scheduler: u64, runtime: u64, liverpool: u64, buffers: u64, pages: u64) needs { AllSys } {
+    guest.w64(c + TEXTURES_INSTANCE, instance)
+    guest.w64(c + TEXTURES_SCHEDULER, scheduler)
+    guest.w64(c + TEXTURES_RUNTIME, runtime)
+    guest.w64(c + TEXTURES_LIVERPOOL, liverpool)
+    guest.w64(c + TEXTURES_BUFFER_CACHE, buffers)
+    guest.w64(c + TEXTURES_TRACKER, pages)
+    world_blitter(c + TEXTURES_BLIT_HELPER, instance, scheduler)
+    let tiles = c + TEXTURES_TILE_MANAGER
+    guest.w64(tiles + TILE_MANAGER_INSTANCE, instance)
+    guest.w64(tiles + TILE_MANAGER_SCHEDULER, scheduler)
+    guest.w64(tiles + TILE_MANAGER_RUNTIME, runtime)
+    guest.w64(tiles + TILE_MANAGER_STREAM_BUFFER, buffers + BUFFER_CACHE_STREAM_BUFFER)
+    tile_open(WORLD_ROOM)
+    guest.w64(tiles + TILE_MANAGER_DESC_LAYOUT + WORLD_HANDLE, guest.r64(WORLD_ROOM))
+    guest.w64(tiles + TILE_MANAGER_PL_LAYOUT + WORLD_HANDLE, guest.r64(WORLD_ROOM + 8))
+    slots_open(c + TEXTURES_SLOT_IMAGES, IMAGE_BYTES)
+    slots_open(c + TEXTURES_SLOT_IMAGE_VIEWS, IMAGE_VIEW_BYTES)
+    for i in 0u64..1024 {
+        let found = c + TEXTURES_FIND_IMAGE_CACHE + i * FOUND_BYTES
+        guest.w64(found + FOUND_GENERATION, WORLD_NEVER)
+        guest.w32(found + FOUND_IMAGE_ID, NO_IMAGE)
+        guest.w32(found + FOUND_VIEW_MIP, IMAGE_NOT)
+        guest.w32(found + FOUND_VIEW_SLICE, IMAGE_NOT)
+    }
+    guest.w8(c + TEXTURES_READBACK_LINEAR_IMAGES, if emu_on(EMU_READBACK_LINEAR) { 1 } else { 0 })
+    textures_open(c, 0)
+}
+/// A generation that never was.
+const WORLD_NEVER: u64 = 0xffff_ffff_ffff_ffff
+
+// ---- the rasterizer
+
+/// What is not 0 in a new one: sizes of 1, and memos of nothing.
+priv fn rasterizer_defaults(r: u64) needs { guest.Sys } {
+    guest.wf32(r + RAS_TARGET_SCALE, 1.0)
+    guest.wf32(r + RAS_TARGET_SCALE + 4, 1.0)
+    for at in [UI_PASS_GUEST, UI_PASS_GUEST + 4, UI_PASS_OUTPUT, UI_PASS_OUTPUT + 4] { guest.w32(r + RAS_UI_PASS + at, 1) }
+    for i in 0u64..32768 { guest.w64(r + RAS_TEXTURE_SETS + i * TEXSET_BYTES + TEXSET_GENERATION, WORLD_NEVER) }
+    for i in 0u64..9 {
+        guest.w32(r + RAS_CB_DESCS + i * WORLD_TARGET_BYTES, NO_IMAGE)
+        desc_empty(r + RAS_CB_DESCS + i * WORLD_TARGET_BYTES + 8)
+    }
+    for i in 0u64..4096 {
+        let e = r + RAS_IMAGE_DESC_CACHE + i * DESC_ENTRY_BYTES
+        guest.w32(e + DESC_ENTRY_FLAGS, 0xffff_ffff)
+        guest.w64(e + DESC_ENTRY_FOUND_GENERATION, WORLD_NEVER)
+        guest.w32(e + DESC_ENTRY_FOUND_ID, NO_IMAGE)
+        desc_empty(e + DESC_ENTRY_DESC)
+        desc_empty(e + DESC_ENTRY_FOUND_DESC)
+    }
+    for i in 0u64..64 {
+        let m = r + RAS_TARGET_MEMO + i * TARGET_MEMO_BYTES
+        guest.w64(m + TARGET_MEMO_GENERATION, WORLD_NEVER)
+        guest.w32(m + TARGET_MEMO_IMAGE_ID, NO_IMAGE)
+        desc_empty(m + TARGET_MEMO_DESC)
+    }
+    for i in 0u64..9 {
+        let last = r + RAS_LAST_TARGETS + i * LAST_TARGET_BYTES
+        guest.w64(last + LAST_TARGET_GENERATION, WORLD_NEVER)
+        guest.w32(last + LAST_TARGET_IMAGE_ID, NO_IMAGE)
+    }
+    guest.w64(r + RAS_PENDING_MIN, WORLD_NEVER)
+}
+/// `std::pair<ImageId, ImageDesc>`; the depth buffer's comes after the 8 colours'.
+const WORLD_TARGET_BYTES: u64 = 448
+
+pub fn rasterizer_new(r: u64, instance: u64, scheduler: u64, rt: u64, liverpool: u64) needs { AllSys } {
+    rasterizer_defaults(r)
+    guest.w64(r + RAS_INSTANCE, instance)
+    guest.w64(r + RAS_SCHEDULER, scheduler)
+    guest.w64(r + RAS_RUNTIME, rt)
+    guest.w64(r + RAS_LIVERPOOL, liverpool)
+    pages_open(r, 0)
+    let buffers = r + RAS_BUFFER_CACHE
+    let textures = r + RAS_TEXTURE_CACHE
+    buffers_new(buffers, instance, scheduler, rt, liverpool, textures)
+    textures_new(textures, instance, scheduler, rt, liverpool, buffers, r + RAS_PAGE_MANAGER)
+    let cache = r + RAS_PIPELINE_CACHE
+    pcache_new(cache, instance, scheduler, liverpool, arena_block_shift().to_u32())
+    let markers: u8 = if emu_on(EMU_MARKERS) { 1 } else { 0 }
+    guest.w8(r + RAS_HOST_MARKERS_ENABLED, markers)
+    guest.w8(r + RAS_GUEST_MARKERS_ENABLED, markers)
+    ras_open(instance)
+    sched_serve(scheduler, r)
+    // Measured neutral on 16 threads (docs/parallel_gpu.md), so only when asked for.
+    let helps = (guest.env("BB_TEXTURE_HELPER") ?? "").starts_with("1")
+    if helps {
+        let _ = sched_thread(WorldOwn.helper().raw(), r + RAS_BIND_HELPER, "bb:TexBind")
+        guest.w8(r + RAS_BIND_HELPER + HELPER_RUNNING, 1)
+    }
+    // Before the rasterizer is bound: the command processor queues buffers only once it sees it.
+    guest.w64(r + RAS_DRAW_PREP, prep_new(cache))
+    world_motion(r, instance, scheduler, rt, textures)
+    if !emu_on(EMU_NULL_GPU) { guest.w64(liverpool + CP_RASTERIZER, r) }
+    // The runtime repeats what the game has mapped so far.
+    runtime.memory_set_hooks(WorldOwn.map().raw(), WorldOwn.unmap().raw(), WorldOwn.invalidate().raw())
+
+    let _ = prof_init(instance, scheduler)
+    let guard = world_room(GUARD_BYTES)
+    guest.w64(r + RAS_INDIRECT_GUARD, guard)
+    guard_open(guard, instance)
+    if rast_pipe_wanted() {
+        let ring = world_room(RING_BYTES)
+        guest.w64(ring + RING_SCHEDULER, scheduler)
+        buffer_new(ring + RING_BUFFER, 0, WORLD_RING_BYTES, STREAM, "bbport constant ring")
+        if guest.r64(ring + RING_BUFFER_MAPPED_DATA) == 0 { assert_failed("vk_constant_ring.h:29 ConstantRing", "") }
+        guest.w64(r + RAS_CONSTANT_RING, ring)
+        let pipe = world_room(PIPE_BYTES)
+        guest.w64(pipe + PIPE_CONTEXT, r)
+        guest.w64(pipe + PIPE_RING, world_room(PIPE_ROOM))
+        let _ = sched_thread(WorldOwn.pipe().raw(), pipe, "bb:DrawRec")
+        guest.w64(r + RAS_DRAW_PIPE, pipe)
+    }
+    // The drawing thread joins the helper before it changes images.
+    if helps {
+        guest.w64(rt + RUNTIME_IMAGE_ACCESS_CONTEXT, r)
+        guest.w64(rt + RUNTIME_IMAGE_ACCESS_HOOK, WorldOwn.join().raw())
+    }
+}
+
+/// The scaled scene, the motion of the camera and of objects, and the upscaler.
+priv fn world_motion(r: u64, instance: u64, scheduler: u64, runtime: u64, textures: u64) needs { AllSys } {
+    let scene = world_room(SCENE_BYTES)
+    guest.w64(r + RAS_SCENE_TARGETS, scene)
+    guest.w64(scene + SCENE_INSTANCE, instance)
+    guest.w64(scene + SCENE_SCHEDULER, scheduler)
+    guest.w64(scene + SCENE_RUNTIME, runtime)
+    guest.w64(runtime + RUNTIME_SCENE_TARGETS, scene)
+    let whole = SceneSize {}
+    guest.w32(scene + SCENE_SIZE_WIDTH, whole.width)
+    guest.w32(scene + SCENE_SIZE_HEIGHT, whole.height)
+    for i in 0u64..4 {
+        let (code, bytes) = world_shader(if i == 0 { SHADER_BLITS } else { SHADER_RESAMPLE + i.to_u32() - 1 })
+        guest.w64(WORLD_ROOM + i * 16, code)
+        guest.w64(WORLD_ROOM + i * 16 + 8, bytes)
+    }
+    scene_open(scene, WORLD_ROOM, guest.r8(instance + INST_SHADER_STENCIL_EXPORT) != 0, textures, 0)
+    // Object motion first: it fixes the addresses of buffers that the shaders for motion have in them, and only then
+    // can the cached pipelines with motion be built.
+    let objects = world_room(OBJECT_BYTES)
+    guest.w64(r + RAS_OBJECT_MOTION, objects)
+    guest.w64(objects + OBJECT_INSTANCE, instance)
+    guest.w64(objects + OBJECT_SCHEDULER, scheduler)
+    motion_history_new(objects + OBJECT_HISTORY, OBJECT_POSITIONS)
+    world_objects(objects)
+    warm_up_motion()
+    let camera = world_room(CAM_BYTES)
+    guest.w64(r + RAS_CAMERA_MOTION, camera)
+    guest.w64(camera + CAM_INSTANCE, instance)
+    guest.w64(camera + CAM_SCHEDULER, scheduler)
+    guest.w64(camera + CAM_TEXTURE_CACHE, textures)
+    guest.w64(camera + CAM_RUNTIME, runtime)
+    guest.w32(camera + CAM_DEPTH_ID, NO_IMAGE)
+    let (motion, motion_bytes) = world_shader(SHADER_CAMERA)
+    let (debug, debug_bytes) = world_shader(SHADER_CAMERA + 1)
+    camera_open(camera, motion, motion_bytes, debug, debug_bytes)
+    guest.w64(camera + CAM_OBJECT_MOTION, objects)
+
+    let around = [instance, scheduler, textures, runtime, camera, scene]
+    for i in 0u64..6 { guest.w64(WORLD_ROOM + i * 8, around[i]) }
+    let doors = world_room(WORLD_DOORS * 8)
+    WorldC.upscaler_doors(doors)
+    let upscaler = world_room(TU_BYTES)
+    guest.w64(r + RAS_UPSCALER, upscaler)
+    upscaler_new(upscaler, WORLD_ROOM, doors)
+    guest.Kernel.free(doors)
+}
+/// Object motion if the settings want it; else the menu says why there is none.
+priv fn world_objects(objects: u64) needs { AllSys } {
+    motion_shared(false, 0, 0)
+    guest.w64(SETTINGS + SETTINGS_OBJECT_MOTION_UNAVAILABLE, 0)
+    guest.w64(WORLD_ROOM, 0)
+    guest.w64(WORLD_ROOM + 8, 0)
+    let result = object_open(objects, set_b(SETTINGS_OBJECT_MOTION) && set_i(SETTINGS_UPSCALER) != UPSCALER_OFF, 2, WORLD_ROOM)
+    let reason = result & 15
+    if reason < MOTION_REASONS { guest.w64(SETTINGS + SETTINGS_OBJECT_MOTION_UNAVAILABLE, guest.cstr(MOTION_TEXTS[ov_language().to_u64() * MOTION_REASONS.to_u64() + reason.to_u64()])) }
+    if reason == OBJECT_ON { motion_shared(result & 16 != 0, guest.r64(WORLD_ROOM), guest.r64(WORLD_ROOM + 8)) }
+}
+
+// ---- all of it
+
+/// `window` is the game's, `liverpool` the command processor.
+pub fn world_open(window: u64, liverpool: u64) needs { AllSys } {
+    let instance = world_room(INST_BYTES)
+    let kind = guest.r32(window + WINDOW_WINDOW_INFO_TYPE)
+    let validation = emu_on(EMU_VALIDATION)
+    for at in [INST_NATIVE_FSR411_STATUS, INST_FSR_DX12_INTEROP_STATUS, INST_FSR4VK_STATUS] { guest.w32(instance + at, WORLD_NOT_ASKED) }
+    guest.w64(instance + INST_INSTANCE + WORLD_INSTANCE_HANDLE, platform_instance(kind, validation, false))
+    device_list(instance)
+    if validation { guest.w64(instance + INST_DEBUG_CALLBACK + WORLD_HANDLE, platform_messenger(guest.r64(instance + INST_INSTANCE + WORLD_INSTANCE_HANDLE))) }
+    device_open(instance, kind, emu_number(EMU_GPU_ID))
+
+    let draw = world_room(SCHED_BYTES)
+    let present = world_room(SCHED_BYTES)
+    let flip = world_room(SCHED_BYTES)
+    scheduler_new(draw, instance, true, 0)
+    scheduler_new(present, instance, false, 0)
+    scheduler_new(flip, instance, false, 0)
+
+    let w = WORLD_PRESENT
+    guest.w64(w + PW_SURFACE, platform_surface(guest.r64(instance + INST_INSTANCE + WORLD_INSTANCE_HANDLE), kind, guest.r64(window + WINDOW_WINDOW_INFO_RENDER_SURFACE)))
+    guest.w64(w + PW_INSTANCE, instance)
+    guest.w64(w + PW_THE_WINDOW, window)
+    swapchain_open(w)
+    let runtime_ = world_room(RUNTIME_BYTES)
+    runtime_new(runtime_, instance, draw)
+    let r = world_room(RAS_BYTES)
+    rasterizer_new(r, instance, draw, runtime_, liverpool)
+
+    for i in 0u32..4 {
+        let (code, bytes) = world_shader(if i == 0 { SHADER_BLITS } else { SHADER_PRESENT + i - 1 })
+        guest.w64(w + PW_TRIANGLE + i.to_u64() * 16, code)
+        guest.w64(w + PW_TRIANGLE + i.to_u64() * 16 + 8, bytes)
+    }
+    guest.w64(w + PW_DRAW, draw)
+    guest.w64(w + PW_PRESENT, present)
+    guest.w64(w + PW_FLIP, flip)
+    guest.w64(w + PW_SUBMIT_LOCK, counter(N_SUBMIT_MUTEX))
+    guest.w64(w + PW_RASTERIZER, r)
+    WorldC.generation_doors(w)
+    let images = presenter_open()
+    presenter_menu(images & 0xffff_ffff, images >> 32)
+    let generation = WorldC.generation(instance, draw)
+    presenter_ready()
+    guest.w64(guest.r64(r + RAS_UPSCALER) + TU_FRAME_GENERATOR, generation)
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_world_map")
+pub fn world_map_c(address: u64, bytes: u64) { provide { std.Unsafe } { provide { guest.Os } { rast_map(address, bytes) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_world_unmap")
+pub fn world_unmap_c(address: u64, bytes: u64) { provide { std.Unsafe } { provide { AllOs } { rast_unmap(guest.r64(PAGES_RASTERIZER), address, bytes) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_world_invalidate")
+pub fn world_invalidate_c(address: u64, bytes: u64) { provide { std.Unsafe } { provide { AllOs } { let _ = rast_invalidate(guest.r64(PAGES_RASTERIZER), address, bytes, false) } } }
+/// The thread that records.
+@target(os: "windows")
+@c_fn("bb_gpu_world_pipe")
+pub fn world_pipe_c(pipe: u64) -> u32 {
+    provide { std.Unsafe } { provide { AllOs } {
+        guest.store32(pipe + PIPE_STAGE_B_TID, guest.Kernel.thread_id())
+        pipe_run(pipe, 0)
+    } }
+    0
+}
+@target(os: "windows")
+@c_fn("bb_gpu_world_helper")
+pub fn world_helper_c(helper: u64) -> u32 {
+    provide { std.Unsafe } { provide { AllOs } {
+        guest.store32(WORLD_HELPER_TID, guest.Kernel.thread_id())
+        helper_run(helper, 0)
+    } }
+    0
+}
+@target(os: "windows")
+@c_fn("bb_gpu_world_join")
+pub fn world_join_c(r: u64) {
+    provide { std.Unsafe } { provide { AllOs } {
+        if guest.Kernel.thread_id() != guest.load32(WORLD_HELPER_TID) { helper_join(r + RAS_BIND_HELPER) }
+    } }
+}
+
+// ---- for the tests, whose worlds are C++'s classes: memory that may have anything in it
+
+@target(os: "windows")
+@c_fn("bb_gpu_rasterizer_new")
+pub fn rasterizer_new_c(r: u64, instance: u64, scheduler: u64, runtime_: u64, liverpool: u64) {
+    provide { std.Unsafe } { provide { AllOs } {
+        let _ = guest.Kernel.fill(r, 0, RAS_BYTES)
+        rasterizer_new(r, instance, scheduler, runtime_, liverpool)
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_runtime_new")
+pub fn runtime_new_c(r: u64, instance: u64, scheduler: u64) {
+    provide { std.Unsafe } { provide { AllOs } {
+        let _ = guest.Kernel.fill(r, 0, RUNTIME_BYTES)
+        runtime_new(r, instance, scheduler)
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_scheduler_new")
+pub fn scheduler_new_c(s: u64, instance: u64, threaded: u32, queue: u64) {
+    provide { std.Unsafe } { provide { AllOs } {
+        let _ = guest.Kernel.fill(s, 0, SCHED_BYTES)
+        scheduler_new(s, instance, threaded != 0, queue)
+    } }
+}
+pub fn world_ports() -> Vec<guest.Port> needs { WorldOwn } {
+    [
+        guest.Port { name: "gpu_rasterizer_new", at: WorldOwn.rasterizer().raw() }
+        guest.Port { name: "gpu_runtime_new", at: WorldOwn.runtime().raw() }
+        guest.Port { name: "gpu_scheduler_new", at: WorldOwn.scheduler().raw() }
+    ]
+}

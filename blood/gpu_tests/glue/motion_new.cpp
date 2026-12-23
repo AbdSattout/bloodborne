@@ -41,6 +41,7 @@ static u32 OpenObjectMotion(ObjectMotion *motion, u32 ssbo) {
     using Shared = Shader::MotionVectors;
     auto &settings = BbSettings::Get();
     Shared::storage_buffers = false;
+    gpu_pcache_motion(false, Shared::params_address, Shared::positions_address);
     settings.object_motion_unavailable = nullptr;
     u64 addresses[2]{};
     const u32 result = gpu_object_open(motion, settings.object_motion && settings.upscaler != BbSettings::UpscalerOff, ssbo, addresses);
@@ -50,6 +51,7 @@ static u32 OpenObjectMotion(ObjectMotion *motion, u32 ssbo) {
         Shared::storage_buffers = result & 16;
         Shared::params_address = addresses[0];
         Shared::positions_address = addresses[1];
+        gpu_pcache_motion(Shared::storage_buffers, addresses[0], addresses[1]);
     }
     return result;
 }
