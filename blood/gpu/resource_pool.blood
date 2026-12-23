@@ -1,0 +1,273 @@
+/// Command buffers and descriptor sets, used again when the GPU is done with them. The whole of vk_resource_pool.cpp.
+///
+/// For other pieces: addresses of C++'s `Vulkan::CommandPool` (COMMAND_POOL_BYTES) and `Vulkan::DescriptorHeap`
+/// (DESCRIPTOR_HEAP_BYTES), or one's own memory of that size. `semaphore` is the one of semaphore.blood whose ticks
+/// say when the GPU is done.
+///
+///     gpu.command_pool_new(p, instance, semaphore, family)
+///     let cb = gpu.command_pool_commit(p)       // a command buffer for the current tick; reset by its next begin
+///     gpu.command_pool_free(p)
+///
+///     gpu.descriptor_heap_new(h, semaphore, sizes, count, sets)      // `sizes`: `count` vk.DescriptorPoolSize that stay
+///     let set = gpu.descriptor_heap_commit(h, layout)                // a set to write now, for the current tick
+///     gpu.descriptor_heap_free(h)
+///
+/// One thread at a time. Neither allocates unless it needs more from Vulkan than ever before.
+namespace gpu
+
+/// Command buffers that are made at once.
+const POOL_COMMAND_BUFFERS: u64 = 4
+/// The same for descriptor sets.
+const POOL_SETS: u64 = 32
+
+pub fn command_pool_new(p: u64, instance: u64, semaphore: u64, family: u32) needs { GroundSys } {
+    command_pool_open(p, semaphore, family)
+    guest.w64(p + COMMAND_POOL_INSTANCE, instance)
+}
+
+/// All but what C++'s constructor has set: the table of virtual functions and the instance.
+priv fn command_pool_open(p: u64, semaphore: u64, family: u32) needs { GroundSys } {
+    guest.w64(p + COMMAND_POOL_WORK_SEMAPHORE, semaphore)
+    guest.w64(p + COMMAND_POOL_GROW_STEP, POOL_COMMAND_BUFFERS)
+    guest.w64(p + COMMAND_POOL_HINT_ITERATOR, 0)
+    let _ = guest.Kernel.fill(p + COMMAND_POOL_TICKS, 0, VECTOR_BYTES)
+    let _ = guest.Kernel.fill(p + COMMAND_POOL_CMD_BUFFERS, 0, VECTOR_BYTES)
+    let s = ground_scratch(64)
+    let info = s.put(vk.CommandPoolCreateInfo { flags: vk.COMMAND_POOL_CREATE_TRANSIENT_BIT | vk.COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queue_family_index: family })
+    vk.check(vk.create_command_pool(device(), info, 0, p + COMMAND_POOL_CMD_POOL + GROUND_UNIQUE_HANDLE), "create command pool")
+    ground_done(mut s)
+    name_object(vk.OBJECT_TYPE_COMMAND_POOL, guest.r64(p + COMMAND_POOL_CMD_POOL + GROUND_UNIQUE_HANDLE), "CommandPool")
+}
+
+pub fn command_pool_free(p: u64) needs { GroundSys } {
+    vk.destroy_command_pool(device(), guest.r64(p + COMMAND_POOL_CMD_POOL + GROUND_UNIQUE_HANDLE), 0)
+    guest.w64(p + COMMAND_POOL_CMD_POOL + GROUND_UNIQUE_HANDLE, 0)
+    vector_free(p + COMMAND_POOL_TICKS)
+    vector_free(p + COMMAND_POOL_CMD_BUFFERS)
+}
+
+pub fn command_pool_commit(p: u64) -> u64 needs { GroundSys } {
+    let i = pool_commit(p)
+    guest.r64(vector_begin(p + COMMAND_POOL_CMD_BUFFERS) + i * 8)
+}
+
+/// The number of a buffer the GPU is done with, marked with the current tick.
+@overflow(wrap) priv fn pool_commit(p: u64) -> u64 needs { GroundSys } {
+    let s = guest.r64(p + COMMAND_POOL_WORK_SEMAPHORE)
+    let hint = guest.r64(p + COMMAND_POOL_HINT_ITERATOR)
+    let n = vector_bytes(p + COMMAND_POOL_TICKS) / 8
+    let known = semaphore_gpu_tick(s)
+    let found = pool_search(p, known, hint, n)
+    if found == POOL_NOT_FOUND {
+        // As in the original, what this asks for counts from the next call on: the search goes on with the old tick,
+        // and the pool grows even if the GPU is done with one by now.
+        semaphore_refresh(s)
+        found = pool_search(p, known, 0, hint)
+        if found == POOL_NOT_FOUND {
+            command_pool_grow(p, n)
+            found = n
+            n += POOL_COMMAND_BUFFERS
+        }
+    }
+    guest.w64(vector_begin(p + COMMAND_POOL_TICKS) + found * 8, semaphore_tick(s))
+    guest.w64(p + COMMAND_POOL_HINT_ITERATOR, (found + 1) % n)
+    found
+}
+
+const POOL_NOT_FOUND: u64 = std.u64.MAX
+
+@overflow(wrap) priv fn pool_search(p: u64, gpu_tick: u64, from: u64, to: u64) -> u64 needs { std.Unsafe } {
+    let ticks = vector_begin(p + COMMAND_POOL_TICKS)
+    for i in from..to { if gpu_tick >= guest.r64(ticks + i * 8) { return i } }
+    POOL_NOT_FOUND
+}
+
+@cold priv fn command_pool_grow(p: u64, n: u64) needs { GroundSys } {
+    let _ = guest.Kernel.fill(vector_push(p + COMMAND_POOL_TICKS, POOL_COMMAND_BUFFERS * 8), 0, POOL_COMMAND_BUFFERS * 8)
+    let at = vector_push(p + COMMAND_POOL_CMD_BUFFERS, POOL_COMMAND_BUFFERS * 8)
+    let s = ground_scratch(64)
+    let info = s.put(vk.CommandBufferAllocateInfo { command_pool: guest.r64(p + COMMAND_POOL_CMD_POOL + GROUND_UNIQUE_HANDLE), command_buffer_count: POOL_COMMAND_BUFFERS.to_u32() })
+    vk.check(vk.allocate_command_buffers(device(), info, at), "allocate command buffers")
+    ground_done(mut s)
+    for i in 0..POOL_COMMAND_BUFFERS { name_object(vk.OBJECT_TYPE_COMMAND_BUFFER, guest.r64(at + i * 8), "CommandPool: Command Buffer ${n + i}") }
+}
+
+// Descriptor sets. The two C++ containers stay empty; what they were for is in this block, whose address is where C++
+// kept the device.
+pub const HEAP_OWN: u64 = DESCRIPTOR_HEAP_DEVICE
+/// Vector: the full pools and the tick after which each can be used again, the oldest first.
+pub const HEAP_PENDING: u64 = 0
+/// Vector: for each layout seen since the pool was changed, the sets not yet given out.
+pub const HEAP_BATCHES: u64 = 24
+/// A hash table of numbers of batches, 1 for the first; 0 is a free place. Then its places, a power of two.
+const HEAP_TABLE: u64 = 48
+const HEAP_PLACES: u64 = 56
+/// Room for the call: a vk.DescriptorSetAllocateInfo and the layouts.
+const HEAP_INFO: u64 = 64
+const HEAP_LAYOUTS: u64 = 128
+const HEAP_OWN_BYTES: u64 = 128 + 32 * 8
+
+pub const BATCH_LAYOUT: u64 = 0
+pub const BATCH_LEFT: u64 = 8
+const POOL_BATCH_SETS: u64 = 16
+pub const BATCH_BYTES: u64 = 16 + 32 * 8
+
+pub fn descriptor_heap_new(h: u64, semaphore: u64, sizes: u64, count: u32, sets: u32) needs { GroundSys } {
+    let _ = guest.Kernel.fill(h, 0, DESCRIPTOR_HEAP_BYTES)
+    descriptor_heap_open(h, semaphore, sizes, count, sets)
+}
+
+/// The same without touching C++'s containers.
+priv fn descriptor_heap_open(h: u64, semaphore: u64, sizes: u64, count: u32, sets: u32) needs { GroundSys } {
+    let own = guest.Kernel.calloc(1, HEAP_OWN_BYTES)
+    let places: u64 = 256
+    guest.w64(own + HEAP_TABLE, guest.Kernel.calloc(places, 4))
+    guest.w64(own + HEAP_PLACES, places)
+    guest.w64(h + HEAP_OWN, own)
+    guest.w64(h + DESCRIPTOR_HEAP_WORK_SEMAPHORE, semaphore)
+    guest.w32(h + DESCRIPTOR_HEAP_DESCRIPTOR_HEAP_COUNT, sets)
+    guest.w64(h + DESCRIPTOR_HEAP_POOL_SIZES, sizes)
+    guest.w64(h + DESCRIPTOR_HEAP_POOL_SIZES + 8, count.to_u64())
+    descriptor_heap_pool(h)
+}
+
+/// Waits for the GPU where it must.
+pub fn descriptor_heap_free(h: u64) needs { GroundSys } {
+    let own = guest.r64(h + HEAP_OWN)
+    vk.destroy_descriptor_pool(device(), guest.r64(h + DESCRIPTOR_HEAP_CURR_POOL), 0)
+    let at = vector_begin(own + HEAP_PENDING)
+    while at < vector_end(own + HEAP_PENDING) {
+        semaphore_wait(guest.r64(h + DESCRIPTOR_HEAP_WORK_SEMAPHORE), guest.r64(at + 8))
+        vk.destroy_descriptor_pool(device(), guest.r64(at), 0)
+        at += 16
+    }
+    vector_free(own + HEAP_PENDING)
+    vector_free(own + HEAP_BATCHES)
+    guest.Kernel.free(guest.r64(own + HEAP_TABLE))
+    guest.Kernel.free(own)
+    guest.w64(h + HEAP_OWN, 0)
+}
+
+@overflow(wrap) pub fn descriptor_heap_commit(h: u64, layout: u64) -> u64 needs { GroundSys } {
+    let own = guest.r64(h + HEAP_OWN)
+    let batch = heap_batch(own, layout)
+    if guest.r64(batch + BATCH_LEFT) == 0 {
+        let result = heap_fill(h, batch, layout)
+        if result != vk.SUCCESS {
+            if result != vk.ERROR_OUT_OF_POOL_MEMORY && result != vk.ERROR_FRAGMENTED_POOL { vk.check(result, "descriptor set allocation") }
+            batch = heap_next_pool(h, layout)
+        }
+    }
+    let left = guest.r64(batch + BATCH_LEFT) - 1
+    guest.w64(batch + BATCH_LEFT, left)
+    guest.r64(batch + POOL_BATCH_SETS + left * 8)
+}
+
+/// The pool is full: another one, and the sets left in the old one are forgotten.
+@cold priv fn heap_next_pool(h: u64, layout: u64) -> u64 needs { GroundSys } {
+    let own = guest.r64(h + HEAP_OWN)
+    let s = guest.r64(h + DESCRIPTOR_HEAP_WORK_SEMAPHORE)
+    let full = vector_push(own + HEAP_PENDING, 16)
+    guest.w64(full, guest.r64(h + DESCRIPTOR_HEAP_CURR_POOL))
+    guest.w64(full + 8, semaphore_tick(s))
+    let oldest = vector_begin(own + HEAP_PENDING)
+    if semaphore_is_free(s, guest.r64(oldest + 8)) {
+        let pool = guest.r64(oldest)
+        guest.w64(h + DESCRIPTOR_HEAP_CURR_POOL, pool)
+        vector_remove(own + HEAP_PENDING, oldest, 16)
+        vk.check(vk.reset_descriptor_pool(device(), pool, 0), "reset descriptor pool")
+    } else {
+        descriptor_heap_pool(h)
+    }
+    vector_clear(own + HEAP_BATCHES)
+    let _ = guest.Kernel.fill(guest.r64(own + HEAP_TABLE), 0, guest.r64(own + HEAP_PLACES) * 4)
+    let batch = heap_batch(own, layout)
+    vk.check(heap_fill(h, batch, layout), "descriptor set allocation")
+    batch
+}
+
+priv fn descriptor_heap_pool(h: u64) needs { GroundSys } {
+    let s = ground_scratch(64)
+    let info = s.put(vk.DescriptorPoolCreateInfo {
+        flags: vk.DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, max_sets: guest.r32(h + DESCRIPTOR_HEAP_DESCRIPTOR_HEAP_COUNT),
+        pool_size_count: guest.r32(h + DESCRIPTOR_HEAP_POOL_SIZES + 8), p_pool_sizes: guest.r64(h + DESCRIPTOR_HEAP_POOL_SIZES),
+    })
+    vk.check(vk.create_descriptor_pool(device(), info, 0, h + DESCRIPTOR_HEAP_CURR_POOL), "create descriptor pool")
+    ground_done(mut s)
+}
+
+/// Allocates a batch of sets from the current pool.
+priv fn heap_fill(h: u64, batch: u64, layout: u64) -> i32 needs { GroundSys } {
+    let own = guest.r64(h + HEAP_OWN)
+    for i in 0..POOL_SETS { guest.w64(own + HEAP_LAYOUTS + i * 8, layout) }
+    std.ffi.MutPtr.from_raw<vk.DescriptorSetAllocateInfo>(own + HEAP_INFO).write(vk.DescriptorSetAllocateInfo {
+        descriptor_pool: guest.r64(h + DESCRIPTOR_HEAP_CURR_POOL), descriptor_set_count: POOL_SETS.to_u32(), p_set_layouts: own + HEAP_LAYOUTS,
+    })
+    let result = vk.allocate_descriptor_sets(device(), own + HEAP_INFO, batch + POOL_BATCH_SETS)
+    guest.w64(batch + BATCH_LEFT, if result == vk.SUCCESS { POOL_SETS } else { 0 })
+    result
+}
+
+/// The batch of a layout, a new empty one if need be. Good until the next call.
+@overflow(wrap) priv fn heap_batch(own: u64, layout: u64) -> u64 needs { guest.Sys } {
+    let at = heap_place(own, layout)
+    let i = guest.r32(at).to_u64()
+    if i != 0 { return vector_begin(own + HEAP_BATCHES) + (i - 1) * BATCH_BYTES }
+    let batch = vector_push(own + HEAP_BATCHES, BATCH_BYTES)
+    guest.w64(batch + BATCH_LAYOUT, layout)
+    guest.w64(batch + BATCH_LEFT, 0)
+    let n = vector_bytes(own + HEAP_BATCHES) / BATCH_BYTES
+    guest.w32(at, n.to_u32())
+    // At most half full.
+    let places = guest.r64(own + HEAP_PLACES)
+    if n * 2 > places {
+        guest.Kernel.free(guest.r64(own + HEAP_TABLE))
+        guest.w64(own + HEAP_TABLE, guest.Kernel.calloc(places * 2, 4))
+        guest.w64(own + HEAP_PLACES, places * 2)
+        for k in 0..n { guest.w32(heap_place(own, guest.r64(vector_begin(own + HEAP_BATCHES) + k * BATCH_BYTES)), (k + 1).to_u32()) }
+    }
+    batch
+}
+
+/// Where the table has the layout, or the free place for it.
+@overflow(wrap) priv fn heap_place(own: u64, layout: u64) -> u64 needs { std.Unsafe } {
+    let table = guest.r64(own + HEAP_TABLE)
+    let mask = guest.r64(own + HEAP_PLACES) - 1
+    let i = (layout * 0x9e37_79b9_7f4a_7c15) >> 32 & mask
+    loop {
+        let n = guest.r32(table + i * 4).to_u64()
+        if n == 0 || guest.r64(guest.r64(own + HEAP_BATCHES) + (n - 1) * BATCH_BYTES) == layout { return table + i * 4 }
+        i = (i + 1) & mask
+    }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_command_pool_new")
+pub fn command_pool_new_c(p: u64, semaphore: u64, family: u32) { provide { std.Unsafe } { provide { vk.Os, Ground } { command_pool_open(p, semaphore, family) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_command_pool_free")
+pub fn command_pool_free_c(p: u64) { provide { std.Unsafe } { provide { vk.Os, Ground } { command_pool_free(p) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_command_pool_commit")
+pub fn command_pool_commit_c(p: u64) -> u64 { provide { std.Unsafe } { provide { vk.Os, Ground } { command_pool_commit(p) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_descriptor_heap_new")
+pub fn descriptor_heap_new_c(h: u64, semaphore: u64, sizes: u64, count: u32, sets: u32) {
+    provide { std.Unsafe } { provide { vk.Os, Ground } { descriptor_heap_open(h, semaphore, sizes, count, sets) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_descriptor_heap_free")
+pub fn descriptor_heap_free_c(h: u64) { provide { std.Unsafe } { provide { vk.Os, Ground } { descriptor_heap_free(h) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_descriptor_heap_commit")
+pub fn descriptor_heap_commit_c(h: u64, layout: u64) -> u64 { provide { std.Unsafe } { provide { vk.Os, Ground } { descriptor_heap_commit(h, layout) } } }
+
+@target(os: "windows")
+pub shareable extern service PoolOwn {
+    @c_symbol("bb_gpu_command_pool_new") fn command_new() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_command_pool_free") fn command_free() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_command_pool_commit") fn command_commit() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_descriptor_heap_new") fn heap_new() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_descriptor_heap_free") fn heap_free() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_descriptor_heap_commit") fn heap_commit() -> std.ffi.CFn<u64>;
+}

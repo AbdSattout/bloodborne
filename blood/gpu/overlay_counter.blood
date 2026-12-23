@@ -1,0 +1,406 @@
+/// The counter at the top right: a line for each readout that is on, and the graph of the last frames' times. The present
+/// thread notes each frame here, and the processor's and the memory's use four times a second.
+namespace gpu
+
+/// When the last frame was presented, the average time of a frame and the last one's, in ms.
+const OV_LAST_PRESENT: u64 = V_OVERLAY + 0x200
+const OV_AVERAGE: u64 = V_OVERLAY + 0x208
+const OV_LAST_MS: u64 = V_OVERLAY + 0x20c
+const OV_HISTORY_COUNT: u64 = V_OVERLAY + 0x210
+const OV_HISTORY_NEXT: u64 = V_OVERLAY + 0x214
+/// Video memory: in use, the limit, where the collector begins to free and where it hurries, and what the card has free.
+const OV_VRAM_USED: u64 = V_OVERLAY + 0x218
+const OV_VRAM_LIMIT: u64 = V_OVERLAY + 0x220
+const OV_VRAM_PRESSURE: u64 = V_OVERLAY + 0x228
+const OV_VRAM_CRITICAL: u64 = V_OVERLAY + 0x230
+const OV_VRAM_FREE: u64 = V_OVERLAY + 0x238
+/// Percent as an f32's bits, with bit 32 once it is known: this process's share of the machine and of the graphics card.
+const OV_CPU: u64 = V_OVERLAY + 0x240
+const OV_GPU: u64 = V_OVERLAY + 0x248
+/// What the process has in memory, and the machine's free memory; 0 is not known.
+const OV_RAM: u64 = V_OVERLAY + 0x250
+const OV_RAM_FREE: u64 = V_OVERLAY + 0x258
+const OV_LAST_SAMPLE: u64 = V_OVERLAY + 0x260
+const OV_CPU_TICKS: u64 = V_OVERLAY + 0x268
+const OV_CPU_TIME: u64 = V_OVERLAY + 0x270
+const OV_SAMPLER: u64 = V_OVERLAY + 0x278
+const OV_CPU_NAME_KNOWN: u64 = V_OVERLAY + 0x27c
+/// BB_FPS_LOG: 0 not asked yet, 1 no, 2 yes; since when, how many frames, the slowest.
+const OV_LOG: u64 = V_OVERLAY + 0x280
+const OV_LOG_FRAMES: u64 = V_OVERLAY + 0x284
+const OV_LOG_START: u64 = V_OVERLAY + 0x288
+const OV_LOG_WORST: u64 = V_OVERLAY + 0x290
+const OV_QUERY: u64 = V_OVERLAY + 0x298
+const OV_QUERY_COUNTER: u64 = V_OVERLAY + 0x2a0
+const OV_MEMORY: u64 = V_OVERLAY + 0x2b0
+/// The times of the last frames, a ring, and their points in the graph.
+const OV_HISTORY: u64 = V_OVERLAY + 0x400
+const OV_POINTS: u64 = V_OVERLAY + 0x800
+/// About four seconds at 60 frames a second.
+const HISTORY: u32 = 240
+
+const PALE: [f32; 3] = [0.80, 0.80, 0.80]
+const GREEN: [f32; 3] = [0.55, 0.95, 0.55]
+const AMBER: [f32; 3] = [1.0, 0.82, 0.45]
+const RED: [f32; 3] = [1.0, 0.45, 0.40]
+const GB: f64 = 1073741824.0
+
+/// Any thread: the video memory's readout.
+pub fn overlay_vram(used: u64, limit: u64, pressure: u64, critical: u64, card_free: u64) needs { std.Unsafe } {
+    guest.w64(OV_VRAM_USED, used)
+    guest.w64(OV_VRAM_LIMIT, limit)
+    guest.w64(OV_VRAM_PRESSURE, pressure)
+    guest.w64(OV_VRAM_CRITICAL, critical)
+    guest.w64(OV_VRAM_FREE, card_free)
+}
+
+// Every presented frame.
+
+/// The present thread, for every presented image.
+pub fn overlay_presented(now: u64) needs { HangSys, OvWin, OvFns } {
+    let ms = ov_nanoseconds(now, guest.r64(OV_LAST_PRESENT)) / 1.0e6f32
+    guest.w64(OV_LAST_PRESENT, now)
+    guest.wf32(OV_LAST_MS, ms)
+    if ms > 0.0 && ms < 1000.0 {
+        let average = guest.rf32(OV_AVERAGE)
+        guest.wf32(OV_AVERAGE, if average == 0.0 { ms } else { average * 0.95 + ms * 0.05 })
+        let next = guest.r32(OV_HISTORY_NEXT)
+        guest.wf32(OV_HISTORY + next.to_u64() * 4, ms)
+        guest.w32(OV_HISTORY_NEXT, (next + 1) % HISTORY)
+        let count = guest.r32(OV_HISTORY_COUNT)
+        if count < HISTORY { guest.w32(OV_HISTORY_COUNT, count + 1) }
+    }
+    if guest.r64(OV_LAST_SAMPLE) == 0 { guest.w64(OV_LAST_SAMPLE, now) }
+    if now >= guest.r64(OV_LAST_SAMPLE) + 250_000_000 {
+        guest.w64(OV_LAST_SAMPLE, now)
+        ov_sample(now)
+    }
+    if guest.r32(OV_LOG) != 1 { ov_log(now, ms) }
+}
+
+/// BB_FPS_LOG=1: the frame rate and the slowest frame, every five seconds.
+priv fn ov_log(now: u64, ms: f32) needs { guest.Sys } {
+    if guest.r32(OV_LOG) == 0 {
+        let on = (guest.env("BB_FPS_LOG") ?? "").starts_with("1")
+        guest.w32(OV_LOG, if on { 2 } else { 1 })
+        guest.w64(OV_LOG_START, now)
+        if !on { return }
+    }
+    let frames = guest.r32(OV_LOG_FRAMES) + 1
+    let worst = ov_max(guest.rf32(OV_LOG_WORST), if ms < 1000.0 { ms } else { 0.0 })
+    let elapsed = ov_nanoseconds(now, guest.r64(OV_LOG_START)) / 1.0e9f32
+    if elapsed >= 5.0 {
+        guest.say("Frame rate: ${ov_fixed((frames.to_f32() / elapsed).to_f64(), 1)} FPS, slowest frame ${ov_fixed(worst.to_f64(), 1)} ms")
+        guest.w64(OV_LOG_START, now)
+        frames = 0
+        worst = 0.0
+    }
+    guest.w32(OV_LOG_FRAMES, frames)
+    guest.wf32(OV_LOG_WORST, worst)
+}
+
+// What the readouts show of the machine.
+
+priv fn ov_sample(now: u64) needs { HangSys, OvWin, OvFns } {
+    ov_sample_cpu(now)
+    process_memory(OV_MEMORY)
+    guest.w64(OV_RAM, guest.r64(OV_MEMORY + 8))
+    // MEMORYSTATUSEX: its size first, the free memory at 16.
+    let status: [u64; 8] = [64, 0, 0, 0, 0, 0, 0, 0]
+    guest.w64(OV_RAM_FREE, if OvWin.memory_status(mut status) != 0 { status[2] } else { 0 })
+    if set_b(SETTINGS_SHOW_GPU) && guest.swap32(OV_SAMPLER, 1) == 0 {
+        let _ = OvWin.thread(0, 0, OvFns.load(), 0, 0, 0)
+    }
+}
+priv fn ov_sample_cpu(now: u64) needs { guest.Sys, OvWin } {
+    let created = 0u64
+    let exited = 0u64
+    let kernel = 0u64
+    let user = 0u64
+    if OvWin.process_times(OvWin.process(), mut created, mut exited, mut kernel, mut user) == 0 { return }
+    // Of 100 ns.
+    let ticks = kernel + user
+    let last = guest.r64(OV_CPU_TICKS)
+    let since = guest.r64(OV_CPU_TIME)
+    if last != 0 && now > since && ticks >= last {
+        let info: [u32; 12] = [0u32; 12]
+        OvWin.system_info(mut info)
+        let wall = (now - since).to_f64() / 1000.0
+        let share = 100.0 * ((ticks - last).to_f64() / 10.0) / (wall * std.num.max(info[8], 1).to_f64())
+        overlay_loads(share.to_f32(), overlay_load(OV_GPU))
+    }
+    guest.w64(OV_CPU_TICKS, ticks)
+    guest.w64(OV_CPU_TIME, now)
+}
+/// Notes both loads in percent; negative is not known.
+pub fn overlay_loads(cpu: f32, gpu: f32) needs { std.Unsafe } { ov_put_load(OV_CPU, cpu); ov_put_load(OV_GPU, gpu) }
+priv fn ov_put_load(at: u64, percent: f32) needs { std.Unsafe } { guest.w64(at, if percent >= 0.0 { percent.to_bits().to_u64() | 1 << 32 } else { 0 }) }
+pub fn overlay_load(at: u64) -> f32 needs { std.Unsafe } {
+    let v = guest.r64(at)
+    if v >> 32 == 0 { -1.0 } else { std.f32.from_bits((v & 0xffff_ffff).to_u32()) }
+}
+
+/// Windows' counters of the graphics card's use by process, as the Task Manager has them, of the 3D engine only. They
+/// are slow to read: a thread of its own does it once a second while that readout is on, from the first time it is.
+@target(os: "windows")
+@c_fn("bb_gpu_overlay_load")
+pub fn overlay_load_c(arg: u64) -> u32 {
+    let _ = arg
+    provide { std.Unsafe } { provide { guest.Os, OvWin } {
+        while true {
+            if set_b(SETTINGS_SHOW_GPU) { ov_put_load(OV_GPU, overlay_gpu_load()) }
+            guest.Kernel.sleep(1000)
+        }
+    } }
+    0
+}
+/// Percent, or -1.
+pub fn overlay_gpu_load() -> f32 needs { guest.Sys, OvWin } {
+    if guest.r64(OV_QUERY_COUNTER) == 0 {
+        if guest.r64(OV_QUERY) != 0 || OvWin.query_open(0, 0, OV_QUERY) != 0 { return -1.0 }
+        if OvWin.query_add(guest.r64(OV_QUERY), guest.wide("\\GPU Engine(*)\\Utilization Percentage"), 0, OV_QUERY_COUNTER) != 0 { return -1.0 }
+    }
+    if OvWin.query_collect(guest.r64(OV_QUERY)) != 0 { return -1.0 }
+    let counter = guest.r64(OV_QUERY_COUNTER)
+    let bytes = 0u32
+    let count = 0u32
+    // As f64, not capped at 100; the answer is "more data".
+    if OvWin.query_values(counter, 0x8200, mut bytes, mut count, 0) != 0x8000_07d2 { return -1.0 }
+    let items = guest.Kernel.calloc(bytes.to_u64() + 1, 1)
+    if items == 0 { return -1.0 }
+    let load: f64 = -1.0
+    if OvWin.query_values(counter, 0x8200, mut bytes, mut count, items) == 0 {
+        load = 0.0
+        let mine = "pid_${OvWin.process_id()}_"
+        for i in 0..count.to_u64() {
+            // An item: the instance's name, a status, the value.
+            let name = guest.r64(items + i * 24)
+            if name == 0 { continue }
+            let text = ov_wide_text(name)
+            if text.starts_with(mine) && text.contains("engtype_3D") { load += std.f64.from_bits(guest.r64(items + i * 24 + 16)) }
+        }
+        if load > 100.0 { load = 100.0 }
+    }
+    guest.Kernel.free(items)
+    load.to_f32()
+}
+priv fn ov_wide_text(at: u64) -> str needs { std.Unsafe } {
+    let units: Vec<u16> = []
+    while units.len() < 1024 && guest.r16(at + units.len() * 2) != 0 { units.push(guest.r16(at + units.len() * 2)) }
+    guest.narrow(units)
+}
+
+/// The processor's name, as Windows shows it. Read once.
+pub fn overlay_cpu_name() -> Vec<u8> needs { guest.Sys, OvWin } {
+    if guest.r32(OV_CPU_NAME_KNOWN) == 0 {
+        guest.w32(OV_CPU_NAME_KNOWN, 1)
+        let units: [u16; 256] = [0u16; 256]
+        let bytes = 512u32
+        // HKEY_LOCAL_MACHINE, only a text.
+        if OvWin.registry(0xffff_ffff_8000_0002, guest.wide("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"), guest.wide("ProcessorNameString"), 2, 0, mut units, mut bytes) == 0 {
+            let n: u64 = 0
+            while n < 255 && units[n] != 0 { n += 1 }
+            ov_keep_bytes(OV_CPU_NAME, ov_b(guest.narrow(units[0..n])))
+        }
+    }
+    ov_kept(OV_CPU_NAME)
+}
+
+// The window.
+
+/// Whether one of the readouts is on.
+priv fn ov_readouts() -> bool needs { std.Unsafe } {
+    set_b(SETTINGS_SHOW_FPS) || set_b(SETTINGS_SHOW_FRAME_TIMES) || set_b(SETTINGS_SHOW_LATENCY) || set_b(SETTINGS_SHOW_VRAM) || set_b(SETTINGS_SHOW_GPU)
+        || set_b(SETTINGS_SHOW_CPU) || set_b(SETTINGS_SHOW_RAM) || set_b(SETTINGS_SHOW_FPS_GRAPH)
+}
+
+/// Grey when the player wants no colors.
+priv fn ov_tone(c: [f32; 3]) -> [f32; 3] needs { std.Unsafe } { if set_b(SETTINGS_COUNTER_COLORS) { c } else { PALE } }
+/// Green while the frames keep up with a display, amber down to the game's 30 a second, red below.
+priv fn ov_pace(ms: f32) -> [f32; 3] needs { std.Unsafe } { ov_tone(if ms <= 20.0 { GREEN } else if ms <= 33.5 { AMBER } else { RED }) }
+priv fn ov_load_tone(percent: f32, amber: f32, red: f32) -> [f32; 3] needs { std.Unsafe } {
+    ov_tone(if percent >= red { RED } else if percent >= amber { AMBER } else { GREEN })
+}
+priv fn ov_toned(c: [f32; 3], text: str) needs { OvUi } { OvUi.colored(c[0], c[1], c[2], ov_b(text)) }
+priv fn ov_paint(c: [f32; 3], a: f32 = 1.0) -> u32 needs { OvUi } { OvUi.paint(c[0], c[1], c[2], a, 0) }
+priv fn ov_gb(bytes: u64) -> str { ov_fixed(bytes.to_f64() / GB, 1) }
+/// A name, with its value at the same place in every line.
+priv fn ov_label(text: str, column: f32) needs { OvUi } { ov_dim(text); OvUi.same_line(column, -1.0) }
+priv fn ov_rate_of(ms: f32) -> f32 { if ms > 0.0 { 1000.0f32 / ms } else { 0.0f32 } }
+
+priv fn ov_counter() needs { OvSys } {
+    let v = ov_view()
+    let scale = ov_scale()
+    let pad = 12.0 * scale
+    OvUi.next_place(v[0] + v[2] - pad, v[1] + pad, UI_ALWAYS, 1.0, 0.0)
+    OvUi.next_alpha(0.5)
+    let _ = ov_begin("##fps", UI_SHOW_ONLY)
+    let average = guest.rf32(OV_AVERAGE)
+    let pace = ov_pace(average)
+    let rate = ov_rate_of(average)
+    let gap = 12.0 * scale
+    // As wide as the longest name, whichever are shown.
+    let column: f32 = 0.0
+    for label in ["FPS:", "Frame:", "Latency:", "VRAM:", "GPU:", "CPU:", "RAM:"] { column = ov_max(column, ov_x(OvUi.text_size(ov_b(label)))) }
+    column += 10.0 * scale
+    if set_b(SETTINGS_SHOW_FPS) { ov_line_fps(column, pace, rate) }
+    if set_b(SETTINGS_SHOW_FRAME_TIMES) {
+        ov_label("Frame:", column)
+        ov_toned(pace, "${ov_fixed(average.to_f64(), 1)} ms")
+    }
+    // From where the game begins a frame to its present, and what shortens that.
+    if set_b(SETTINGS_SHOW_LATENCY) {
+        ov_label("Latency:", column)
+        let ms = set_f(SETTINGS_LATENCY_MS)
+        if ms > 0.0 { ov_text("${ov_fixed(ms.to_f64(), 1)} ms") } else { ov_dim("--") }
+        ov_same_line(gap)
+        let modes = ["Low latency off", "Reflex", "Reflex + Boost", "Anti-Lag 2", "Low latency"]
+        ov_dim("|  render latency, ${modes[set_clamp(set_i(SETTINGS_LATENCY_MODE), 0, 4).to_u64()]}")
+    }
+    // Against the limit the port keeps to; nothing until it is known.
+    let used = guest.r64(OV_VRAM_USED)
+    if set_b(SETTINGS_SHOW_VRAM) && used != 0 {
+        let limit = guest.r64(OV_VRAM_LIMIT)
+        let pressure = guest.r64(OV_VRAM_PRESSURE)
+        let critical = guest.r64(OV_VRAM_CRITICAL)
+        ov_label("VRAM:", column)
+        ov_toned(ov_tone(if critical != 0 && used >= critical { RED } else if pressure != 0 && used >= pressure { AMBER } else { GREEN }),
+            if limit != 0 { "${ov_gb(used)} / ${ov_gb(limit)} GB" } else { "${ov_gb(used)} GB" })
+        // The limit is less than the card has.
+        ov_same_line(8.0 * scale)
+        ov_dim("(card: ${ov_gb(guest.r64(OV_VRAM_FREE))} GB free)")
+    }
+    if set_b(SETTINGS_SHOW_GPU) { ov_line_load("GPU:", column, overlay_load(OV_GPU), 90.0, 97.0, ov_kept(OV_GPU_NAME)) }
+    if set_b(SETTINGS_SHOW_CPU) { ov_line_load("CPU:", column, overlay_load(OV_CPU), 70.0, 90.0, overlay_cpu_name()) }
+    if set_b(SETTINGS_SHOW_RAM) {
+        ov_label("RAM:", column)
+        let ram = guest.r64(OV_RAM)
+        let free = guest.r64(OV_RAM_FREE)
+        if ram == 0 { ov_dim("--") } else {
+            ov_text("${ov_gb(ram)} GB")
+            if free != 0 {
+                ov_same_line(8.0 * scale)
+                ov_dim("(${ov_gb(free)} GB free)")
+            }
+        }
+    }
+    if set_b(SETTINGS_SHOW_FPS_GRAPH) && guest.r32(OV_HISTORY_COUNT) > 1 {
+        ov_graph(average)
+        // Under it, what its line shows now.
+        let square = 9.0 * scale
+        let at = OvUi.at()
+        OvUi.dummy(square, square)
+        OvUi.rect(ov_x(at), ov_y(at), ov_x(at) + square, ov_y(at) + square, ov_paint(pace), 1.5 * scale, 0)
+        ov_same_line(6.0 * scale)
+        ov_text("Frame: ${ov_fixed(average.to_f64(), 1)} ms")
+        ov_same_line(14.0 * scale)
+        ov_dim("${ov_fixed(rate.to_f64(), 0)} FPS")
+    }
+    OvUi.close()
+}
+
+priv fn ov_line_fps(column: f32, pace: [f32; 3], rate: f32) needs { OvSys } {
+    let gap = 6.0 * ov_scale()
+    ov_label("FPS:", column)
+    ov_toned(pace, ov_fixed(rate.to_f64(), 1))
+    ov_same_line(12.0 * ov_scale())
+    let output = set_clamp(set_i(SETTINGS_OUTPUT_RES), 0, 9).to_u64()
+    let width = guest.r32(OV_WIDTH)
+    let height = guest.r32(OV_HEIGHT)
+    if width == 0 { width = OUTPUT_WIDTHS[output].to_u32() }
+    if height == 0 { height = OUTPUT_HEIGHTS[output].to_u32() }
+    ov_dim("|  ${width}x$height")
+    let upscaler = if upscaler_fallback_active() { UPSCALER_FSR3 } else { set_i(SETTINGS_UPSCALER) }
+    let name = match upscaler { 1 => "FSR 3.1", 2 => "FSR 4", 3 => "FSR 4.1.1", 4 => "TAA", 5 => "DLSS", 6 => "FSR 4.1.2", _ => "" }
+    if name != "" {
+        ov_same_line(gap)
+        // In its maker's color: NVIDIA's green, AMD's red.
+        ov_toned(ov_tone(match upscaler { 5 => [0.55, 0.90, 0.30], 4 => [0.75, 0.75, 0.75], _ => [0.95, 0.40, 0.35] }), name)
+    }
+    let generated = set_i(SETTINGS_FRAME_GEN_NOW)
+    let game = set_f(SETTINGS_GAME_FPS)
+    if set_i(SETTINGS_FRAME_GEN) != FRAME_GEN_OFF && generated > 0 && game > 0.0 {
+        ov_same_line(gap)
+        ov_dim("(game ${ov_fixed(game.to_f64(), 0)}, ${generated}x)")
+    }
+}
+priv fn ov_line_load(label: str, column: f32, load: f32, amber: f32, red: f32, name: [u8]) needs { OvSys } {
+    ov_label(label, column)
+    if load < 0.0 { ov_dim("--") } else { ov_toned(ov_load_tone(load, amber, red), "${ov_fixed(load.to_f64(), 0)}%") }
+    if name.len() != 0 {
+        ov_same_line(12.0 * ov_scale())
+        OvUi.dim(name)
+    }
+}
+
+/// The last four seconds as a filled curve, with ms at the left and the same heights as frames a second at the right. It
+/// fits its range to the frames; each side is as wide as its widest number, and half a line is free above and below,
+/// so that no number is on the curve or cut.
+priv fn ov_graph(average: f32) needs { OvSys } {
+    let scale = ov_scale()
+    let font = OvUi.font_size()
+    let unit = 4.0 * scale
+    let count = guest.r32(OV_HISTORY_COUNT)
+    let oldest = (guest.r32(OV_HISTORY_NEXT) + HISTORY - count) % HISTORY
+    let lo = guest.rf32(OV_HISTORY + oldest.to_u64() * 4)
+    let hi = lo
+    for i in 1..count {
+        let ms = guest.rf32(OV_HISTORY + ((oldest + i) % HISTORY).to_u64() * 4)
+        lo = ov_min(lo, ms)
+        hi = ov_max(hi, ms)
+    }
+    // At least 4 ms, so that a steady scene is not all noise.
+    if hi - lo < 4.0 {
+        let middle = 0.5f32 * (lo + hi)
+        lo = middle - 2.0
+        hi = middle + 2.0
+    }
+    lo = ov_max(lo - 0.4, 0.0)
+    hi += 0.4
+
+    let ticks: [f32; 3] = [lo, 0.5f32 * (lo + hi), hi]
+    let left: f32 = 0.0
+    let right: f32 = 0.0
+    for ms in ticks {
+        left = ov_max(left, ov_x(OvUi.text_size(ov_b(ov_fixed(ms.to_f64(), 1)))))
+        right = ov_max(right, ov_x(OvUi.text_size(ov_b(ov_fixed(ov_rate_of(ms).to_f64(), 0)))))
+    }
+    left += unit * 2.0
+    right += unit * 2.0
+    let above = font * 0.5 + unit
+    let width = left + 210.0 * scale + right
+    let height = 60.0 * scale + 2.0 * above
+
+    let at = OvUi.at()
+    let x = ov_x(at)
+    let y = ov_y(at)
+    let end_x = x + width
+    let end_y = y + height
+    OvUi.dummy(width, height)
+    let x0 = x + left
+    let y0 = y + above
+    let x1 = end_x - right
+    let y1 = end_y - above
+    let tall = y1 - y0
+    let tone = ov_pace(average)
+    let grid = OvUi.paint(1.0, 1.0, 1.0, 0.08, 0)
+    let ms_color = ov_paint(ov_tone([0.62, 0.80, 0.92]))
+    let rate_color = ov_paint(ov_tone(GREEN))
+    OvUi.rect(x, y, end_x, end_y, OvUi.paint(0.0, 0.0, 0.0, 0.42, 0), 4.0 * scale, 0)
+    for k in 0u64..3 {
+        let ms = ticks[2 - k]
+        let h = y1 - tall * (ms - lo) / (hi - lo)
+        OvUi.line(x0, h, x1, h, grid, 1.0)
+        OvUi.letters(x + unit, h - font * 0.5, ms_color, ov_b(ov_fixed(ms.to_f64(), 1)))
+        let rate = ov_b(ov_fixed(ov_rate_of(ms).to_f64(), 0))
+        OvUi.letters(end_x - unit - ov_x(OvUi.text_size(rate)), h - font * 0.5, rate_color, rate)
+    }
+    let step = (x1 - x0) / HISTORY.to_f32()
+    for i in 0..count {
+        let ms = guest.rf32(OV_HISTORY + ((oldest + i) % HISTORY).to_u64() * 4)
+        let p = OV_POINTS + i.to_u64() * 8
+        guest.wf32(p, x0 + step * (i + 1).to_f32())
+        guest.wf32(p + 4, ov_clamp(y1 - tall * (ms - lo) / (hi - lo), y0, y1))
+    }
+    OvUi.curve(OV_POINTS, count.to_i32(), step, y1, ov_paint(tone, 0.35), ov_paint(tone, 0.02), ov_paint(tone), 1.5 * scale, 2.2 * scale)
+}

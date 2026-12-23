@@ -1,0 +1,261 @@
+/// The snapshots of the threads, the log of writes and the check of command buffers: what both sides write must be the
+/// same but for times. Each side writes to a file of its own in out/. With BB_GPUTEST_MINUTE=1 also the line that
+/// comes once a minute.
+namespace gpu_tests
+
+/// `text` with what depends on the moment as '#': every number with a decimal point, or all numbers.
+priv fn hang_mask(text: [u8], all: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] < '0' || text[i] > '9' { out.push(text[i]); i += 1; continue }
+        let end = i
+        while end < text.len() && text[end] >= '0' && text[end] <= '9' { end += 1 }
+        let point = end + 1 < text.len() && text[end] == '.' && text[end + 1] >= '0' && text[end + 1] <= '9'
+        if point { end += 1; while end < text.len() && text[end] >= '0' && text[end] <= '9' { end += 1 } }
+        if point || all { out.push('#') } else { for k in i..end { out.push(text[k]) } }
+        i = end
+    }
+    out
+}
+
+priv fn hang_lines(text: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if text[i] != '\n' { continue }
+        out.push(std.text.from_utf8_lossy(text[from..i]))
+        from = i + 1
+    }
+    if from < text.len() { out.push(std.text.from_utf8_lossy(text[from..text.len()])) }
+    out
+}
+
+priv fn hang_same(mut t: Test, what: str, blood: [str], original: [str]) needs { Os, std.Unsafe } {
+    t.same("$what: lines", blood.len(), original.len())
+    for i in 0..std.num.min(blood.len(), original.len()) {
+        t.checks += 1
+        if blood[i] == original[i] { continue }
+        t.bad += 1
+        if t.bad < 20 { guest.say("  $what, line $i:\n    Blood ${blood[i]}\n    C++   ${original[i]}") }
+    }
+}
+
+priv fn hang_file(t: Test, name: str) -> Vec<u8> needs { Os, std.Unsafe } {
+    let at = room(0x40_0000)
+    let n = Ref.call(t.original("ref_file"), guest.cstr(name), at, 0x40_0000, 0, 0)
+    let out: Vec<u8> = [0u8 for _ in 0..n]
+    if n != 0 { let _ = guest.Kernel.copy_out(mut out, at, n) }
+    let _ = PagesTest.release(at, 0, 0x8000)
+    out
+}
+
+priv fn hang_capture(t: Test) needs { Os, std.Unsafe } {
+    if Ref.call(t.original("ref_capture"), guest.cstr("said-cpp.txt"), guest.cstr("said-blood.txt"), 0, 0, 0) & 0xffff_ffff == 0 { guest.halt("cannot write what is said to files") }
+}
+
+/// Compares what was said since `hang_capture`, and returns Blood's.
+priv fn hang_compare(mut t: Test, what: str, all: bool) -> Vec<str> needs { Os, std.Unsafe } {
+    let _ = Ref.call(t.original("ref_release"), 0, 0, 0, 0, 0)
+    let blood = hang_file(t, "said-blood.txt")
+    let original = hang_file(t, "said-cpp.txt")
+    hang_same(mut t, what, hang_lines(hang_mask(blood, all)), hang_lines(hang_mask(original, all)))
+    hang_lines(blood)
+}
+
+priv fn hang_setenv(t: Test, name: str, ours: str, theirs: str) needs { Os, std.Unsafe } {
+    // This sets the environment of the process too.
+    let _ = Ref.call(t.original("ref_putenv"), guest.cstr("$name=$theirs"), 0, 0, 0, 0)
+    let _ = bridge.Spawn.set_env_text(guest.wide(name), guest.wide(ours))
+}
+
+@overflow(wrap) priv fn hang_calls(mut t: Test) needs { Os, std.Unsafe } {
+    let after = t.original("ref_hang_after_call")
+    let at = room(0x2000)
+    let r = Random.new(0xca11)
+    let bytes: [u8; 16] = [0xff, 0xff, 0xff, 0xe8, 0x15, 0xd0, 0xd7, 0x10, 0x14, 0x15, 0x50, 0x54, 0x57, 0x90, 0x94, 0x97]
+    let calls: u64 = 0
+    for round in 0u64..100_000 {
+        for i in 0u64..8 { guest.w8(at + i, if r.below(4) == 0 { r.below(256).to_u8() } else { bytes[r.below(16)] }) }
+        let ours = gpu.hang_after_call(at + 8)
+        if ours { calls += 1 }
+        t.same("after a call, round $round", if ours { 1 } else { 0 }, Ref.call(after, at + 8, 0, 0, 0, 0) & 0xff)
+    }
+    for a in [0u64, 4, 8, 0x1_0000, at + 0x2000, at + 0x2008, 0xffff_ffff_ffff_fff8] {
+        t.same("after a call at $a", if gpu.hang_after_call(a) { 1 } else { 0 }, Ref.call(after, a, 0, 0, 0, 0) & 0xff)
+    }
+    guest.say("  $calls of 100000 are calls")
+    for last in 0u64..10 { for kept in 0u64..10 {
+        t.same("file after $last, $kept kept", gpu.hang_next_file(last.to_i32() - 1, kept.to_i32() - 1).to_u64(), Ref.call(t.original("ref_hang_next_file"), last - 1, kept - 1, 0, 0, 0) & 0xffff_ffff)
+    } }
+    gpu.process_memory(at)
+    let _ = Ref.call(t.original("ref_process_memory"), at + 16, 0, 0, 0, 0)
+    for i in 0u64..2 {
+        let a = guest.r64(at + i * 8)
+        let b = guest.r64(at + 16 + i * 8)
+        t.same("memory of the process, $a and $b", if a != 0 && std.num.max(a, b) - std.num.min(a, b) < 0x40_0000 { 1 } else { 0 }, 1)
+    }
+}
+
+@overflow(wrap) priv fn hang_stacks(mut t: Test) needs { Os, std.Unsafe } {
+    let handles: [u64; 4] = [0u64; 4]
+    let needed: u32 = 0
+    let _ = gpu.HangOs.modules(0xffff_ffff_ffff_ffff, mut handles[0..4], 32, mut needed)
+    let at = room(0x40_0000)
+    let f = t.original("ref_hang_threads")
+    // The original's libraries start threads of their own, which must have come to rest.
+    let before = ""
+    for _ in 0u32..100 {
+        let now = gpu.hang_threads(0, 0)
+        if now == before { break }
+        before = now
+        guest.Kernel.sleep(200)
+    }
+    // This program as the game's image, and none.
+    for image in [0u64, handles[0]] {
+        let n = Ref.call(f, image, 0x100_0000, at, 0x40_0000, 0)
+        let theirs: Vec<u8> = [0u8 for _ in 0..n]
+        let _ = guest.Kernel.copy_out(mut theirs, at, n)
+        let ours = hang_lines(std.bytes.of_str(gpu.hang_threads(image, 0x100_0000)))
+        hang_same(mut t, "threads", ours, hang_lines(theirs))
+        guest.say("  ${ours.len()} lines about the threads")
+    }
+}
+
+@overflow(wrap) priv fn hang_writes(mut t: Test) needs { Os, std.Unsafe } {
+    let note = t.original("ref_write_note")
+    let area = room(0x1_0000)
+    let data = room(0x1000)
+    let r = Random.new(0x3217)
+    hang_capture(t)
+    for _ in 0u32..3000 {
+        for w in 0u64..12 { guest.w64(data + w * 8, match r.below(4) { 0 => 0x53_0000_0000, 1 => 0x53, 2 => 0, _ => r.next().to_u64() }) }
+        let to = area + r.below(0x8000).to_u64()
+        let size = r.below(80).to_u64()
+        let from = data + r.below(9).to_u64()
+        let source = r.below(8)
+        let mode = 1 + r.below(8) / 7
+        gpu.write_note(mode, to, from, size, source)
+        let _ = Ref.call(note, mode.to_u64(), to, from, size, source.to_u64())
+    }
+    let info = room(0x2000)
+    guest.w64(info, info + 0x100)
+    guest.w64(info + 8, info + 0x200)
+    for i in 0u64..160 { guest.w64(info + 0x200 + i * 8, if i % 3 == 0 { 0 } else { area + 0x4000 + i * 40 }) }
+    guest.w64(info + 0x200 + 0x78, area + 0x4000)
+    for i in 0u64..18 { guest.w64(area + 0x3fd0 + i * 8, i * 0x1234_5678) }
+    gpu.write_log_dump(info)
+    let _ = Ref.call(t.original("ref_write_dump"), info, 0, 0, 0, 0)
+    let lines = hang_compare(mut t, "log of writes", false)
+    guest.say("  ${lines.len()} lines about writes, the last: ${lines[lines.len() - 1]}")
+    // Where rax points to nothing the original faults: Blood alone.
+    guest.w64(info + 0x200 + 0x78, 8)
+    hang_capture(t)
+    gpu.write_log_dump(info)
+    let _ = Ref.call(t.original("ref_release"), 0, 0, 0, 0, 0)
+    let alone = hang_lines(hang_file(t, "said-blood.txt"))
+    t.same("report with a bad rax ends", if alone.len() > 9 && alone[alone.len() - 1].ends_with(" writes logged") { 1 } else { 0 }, 1)
+}
+
+@overflow(wrap) priv fn hang_buffers(mut t: Test) needs { Os, std.Unsafe } {
+    let f = t.original("ref_dcb_compare")
+    let copy = room(0x4000)
+    let now = room(0x4000)
+    let r = Random.new(0xdcb)
+    hang_capture(t)
+    for round in 0u64..260 {
+        let words = 1 + r.below(300).to_u64()
+        let at: u64 = 0
+        while at < words {
+            let n = r.below(12)
+            let h = match r.below(12) {
+                0 => 0x8000_0000,
+                1 => if r.below(20) == 0 { r.next() } else { 0x8000_0000 },
+                2 | 3 => 0xc000_3f00 | 2 << 16,
+                4 | 5 | 6 => 0xc000_1000 | n << 16,
+                _ => 0xc000_0000 | n << 16 | r.below(256) << 8,
+            }
+            guest.w32(copy + at * 4, h)
+            for i in 1..n.to_u64() + 2 { guest.w32(copy + (at + i) * 4, if r.below(3) == 0 { 0 } else { r.next() }) }
+            at += if h >> 30 == 3 { n.to_u64() + 2 } else { 1 }
+        }
+        let _ = guest.Kernel.copy(now, copy, words * 4)
+        for _ in 0..r.below(3) { guest.w32(now + r.below(words.to_u32()).to_u64() * 4, if r.below(3) == 0 { 0 } else { r.next() }) }
+        let now_words = if r.below(6) == 0 { r.below(words.to_u32() + 1).to_u64() } else { words }
+        let start = r.below(2) == 0
+        // Past the five seconds after which the sums are said.
+        if round == 250 { guest.Kernel.sleep(5100); start = true }
+        let submitted: u64 = 0
+        let _ = guest.Kernel.counter(mut submitted)
+        gpu.dcb_compare(copy, words, now, now_words, start, submitted, 3)
+        let _ = Ref.call(f, copy, words, now, now_words, if start { 1 } else { 0 })
+    }
+    let lines = hang_compare(mut t, "check of command buffers", false)
+    guest.say("  ${lines.len()} lines about command buffers, the last: ${lines[lines.len() - 1]}")
+}
+
+/// The line about what the GPU waits for, which the original does not have.
+priv fn hang_waits(mut t: Test) needs { Os, std.Unsafe } {
+    let at = room(0x1000)
+    let hex = std.text.fmt_hex_u64(at + 0x100, 1)
+    let _ = Ref.call(gpu.GnmOwn.idle().raw(), 0, 0, 0, 0, 0)
+    // Equal, in memory: a fence that is one behind, then there.
+    let words: [u32; 6] = [0xc005_3c00, 0x13, (at + 0x100).to_u32(), (at >> 32).to_u32(), 0x29, 0xffff_ffff]
+    for i in 0u64..6 { guest.w32(at + i * 4, words[i]) }
+    guest.w32(at + 0x100, 0x28)
+    gpu.hang_note_wait(0, at)
+    let line = "last GPU wait: queue 0, 0x$hex & 0xffffffff == 0x29, now 0x"
+    t.same("a wait that is not over", if gpu.hang_wait() == "${line}28, NOT over; graphics not held\n" { 1 } else { 0 }, 1)
+    guest.w32(at + 0x100, 0x29)
+    t.same("a wait that is over", if gpu.hang_wait() == "${line}29, over; graphics not held\n" { 1 } else { 0 }, 1)
+    guest.w32(at + 8, 8)
+    guest.w32(at + 12, 0)
+    gpu.hang_note_wait(3, at)
+    t.same("a wait at a bad address", if gpu.hang_wait() == "last GPU wait: queue 3, 0x8 & 0xffffffff == 0x29, which cannot be read; graphics not held\n" { 1 } else { 0 }, 1)
+    // For a register: not told.
+    guest.w32(at + 4, 3)
+    gpu.hang_note_wait(0, at)
+    t.same("a wait for a register", gpu.hang_wait().len(), 0)
+}
+
+/// Frames that stop, twice.
+priv fn hang_frames(mut t: Test) needs { Os, std.Unsafe } {
+    let flip = t.original("ref_hang_flip")
+    hang_setenv(t, "BB_GPU_USER_DIR", "hang-blood", "hang-cpp")
+    let _ = gpu.HangOs.make_dir(guest.wide("hang-blood"), 0)
+    let _ = gpu.HangOs.make_dir(guest.wide("hang-cpp"), 0)
+    let _ = Ref.call(gpu.HangOwn.image().raw(), 0x1_4000_0000, 0x1000, 0, 0, 0)
+    let _ = Ref.call(t.original("ref_hang_image"), 0x1_4000_0000, 0x1000, 0, 0, 0)
+    let minute = match guest.env("BB_GPUTEST_MINUTE") { .Some(v) => v == "1", .None => false }
+    hang_capture(t)
+    for frames in [30u32, 40, if minute { 2000 } else { 10 }] {
+        for _ in 0..frames {
+            gpu.hang_flip()
+            let _ = Ref.call(flip, 0, 0, 0, 0, 0)
+            guest.Kernel.sleep(16)
+        }
+        if frames < 2000 { guest.Kernel.sleep(4900) }
+    }
+    if minute { guest.Kernel.sleep(1000) }
+    let lines = hang_compare(mut t, "frames that stop", true)
+    for l in lines { guest.say("  $l") }
+    for i in 0u64..3 {
+        let ours = hang_lines(hang_file(t, "hang-blood/hang-snapshots/snapshot-$i.txt"))
+        let theirs = hang_lines(hang_file(t, "hang-cpp/hang-snapshots/snapshot-$i.txt"))
+        if minute && i == 2 { continue }
+        t.same("snapshot $i has threads", if ours.len() > 3 && theirs.len() > 3 { 1 } else { 0 }, 1)
+        if ours.len() == 0 || theirs.len() == 0 { continue }
+        hang_same(mut t, "head of snapshot $i", hang_lines(hang_mask(std.bytes.of_str(ours[0]), true)), hang_lines(hang_mask(std.bytes.of_str(theirs[0]), true)))
+        guest.say("  ${ours[0]}")
+    }
+}
+
+pub fn hang(mut t: Test) needs { Os, std.Unsafe } {
+    hang_setenv(t, "BB_WRITE_LOG", "1", "1")
+    hang_calls(mut t)
+    hang_stacks(mut t)
+    hang_writes(mut t)
+    hang_buffers(mut t)
+    hang_waits(mut t)
+    hang_frames(mut t)
+}

@@ -1,0 +1,312 @@
+/// Event queues: where the game's threads wait for flips, vertical blanks and the end of GPU work. The part of
+/// core/libraries/kernel/equeue.cpp that this game can reach: its imports create, delete and wait; events come
+/// from the video output and the command processor. Timers, user events and kqueue are left out.
+namespace gpu
+
+/// For who changes the table of queues.
+const EQ_LOCK: u64 = V_EQUEUE
+/// Queues by handle, an array of addresses. Handles count up from EQ_BASE and are never used again. Looking one up
+/// takes no lock: a new handle counts only when its place is filled, and a table that grew stays readable.
+const EQ_TABLE: u64 = V_EQUEUE + 8
+const EQ_ROOM: u64 = V_EQUEUE + 16
+const EQ_NEXT: u64 = V_EQUEUE + 24
+/// Out of the way of file handles.
+const EQ_BASE: u64 = 0x4_0000
+
+// A queue. It is never freed, only its events are: the C++ side keeps its address in interrupt handlers.
+const EQ_Q_LOCK: u64 = 0
+const EQ_Q_ARRIVED: u64 = 8
+const EQ_Q_EVENTS: u64 = 16
+const EQ_Q_COUNT: u64 = 24
+const EQ_Q_ROOM: u64 = 32
+/// Up to 32 characters and a zero.
+const EQ_Q_NAME: u64 = 40
+const EQ_Q_BYTES: u64 = 80
+
+// An event: the 32 bytes the game gets, then whether it is triggered.
+const EV_IDENT: u64 = 0
+const EV_FILTER: u64 = 8
+const EV_FLAGS: u64 = 10
+const EV_FFLAGS: u64 = 12
+const EV_DATA: u64 = 16
+const EV_UDATA: u64 = 24
+const EV_GIVEN: u64 = 32
+const EV_TRIGGERED: u64 = 32
+const EV_BYTES: u64 = 40
+
+/// Filters are negative 16-bit numbers.
+pub const EVENTS_VIDEO_OUT: u32 = 0xfff3
+pub const EVENTS_GRAPHICS: u32 = 0xfff2
+pub const EVENT_ADD: u32 = 1
+const EVENT_ONE_SHOT: u32 = 0x10
+const EVENT_CLEAR: u32 = 0x20
+
+const EQ_BAD_HANDLE: u32 = 0x8002_0009
+const EQ_FAULT: u32 = 0x8002_000e
+const EQ_INVALID: u32 = 0x8002_0016
+const EQ_TIMED_OUT: u32 = 0x8002_003c
+const EQ_NAME_TOO_LONG: u32 = 0x8002_003f
+const EQ_CLASS: str = "Kernel.Event"
+
+priv fn equeue_ns() -> u64 needs { guest.Kernel } {
+    let t: u64 = 0
+    let f: u64 = 1
+    let _ = guest.Kernel.counter(mut t)
+    let _ = guest.Kernel.frequency(mut f)
+    t / f * 1_000_000_000 + t % f * 1_000_000_000 / f
+}
+
+/// The place in the table for a handle, of which 32 bits count; 0 for a number that was never given out.
+@inline priv fn equeue_slot(eq: u64) -> u64 needs { guest.Sys } {
+    let id = eq & 0xffff_ffff
+    if id < EQ_BASE || id - EQ_BASE >= guest.load64(EQ_NEXT) { 0 } else { guest.load64(EQ_TABLE) + (id - EQ_BASE) * 8 }
+}
+
+/// The queue for a handle, or 0.
+pub fn equeue_find(eq: u64) -> u64 needs { guest.Sys } {
+    let slot = equeue_slot(eq)
+    if slot == 0 { 0 } else { guest.load64(slot) }
+}
+
+/// A larger copy of a list that is full. The old one is left to the caller.
+priv fn equeue_grown(list: u64, used: u64, room: u64) -> u64 needs { guest.Sys } {
+    let new = guest.Kernel.calloc(1, room)
+    if new == 0 { guest.halt("no memory for an event queue") }
+    if used != 0 { let _ = guest.Kernel.copy(new, list, used) }
+    new
+}
+
+/// The queue's event of this number and filter, or 0. Under its lock.
+priv fn equeue_event(q: u64, ident: u64, filter: u32) -> u64 needs { std.Unsafe } {
+    let e = guest.r64(q + EQ_Q_EVENTS)
+    let end = e + guest.r64(q + EQ_Q_COUNT) * EV_BYTES
+    while e < end {
+        if guest.r64(e + EV_IDENT) == ident && guest.r16(e + EV_FILTER).to_u32() == filter { return e }
+        e += EV_BYTES
+    }
+    0
+}
+
+/// Under the queue's lock.
+priv fn equeue_take_out(q: u64, e: u64) needs { guest.Sys } {
+    let left = guest.r64(q + EQ_Q_COUNT) - 1
+    let end = guest.r64(q + EQ_Q_EVENTS) + left * EV_BYTES
+    if e < end { let _ = guest.Kernel.copy(e, e + EV_BYTES, end - e) }
+    guest.w64(q + EQ_Q_COUNT, left)
+}
+
+/// An event that is there already only gets the new `udata`: whether it is triggered stays as it is.
+pub fn equeue_add(q: u64, ident: u64, filter: u32, flags: u32, fflags: u32, udata: u64) needs { guest.Sys } {
+    guest.Kernel.lock(q + EQ_Q_LOCK)
+    defer guest.Kernel.unlock(q + EQ_Q_LOCK)
+    let e = equeue_event(q, ident, filter)
+    if e != 0 { guest.w64(e + EV_UDATA, udata); return }
+    let n = guest.r64(q + EQ_Q_COUNT)
+    if n == guest.r64(q + EQ_Q_ROOM) {
+        let room = if n == 0 { 8 } else { n * 2 }
+        let old = guest.r64(q + EQ_Q_EVENTS)
+        guest.w64(q + EQ_Q_EVENTS, equeue_grown(old, n * EV_BYTES, room * EV_BYTES))
+        guest.Kernel.free(old)
+        guest.w64(q + EQ_Q_ROOM, room)
+    }
+    e = guest.r64(q + EQ_Q_EVENTS) + n * EV_BYTES
+    guest.w64(e + EV_IDENT, ident)
+    guest.w16(e + EV_FILTER, filter.to_u16())
+    guest.w16(e + EV_FLAGS, ((flags & 0xfffe) | EVENT_CLEAR).to_u16())
+    guest.w32(e + EV_FFLAGS, fflags)
+    guest.w64(e + EV_DATA, 0)
+    guest.w64(e + EV_UDATA, udata)
+    guest.w64(e + EV_TRIGGERED, 0)
+    guest.w64(q + EQ_Q_COUNT, n + 1)
+}
+
+pub fn equeue_remove(q: u64, ident: u64, filter: u32) -> bool needs { guest.Sys } {
+    guest.Kernel.lock(q + EQ_Q_LOCK)
+    defer guest.Kernel.unlock(q + EQ_Q_LOCK)
+    let e = equeue_event(q, ident, filter)
+    if e != 0 { equeue_take_out(q, e) }
+    e != 0
+}
+
+/// Marks the event and wakes one of the threads that wait. For the video output `data` is the number of the event
+/// in the low byte and the flip's argument in the upper 48 bits; the event's data then becomes the time in 12
+/// bits, how often it came since the game last looked in 4 (up to 15), and the argument.
+pub fn equeue_trigger(q: u64, ident: u64, filter: u32, data: u64) -> bool needs { guest.Sys } {
+    guest.Kernel.lock(q + EQ_Q_LOCK)
+    let e = equeue_event(q, ident, filter)
+    if e != 0 {
+        guest.w64(e + EV_TRIGGERED, 1)
+        if filter != EVENTS_VIDEO_OUT {
+            guest.w64(e + EV_DATA, data)
+        } else if data != 0 && data & 0xff == ident && ident != 0xfe {
+            let n = (guest.r64(e + EV_DATA) >> 12) & 0xf
+            if n != 0xf { n += 1 }
+            guest.w64(e + EV_DATA, (guest.tsc() & 0xfff) | (n << 12) | (data & 0xffff_ffff_ffff_0000))
+        }
+    }
+    guest.Kernel.unlock(q + EQ_Q_LOCK)
+    guest.Kernel.wake(q + EQ_Q_ARRIVED)
+    e != 0
+}
+
+/// Gives the game up to `num` triggered events. Under the queue's lock.
+priv fn equeue_collect(q: u64, out: u64, num: u64) -> u64 needs { guest.Sys } {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < guest.r64(q + EQ_Q_COUNT) && n < num {
+        let e = guest.r64(q + EQ_Q_EVENTS) + i * EV_BYTES
+        if guest.r64(e + EV_TRIGGERED) == 0 { i += 1; continue }
+        let _ = guest.Kernel.copy(out + n * EV_GIVEN, e, EV_GIVEN)
+        n += 1
+        let flags = guest.r16(e + EV_FLAGS).to_u32()
+        if flags & EVENT_CLEAR != 0 {
+            guest.w64(e + EV_TRIGGERED, 0)
+            guest.w32(e + EV_FFLAGS, 0)
+            guest.w64(e + EV_DATA, 0)
+        }
+        if flags & EVENT_ONE_SHOT != 0 { equeue_take_out(q, e) } else { i += 1 }
+    }
+    n
+}
+
+/// `limit` points to microseconds: null waits for ever, 0 only looks.
+priv fn equeue_wait_for(q: u64, out: u64, num: u64, limit: u64) -> u64 needs { guest.Sys } {
+    guest.Kernel.lock(q + EQ_Q_LOCK)
+    defer guest.Kernel.unlock(q + EQ_Q_LOCK)
+    let us = if limit == 0 { 0 } else { guest.r32(limit).to_u64() }
+    let n = equeue_collect(q, out, num)
+    if n != 0 || limit != 0 && us == 0 { return n }
+    let end = if limit == 0 { 0 } else { equeue_ns() + us * 1000 }
+    while n == 0 {
+        let ms: u32 = 0xffff_ffff
+        if limit != 0 {
+            let now = equeue_ns()
+            if now >= end { break }
+            // Whole milliseconds, and none at the end: a limit is met to the microsecond.
+            ms = ((end - now) / 1_000_000).to_u32()
+        }
+        let _ = guest.Kernel.sleep_on(q + EQ_Q_ARRIVED, q + EQ_Q_LOCK, ms, 0)
+        n = equeue_collect(q, out, num)
+    }
+    n
+}
+
+/// sceKernelCreateEqueue
+@target(os: "windows")
+@c_fn("bb_equeue_create")
+pub fn equeue_create(out: u64, name: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if out == 0 { log_error(EQ_CLASS, "equeue.cpp:422 sceKernelCreateEqueue", "Event queue is null!"); return EQ_INVALID }
+        if name == 0 { log_error(EQ_CLASS, "equeue.cpp:427 sceKernelCreateEqueue", "Event queue name is null!"); return EQ_INVALID }
+        let length = guest.Kernel.strlen(name)
+        if length > 32 {
+            log_error(EQ_CLASS, "equeue.cpp:434 sceKernelCreateEqueue", "Event queue name exceeds 32 bytes!")
+            return EQ_NAME_TOO_LONG
+        }
+        if log_on(LOG_INFO) { log(LOG_INFO, EQ_CLASS, "equeue.cpp:438 sceKernelCreateEqueue", "name = ${guest.text(name)}") }
+        let q = guest.Kernel.calloc(1, EQ_Q_BYTES)
+        if q == 0 { guest.halt("no memory for an event queue") }
+        let _ = guest.Kernel.copy(q + EQ_Q_NAME, name, length)
+        guest.Kernel.lock(EQ_LOCK)
+        let n = guest.r64(EQ_NEXT)
+        if n == guest.r64(EQ_ROOM) {
+            let room = if n == 0 { 64 } else { n * 2 }
+            guest.store64(EQ_TABLE, equeue_grown(guest.r64(EQ_TABLE), n * 8, room * 8))
+            guest.w64(EQ_ROOM, room)
+        }
+        guest.store64(guest.r64(EQ_TABLE) + n * 8, q)
+        guest.store64(EQ_NEXT, n + 1)
+        guest.Kernel.unlock(EQ_LOCK)
+        guest.w64(out, EQ_BASE + n)
+        0
+    } }
+}
+
+/// sceKernelDeleteEqueue
+@target(os: "windows")
+@c_fn("bb_equeue_delete")
+pub fn equeue_delete(eq: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        guest.Kernel.lock(EQ_LOCK)
+        let slot = equeue_slot(eq)
+        let q = if slot == 0 { 0 } else { guest.r64(slot) }
+        if q != 0 { guest.store64(slot, 0) }
+        guest.Kernel.unlock(EQ_LOCK)
+        if q == 0 { return EQ_BAD_HANDLE }
+        guest.Kernel.lock(q + EQ_Q_LOCK)
+        guest.Kernel.free(guest.r64(q + EQ_Q_EVENTS))
+        guest.w64(q + EQ_Q_EVENTS, 0)
+        guest.w64(q + EQ_Q_COUNT, 0)
+        guest.w64(q + EQ_Q_ROOM, 0)
+        guest.Kernel.unlock(q + EQ_Q_LOCK)
+        0
+    } }
+}
+
+/// sceKernelWaitEqueue
+@target(os: "windows")
+@c_fn("bb_equeue_wait")
+pub fn equeue_wait(eq: u64, events: u64, num: i32, out: u64, limit: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let q = equeue_find(eq)
+        if q == 0 { return EQ_BAD_HANDLE }
+        if log_on(LOG_TRACE) {
+            log(LOG_TRACE, EQ_CLASS, "equeue.cpp:471 sceKernelWaitEqueue", "equeue = ${guest.text(q + EQ_Q_NAME)} num = $num")
+        }
+        if events == 0 { return EQ_FAULT }
+        if num < 1 { guest.w32(out, 0); return EQ_INVALID }
+        let n = equeue_wait_for(q, events, num.to_u64(), limit)
+        guest.w32(out, n.to_u32())
+        if n == 0 { EQ_TIMED_OUT } else { 0 }
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_equeue_find")
+pub fn equeue_find_c(eq: u64) -> u64 { provide { std.Unsafe } { provide { guest.Os } { equeue_find(eq) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_equeue_add")
+pub fn equeue_add_c(q: u64, ident: u64, filter: u32, flags: u32, fflags: u32, udata: u64) {
+    provide { std.Unsafe } { provide { guest.Os } { equeue_add(q, ident, filter, flags, fflags, udata) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_equeue_remove")
+pub fn equeue_remove_c(q: u64, ident: u64, filter: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { if equeue_remove(q, ident, filter) { 1 } else { 0 } } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_equeue_trigger")
+pub fn equeue_trigger_c(q: u64, ident: u64, filter: u32, data: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { if equeue_trigger(q, ident, filter, data) { 1 } else { 0 } } }
+}
+
+@target(os: "windows")
+pub shareable extern service EqueueOwn {
+    @c_symbol("bb_equeue_create") fn create() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_equeue_delete") fn delete() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_equeue_wait") fn wait() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_equeue_find") fn find() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_equeue_add") fn add() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_equeue_remove") fn remove() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_equeue_trigger") fn trigger() -> std.ffi.CFn<u64>;
+}
+
+pub fn equeue_imports() -> Vec<guest.Import> needs { EqueueOwn } {
+    [
+        guest.Import { name: "D0OdFMjp46I#p#J", sig: "ii", at: EqueueOwn.create().raw() }
+        guest.Import { name: "jpFjmgAC5AE#p#J", sig: "i", at: EqueueOwn.delete().raw() }
+        guest.Import { name: "fzyMKs9kim0#p#J", sig: "iiiii", at: EqueueOwn.wait().raw() }
+    ]
+}
+
+pub fn equeue_ports() -> Vec<guest.Port> needs { EqueueOwn } {
+    [
+        guest.Port { name: "gpu_equeue_find", at: EqueueOwn.find().raw() }
+        guest.Port { name: "gpu_equeue_add", at: EqueueOwn.add().raw() }
+        guest.Port { name: "gpu_equeue_remove", at: EqueueOwn.remove().raw() }
+        guest.Port { name: "gpu_equeue_trigger", at: EqueueOwn.trigger().raw() }
+    ]
+}

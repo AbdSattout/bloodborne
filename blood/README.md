@@ -19,8 +19,7 @@ other installation of the port.
 | Launcher: window, settings, downloads, updates | Blood |
 | Loader: maps the game, links its imports, handles faults, starts and restarts it | Blood |
 | Calls between the PlayStation's and Windows' conventions | Blood, writing the machine code |
-| The system's services: memory, threads, locks, files, saves, small ones | Blood |
-| Sound and pads | C, from the original port, next |
+| The system's services: memory, threads, locks, files, saves, sound, pads, small ones | Blood |
 | Graphics | C++, from the original port; the first functions are Blood ([plan](GRAPHICS.md)) |
 | Preparing the game's files, and mods, patches and save backups | Blood |
 | Vulkan, SDL, FFmpeg, DLSS and FSR | libraries |

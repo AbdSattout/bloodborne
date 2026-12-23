@@ -1,0 +1,419 @@
+/// The cache of shaders and pipelines on the disk: a small file for each, in one folder for each game. From
+/// video_core/cache_storage.cpp, without its archives, which the port never turns on.
+///
+/// A file is written beside its place and then moved there, so a game that ends while writing leaves nothing that
+/// is half done under a name that counts. Two files say who wrote all the others, `profile.bin` (the GPU and driver)
+/// and `build.bin` (the recompiler). A cache is only as good as these: they are never removed before the files they
+/// speak for, and files found without them are not used.
+namespace gpu
+
+const CACHE: u64 = V_CACHE_STORAGE + 0x1000
+/// Guards the queue of files to write; `CACHE_WORK` wakes the thread that writes them.
+const CACHE_LOCK: u64 = CACHE
+const CACHE_WORK: u64 = CACHE + 8
+const CACHE_FIRST: u64 = CACHE + 16
+const CACHE_LAST: u64 = CACHE + 24
+const CACHE_STOP: u64 = CACHE + 32
+const CACHE_THREAD: u64 = CACHE + 40
+const CACHE_OPENED: u64 = CACHE + 48
+/// The folder's path, and the driver's own cache in it.
+const CACHE_DIR: u64 = CACHE + 56
+const CACHE_DRIVER: u64 = CACHE + 64
+/// Not 0: old files could not be removed, or their mark not read, so the cache keeps the marks it has.
+const CACHE_STALE: u64 = CACHE + 72
+const CACHE_HITS: u64 = CACHE + 80
+const CACHE_MISSES: u64 = CACHE + 88
+const CACHE_READ: u64 = CACHE + 96
+const CACHE_WRITTEN: u64 = CACHE + 104
+
+// A file to write: the next, its bytes, and its two paths, all in one allocation.
+const W_NEXT: u64 = 0
+const W_DATA: u64 = 8
+const W_BYTES: u64 = 16
+const W_PATH: u64 = 24
+const W_TEMP: u64 = 32
+const W_HEADER: u64 = 40
+
+pub const BLOB_META: u32 = 0
+pub const BLOB_SPIRV: u32 = 1
+pub const BLOB_KEY: u32 = 2
+pub const BLOB_PROFILE: u32 = 3
+const CACHE_ENDINGS: [str; 4] = ["meta", "spv", "key", "bin"]
+
+// WIN32_FIND_DATAW.
+const FIND_WRITTEN: u64 = 20
+const FIND_SIZE_HIGH: u64 = 28
+const FIND_SIZE_LOW: u64 = 32
+const FIND_NAME: u64 = 44
+const FIND_BYTES: u64 = 592
+
+/// A folder's files, one after the other: Windows' handle, whether one is there to look at, and what it is.
+const EACH_FIND: u64 = 0
+const EACH_MORE: u64 = 8
+const EACH_KIND: u64 = 16
+const EACH_FOUND: u64 = 24
+
+priv fn cache_dir() -> Vec<u16> needs { std.Unsafe } { files_at(guest.r64(CACHE_DIR)) }
+
+/// The path of a blob, without its end. An ending the name has already gives way.
+priv fn cache_path(kind: u32, name: str) -> Vec<u16> needs { std.Unsafe } {
+    let n = name.len()
+    let i = n
+    while i > 1 { i -= 1; if name.byte(i) == '.' { n = i; break } }
+    files_join(cache_dir(), "${name[0..n]}.${CACHE_ENDINGS[kind.to_u64()]}")
+}
+
+/// Starts looking at the files of the folder. 0 when it cannot be read.
+priv fn cache_each(kind: u32) -> u64 needs { FilesSys } {
+    let at = guest.Kernel.calloc(1, EACH_FOUND + FIND_BYTES)
+    // Names only without the short ones, and many at a time.
+    let find = FilesWin.find_first(files_z(files_join(cache_dir(), "*")), 1, at + EACH_FOUND, 0, 0, 2)
+    if find == std.u64.MAX { guest.Kernel.free(at); return 0 }
+    guest.w64(at + EACH_FIND, find)
+    guest.w64(at + EACH_MORE, 1)
+    guest.w32(at + EACH_KIND, kind)
+    at
+}
+
+/// The name of the next file, and where it lies in `at`; nothing after the last.
+priv fn cache_next_name(at: u64) -> Option<Vec<u16>> needs { FilesSys } {
+    let found = at + EACH_FOUND
+    loop {
+        if guest.r64(at + EACH_MORE) == 0 { return .None }
+        if guest.r64(at + EACH_MORE) == 2 && FilesWin.find_next(guest.r64(at + EACH_FIND), found) == 0 {
+            guest.w64(at + EACH_MORE, 0)
+            return .None
+        }
+        guest.w64(at + EACH_MORE, 2)
+        if guest.r32(found) & 0x10 == 0 { return .Some(files_at(found + FIND_NAME)) }
+    }
+}
+
+priv fn cache_each_end(at: u64) needs { FilesSys } {
+    if at == 0 { return }
+    let _ = FilesWin.find_close(guest.r64(at + EACH_FIND))
+    guest.Kernel.free(at)
+}
+
+priv fn cache_has_ending(name: [u16], ending: str) -> bool {
+    let n = ending.len()
+    if name.len() < n { return false }
+    for i in 0..n { if name[name.len() - n + i] != ending.byte(i).to_u16() { return false } }
+    true
+}
+/// Whether it is one of the files that say who wrote the rest.
+priv fn cache_is_mark(name: [u16]) -> bool { cache_has_ending(name, ".bin") }
+
+struct CacheFile { written: u64, bytes: u64, name: Vec<u16> }
+
+/// BB_CACHE_MAX_MB limits the folder, 2048 without it, 0 for no limit: the files written longest ago go first,
+/// down to 9 tenths of it so that this is not needed at every start.
+priv fn cache_prune() needs { FilesSys } {
+    let mb: i64 = 2048
+    if files_env_text("BB_CACHE_MAX_MB") is .Some(v) {
+        if v != "" { mb = FilesWin.number(std.bytes.of_str("$v\0"), 0, 10).to_i64() }
+    }
+    if mb <= 0 { return }
+    let limit = mb.to_u64() << 20
+    let files: Vec<CacheFile> = []
+    let total: u64 = 0
+    let each = cache_each(0)
+    if each == 0 { return }
+    loop {
+        let .Some(name) = cache_next_name(each) else { break }
+        let f = each + EACH_FOUND
+        let bytes = guest.r32(f + FIND_SIZE_HIGH).to_u64() << 32 | guest.r32(f + FIND_SIZE_LOW).to_u64()
+        let written = guest.r32(f + FIND_WRITTEN + 4).to_u64() << 32 | guest.r32(f + FIND_WRITTEN).to_u64()
+        total += bytes
+        if !cache_is_mark(name) { files.push(CacheFile { written, bytes, name: move name }) }
+    }
+    cache_each_end(each)
+    if total <= limit { return }
+    files.sort_by() { (a: CacheFile, b: CacheFile) -> std.Ordering => a.written.cmp(b.written) }
+    let target = limit - limit / 10
+    let removed: u64 = 0
+    let dir = cache_dir()
+    for f in files {
+        if total <= target { break }
+        if FilesWin.delete(files_z(files_join(dir, guest.narrow(f.name)))) != 0 {
+            total -= std.num.min(total, f.bytes)
+            removed += 1
+        }
+    }
+    log(LOG_WARNING, "Render", "cache_storage.cpp:103 PruneCache", "Shader cache pruned: $removed file(s) removed, ${total >> 20} MiB left (cap ${limit >> 20} MiB)")
+}
+
+/// Opens the cache of a game: a folder with its serial below BB_CACHE_DIR, which several installations may share, or
+/// the user's cache folder.
+pub fn cache_open(serial: str) needs { FilesSys, CacheFns } {
+    if guest.r64(CACHE_OPENED) != 0 { return }
+    let root = files_env("BB_CACHE_DIR") ?? []
+    if root.len() == 0 { root = files_at(files_user(USER_CACHE)) }
+    let dir = files_join(root, serial)
+    if !files_is_dir(dir) && !files_make_dirs(dir) {
+        guest.halt("cannot make the shader cache's folder ${guest.narrow(dir)}: ${files_error(guest.Kernel.last_error())}")
+    }
+    guest.w64(CACHE_DIR, files_keep(dir))
+    guest.w64(CACHE_DRIVER, files_keep(files_join(dir, "driver.vkcache")))
+    guest.w64(CACHE_STOP, 0)
+    guest.w64(CACHE_STALE, 0)
+    cache_prune()
+    guest.w64(CACHE_THREAD, FilesWin.thread(0, 0, CacheFns.writer(), 0, 0, 0))
+    guest.w64(CACHE_OPENED, 1)
+}
+
+/// Writes what is still waiting, and closes.
+pub fn cache_close() needs { FilesSys } {
+    if guest.r64(CACHE_OPENED) == 0 { return }
+    guest.Kernel.lock(CACHE_LOCK)
+    guest.w64(CACHE_STOP, 1)
+    guest.Kernel.unlock(CACHE_LOCK)
+    guest.Kernel.wake_all(CACHE_WORK)
+    let _ = guest.Kernel.wait(guest.r64(CACHE_THREAD), 0xffff_ffff)
+    let _ = guest.Kernel.close(guest.r64(CACHE_THREAD))
+    guest.w64(CACHE_OPENED, 0)
+    if !log_on(LOG_INFO) { return }
+    if (files_env_text("BB_CACHE_STATS") ?? "").starts_with("1") {
+        let hits = guest.load64(CACHE_HITS)
+        let misses = guest.load64(CACHE_MISSES)
+        let total = hits + misses
+        let share = if total == 0 { "0.0" } else { let t = (hits * 2000 + total) / (total * 2); "${t / 10}.${t % 10}" }
+        log(LOG_INFO, "Render", "cache_storage.cpp:228 Close", "Shader cache: $hits hit(s) / $misses miss(es) ($share% reuse), ${guest.load64(CACHE_READ) >> 20} MiB read, ${guest.load64(CACHE_WRITTEN) >> 20} MiB written, dir ${guest.narrow(cache_dir())}")
+    }
+    log(LOG_INFO, "Render", "cache_storage.cpp:230 Close", "Cache dumped")
+}
+
+/// Has a copy of `bytes` at `data` written, soon and on another thread.
+pub fn cache_save(kind: u32, name: str, data: u64, bytes: u64) -> bool needs { FilesSys } {
+    if guest.r64(CACHE_OPENED) == 0 || kind > BLOB_PROFILE { return false }
+    if kind == BLOB_PROFILE && guest.r64(CACHE_STALE) != 0 && (name == "profile" || name == "build") { return true }
+    let path = cache_path(kind, name)
+    let temp = files_join(path, "")
+    temp.truncate(path.len())
+    for c in std.bytes.of_str(".tmp") { temp.push(c.to_u16()) }
+    let at = guest.Kernel.malloc(W_HEADER + bytes + (path.len() + temp.len() + 2) * 2 + 8)
+    if at == 0 { return false }
+    let words = (W_HEADER + bytes + 7) & 0xffff_ffff_ffff_fff8
+    guest.w64(at + W_NEXT, 0)
+    guest.w64(at + W_DATA, at + W_HEADER)
+    guest.w64(at + W_BYTES, bytes)
+    guest.w64(at + W_PATH, at + words)
+    guest.w64(at + W_TEMP, files_put(at + words, path))
+    let _ = files_put(guest.r64(at + W_TEMP), temp)
+    let _ = guest.Kernel.copy(at + W_HEADER, data, bytes)
+    guest.Kernel.lock(CACHE_LOCK)
+    let last = guest.r64(CACHE_LAST)
+    guest.w64(if last == 0 { CACHE_FIRST } else { last + W_NEXT }, at)
+    guest.w64(CACHE_LAST, at)
+    guest.Kernel.unlock(CACHE_LOCK)
+    guest.Kernel.wake(CACHE_WORK)
+    true
+}
+
+priv fn cache_write(w: u64) needs { FilesSys } {
+    let temp = guest.r64(w + W_TEMP)
+    // Others may read it but not write, as the C library's "wb" with _SH_DENYWR.
+    let file = FilesWin.create_at(temp, 0x4000_0000, 1, 0, 2, 0x80, 0)
+    if file == std.u64.MAX {
+        files_log_open(files_at(temp), files_error(guest.Kernel.last_error()))
+        return
+    }
+    let bytes = guest.r64(w + W_BYTES)
+    let whole = files_write(file, guest.r64(w + W_DATA), bytes)
+    let why = guest.Kernel.last_error()
+    let _ = guest.Kernel.close(file)
+    // Replaces, copies to another volume, returns when it is done.
+    if whole && FilesWin.move_at(temp, guest.r64(w + W_PATH), 11) != 0 {
+        let _ = guest.add64(CACHE_WRITTEN, bytes)
+        return
+    }
+    let _ = FilesWin.delete_at(temp)
+    if !whole { log(LOG_ERROR, "Render", "io_file.h:187 WriteSpan", "Failed to write to file, error = ${files_error(why)}") }
+}
+
+/// The thread that writes.
+@target(os: "windows")
+@c_fn("bb_gpu_cache_writer")
+pub fn cache_writer(_arg: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, FilesWin } {
+        thread_name("shadPS4:PipelineCacheIO")
+        loop {
+            guest.Kernel.lock(CACHE_LOCK)
+            while guest.r64(CACHE_FIRST) == 0 && guest.r64(CACHE_STOP) == 0 { let _ = guest.Kernel.sleep_on(CACHE_WORK, CACHE_LOCK, 0xffff_ffff, 0) }
+            let w = guest.r64(CACHE_FIRST)
+            if w != 0 {
+                guest.w64(CACHE_FIRST, guest.r64(w + W_NEXT))
+                if guest.r64(CACHE_FIRST) == 0 { guest.w64(CACHE_LAST, 0) }
+            }
+            guest.Kernel.unlock(CACHE_LOCK)
+            if w == 0 { return 0 }
+            cache_write(w)
+            guest.Kernel.free(w)
+        }
+    } }
+}
+
+/// Opens a file of the cache. `bytes` gets its size.
+priv fn cache_open_file(path: [u16], mut bytes: u64) -> u64 needs { FilesSys } {
+    let file = FilesWin.create(files_z(path), 0x8000_0000, 1, 0, 3, 0x800_0080, 0)
+    if file == std.u64.MAX {
+        let e = guest.Kernel.last_error()
+        if e != 2 && e != 3 { files_log_open(path, files_error(e)) }
+        return 0
+    }
+    if FilesWin.length(file, mut bytes) == 0 || bytes > 0x4000_0000 { let _ = guest.Kernel.close(file); return 0 }
+    file
+}
+
+/// Looks a blob up: a handle for `cache_take`, or 0.
+pub fn cache_find(kind: u32, name: str, mut bytes: u64) -> u64 needs { FilesSys } {
+    if guest.r64(CACHE_OPENED) == 0 || kind > BLOB_PROFILE { return 0 }
+    let path = cache_path(kind, name)
+    let file = cache_open_file(path, mut bytes)
+    let mark = kind == BLOB_PROFILE && name == "profile"
+    if file != 0 && !(mark && bytes == 0) { return file }
+    let _ = guest.add64(CACHE_MISSES, 1)
+    if file != 0 { let _ = guest.Kernel.close(file) }
+    if mark {
+        // Nobody knows who wrote the other files, if there are any. But when another program has the file open, it is
+        // still right: the next start reads it, so it is not replaced now.
+        if file != 0 || FilesWin.attributes(files_z(path)) == 0xffff_ffff && guest.Kernel.last_error() == 2 { cache_clear(true) }
+        else { guest.w64(CACHE_STALE, 1) }
+    }
+    0
+}
+
+/// SPIR-V begins with its number and ends with a function's end. A PC that lost its power can leave a file of
+/// the right size with nothing in it, and a driver does not have to survive that.
+priv fn cache_is_spirv(at: u64, bytes: u64) -> bool needs { std.Unsafe } {
+    bytes >= 24 && guest.r32(at) == 0x0723_0203 && guest.r32(at + (bytes & 0xffff_fffc) - 4) == 0x0001_0038
+}
+
+/// Reads the file and closes it. False when what is there is of no use.
+pub fn cache_take(kind: u32, file: u64, at: u64, bytes: u64) -> bool needs { FilesSys } {
+    let got = files_read(file, at, bytes) ?? 0
+    let _ = guest.Kernel.close(file)
+    if got != bytes || kind == BLOB_SPIRV && !cache_is_spirv(at, bytes) {
+        let _ = guest.add64(CACHE_MISSES, 1)
+        log(LOG_WARNING, "Render", "cache_storage.blood", "A damaged file in the shader cache is not used")
+        return false
+    }
+    let _ = guest.add64(CACHE_HITS, 1)
+    let _ = guest.add64(CACHE_READ, bytes)
+    true
+}
+
+/// Removes everything but the driver's cache, which belongs to the GPU and not to a build. The marks go last: until
+/// then they are wrong, and the next start clears again. `quiet` when there is probably nothing.
+pub fn cache_clear(quiet: bool) needs { FilesSys } {
+    if guest.r64(CACHE_OPENED) == 0 { return }
+    let each = cache_each(0)
+    let dir = cache_dir()
+    let marks: Vec<Vec<u16>> = []
+    let removed: u64 = 0
+    let kept: u64 = 0
+    while each != 0 {
+        let .Some(name) = cache_next_name(each) else { break }
+        if cache_has_ending(name, ".vkcache") { continue }
+        let path = files_z(files_join(dir, guest.narrow(name)))
+        if cache_is_mark(name) { marks.push(move path) }
+        else if FilesWin.delete(path) != 0 { removed += 1 } else { kept += 1 }
+    }
+    cache_each_end(each)
+    guest.w64(CACHE_STALE, kept)
+    if kept == 0 { for m in marks { if FilesWin.delete(m) != 0 { removed += 1 } } }
+    if quiet && removed == 0 && kept == 0 { return }
+    log(LOG_WARNING, "Render", "cache_storage.cpp:402 Clear", "Pipeline cache cleared ($removed files): it is rebuilt for this build")
+}
+
+// For C++ (host/ported_gpu/cache_storage.cpp).
+
+priv fn cache_name(at: u64, n: u64) -> str needs { guest.Sys } { std.text.from_utf8_lossy(guest.bytes(at, n)) }
+
+@target(os: "windows")
+@c_fn("bb_gpu_cache_open")
+pub fn cache_open_c(serial: u64, n: u64) { provide { std.Unsafe } { provide { guest.Os, FilesWin, CacheFns } { cache_open(cache_name(serial, n)) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_cache_close")
+pub fn cache_close_c() { provide { std.Unsafe } { provide { guest.Os, FilesWin } { cache_close() } } }
+@target(os: "windows")
+@c_fn("bb_gpu_cache_clear")
+pub fn cache_clear_c() { provide { std.Unsafe } { provide { guest.Os, FilesWin } { cache_clear(false) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_cache_save")
+pub fn cache_save_c(kind: u32, name: u64, n: u64, data: u64, bytes: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, FilesWin } { if cache_save(kind, cache_name(name, n), data, bytes) { 1 } else { 0 } } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_cache_find")
+pub fn cache_find_c(kind: u32, name: u64, n: u64, bytes: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, FilesWin } {
+        let size: u64 = 0
+        let file = cache_find(kind, cache_name(name, n), mut size)
+        guest.w64(bytes, size)
+        file
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_cache_take")
+pub fn cache_take_c(kind: u32, file: u64, at: u64, bytes: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, FilesWin } { if cache_take(kind, file, at, bytes) { 1 } else { 0 } } }
+}
+/// All blobs of a kind: `each`, `next` until it gives 0, `each_end`. What `next` gives is for `cache_take`.
+@target(os: "windows")
+@c_fn("bb_gpu_cache_each")
+pub fn cache_each_c(kind: u32) -> u64 { provide { std.Unsafe } { provide { guest.Os, FilesWin } { if kind > BLOB_PROFILE { 0 } else { cache_each(kind) } } } }
+@target(os: "windows")
+@c_fn("bb_gpu_cache_next")
+pub fn cache_next_c(each: u64, bytes: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, FilesWin } {
+        if each == 0 { return 0 }
+        let ending = CACHE_ENDINGS[guest.r32(each + EACH_KIND).to_u64()]
+        let dir = cache_dir()
+        loop {
+            let .Some(name) = cache_next_name(each) else { return 0 }
+            if !cache_has_ending(name, ending) { continue }
+            let size: u64 = 0
+            let file = cache_open_file(files_join(dir, guest.narrow(name)), mut size)
+            if file == 0 { continue }
+            guest.w64(bytes, size)
+            return file
+        }
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_cache_each_end")
+pub fn cache_each_end_c(each: u64) { provide { std.Unsafe } { provide { guest.Os, FilesWin } { cache_each_end(each) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_cache_driver")
+pub fn cache_driver_c() -> u64 { provide { std.Unsafe } { guest.r64(CACHE_DRIVER) } }
+
+@target(os: "windows")
+pub shareable extern service CacheFns {
+    @c_symbol("bb_gpu_cache_writer") fn writer() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_cache_open") fn open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_cache_close") fn close() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_cache_clear") fn clear() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_cache_save") fn save() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_cache_find") fn find() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_cache_take") fn take() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_cache_each") fn each() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_cache_next") fn next() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_cache_each_end") fn each_end() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_cache_driver") fn driver() -> std.ffi.CFn<u64>;
+}
+
+pub fn cache_ports() -> Vec<guest.Port> needs { CacheFns } {
+    [
+        guest.Port { name: "gpu_cache_open", at: CacheFns.open().raw() }
+        guest.Port { name: "gpu_cache_close", at: CacheFns.close().raw() }
+        guest.Port { name: "gpu_cache_clear", at: CacheFns.clear().raw() }
+        guest.Port { name: "gpu_cache_save", at: CacheFns.save().raw() }
+        guest.Port { name: "gpu_cache_find", at: CacheFns.find().raw() }
+        guest.Port { name: "gpu_cache_take", at: CacheFns.take().raw() }
+        guest.Port { name: "gpu_cache_each", at: CacheFns.each().raw() }
+        guest.Port { name: "gpu_cache_next", at: CacheFns.next().raw() }
+        guest.Port { name: "gpu_cache_each_end", at: CacheFns.each_end().raw() }
+        guest.Port { name: "gpu_cache_driver", at: CacheFns.driver().raw() }
+    ]
+}
