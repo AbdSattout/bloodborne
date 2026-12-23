@@ -26,6 +26,10 @@
 #ifndef TEXTURES_WATCH
 #define TEXTURES_WATCH nullptr
 #endif
+// Whether buffers wrote there: gpu/dirty.blood directly.
+#ifndef TEXTURES_GPU_MODIFIED
+#define TEXTURES_GPU_MODIFIED nullptr
+#endif
 
 namespace VideoCore {
 BLOOD(void, gpu_textures_open, (TextureCache * cache, const void *outside))
@@ -111,7 +115,7 @@ TextureCache::TextureCache(const Vulkan::Instance &instance_, Vulkan::Scheduler 
         void (*end_rendering)(Scheduler *) = [](Scheduler *s) { s->EndRendering(); };
         u64 (*front_uploads)(Scheduler *) = [](Scheduler *s) -> u64 { return s->FrontUploads(); };
         void (*wait_submitted)(Scheduler *) = [](Scheduler *s) { s->WaitSubmitted(); };
-        u64 (*gpu_modified)(BufferCache *, u64, u64) = [](BufferCache *b, u64 at, u64 size) -> u64 { return b->IsRegionGpuModified(at, size); };
+        u64 (*gpu_modified)(BufferCache *, u64, u64) = TEXTURES_GPU_MODIFIED;
         const Buffer *(*source)(TextureCache *, const ImageInfo *, u64, u64 *) = [](TextureCache *c, const ImageInfo *info, u64 front, u64 *at) {
             const auto [linear, offset] = c->buffer_cache.ObtainBufferForImage(info->guest_address, info->guest_size);
             const auto [buffer, where] = c->tile_manager.DetileImage(linear, offset, *info, front != 0);
