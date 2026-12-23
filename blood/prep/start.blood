@@ -1,0 +1,457 @@
+/// One start of the game: what it needs is made from the player's files, the game runs, and the view of its folder is
+/// taken away again. The launcher says where everything is and what is wanted in BB_… variables, as for the
+/// original's run.py, whose steps and messages these are.
+namespace prep
+
+/// Held from here to the end of the game: the launcher looks for it, and a second start ends at once. BB_GAME_MUTEX
+/// names another one, for tests that run beside a game.
+const GAME_MUTEX: str = "Local\\bbport-game"
+
+/// The 1.09 executable with another frame rate patch in it, whose change to the menus crashes them.
+const LANCE_IMAGE: str = "bbc91f4dff6bc3118b039464289e39878a8fdfc802a07fab9d5fe84d935a676f"
+
+/// Everything a start may use.
+pub bundle All = { Disk, win.Os, std.Unsafe, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, Machine }
+
+/// To the log. One that cannot be written (a full drive) is no reason not to play.
+priv fn say(notes: Vec<str>) needs { std.sys.Stdio } { for n in notes { try { std.sys.Stdio.write_out("$n\n")? } catch { _ => {} } } }
+
+/// What the steps know: the port's folder, the data's and what is made in it, the player's game (as it is on the
+/// drive), and its system folder.
+priv struct Places { port: str, data: str, out: str, config: str, game: str, system: str, probe: str }
+
+/// The program's exit code: the game's own, 1 when it could not be started.
+pub fn start(args: Vec<str>) -> u32 needs { All } {
+    let rest = args.clone()
+    let again = args.len() >= 2 && args[0] == "--after"
+    if again {
+        // The game asked for a restart: it ends first.
+        wait_for((std.num.parse_u64(args[1]) ?? 0).to_u32())
+        rest = args[2..].to_vec()
+    }
+    let env = read_env()
+    let mutex = if env.of("BB_GAME_MUTEX") == "" { GAME_MUTEX.clone() } else { env.of("BB_GAME_MUTEX") }
+    let _ = win.Api.create_mutex(0, 0, win.wide(mutex).view_of())
+    if win.Api.last_error() == 183 && !again {
+        say(["Start: another start of the game is being prepared or runs; this one ends"])
+        return 0
+    }
+    let view: Option<str> = .None
+    let code = try {
+        let p = find_places(mut env)?
+        // All that is made for it is freed before the game runs.
+        let line = prepare(p, mut env, again, rest, mut view)?
+        play(line, p.port)?
+    } catch { Trouble { why } => { std.sys.Stdio.eprintln(why); 1 } }
+    if view is .Some(v) { let _ = remove(v) }
+    code
+}
+
+priv fn whole(path: str, base: str) -> str { if path.contains(":") || path.starts_with("\\\\") { path.replace("/", "\\") } else { "$base\\${path.replace("/", "\\")}" } }
+
+/// A path as Windows resolves it, without the mark for long ones.
+priv fn plain_path(p: str) -> str { if p.starts_with("\\\\?\\") && !p.starts_with("\\\\?\\UNC") { p[4..p.len()].clone() } else { p.clone() } }
+
+/// Finds the folders, and says what is missing.
+priv fn find_places(mut env: Env) -> Places needs { All } fails { Trouble } {
+    // This program is in the port's bin folder; while it is worked on, the port is where it is started.
+    let port = folder_of(folder_of(win.program_path()))
+    if !is_file("$port\\patches\\Bloodborne.xml") { port = plain_path(std.sys.Fs.resolve(".") ?? port.clone()) }
+    let limits: Vec<str> = []
+    for name in ["VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_ADD_DRIVER_FILES", "VK_LOADER_DRIVERS_SELECT", "VK_LOADER_DRIVERS_DISABLE"] { if env.of(name) != "" { limits.push("$name=${env.of(name)}") } }
+    if limits.len() > 0 { let all = limits[0].clone(); for i in 1..limits.len() { all.push("; ${limits[i]}") }; say(["Vulkan: the drivers it loads are limited by $all"]) }
+    let data = if env.of("BB_DATA_DIR") == "" { port.clone() } else { whole(env.of("BB_DATA_DIR"), port) }
+    let out = "$data\\out"
+    make_folder(out)?
+    env.start_as("BB_CONFIG", "$data\\bbport.ini")
+    env.start_as("BB_FSR4VK_DIR", "$data\\fsr4vk")
+    for version in ["411", "412"] { if !env.has("BB_FSR${version}_DIR") && !is_folder("$port\\fsr4_$version") && is_folder("$data\\fsr4_$version") { env.set("BB_FSR${version}_DIR", "$data\\fsr4_$version") } }
+    let probe = if env.of("BB_PROBE") == "" { "$port\\bin\\bb-blood.exe" } else { whole(env.of("BB_PROBE"), port) }
+    if !is_file(probe) { fail Trouble { why: "${last_part(probe)} is missing from ${folder_of(probe)}: an antivirus has probably moved it to its quarantine. Restore it there and add that folder to the antivirus's exclusions, or install this program again." } }
+    if !is_file("$port\\patches\\Bloodborne.xml") { fail Trouble { why: "The original port's files are missing from $port (patches\\Bloodborne.xml): delete that folder, and the launcher downloads it again." } }
+    let game = env.of("BB_GAME_DIR")
+    if game == "" { fail Trouble { why: "No game folder is chosen (BB_GAME_DIR)." } }
+    game = whole(game, port)
+    while game.ends_with("\\") && !game.ends_with(":\\") { game = game[0..game.len() - 1].clone() }
+    if !is_file("$game\\eboot.bin") { fail Trouble { why: "No eboot.bin in $game (set BB_GAME_DIR)." } }
+    // Where it is on the drive: links to its files are made from there.
+    game = plain_path(std.sys.Fs.resolve(game) ?? game.clone())
+    // PKG tools name the system folder Sc0, in the game's folder or beside it.
+    let system = "$game\\sce_sys"
+    for s in ["$game\\Sc0", "${folder_of(game)}\\Sc0"] { if !is_file("$system\\param.sfo") && is_file("$s\\param.sfo") { system = s.clone() } }
+    let missing: Vec<str> = []
+    if !is_folder("$game\\sce_module") { missing.push("sce_module") }
+    if !is_file("$system\\param.sfo") { missing.push("sce_sys") }
+    if missing.len() > 0 {
+        let all = missing[0].clone()
+        if missing.len() > 1 { all.push(" / ${missing[1]}") }
+        fail Trouble { why: "The game folder $game has no $all: the game was not unpacked completely. Unpack the base game into a new, empty folder again and copy the 1.09 update over it." }
+    }
+    Places { port, data, out, config: whole(env.of("BB_CONFIG"), port), game, system, probe }
+}
+
+/// The settings the launcher and the game's own menu share, read again at every start: a restart inherits the
+/// variables of the start before.
+priv fn share_settings(mut env: Env, s: Settings) needs { All } {
+    if env.of("BB_SHARED_GRAPHICS_CONFIG") != "1" { return }
+    let twelve = s.is("fsr411_backend", "dx12")
+    env.set("BB_FSR411_BACKEND", if twelve { "dx12" } else { "vk" })
+    env.set("BB_FSR411_NATIVE", if twelve { "1" } else { "0" })
+    let fsr = match s.of("upscaler") ?? "fsr4" { "fsr3" | "fsr4" | "fsr411" | "fsr412" => true, _ => false }
+    env.set("BB_OBJECT_MOTION_CACHE", if fsr && s.is("object_motion_cache", "1") && (s.of("object_motion") ?? "1") == "1" { "1" } else { "0" })
+    let rate = s.of("fps_mode") ?? ""
+    if rate == "30" || rate == "60" || rate == "90" || rate == "uncap" { env.set("BB_FPS", rate) }
+    if s.of("frame_cap") is .Some(cap) { if is_digits(cap) { env.set("BB_FPS_LIMIT", cap) } else { env.unset("BB_FPS_LIMIT") } }
+}
+
+/// The game's executable, read and named by its hashes.
+priv struct Main { module: Module, image: Vec<u8>, bytes: u64 }
+
+priv fn read_main(game: str) -> Main needs { Disk, std.tasks.Tasks } fails { Trouble } {
+    let d = read_file("$game\\eboot.bin")?
+    try {
+        let program = read_program(d.view_of())?
+        let image = program.image()?
+        let (own, of_image) = all { sha256(d.view_of()), sha256(image.view_of()) }
+        Main { module: Module { file: "eboot.bin", link: program.linkage("eboot.bin")?, program, sha256: own, image_sha256: of_image }, image, bytes: d.len() }
+    } catch { Trouble { why } => fail Trouble { why: "prepare failed: ${if why.contains("eboot.bin") { why.clone() } else { "eboot.bin: $why" }}. Copy eboot.bin from a clean dump of the 1.09 update into the game folder." } }
+}
+
+/// What a step did: its lines for the log, and whether it could.
+priv struct Did { notes: Vec<str> = [], done: bool = true }
+
+/// Makes everything and returns the command line that starts the game. `view`: the folder to remove afterwards.
+priv fn prepare(p: Places, mut env: Env, again: bool, args: Vec<str>, mut view: Option<str>) -> str needs { All } fails { Trouble } {
+    let s = read_settings(p.config)
+    share_settings(mut env, s)
+    let force = env.of("BB_FORCE_PATCHES") != ""
+    let file = try { read_patches(read_file("${p.port}\\patches\\Bloodborne.xml")?.view_of())? } catch { Trouble { why } => fail Trouble { why: "patches\\Bloodborne.xml: $why" } }
+    let sfo = try { read_sfo(read_file("${p.system}\\param.sfo")?.view_of())? } catch { Trouble { why } => fail Trouble { why: "${p.system}\\param.sfo: $why" } }
+    let main = read_main(p.game)?
+    let g = file.groups(main.module.program)?
+    // Game of the Year discs have the 1.09 code under the number 01.00.
+    let version = if g.any() { "01.09" } else { sfo_text(sfo, "APP_VER") ?? "01.09" }
+    if main.module.image_sha256 != CLEAN_IMAGE && env.of("BB_SKIP_GAME_CHECK") != "1" {
+        let notes: Vec<str> = []
+        let back = version == "01.09" && restore_eboot(p.game, p.port, mut notes)
+        say(notes)
+        if back { main = read_main(p.game)?; g = file.groups(main.module.program)? }
+        else if main.module.image_sha256 == LANCE_IMAGE {
+            fail Trouble { why: "This eboot.bin has Lance McDonald's 60 fps patch applied to it, which crashes the game when the gestures menu opens (the port has its own 60 fps): copy eboot.bin from a clean dump of the 1.09 update into the game folder, replacing this one. BB_SKIP_GAME_CHECK=1 starts it anyway." }
+        }
+    }
+    let early: Vec<str> = []
+    remove_old_views(p.game, p.out, mut early)
+    if force { g = ALL_GROUPS; version = "01.09" }
+    else if version != "01.09" { g = Groups {}; early.push("Game version $version: community patches need 01.09; 30 FPS, no effect patches") }
+    else if !g.any() { early.push("Game files: eboot.bin is not the 01.09 build the community patches were made for; 30 FPS, no effect patches, no ultrawide or output resolution patch") }
+    else if !g.all() { early.push("Game files: eboot.bin is modified, not the clean 01.09 build: its ${g.others().text()} code differs, so those options are off; ${g.text()} work") }
+    say(early)
+
+    let old_cpu = translates(if env.has("BB_LEGACY_CPU") { env.of("BB_LEGACY_CPU") } else { s.of("legacy_cpu") ?? "" })
+    let zones = env.of("BB_RED_ZONE") != "0"
+    let trial = env.of("BB_CONTENT_SKU") == "trial"
+    let known = version == "01.09"
+    let (layers, linked, icons) = all {
+        make_layers(p, s, known, g.resolution)
+        link_game(p, main, sfo, old_cpu, zones, trial)
+        try { let notes: Vec<str> = []; write_icons("${p.out}\\trophy_icons", p.game, mut notes)?; Did { notes } } catch { Trouble { why } => Did { notes: ["Trophy pictures for the pop-up: $why"], done: false } }
+    }
+    say(layers.notes)
+    let (quit, rebirth) = (layers.quit, layers.rebirth)
+    if s.on("rebirth") && known { env.set("BB_REBIRTH_WEAPONS", "${p.out}\\rebirth-weapons.txt") }
+
+    // The game's folder with the layers and the mods in it.
+    let notes: Vec<str> = []
+    let mods_folder = if env.of("BB_MODS_DIR") == "" { "${p.data}\\mods" } else { env.of("BB_MODS_DIR") }
+    let chosen = if env.of("BB_MODS_CONFIG") == "" { "${p.data}\\mods.json" } else { env.of("BB_MODS_CONFIG") }
+    let on = (if env.has("BB_MODS_ENABLED") { env.of("BB_MODS_ENABLED") } else { "1" }) == "1"
+    try { view = make_view(p.game, p.out, mod_folders(p.game, layers.folders, mods_folder, chosen, on)?, mut notes)? } catch { Trouble { why } => {
+        notes.push(why)
+        notes.push("Mods: the game view could not be made; starting without Quit to Desktop and the HUD layout")
+        quit = false
+        rebirth = false
+        view = make_view(p.game, p.out, mod_folders(p.game, [], mods_folder, chosen, on)?, mut notes)?
+    } }
+    if last_part(p.system) != "sce_sys" { view = .Some(system_view(p.game, view, p.system, p.out, mut notes)?) }
+    say(notes)
+    let shown = if view is .Some(v) { v.clone() } else { p.game.clone() }
+    if !quit { env.set("BB_QUIT_TO_DESKTOP", "0"); env.set("BB_PC_MENU", "0") }
+    if !rebirth { env.set("BB_REBIRTH", "0") }
+
+    say(linked.notes)
+    if !linked.done { fail Trouble { why: linked.why } }
+    if old_cpu { env.set("BB_CPU_COMPAT", "1") } else { env.unset("BB_CPU_COMPAT") }
+
+    let sized: Vec<str> = []
+    let fps = if g.fps { if env.of("BB_FPS") == "" { "uncap" } else { env.of("BB_FPS") } } else { "30" }
+    choose_sizes(p, s, g.resolution, mut env, mut sized)
+    say(sized)
+    let catalog = "${p.port}\\data\\local_chalice\\catalog.bin"
+    if is_file(catalog) { env.start_as("BB_LOCAL_CHALICE_CATALOG", catalog) }
+    try { write_text("${p.out}\\trophies.tsv", trophy_texts())?; env.set("BB_TROPHY_TEXT", "${p.out}\\trophies.tsv") } catch { Trouble { why } => say(["Trophy names for the pop-up: $why"]) }
+    if icons.done { env.set("BB_TROPHY_ICONS", "${p.out}\\trophy_icons") }
+    say(icons.notes)
+
+    let off: Vec<str> = []
+    for name in ["BB_CLOTH_TIME", "BB_STEADY_CLOTH", "BB_FOLIAGE_TIME", "BB_AIR_DRAG", "BB_EFFECT_TIME", "BB_CRASH_GUARDS"] { if env.of(name) == "0" { off.push(name.clone()) } }
+    let extra = env.of("BB_PATCHES")
+    let language = if env.of("BB_LANGUAGE") == "" { s.of("language") ?? "" } else { env.of("BB_LANGUAGE") }
+    if (language == "10" || language == "11") && !extra.contains("Unlock Game Region") { extra = "$extra;Unlock Game Region" }
+    let notes: Vec<str> = []
+    let made = patches(file, main.module.program, Order {
+        groups: g, version, fps: fps.clone(), extra, scene: size_of(env.of("BB_RENDER_RES")), output: size_of(env.of("BB_OUTPUT_RES")), game: shown.clone()
+        folder: if env.of("BB_PATCHES_DIR") == "" { "${p.data}\\patches" } else { env.of("BB_PATCHES_DIR") }
+        chosen: if env.of("BB_PATCHES_CONFIG") == "" { "${p.data}\\patches.json" } else { env.of("BB_PATCHES_CONFIG") }
+        own: "${p.port}\\patches\\Bloodborne.xml", online: env.of("BB_ONLINE") == "1"
+        quit: env.of("BB_QUIT_TO_DESKTOP") != "0", pc: env.of("BB_PC_MENU") != "0", rebirth: env.of("BB_REBIRTH") != "0", off
+    }, s, mut notes)?
+    write_file("${p.out}\\patches.bin", made.view_of())?
+    say(notes)
+    // The frame clock for the frame rate. One set by hand is kept; one from the start before is not.
+    if env.of("BB_AUTO_VBLANK") == "1" || env.of("BB_VBLANK_HZ") == "" {
+        env.set("BB_VBLANK_HZ", match fps { "uncap" => "0", "90" => "90", _ => "60" })
+        env.set("BB_AUTO_VBLANK", "1")
+    }
+
+    let notes: Vec<str> = []
+    let user = user_folder(p, mut env, mut notes)?
+    writable_saves(user, mut notes)
+    if env.of("BB_SAVE_BACKUPS") == "1" && !again { backup_saves(user, mut notes) }
+    repair_saves(user, mut notes)
+    say(notes)
+    let restart: Vec<str> = [win.program_path(), "--after", "${System.process_id()}"]
+    for a in args { restart.push(a.clone()) }
+    env.set("BB_RESTART_COMMAND", command_line(restart))
+    let command: Vec<str> = [
+        p.probe.clone(), "${p.out}\\boot-linked.bin", "--content-profile", "${p.out}\\content.bin", "--patches", "${p.out}\\patches.bin", "--app0", shown, "--user", user
+        "--timeout", if env.of("BB_TIMEOUT") == "" { "0" } else { env.of("BB_TIMEOUT") }
+    ]
+    for a in args { command.push(a.clone()) }
+    command_line(command)
+}
+
+/// The saves' folder. The player's own is never made anew: on a drive that is not connected an empty one would show
+/// no characters. The caches go beside the saves, also when their own folder cannot be had.
+priv fn user_folder(p: Places, mut env: Env, mut notes: Vec<str>) -> str needs { All } fails { Trouble } {
+    let own = env.of("BB_USER_DIR")
+    let user = if own == "" { "${p.data}\\user" } else { whole(own, p.port) }
+    if own != "" && !is_folder(user) { fail Trouble { why: "The saves folder $user is not there: its drive is not connected, or the folder was renamed or moved. Connect the drive, or choose the saves folder again in the launcher (Saves)." } }
+    make_folder(user)?
+    let cache = env.of("BB_GPU_USER_DIR")
+    if cache != "" { try { make_folder(cache)? } catch { Trouble { why } => { notes.push("Cache: $cache cannot be used ($why); the caches go to $user this time"); env.set("BB_GPU_USER_DIR", user) } } }
+    env.start_as("BB_GPU_USER_DIR", user)
+    user
+}
+
+// ---- the layers
+
+priv struct Layers { notes: Vec<str>, folders: Vec<(str, str)>, quit: bool, rebirth: bool }
+
+/// Writes a layer; when that fails it is taken away whole.
+priv fn put_layer(l: Layer, out: str, mut d: Did) needs { Disk } {
+    let folder = "$out\\${l.name}"
+    try { l.write(folder)? } catch { Trouble { why } => { let _ = remove(folder); d.notes.push(why); d.done = false } }
+}
+
+priv fn make_layers(p: Places, s: Settings, known: bool, resolution: bool) -> Layers needs { Disk, std.tasks.Tasks } {
+    let out = p.out.clone()
+    for name in ["quit_text", "rebirth", "bbsc_items", "hud_layout"] { let _ = remove("$out\\$name") }
+    let (quit, pc) = (s.first("quit_to_desktop") != "0", s.first("pc_menu") != "0")
+    let reborn = known && s.first("rebirth") != "0"
+    let canvas = hud_canvas(s.output()).width
+    let fov = s.first("fov")
+    let (menus, items, view) = all {
+        make_menus(p.game, out, known && (quit || pc), quit, pc, reborn, if resolution { canvas } else { HD.width }, s.first("hud_position"))
+        {
+            let d = Did {}
+            try { put_layer(items_layer(p.game, mut d.notes)?, out, mut d) } catch { Trouble { why } => { d.notes.push("BBSC items: $why"); d.done = false } }
+            d
+        }
+        make_fov(p.game, out, fov)
+    }
+    let notes: Vec<str> = []
+    for all in [menus.0.notes, menus.1.notes, items.notes, menus.2.notes, view.notes] { for n in all { notes.push(n.clone()) } }
+    let folders: Vec<(str, str)> = []
+    for name in ["quit_text", "rebirth", "bbsc_items", "hud_layout", "fov"] { if is_folder("$out\\$name") { folders.push((name.clone(), "$out\\$name")) } }
+    Layers { notes, folders, quit: menus.0.done, rebirth: menus.1.done }
+}
+
+/// The first line key=value of the settings, "" without one.
+pub fn Settings.first(s: Settings, key: str) -> str { setting(s.text, key) ?? "" }
+
+/// Quit to Desktop's and PC Settings' texts, and what builds on them: Rebirth at the Doll, and the wide HUD.
+priv fn make_menus(game: str, out: str, texts: bool, quit: bool, pc: bool, reborn: bool, canvas: u64, position: str) -> (Did, Did, Did) needs { Disk, std.tasks.Tasks } {
+    let (a, b, c) = (Did {}, Did {}, Did {})
+    let menus: Option<Menus> = .None
+    if texts {
+        try { let m = menu_layer(game, quit, pc, mut a.notes)?; put_layer(m.layer, out, mut a); if a.done { menus = .Some(move m) } }
+        catch { Trouble { why } => { a.notes.push("Quit to Desktop: $why"); a.done = false } }
+        if !a.done { a.notes.push("Quit to Desktop: its menu texts could not be written; the game starts without it") }
+    }
+    let (b, c) = all {
+        {
+            let d = Did {}
+            if reborn {
+                try {
+                    put_layer(rebirth_layer(game, menus, mut d.notes)?, out, mut d)
+                    let (needs_, n) = weapon_needs(game)?
+                    write_text("$out\\rebirth-weapons.txt", needs_)?
+                    d.notes.push("Rebirth: requirements of $n weapons")
+                } catch { Trouble { why } => { d.notes.push("Rebirth: $why"); d.done = false } }
+                if !d.done { let _ = remove("$out\\rebirth"); d.notes.push("Rebirth: the Doll's script could not be written; the game starts without it") }
+            }
+            d
+        }
+        {
+            let d = Did {}
+            if canvas != HD.width {
+                let at = if is_digits(position) { std.num.min(std.num.parse_u64(position) ?? 100, 100) } else { 100 }
+                put_layer(hud_layer(game, canvas, at, menus, mut d.notes), out, mut d)
+                if !d.done { d.notes.push("HUD layout: its menu files could not be written; the HUD stays in the centre") }
+            }
+            d
+        }
+    }
+    (a, b, c)
+}
+
+/// The angles the camera's table can take, in degrees.
+const LEAST_FOV: u64 = 30
+const MOST_FOV: u64 = 90
+const CAMERAS: str = "dvdroot_ps4\\param\\gameparam\\gameparam.parambnd.dcx"
+
+/// The field of view: kept from the start before while the setting and the game's file are the same.
+priv fn make_fov(game: str, out: str, wanted: str) -> Did needs { Disk } {
+    let d = Did {}
+    let folder = "$out\\fov"
+    let angle = if is_digits(wanted) { std.num.parse_u64(wanted) ?? 43 } else { 43 }
+    if angle == 43 { let _ = remove(folder); return d }
+    try {
+        let fov = std.num.clamp(angle, LEAST_FOV, MOST_FOV)
+        let table = read_file("$game\\$CAMERAS")?
+        let key = fov_key(fov, table.view_of())
+        let stamp = "$folder\\fov.stamp"
+        if is_file("$folder\\$CAMERAS") && is_file(stamp) { if std.text.from_utf8_lossy(read_file(stamp)?.view_of()) == key { d.notes.push("Field of view: $fov degrees (kept)"); return d } }
+        let _ = remove(folder)
+        let (made, n) = fov_table(table.view_of(), fov)?
+        make_folder(folder_of("$folder\\$CAMERAS"))?
+        write_file("$folder\\$CAMERAS", made.view_of())?
+        write_text(stamp, key)?
+        d.notes.push("Field of view: $fov degrees ($n cameras)")
+    } catch { Trouble { why } => {
+        let _ = remove(folder)
+        d.done = false
+        d.notes.push("Field of view: $why; the game keeps its own")
+        d.notes.push("Field of view: its camera table could not be written; the game keeps its own")
+    } }
+    d
+}
+
+// ---- the linked image
+
+priv struct Linking { notes: Vec<str>, done: bool, why: str }
+
+/// The game's image with its modules, what is known of them (analysis.json, link.json), and its contents' profile.
+priv fn link_game(p: Places, main: Main, sfo: Vec<(str, Setting)>, old_cpu: bool, zones: bool, trial: bool) -> Linking needs { Disk, std.tasks.Tasks } {
+    let notes: Vec<str> = []
+    try {
+        let m = main.module
+        let (libc, fios) = all { read_module("${p.game}\\sce_module\\libc.prx", "sce_module/libc.prx")?, read_module("${p.game}\\sce_module\\libSceFios2.prx", "sce_module/libSceFios2.prx")? }
+        let evidence = libc_evidence(libc)?
+        let counts = Map.new<u64, u64>()
+        let l = start_link(m, main.image.clone(), mut counts)?
+        let bundled = files("${p.game}\\sce_module")
+        for n in folders("${p.game}\\sce_module") { bundled.push(n.clone()) }
+        bundled.sort()
+        write_file("${p.out}\\analysis.json", windows_lines(analysis(m, l.image.len(), l.names, counts, sfo, evidence, bundled, main.bytes).view_of()).view_of())?
+        let total: u64 = 0
+        for (_, n) in counts.entries() { total += n }
+        let missing: Vec<str> = []
+        for i in m.program.missing { missing.push("$i") }
+        notes.push("${sfo_text(sfo, "TITLE") ?? ""} | entry=${hex_number(m.program.entry)} | image=${grouped(l.image.len())} bytes")
+        notes.push("${l.names.len()} imported symbols; ${grouped(total)} relocations; ${m.link.needed.len()} required modules")
+        notes.push("Unavailable non-loadable metadata headers: [${listed(missing)}]; not a byte-exact ELF reconstruction")
+        notes.push("Output: ${p.out}")
+        notes.push("libc _init_env verified RET: ${if evidence.plain_init { "True" } else { "False" }}")
+        let sites = "${p.port}\\patches\\redzone.json"
+        let zone_sites: Option<Vec<u8>> = if zones && is_file(sites) { .Some(read_file(sites)?) } else { .None }
+        let plan: Option<Vec<u8>> = if old_cpu { .Some(read_file("${p.port}\\tools\\legacy-cpu-plan.json")?) } else { .None }
+        let modules: Vec<Module> = [move libc, move fios]
+        let r = link_all(m, move l, mut modules, zone_sites, plan, mut notes)?
+        write_file("${p.out}\\link.json", r.text.write(true).view_of())?
+        write_file("${p.out}\\boot-linked.bin", r.linked.file(m, evidence.plain_init)?.view_of())?
+        let c = contents(sfo, trial)?
+        write_file("${p.out}\\content.bin", c.data.view_of())?
+        write_file("${p.out}\\content-profile.json", c.text.view_of())?
+        notes.push(c.note)
+        Linking { notes, done: true, why: "" }
+    } catch { Trouble { why } => Linking { notes, done: false, why: "prepare failed: $why" } }
+}
+
+// ---- the picture's sizes
+
+/// Cards with less memory than this get smaller targets: 4 and 6 GB ones, not 8.
+const SMALL_CARD: u64 = 6656
+
+/// The scene's and the output's size for the patches, or that the game changes sizes while it runs.
+priv fn choose_sizes(p: Places, s: Settings, patched: bool, mut env: Env, mut notes: Vec<str>) needs { All } {
+    // Those of the start before are chosen again.
+    if env.of("BB_AUTO_RENDER_RES") == "1" { for k in ["BB_RENDER_RES", "BB_OUTPUT_RES", "BB_AUTO_RENDER_RES"] { env.unset(k) } }
+    let ask = "${folder_of(p.probe)}\\bb-gpu-capabilities.exe"
+    let scaled: Option<(Size, Size)> = .None
+    if env.of("BB_RENDER_RES") == "" { scaled = s.scaled() }
+    let live = false
+    if scaled is .Some((_, out)) {
+        let wish = if env.of("BB_LIVE_RES") != "" { env.of("BB_LIVE_RES") } else { s.first("live_resolution") }
+        if wish == "auto" && (out.width > HD.width || out.height > HD.height) && s.first("effect_dof") != "0" {
+            wish = "0"
+            notes.push("Output ${out.text()}: live resolution auto: startup patch (depth of field blurs live scenes above 1080p; live_resolution=1 forces live changes)")
+        }
+        if wish == "auto" { wish = answer(command_line([ask.clone(), "--live-resolution"]), p.port) }
+        live = wish == "1" || !patched
+        // A wide or sharp interface needs the patch.
+        let ui = s.interface(out)
+        if patched && ui != HD {
+            live = false
+            env.set("BB_UI_RES", ui.text())
+            notes.push(if hud_canvas(out) != HD { "Output ${out.text()}: ultrawide, HUD ${ui.text()}" } else { "Output ${out.text()}: Sharp UI, menus and HUD drawn at ${ui.text()}" })
+        }
+    }
+    if live || scaled.is_none() { env.unset("BB_UI_RES") }
+    if scaled is .Some((scene, out)) {
+        if live { notes.push("Output ${out.text()}: live resolution changes (live_resolution=0: startup patch)") }
+        else {
+            env.set("BB_RENDER_RES", scene.text())
+            env.set("BB_OUTPUT_RES", out.text())
+            env.set("BB_AUTO_RENDER_RES", "1")
+            env.start_as("BB_DMEM_MB", "9152")
+            notes.push("Output ${out.text()}: scene ${scene.text()}, direct memory ${env.of("BB_DMEM_MB")} MiB (live_resolution=1: live changes)")
+        }
+    }
+    let memory = small_card(env, ask, p.port)
+    if memory == 0 { return }
+    env.start_as("BB_GC_BUDGET_MB", "${std.num.max(2048u64, memory.saturating_sub(600))}")
+    let said = "texture budget ${env.of("BB_GC_BUDGET_MB")} MiB"
+    let wants_live = (if env.of("BB_LIVE_RES") != "" { env.of("BB_LIVE_RES") } else { s.first("live_resolution") }) == "1"
+    if patched && scaled.is_none() && env.of("BB_RENDER_RES") == "" && !wants_live && s.first("upscaler") != "taa" {
+        if s.preset_size() is .Some(size) {
+            env.set("BB_RENDER_RES", size.text())
+            env.set("BB_AUTO_RENDER_RES", "1")
+            said.push(", scene ${size.text()} patched at start (live_resolution=1: live changes)")
+            // On four cores the workers take time from the game.
+            if cores() <= 4 && !env.has("BB_PREP_WORKERS") { env.set("BB_PREP_WORKERS", "0"); said.push(", no draw-preparation workers") }
+        }
+    }
+    notes.push("Low-VRAM profile ($memory MiB card): $said; BB_LOW_VRAM=0 turns it off")
+}
+
+/// The card's memory in MiB when it is a small one, else 0. A processor's own graphics share the PC's memory: not one.
+priv fn small_card(env: Env, ask: str, dir: str) -> u64 needs { All } {
+    let wish = env.of("BB_LOW_VRAM")
+    if wish == "0" { return 0 }
+    let said = answer(command_line([ask.clone(), "--vram"]), dir).split(" ")
+    let memory = if said.len() == 2 { std.num.parse_u64(said[0]) ?? 0 } else { 0 }
+    if wish == "1" { return if memory == 0 { 4096 } else { memory } }
+    if said.len() == 2 && said[1] == "1" && memory <= SMALL_CARD { memory } else { 0 }
+}

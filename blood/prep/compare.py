@@ -51,7 +51,7 @@ def snapshot(args):
                 entries[name] = ['game', known] if known else ['file', hashlib.sha256(Path(entry.path).read_bytes()).hexdigest()]
     if view.resolve() != GAME.resolve():
         walk(view, '')
-    env = {k: v for k, v in os.environ.items() if k.startswith(('BB_', 'BBSC_', 'SHADPS4', 'DISABLE_'))}
+    env = {k: v for k, v in os.environ.items() if k.startswith(('BB_', 'BBSC_', 'SHADPS4'))}
     out.write_text(json.dumps({'args': args, 'env': env, 'view': entries}, indent=1), encoding='utf-8')
     return int(os.environ.get('PREP_EXIT', '0'))
 
@@ -147,7 +147,7 @@ CASES = {
     'patches': (dict(QHD), {}, with_patches),
     'own-speed': (dict(QHD), {}, with_own_speed),
     'saves': (dict(QHD), {'PREP_EXIT': '7'}, with_saves),
-    'pal': (dict(QHD), {'BB_CONTENT_SKU': 'base', 'BB_PATCHES': 'Unlock Game Region'}, no_files),
+    'pal': (dict(QHD), {'BB_CONTENT_SKU': 'trial', 'BB_PATCHES': 'Unlock Game Region'}, no_files),
 }
 
 
@@ -160,6 +160,8 @@ def environment(data, extra, mode):
         'BB_MENU_KEY': 'Insert', 'BB_MENU_PAD': 'l3+r3', 'BB_SAVE_BACKUPS': '1', 'BB_ONLINE': '0', 'BB_DISCORD': '0', 'BB_MODS_ENABLED': '1',
         'BB_MODS_DIR': str(data / 'mods'), 'PYTHONUNBUFFERED': '1', 'PYTHONIOENCODING': 'utf-8', 'PREP_SNAPSHOT': str(data / 'snapshot.json')})
     env.update(extra)
+    if mode == 'blood':
+        env['BB_GAME_MUTEX'] = 'Local\\bbprep-compare'
     return env
 
 
@@ -201,7 +203,7 @@ def digest(path):
 
 def plain(text):
     """Without what differs between any two runs."""
-    text = re.sub(r'mod-game-\w+', 'mod-game-*', text)
+    text = re.sub(r'mod-game-[\w-]+', 'mod-game-*', text)
     text = re.sub(r'\d{8}-\d{6}', '<time>', text)
     return text
 
@@ -212,9 +214,33 @@ def tree(root):
         for name in names:
             path = Path(folder) / name
             rel = plain(path.relative_to(root).as_posix())
-            if rel not in ('run.log', 'result.json', 'snapshot.json'):
+            if rel not in {'run.log', 'result.json', 'snapshot.json'} | STEPS:
                 files.setdefault(rel, []).append(path)
     return files
+
+
+# Written by the original for its own later steps and for people who study the game; nothing else reads them, and
+# the game's start would wait for 390 MB more.
+STEPS = {f'out/{n}' for n in ('boot.bin', 'eboot.elf', 'entry.bin', 'boot-libc.bin', 'libc-link.json')}
+
+
+def said(path):
+    """The log's lines, without what is known to differ: the step that is gone, the original's check of its own
+    scripts, and the reason a broken patch file cannot be read, which comes from another XML reader."""
+    data = path.read_bytes()
+    try:
+        text = data.decode()
+    except UnicodeDecodeError:
+        text = data.decode('cp1252', errors='replace')  # the original writes a log in the PC's own characters
+    lines = plain(text.replace('\r\n', '\n')).splitlines()
+    lines = [line for line in lines if not line.startswith(('Linked native libc: ', 'Files: 1 differ from the package'))]
+    # That step replaced strlen as well, and said so a second time.
+    twice = 'CPU compatibility: replaced BMI1 strlen in the generated libc image'
+    if lines.count(twice) == 2:
+        lines.remove(twice)
+    # The original writes this one to the other stream, so its place in the log is by chance.
+    broken = [line for line in lines if line.startswith('Patches: broken.xml: ')]
+    return [line for line in lines if line not in broken] + ['Patches: broken.xml' for _ in broken]
 
 
 def compare(name):
@@ -234,14 +260,17 @@ def compare(name):
         x, y = (json.loads(plain(json.dumps(s.get(part, {})))) for s in shots)
         if part == 'args':
             if x != y:
-                wrong.append(f'arguments: {x} and {y}')
+                wrong.append(f'arguments: {[a for a in x if a not in y]} and {[a for a in y if a not in x]}, {len(x)} and {len(y)}')
             continue
-        x.pop('BB_RESTART_COMMAND', None), y.pop('BB_RESTART_COMMAND', None)
+        x.pop('DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1', None)  # set by the original's exe, here by the launcher
+        x.pop('BB_RESTART_COMMAND', None), y.pop('BB_RESTART_COMMAND', None), y.pop('BB_GAME_MUTEX', None)
         for key in sorted(x.keys() | y.keys()):
             if x.get(key) != y.get(key):
                 wrong.append(f'{part} {key}: {x.get(key)} and {y.get(key)}')
-    logs = [plain((r / 'run.log').read_text(encoding='utf-8', errors='replace')).splitlines() for r in (a, b)]
-    if sorted(logs[0]) != sorted(logs[1]):
+    logs = [said(r / 'run.log') for r in (a, b)]
+    if logs[0] != logs[1] and set(logs[0]) == set(logs[1]):
+        wrong.append('the lines of the log are in another order')
+    elif logs[0] != logs[1]:
         for line in sorted(set(logs[0]) - set(logs[1])):
             wrong.append(f'only the original prints: {line}')
         for line in sorted(set(logs[1]) - set(logs[0])):
@@ -250,6 +279,7 @@ def compare(name):
 
 
 def main():
+    sys.stdout.reconfigure(encoding='utf-8')
     args = sys.argv[1:]
     if args[:1] == ['--game']:
         return snapshot(args[1:])

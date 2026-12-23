@@ -1,0 +1,358 @@
+/// patches.bin: the bytes the game program puts into the game's code when it loads it. They come from patch files
+/// (the port's Bloodborne.xml, and the player's) and from the port's own pieces of code. Every patch was made for
+/// the 1.09 code: a group of them is used only when the game's own bytes are there, everywhere the group writes.
+namespace prep
+
+/// Which groups of patches fit the player's eboot.bin.
+@derive(Copy) pub struct Groups { pub fps: bool = false, pub resolution: bool = false, pub effects: bool = false }
+pub const ALL_GROUPS: Groups = Groups { fps: true, resolution: true, effects: true }
+pub fn Groups.any(g: Groups) -> bool { g.fps || g.resolution || g.effects }
+pub fn Groups.all(g: Groups) -> bool { g.fps && g.resolution && g.effects }
+pub fn Groups.others(g: Groups) -> Groups { Groups { fps: !g.fps, resolution: !g.resolution, effects: !g.effects } }
+
+/// "frame rate, resolution (ultrawide) and effect options"
+pub fn Groups.text(g: Groups) -> str {
+    let all: Vec<str> = []
+    if g.fps { all.push("frame rate") }
+    if g.resolution { all.push("resolution (ultrawide)") }
+    if g.effects { all.push("effect options") }
+    if all.len() == 0 { return "" }
+    let last = all.pop() ?? ""
+    if all.len() == 0 { last } else { "${listed(all)} and $last" }
+}
+
+const SIXTY: str = "60 FPS++"
+const NINETY: str = "90 FPS++"
+const UNCAPPED: str = "Uncap FPS++"
+const ENEMY: str = "Enemy Control"
+const CAMERA: str = "Restore Debug Camera"
+const MENU: str = "Restore Debug Menu (READ NOTES)"
+const HD_TEMPLATE: str = "Resolution Patch 1280x720 (16:9)"
+const WIDE_TEMPLATE: str = "Resolution Patch 2560x1080 (21:9)"
+const HEAP: str = "Increased Graphics Heap Sizes"
+
+/// Used with every frame rate.
+const FIXES: [str; 5] = ["Larger Frame Heaps", "More Render Commands", "NPC Talk Crash Fix", "Laurence Cutscene Hang Fix", "Black Clear Colour"]
+
+/// A setting and its patches when it is 0 and when it is 1.
+const EFFECTS: [(str, str, str); 21] = [
+    ("effect_chromatic_aberration", "Disable Chromatic Aberration", ""), ("effect_dof", "Disable DoF", ""), ("effect_motion_blur", "Disable Motion Blur (perf increase)", "")
+    ("effect_ssao", "Disable SSAO", ""), ("effect_game_aa", "Disable AA", ""), ("effect_dynamic_shadows", "Disable Dynamic Light Shadows (perf increase)", "")
+    ("effect_ssr", "", "Enable Screen Space Reflections (READ NOTE)"), ("skip_intro", "", "Skip Intro"), ("debug_camera", "", CAMERA), ("debug_menu", "", MENU)
+    ("cheat_no_death", "", "Player No Dead (Read note)"), ("cheat_stealth", "", "Player Stealth (Read note)"), ("cheat_silent", "", "Player Silent (Read note)")
+    ("cheat_rally_no_decay", "", "No Rally Decay"), ("cheat_enemy_control", "", ENEMY), ("tweak_no_rally", "", "Disable Rally (HP Regain)")
+    ("tweak_camera_distance", "", "Increased camera distance"), ("tweak_no_camera_rotation", "", "Disable Camera Auto Rotation via Movement")
+    ("tweak_easy_run", "", "Sensitive Analog Input (easier to run)"), ("tweak_ragdoll", "", "DS1-like physics"), ("tweak_circle_confirm", "", "Circle Confirm (Japanese/Asian button layout)")
+]
+const DETAIL: [(str, str); 3] = [("-2", "Model LOD -2 (Highest)"), ("1", "Model LOD 1 (Lower)"), ("2", "Model LOD 2 (Lowest)")]
+/// Cheats and debug features stay off in play with others.
+const OFFLINE_ONLY: [str; 7] = ["Player No Dead (Read note)", "Player Stealth (Read note)", "Player Silent (Read note)", "No Rally Decay", ENEMY, CAMERA, MENU]
+
+/// The retail releases with this code.
+pub const RELEASES: [str; 9] = ["CUSA00900", "CUSA00207", "CUSA00208", "CUSA00299", "CUSA01363", "CUSA03179", "CUSA03173", "CUSA03014", "CUSA03023"]
+
+priv fn effect_names() -> Vec<str> {
+    let all: Vec<str> = []
+    for e in EFFECTS { let n = if e.1 != "" { e.1.clone() } else { e.2.clone() }; if n != ENEMY { all.push(n) } }
+    for d in DETAIL { all.push(d.1.clone()) }
+    all
+}
+priv fn group_of(g: Groups, name: str) -> bool { if name == ENEMY { g.fps } else { g.effects && holds(effect_names(), name) } }
+pub fn holds(v: Vec<str>, s: str) -> bool { for x in v { if x == s { return true } }; false }
+
+/// The game's bytes in memory from an offset on: its loaded parts', zeros past them.
+pub fn Program.at(p: Program, from: u64, n: u64) -> Vec<u8> {
+    let out = Vec.filled(n, 0u8)
+    for x in p.parts {
+        let (low, high) = (std.num.max(from, x.address), std.num.min(from + n, x.address + x.filesz))
+        if x.kind == LOAD && low < high && x.offset + high - x.address <= p.elf.len() { out.copy_from_slice(low - from, p.elf[x.offset + low - x.address..x.offset + high - x.address], 0, high - low) }
+    }
+    out
+}
+
+/// A number as patch files write it: 0x… or decimal.
+priv fn patch_number(s: str) -> Option<u64> {
+    let t = s.trim()
+    let hexed = t.starts_with("0x") || t.starts_with("0X")
+    try { .Some(if hexed { std.num.parse_u64_radix(t[2..t.len()], 16)? } else { std.num.parse_u64(t)? }) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+/// Where a line writes, and what.
+priv fn PatchLine.write(l: PatchLine) -> Write fails { Trouble } {
+    let at = patch_number(l.address) ?? fail Trouble { why: "\"${l.address}\" is not an address" }
+    if at < IMAGE_BASE { fail outside(l.address) }
+    let bad = Trouble { why: "\"${l.value}\" is not a value of the type ${l.kind}" }
+    let d: Vec<u8> = []
+    match l.kind {
+        "bytes" => {
+            let digits: u64 = 0
+            for i in 0..l.value.len() { let c = l.value.byte(i) | 0x20; if c == ' ' { continue }; if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { fail bad }; digits += 1 }
+            if digits % 2 != 0 { fail bad }
+            d = hex(l.value)
+        }
+        "bytes16" | "bytes32" | "bytes64" => {
+            let n = patch_number(l.value) ?? fail bad
+            let size: u64 = match l.kind { "bytes16" => 2, "bytes32" => 4, _ => 8 }
+            if size < 8 && n >> (size * 8) != 0 { fail bad }
+            for i in 0..size { d.push(((n >> (i * 8)) & 255).to_u8()) }
+        }
+        "float32" => d.push_u32_le((std.num.parse_f64(l.value.trim()) ?? fail bad).to_f32().to_bits())
+        "float64" => d.push_u64_le((std.num.parse_f64(l.value.trim()) ?? fail bad).to_bits())
+        "utf8" => { d.push_str(l.value); d.push(0) }
+        "utf16" => { d = to_wide(l.value); d.push(0); d.push(0) }
+        _ => fail Trouble { why: "unsupported patch type '${l.kind}'" }
+    }
+    Write { at: at - IMAGE_BASE, data: d }
+}
+priv fn outside(address: str) -> Trouble { Trouble { why: "address $address is outside the eboot" } }
+
+/// A patch's writes, each checked to be in the game.
+priv fn Patch.writes(x: Patch, p: Program) -> Vec<Write> fails { Trouble } {
+    let out: Vec<Write> = []
+    for l in x.lines {
+        let w = l.write()?
+        if !p.parts.any({ s => s.kind == LOAD && s.address <= w.at && w.at + w.data.len() <= s.address + s.memsz }) { fail outside(l.address) }
+        out.push(move w)
+    }
+    out
+}
+
+/// The named patches of the port's own file, one after the other.
+priv fn PatchFile.writes(f: PatchFile, names: [str], p: Program) -> Vec<Write> fails { Trouble } {
+    let out: Vec<Write> = []
+    for n in names {
+        let found: Option<u64> = .None
+        for i in 0..f.patches.len() { if f.patches[i].name == n && f.patches[i].version == "01.09" && f.patches[i].elf == "eboot.bin" { found = .Some(i) } }
+        let i = found ?? fail Trouble { why: "Patches: there is no patch '$n' for the app version 01.09 in patches/Bloodborne.xml" }
+        try { for w in f.patches[i].writes(p)? { out.push(w.clone()) } } catch { Trouble { why } => fail Trouble { why: "Patches: $n: $why" } }
+    }
+    out
+}
+
+/// The hash of the game's bytes where the named patches write.
+priv fn PatchFile.print(f: PatchFile, names: Vec<str>, p: Program) -> str fails { Trouble } {
+    let places: Vec<(u64, u64)> = []
+    for x in f.patches { if holds(names, x.name) && x.version == "01.09" { for l in x.lines { let w = l.write()?; places.push((w.at, w.at + w.data.len())) } } }
+    places.sort()
+    let merged: Vec<(u64, u64)> = []
+    for x in places {
+        let last = merged.len()
+        if last > 0 { if x.0 <= merged[last - 1].1 { merged[last - 1].1 = std.num.max(merged[last - 1].1, x.1); continue } }
+        merged.push(x)
+    }
+    let d: Vec<u8> = []
+    for x in merged { d.push_u64_le(x.0); d.push_u64_le(x.1); d.push_bytes(p.at(x.0, x.1 - x.0).view_of()) }
+    sha256(d.view_of())
+}
+
+/// The groups whose places in the player's game hold the 1.09 code.
+pub fn PatchFile.groups(f: PatchFile, p: Program) -> Groups fails { Trouble } {
+    Groups {
+        fps: f.print([SIXTY, NINETY, UNCAPPED, ENEMY], p)? == "6a0f9b8e586dfb9e8cbfe15a852b72d07404589a4728497ebee5568f01bb1197"
+        resolution: f.print([HD_TEMPLATE, WIDE_TEMPLATE, HEAP], p)? == "47357d5f72288b628769eb3f7b7a77b6cc60b29acfd215c9e259a6940c9d77f4"
+        effects: f.print(effect_names(), p)? == "49fbe0e9fddc3d02edc4b121f4f0b5a9a79705cb802460b7cf2d4d406771d70b"
+    }
+}
+
+const SCENE_WIDTH: u64 = 0x1d96a6b
+const SCENE_HEIGHT: u64 = 0x1d96a7a
+const UI_WIDTH: u64 = 0x1f58554
+const UI_HEIGHT: u64 = 0x1f5855d
+
+priv fn mov(opcode: u8, n: u64) -> Vec<u8> { [opcode, (n & 255).to_u8(), ((n >> 8) & 255).to_u8(), ((n >> 16) & 255).to_u8()] }
+
+/// The template for 1280x720 with the scene's size, and the interface's apart from it: its letters and shapes are
+/// not drawn at the scene's size.
+priv fn PatchFile.resolution(f: PatchFile, scene: Size, ui: Size, p: Program) -> Vec<Write> fails { Trouble } {
+    let out = f.writes([HD_TEMPLATE], p)?
+    for (at, opcode, old, new) in [(SCENE_WIDTH, 0xb8u8, 0x500u64, scene.width), (SCENE_HEIGHT, 0xb8, 0x2d0, scene.height), (UI_WIDTH, 0xb8, 0x500, ui.width), (UI_HEIGHT, 0xb9, 0x2d0, ui.height)] {
+        let found: u64 = 0
+        for i in 0..out.len() { if out[i].at == at { if out[i].data != mov(opcode, old) { found = 2 }; found += 1; out[i].data = mov(opcode, new) } }
+        if found != 1 { fail Trouble { why: "Patches: unexpected resolution patch at ${hex_number(at + IMAGE_BASE)}" } }
+    }
+    out
+}
+
+/// The 21:9 template made for the screen's own shape: the camera, the HUD's space and projection, and where markers
+/// over enemies are.
+priv fn PatchFile.wide(f: PatchFile, screen: Size, p: Program) -> Vec<Write> fails { Trouble } {
+    let canvas = hud_canvas(screen).width
+    let bias = (960.0f64 / 2560.0, 960.0f64 / canvas.to_f64())
+    let floats: Vec<(u64, f64, f64)> = [
+        (0x143a35d, 2560.0 / 1080.0, screen.width.to_f64() / screen.height.to_f64()), (0x4926ea4, 2560.0, canvas.to_f64())
+        (0x48f9a10, bias.0, bias.1), (0x48f9a70, bias.0, bias.1), (0x48f9ae0, bias.0, bias.1)
+    ]
+    let out: Vec<Write> = []
+    let found: u64 = 0
+    for w in f.writes([WIDE_TEMPLATE], p)? {
+        if w.at == SCENE_WIDTH || w.at == SCENE_HEIGHT || w.at == UI_WIDTH || w.at == UI_HEIGHT { continue }
+        let d = w.data.clone()
+        let known = false
+        for x in floats { if x.0 == w.at {
+            if d.len() != 4 || (f32_at(d.view_of(), 0)? - x.1).abs() > 0.001 { fail Trouble { why: "Patches: unexpected ultrawide value at ${hex_number(w.at + IMAGE_BASE)}" } }
+            d.put_u32_le(0, x.2.to_f32().to_bits())
+            known = true
+        } }
+        if known { found += 1 } else if d.len() == 4 { if (d[0] == 0xb8 || d[0] == 0xb9 || d[0] == 0xbe) && d == mov(d[0], 2560) { d = mov(d[0], canvas) } }
+        out.push(Write { at: w.at, data: d })
+    }
+    if found != floats.len() { fail Trouble { why: "Patches: ultrawide patch is missing camera/HUD values" } }
+    out
+}
+
+/// The effects' patches for the settings.
+priv fn effects_of(s: Settings, mut notes: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for e in EFFECTS { if s.of(e.0) is .Some(v) { let n = if v == "1" { e.2 } else { e.1 }; if n != "" { names.push(n.clone()) } } }
+    // Both use the same buttons.
+    if holds(names, ENEMY) && holds(names, CAMERA) { names.retain({ n => n != ENEMY }); notes.push("Patches: Enemy Control skipped (it conflicts with the free camera)") }
+    if holds(names, "No Rally Decay") && holds(names, "Disable Rally (HP Regain)") { names.retain({ n => n != "No Rally Decay" }) }
+    for d in DETAIL { if s.is("model_lod", d.0) { names.push(d.1.clone()) } }
+    names
+}
+
+/// What a start wants of the patches. `folder`, `chosen`: the player's patch files, and which of them (patches.json).
+/// `own`: the port's own file, never read as one of those. The switches are off when their menu texts could not be made.
+pub struct Order {
+    pub groups: Groups, pub version: str, pub fps: str, pub extra: str, pub scene: Option<Size>, pub output: Option<Size>, pub game: str, pub folder: str, pub chosen: str, pub own: str
+    pub online: bool, pub quit: bool, pub pc: bool, pub rebirth: bool, pub off: Vec<str> = []
+}
+
+priv fn Order.allows(o: Order, name: str) -> bool { !holds(o.off, name) }
+
+priv struct Making { writes: Vec<Write> = [], names: Vec<str> = [] }
+
+/// Adds a piece of the port's own code, when the game has the code it was made for there.
+priv fn Making.add(mut k: Making, p: Program, t: Tweak, prefix: str, base: u64, free: bool, mut notes: Vec<str>) -> bool {
+    for e in t.expected {
+        let want = hex(e.code)
+        if p.at(e.at, want.len()) != want { notes.push("Patches: $prefix: unexpected code at ${hex_number(e.at + base)}; ${t.off} skipped"); return false }
+    }
+    if !free { notes.push("Patches: Quit to Desktop: unexpected code segment layout; ${t.off} skipped"); return false }
+    for w in t.writes { k.writes.push(w.clone()) }
+    k.names.push(t.name.clone())
+    true
+}
+
+priv fn file_of(writes: Vec<Write>) -> Vec<u8> {
+    let d = b"BBPATCH2".to_vec()
+    push_longs(mut d, [IMAGE_BASE, writes.len()])
+    for w in writes { push_longs(mut d, [w.at, w.data.len()]); d.push_bytes(w.data.view_of()) }
+    d
+}
+
+/// The texts in a list as Python writes them.
+priv fn quoted(names: Vec<str>) -> str {
+    if names.len() == 0 { return "none" }
+    let all: Vec<str> = []
+    for n in names { all.push(if n.contains("'") { "\"$n\"" } else { "'$n'" }) }
+    "[${listed(all)}]"
+}
+
+pub fn patches(f: PatchFile, p: Program, o: Order, s: Settings, mut notes: Vec<str>) -> Vec<u8> needs { Disk } fails { Trouble } {
+    if o.version != "01.09" { notes.push("Patches: game version ${o.version}, patches are for 01.09: none applied (30 FPS, no effect or resolution patches)"); return file_of([]) }
+    let g = o.groups
+    if !g.any() { notes.push("Patches: eboot.bin is not the 01.09 build the patches were made for: none applied (30 FPS, no effect or resolution patches; BB_FORCE_PATCHES=1 applies them)"); return file_of([]) }
+    if !g.all() { notes.push("Patches: eboot.bin is not the clean 01.09 build: its ${g.others().text()} code differs; only the ${g.text()} patches apply") }
+    let rates: Vec<str> = if !g.fps { [] } else { match o.fps { "60" => [SIXTY], "90" => [NINETY], "uncap" => [UNCAPPED], _ => [] } }
+    let k = Making { names: rates.clone() }
+    // The fixes' and other patches' places are not in the groups.
+    if g.all() { for n in FIXES { k.names.push(n.clone()) }; for n in o.extra.split(";") { let n = n.trim(); if n != "" { k.names.push(n) } } }
+    for n in effects_of(s, mut notes) { if !holds(k.names, n) && group_of(g, n) { k.names.push(n.clone()) } }
+    if o.online {
+        let out: Vec<str> = []
+        for n in k.names { if OFFLINE_ONLY.any({ x => x == n }) { out.push(n.clone()) } }
+        if out.len() > 0 { notes.push("Patches: online play: ${listed(out)} stay off (cheats and debug features are for offline play only, fair to the other players)") }
+        k.names.retain({ n => !holds(out, n) })
+    }
+    if holds(k.names, CAMERA) && holds(k.names, ENEMY) { fail Trouble { why: "Patches: Restore Debug Camera conflicts with Enemy Control; enable only one" } }
+    if holds(k.names, MENU) {
+        let missing: Vec<str> = []
+        for n in ["DbgFont14h.ccm", "DbgFont14h.tpf"] { if file_size("${o.game}\\dvdroot_ps4\\font\\$n") == 0 { missing.push("dvdroot_ps4/font/$n") } }
+        if missing.len() > 0 {
+            k.names.retain({ n => n != MENU })
+            notes.push("Patches: Debug menu needs its font files, missing or empty: ${listed(missing)}. Put them in the game folder or a mod (https://www.nexusmods.com/bloodborne/mods/253), or turn the debug menu off. The game starts without the debug menu")
+        }
+    }
+    k.writes = f.writes(k.names.view_of(), p)?
+    let rate_writes = if rates.len() > 0 { f.writes(rates.view_of(), p)?.len() } else { 0 }
+    let screen = o.output ?? HD
+    let ui = s.interface(screen)
+    if g.resolution { if o.scene is .Some(scene) {
+        for w in f.resolution(scene, ui, p)? { k.writes.push(w.clone()) }
+        if hud_canvas(screen) != HD { for w in f.wide(screen, p)? { k.writes.push(w.clone()) }; k.names.push("ultrawide ${screen.text()} (HUD ${ui.text()})") }
+        else if ui != HD { k.names.push("Sharp UI ${ui.text()}") }
+        if scene.width * scene.height > HD.width * HD.height { for w in f.writes([HEAP], p)? { k.writes.push(w.clone()) }; k.names.push(HEAP.clone()) }
+        notes.push("Patches: scene ${scene.text()}; UI ${ui.text()}")
+    } }
+    let segments: Vec<(u64, u64)> = []
+    for x in p.parts { if x.kind == LOAD { segments.push((x.address, x.address + x.memsz)) } }
+    let free = cave_is_free(segments.view_of())
+    if s.on("quit_to_desktop") && o.quit { let _ = k.add(p, Tweak { name: "Quit to Desktop", off: "Quit to Desktop", expected: quit_original(), writes: quit_code() }, "Quit to Desktop", IMAGE_BASE, free, mut notes) }
+    if s.on("pc_menu") && o.pc { let _ = k.add(p, Tweak { name: "PC Settings", off: "PC Settings", expected: pc_original(), writes: pc_code() }, "PC Settings", 0, true, mut notes) }
+    if s.on("rebirth") && o.rebirth { let _ = k.add(p, Tweak { name: "Rebirth", off: "Rebirth", expected: rebirth_original(), writes: rebirth_code() }, "Rebirth", IMAGE_BASE, free, mut notes) }
+    let steady = o.allows("BB_CLOTH_TIME")
+    if steady { steady = k.add(p, cloth_time(), "Steady cloth time", IMAGE_BASE, true, mut notes) }
+    if steady && s.on("steady_cloth") && o.allows("BB_STEADY_CLOTH") { let _ = k.add(p, cloth(), "Steady cloth", IMAGE_BASE, true, mut notes) }
+    if o.allows("BB_FOLIAGE_TIME") { let _ = k.add(p, plant_time(), "Plant sway time", IMAGE_BASE, true, mut notes) }
+    if o.allows("BB_AIR_DRAG") { let _ = k.add(p, air_drag(), "Air drag", IMAGE_BASE, true, mut notes) }
+    let measured = holds(k.names, UNCAPPED)
+    if (measured || holds(k.names, NINETY)) && o.allows("BB_EFFECT_TIME") { let _ = k.add(p, effect_time(measured), "Effect time", IMAGE_BASE, true, mut notes) }
+    if o.allows("BB_CRASH_GUARDS") { let _ = k.add(p, crash_guards(), "Crash guards", IMAGE_BASE, true, mut notes) }
+    if g.all() { k.add_players(f, p, o, rates, rate_writes, mut notes)? }
+    notes.push("Patches: FPS preset ${o.fps}; ${k.writes.len()} writes from ${quoted(k.names)}")
+    file_of(k.writes)
+}
+
+pub fn file_size(path: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 } }
+
+priv fn overlap(ours: Vec<Write>, theirs: [Write]) -> bool {
+    for a in ours { for b in theirs { if b.at < a.at + a.data.len() && a.at < b.at + b.data.len() { return true } } }
+    false
+}
+
+/// The player's own patch files, after the port's patches: theirs win over the same bytes.
+priv fn Making.add_players(mut k: Making, f: PatchFile, p: Program, o: Order, rates: Vec<str>, rate_writes: u64, mut notes: Vec<str>) needs { Disk } fails { Trouble } {
+    let chosen = if is_file(o.chosen) { try { read_json(read_file(o.chosen)?.view_of())? } catch { Trouble { why } => { notes.push("Patches: ${last_part(o.chosen)} cannot be read ($why); each patch file's own choice is used"); .Null } } } else { Json.Null }
+    let (on, off) = (chosen.list("enabled").map({ j => j.string() }), chosen.list("disabled").map({ j => j.string() }))
+    let selected: Vec<(str, Patch)> = []
+    for name in files(o.folder) {
+        let path = "${o.folder}\\$name"
+        let small = std.text.ascii_lower_str(name)
+        if !small.ends_with(".xml") || folded(path) == folded(o.own) || small == "bbbridge-live-map.xml" { continue }
+        let x = try { read_patches(read_file(path)?.view_of())? } catch { Trouble { why } => { notes.push("Patches: $name: $why"); continue } }
+        let port = folder_of(folder_of(path))
+        // The port's own file from another installation: its switches are templates, not the player's choice.
+        if x.patches.any({ q => q.name == FIXES[0] }) || (small == "bloodborne.xml" && (is_file("$port\\run.py") || is_file("$port\\bin\\bb-probe.exe"))) {
+            notes.push("Patches: $path is a copy of the port's own patch file (another installation's patches folder?): not used as external patches")
+            continue
+        }
+        if x.ids.len() > 0 && !x.ids.any({ id => RELEASES.any({ r => r == id }) }) { continue }
+        for q in x.patches {
+            if q.version != "01.09" || q.elf != "eboot.bin" { continue }
+            let key = "$name/${q.name}"
+            if holds(on, key) || (!holds(off, key) && std.text.ascii_lower_str(q.enabled) == "true") { selected.push((key, q.clone())) }
+        }
+    }
+    if selected.len() > 0 && o.online {
+        notes.push("Patches: online play: the third-party patches ${listed(selected.map({ x => x.0.clone() }))} stay off (offline only)")
+        return
+    }
+    let places = f.resolution(HD, HD, p)?
+    let rate = k.writes[0..rate_writes].to_vec()
+    let more: Vec<Write> = []
+    for x in selected {
+        let ours = try { x.1.writes(p)? } catch { Trouble { why } => { notes.push("Patches: skipped ${x.0}: $why"); continue } }
+        notes.push("Patches: external ${x.0} (${ours.len()} writes)")
+        if overlap(ours, places.view_of()) { notes.push("Patches: external ${x.0} skipped: the port sets the resolution itself (the launcher's Output resolution, ultrawide sizes included)"); continue }
+        // A frame rate patch of its own takes the place of the port's, whole: the two do not mix.
+        if rate.len() > 0 && overlap(ours, rate.view_of()) {
+            notes.push("Patches: external ${x.0} replaces the built-in ${listed(rates)}")
+            k.writes = k.writes[rate.len()..].to_vec()
+            k.names.retain({ n => !holds(rates, n) })
+            rate = []
+        }
+        for w in ours { more.push(w.clone()) }
+    }
+    for w in more { k.writes.push(w.clone()) }
+}

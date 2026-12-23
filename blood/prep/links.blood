@@ -1,0 +1,124 @@
+/// Links to files and folders, and removing what may be one: a folder that links to the game's is removed as a link,
+/// never gone into.
+namespace prep
+
+const READ_ONLY: u32 = 1
+const FOLDER: u32 = 0x10
+const LINK: u32 = 0x400
+const NOTHING_THERE: u32 = 0xffff_ffff
+
+/// Windows' own reason for the call that just failed.
+pub fn failed_call(path: str) -> Trouble needs { System } { refused(.Other(System.last_error().to_i32()), path) }
+
+pub fn is_link(path: str) -> bool needs { System } { let a = System.attributes(win.wide(path).view_of()); a != NOTHING_THERE && a & LINK != 0 }
+
+/// Deletes a file's name. A read-only file is deleted as well without that mark being taken off: the name may be a
+/// hard link, and the mark is then the game's own file's too.
+pub fn delete_file(path: str) -> bool needs { System } {
+    let name = win.wide(path)
+    if System.delete(name.view_of()) != 0 { return true }
+    // DELETE; all sharing; an existing file; the link itself, folders too.
+    let h = System.open(name.view_of(), 0x10000, 7, 0, 3, 0x0220_0000, 0)
+    if h == std.u64.MAX { return false }
+    // FileDispositionInfoEx: delete, at once, although it is read-only.
+    let done = System.set_information(h, 21, [0x13u32], 4) != 0
+    let _ = System.close(h)
+    if done { return true }
+    // A drive that cannot: the mark is taken off for it, which only a copy's or a link's file has here.
+    let a = System.attributes(name.view_of())
+    if a == NOTHING_THERE || a & READ_ONLY == 0 { return false }
+    let _ = System.set_attributes(name.view_of(), a & 0xffff_fffe)
+    System.delete(name.view_of()) != 0
+}
+
+/// Removes a folder with everything in it, or a file. False when something stayed.
+pub fn remove(path: str) -> bool needs { Disk } {
+    let name = win.wide(path)
+    let a = System.attributes(name.view_of())
+    if a == NOTHING_THERE { return true }
+    if a & FOLDER == 0 { return delete_file(path) }
+    let whole = true
+    if a & LINK == 0 { for e in try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => [] } { if !remove("$path\\${e.name}") { whole = false } } }
+    if System.remove_folder(name.view_of()) != 0 { return whole }
+    if a & READ_ONLY != 0 { let _ = System.set_attributes(name.view_of(), a & 0xffff_fffe); return System.remove_folder(name.view_of()) != 0 && whole }
+    false
+}
+
+/// A link to a folder: a symbolic one, or a junction without the right to make those.
+pub fn link_folder(link: str, to: str) needs { Disk } fails { Trouble } {
+    if System.soft_link(win.wide(link).view_of(), win.wide(to).view_of(), 3) != 0 { return }
+    make_junction(link, to)?
+}
+
+pub fn make_junction(link: str, to: str) needs { Disk } fails { Trouble } {
+    make_folder(link)?
+    // GENERIC_WRITE; an existing folder, itself.
+    let h = System.open(win.wide(link).view_of(), 0x4000_0000, 0, 0, 3, 0x0220_0000, 0)
+    if h == std.u64.MAX { fail failed_call(link) }
+    let (inner, shown) = (to_wide("\\??\\$to"), to_wide(to))
+    let d: Vec<u8> = []
+    d.push_u32_le(0xa000_0003)
+    d.push_u16_le((12 + inner.len() + shown.len()).to_u16())
+    d.push_u16_le(0)
+    for n in [0u64, inner.len(), inner.len() + 2, shown.len()] { d.push_u16_le(n.to_u16()) }
+    d.push_bytes(inner.view_of()); d.push_u16_le(0); d.push_bytes(shown.view_of()); d.push_u16_le(0)
+    let got: u32 = 0
+    let done = System.control(h, 0x900a4, d.view_of(), d.len().to_u32(), 0, 0, mut got, 0) != 0
+    let why = failed_call(link)
+    let code = System.last_error()
+    let _ = System.close(h)
+    if !done {
+        let _ = System.remove_folder(win.wide(link).view_of())
+        if code == 1 || code == 50 { fail Trouble { why: NO_LINKS.clone() } }
+        fail why
+    }
+}
+
+/// What `make_junction` fails with on a drive that has no links (exFAT, FAT32).
+pub const NO_LINKS: str = "links are not supported on this drive"
+
+pub fn link_file(link: str, to: str) -> bool needs { System } { System.hard_link(win.wide(link).view_of(), win.wide(to).view_of(), 0) != 0 }
+
+/// Whether one of these programs runs.
+pub fn running(names: [str]) -> bool needs { System } {
+    let list = System.processes(2, 0)
+    if list == std.u64.MAX { return true }
+    let entry = Vec.filled(568, 0u8)
+    entry.put_u32_le(0, 568)
+    let more = System.first_process(list, mut entry.view_of_mut()) != 0
+    let found = false
+    while more && !found {
+        let end: u64 = 44
+        while end + 2 <= 564 && (entry[end] != 0 || entry[end + 1] != 0) { end += 2 }
+        let name = wide_text(entry[44..end])
+        for n in names { if std.text.eq_ignore_ascii_case(n, name) { found = true } }
+        more = System.next_process(list, mut entry.view_of_mut()) != 0
+    }
+    let _ = System.close(list)
+    found
+}
+
+test "a link's folder is not gone into" {
+    let here = "out\\prep\\links-test"
+    provide { System, std.sys.Host } {
+        assert remove(here)
+        make_folder("$here\\game\\sub")?
+        write_text("$here\\game\\sub\\a.txt", "a")?
+        make_folder("$here\\view")?
+        let full = std.sys.Fs.resolve(here) ?? ""
+        make_junction("$here\\view\\j", "$full\\game\\sub")?
+        link_folder("$here\\view\\s", "$full\\game\\sub")?
+        assert is_link("$here\\view\\j")
+        assert is_file("$here\\view\\j\\a.txt")
+        assert is_file("$here\\view\\s\\a.txt")
+        assert link_file("$here\\view\\h.txt", "$here\\game\\sub\\a.txt")
+        assert System.set_attributes(win.wide("$here\\view\\h.txt").view_of(), 1) != 0
+        assert remove("$here\\view")
+        assert !exists("$here\\view")
+        assert is_file("$here\\game\\sub\\a.txt")
+        assert System.attributes(win.wide("$here\\game\\sub\\a.txt").view_of()) & 1 != 0
+        assert remove(here)
+        assert running(["blood.exe"]) || running(["explorer.exe"])
+        assert !running(["no such program.exe"])
+    }
+}

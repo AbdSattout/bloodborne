@@ -1,0 +1,284 @@
+/// The game folder as the game program sees it: links to the player's files, with the port's own files and the
+/// mods' in the place of some. The game's folder and the mods' are only read.
+namespace prep
+
+/// The folders of dvdroot_ps4: a mod made of these is one itself.
+const GAME_FOLDERS: [str; 20] = ["action", "chr", "event", "facegen", "font", "map", "menu", "movie", "msg", "mtd", "obj", "other", "param", "paramdef", "parts", "remo", "script", "sfx", "shader", "sound"]
+/// What comes with a mod without being part of it: notes, pictures, addresses.
+const EXTRAS: [str; 17] = ["", ".txt", ".md", ".ini", ".json", ".pdf", ".rtf", ".nfo", ".url", ".htm", ".html", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"]
+const COPIES: str = "bbport-mod-copies"
+const VIEW: str = "mod-game-"
+
+priv fn listed_in(names: [str], name: str) -> bool { for n in names { if n == name { return true } }; false }
+
+/// ".txt" of "notes.txt"
+priv fn ending(name: str) -> str { let at = std.text.rfind(name, ".") ?? 0; if at == 0 || at + 1 == name.len() { "" } else { name[at..name.len()].clone() } }
+
+/// Where a mod's files are, and whether they go below dvdroot_ps4. Mods come as <mod>/dvdroot_ps4, below app0 or a
+/// release's name, in up to three folders of an unpacked archive, or as the game's folders themselves.
+priv fn content_of(folder: str, depth: u64) -> Option<(str, bool)> needs { Disk } {
+    if is_folder("$folder\\dvdroot_ps4") { return .Some((folder.clone(), false)) }
+    if is_folder("$folder\\app0\\dvdroot_ps4") { return .Some(("$folder\\app0", false)) }
+    for r in RELEASES { if is_folder("$folder\\$r\\dvdroot_ps4") { return .Some(("$folder\\$r", false)) } }
+    let inner = folders(folder).filter({ n => !n.starts_with(".") })
+    if inner.any({ n => listed_in(GAME_FOLDERS, std.text.ascii_lower_str(n)) }) { return .Some((folder.clone(), true)) }
+    if depth < 3 && inner.len() == 1 {
+        for n in files(folder) { if !n.starts_with(".") && !listed_in(EXTRAS, std.text.ascii_lower_str(ending(n))) { return .None } }
+        return content_of("$folder\\${inner[0]}", depth + 1)
+    }
+    .None
+}
+
+/// The mods in the mods folder, by name.
+priv fn mods_in(root: str) -> Vec<str> needs { Disk } { let out: Vec<str> = []; for n in folders(root) { if content_of("$root\\$n", 0).is_some() { out.push(n.clone()) } }; out }
+
+/// Those that are on, in the player's order (mods.json); new ones come last.
+priv fn chosen_mods(root: str, config: str) -> Vec<str> needs { Disk } fails { Trouble } {
+    let there = mods_in(root)
+    if !is_file(config) { return there }
+    let j = try { read_json(read_file(config)?.view_of())? } catch { Trouble { why } => fail Trouble { why: "Mods: ${last_part(config)}: $why" } }
+    let (off, order) = (j.list("disabled").map({ x => x.string() }), j.list("order").map({ x => x.string() }))
+    let out: Vec<str> = []
+    for n in order { if holds(there, n) && !holds(off, n) && !holds(out, n) { out.push(n.clone()) } }
+    for n in there { if !holds(off, n) && !holds(out, n) { out.push(n.clone()) } }
+    out
+}
+
+/// The folders whose files take the game's place, in order: the last wins.
+pub fn mod_folders(game: str, layers: Vec<(str, str)>, root: str, config: str, on: bool) -> Vec<(str, str)> needs { Disk } fails { Trouble } {
+    let out = layers.clone()
+    if !on { return out }
+    // shadPS4's place for them, beside the game.
+    if is_folder("$game-mods") { out.push(("${last_part(game)}-mods", "$game-mods")) }
+    // The mods folder may be a mod itself.
+    let all = mods_in(root)
+    if is_folder("$root\\dvdroot_ps4") && all.all({ n => std.text.eq_ignore_ascii_case(n, "dvdroot_ps4") }) {
+        if all.len() == 0 || chosen_mods(root, config)?.len() > 0 { out.push((last_part(root), root.clone())) }
+        return out
+    }
+    for n in chosen_mods(root, config)? { out.push((n.clone(), "$root\\$n")) }
+    out
+}
+
+/// A file of a mod: its path in the game, in parts, and where it is.
+priv struct Taken { parts: Vec<str>, from: str }
+
+priv fn files_of(folder: str) -> Vec<Taken> needs { Disk } fails { Trouble } {
+    let (root, bare) = content_of(folder, 0) ?? fail Trouble { why: "Mods: $folder: expected dvdroot_ps4 (or chr/, parts/, ...) inside the mod folder" }
+    let out: Vec<Taken> = []
+    collect(root, [], bare, mut out)?
+    out
+}
+
+priv fn joined(parts: Vec<str>) -> str { let out = parts[0].clone(); for i in 1..parts.len() { out.push("\\${parts[i]}") }; out }
+
+priv fn collect(folder: str, parts: Vec<str>, bare: bool, mut out: Vec<Taken>) needs { Disk } fails { Trouble } {
+    let inner: Vec<str> = []
+    let names: Vec<str> = []
+    for e in try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { kind, path } => fail refused(kind, path) } {
+        let path = "$folder\\${e.name}"
+        if e.kind == .Symlink && is_link(path) { fail Trouble { why: "Mods: Mod symlinks are unsupported: $path" } }
+        if e.kind == .Dir { inner.push(e.name.clone()) } else { names.push(e.name.clone()) }
+    }
+    names.sort()
+    for n in names {
+        let first = std.text.ascii_lower_str(if parts.len() > 0 { parts[0] } else { n })
+        // Notes beside the game's folders are not the game's; its programs are not replaced.
+        if bare { if parts.len() == 0 || !listed_in(GAME_FOLDERS, first) { continue } }
+        else if first != "dvdroot_ps4" {
+            if first == "eboot.bin" || first == "sce_module" || first == "sce_sys" { fail Trouble { why: "Mods: Executable/system replacement is unsupported: $folder\\$n" } }
+            continue
+        }
+        let all: Vec<str> = if bare { ["dvdroot_ps4"] } else { [] }
+        for p in parts { all.push(p.clone()) }
+        all.push(n.clone())
+        out.push(Taken { parts: all, from: "$folder\\$n" })
+    }
+    sort_names(mut inner)
+    for n in inner { let more = parts.clone(); more.push(n.clone()); collect("$folder\\$n", more, bare, mut out)? }
+}
+
+/// What to make, planned before anything is: folders in order, links to folders, links to files.
+priv struct Plan { folders: Vec<str> = [], links: Vec<(str, str)> = [], files: Vec<(str, str)> = [], replaced: u64 = 0, added: u64 = 0 }
+
+/// The folder `to`, like the game's `game` (none for one a mod adds), with `taken` in it; `depth`: how many of
+/// their paths' parts lead here.
+priv fn plan_folder(mut plan: Plan, game: str, to: str, taken: Vec<Taken>, depth: u64) needs { Disk } fails { Trouble } {
+    plan.folders.push(to.clone())
+    // Each name once: files (the last one wins, the first one spells it) and folders with what goes into them.
+    let names = Map.new<str, u64>()
+    let groups: Vec<(str, Option<str>, Vec<Taken>)> = []
+    for t in taken {
+        let key = folded(t.parts[depth])
+        let i = names.lookup(key) ?? groups.len()
+        if i == groups.len() { names.insert(key, i); groups.push((t.parts[depth].clone(), .None, [])) }
+        if t.parts.len() == depth + 1 { groups[i].1 = .Some(t.from.clone()) } else { groups[i].2.push(t.clone()) }
+        if groups[i].1.is_some() && groups[i].2.len() > 0 { fail Trouble { why: "Mods: File/directory conflict at ${t.parts[depth]}" } }
+    }
+    if game != "" {
+        for e in try { std.sys.Fs.list(game)? } catch { std.sys.IoError { kind, path } => fail refused(kind, path) } {
+            let (from, here) = ("$game\\${e.name}", "$to\\${e.name}")
+            let folder = if e.kind == .Dir { true } else if e.kind == .File { false } else { is_folder(from) }
+            if names.lookup(folded(e.name)) is .Some(i) {
+                names.remove(folded(e.name))
+                if groups[i].1.is_some() == folder { fail Trouble { why: "Mods: File/directory conflict at ${e.name}" } }
+                if groups[i].1 is .Some(with) { plan.files.push((here, with.clone())); plan.replaced += 1 } else { plan_folder(mut plan, from, here, groups[i].2, depth + 1)? }
+            } else if folder { plan.links.push((here, from)) } else { plan.files.push((here, from)) }
+        }
+    }
+    for g in groups {
+        if !names.contains(folded(g.0)) { continue }
+        let here = "$to\\${g.0}"
+        if g.1 is .Some(with) { plan.files.push((here, with.clone())); plan.added += 1 } else { plan_folder(mut plan, "", here, g.2, depth + 1)? }
+    }
+}
+
+/// Links a file, or copies it when it is on another drive: once, into a folder of copies that later views link to.
+/// Returns the copy's name.
+priv fn place_file(link: str, from: str, copies: str) -> str needs { Disk } fails { Trouble } {
+    if link_file(link, from) { return "" }
+    let info = try { std.sys.Fs.stat(from)? } catch { std.sys.IoError { kind, path } => fail refused(kind, path) }
+    let name = "${sha256(std.bytes.of_str("${folded(from.replace("/", "\\"))}|${info.len}|${info.modified.ns}").view_of())[0..32]}${std.text.ascii_lower_str(ending(from))}"
+    let copy = "$copies\\$name"
+    let made = !is_file(copy)
+    if made {
+        make_folder(copies)?
+        copy_file(from, "$copy.part")?
+        try { std.sys.Fs.rename("$copy.part", copy)? } catch { std.sys.IoError { kind, path } => fail refused(kind, path) }
+    }
+    if !link_file(link, copy) { copy_file(copy, link)? }
+    if made { "$name+" } else { name }
+}
+
+/// Makes the view of the game with these folders' files, in `out`, or beside the game when that is on another drive
+/// (links to files reach one drive only). None when nothing takes the game's place.
+pub fn make_view(game: str, out: str, sources: Vec<(str, str)>, mut notes: Vec<str>) -> Option<str> needs { Disk, std.sys.Env, std.tasks.Tasks } fails { Trouble } {
+    let taken: Vec<Taken> = []
+    let owners = Map.new<str, str>()
+    for (name, folder) in sources {
+        let all = files_of(folder)?
+        for t in all {
+            let path = joined(t.parts)
+            let key = folded(path)
+            if owners.lookup(key) is .Some(old) { notes.push("Mods: $path: $old -> $name") }
+            owners.insert(key, name.clone())
+        }
+        notes.push("Mods: $name: ${all.len()} files")
+        for t in all { taken.push(t.clone()) }
+    }
+    if taken.len() == 0 { return .None }
+    let place = if std.text.eq_ignore_ascii_case(drive_of(out), drive_of(game)) { out.clone() } else { folder_of(game) }
+    try { .Some(view_at(game, place, "$out\\$COPIES", taken, mut notes)?) }
+    catch { Trouble { why } => {
+        if why != NO_LINKS { fail Trouble { why } }
+        // Without the right to make symbolic links, folders are junctions, which exFAT and FAT32 drives do not have.
+        let place = "${temporary()}\\bbport-game-view"
+        notes.push("Mods: links are not supported on the drive of $out; the game view is made in $place")
+        .Some(view_at(game, place, "$place\\$COPIES", taken, mut notes)?)
+    } }
+}
+
+pub fn drive_of(path: str) -> str { let at = std.text.find_from(path, ":", 0) ?? 0; path[0..at].clone() }
+pub fn temporary() -> str needs { std.sys.Fs, std.sys.Env } { let d = std.sys.Env.var("TEMP") ?? ""; if d != "" && is_folder(d) { d } else { "C:\\Windows\\Temp" } }
+
+priv fn new_view(place: str) -> str needs { Disk } fails { Trouble } {
+    make_folder(place)?
+    let path = "$place\\$VIEW${System.process_id()}-${System.tick()}"
+    make_folder(path)?
+    path
+}
+
+priv fn view_at(game: str, place: str, copies: str, taken: Vec<Taken>, mut notes: Vec<str>) -> str needs { Disk, std.tasks.Tasks } fails { Trouble } {
+    let view = new_view(place)?
+    try {
+        let plan = Plan {}
+        plan_folder(mut plan, game, view, taken, 0)?
+        let used = plan.make(copies)?
+        notes.push("Mods: ${plan.replaced} game files replaced, ${plan.added} added")
+        prune(copies, used, mut notes)
+        view
+    } catch { Trouble { why } => { let _ = remove(view); fail Trouble { why } } }
+}
+
+/// Makes what is planned; returns the copies it used.
+priv fn Plan.make(p: Plan, copies: str) -> Vec<str> needs { Disk, std.tasks.Tasks } fails { Trouble } {
+    for f in p.folders { make_folder(f)? }
+    for (link, to) in p.links { link_folder(link, to)? }
+    let done = std.tasks.par_map_dynamic(p.files.view_of(), 32, { f => try { (place_file(f.0, f.1, copies)?, "") } catch { Trouble { why } => ("", why) } })
+    let used: Vec<str> = []
+    for d in done { if d.1 != "" { fail Trouble { why: "Mods: ${d.1}" } }; if d.0 != "" { used.push(d.0.clone()) } }
+    used
+}
+
+/// Removes the copies the view just made does not use: a mod turned off, or a newer version of it.
+priv fn prune(copies: str, used: Vec<str>, mut notes: Vec<str>) needs { Disk } {
+    let keep = Map.new<str, bool>()
+    let made: u64 = 0
+    for u in used { let new = u.ends_with("+"); if new { made += 1 }; keep.insert(if new { u[0..u.len() - 1].clone() } else { u.clone() }, true) }
+    for n in files(copies) { if !keep.contains(n) { let _ = delete_file("$copies\\$n") } }
+    if made > 0 { notes.push("Mods: $made files copied once into $copies (another drive than the game view); later starts link them") }
+}
+
+/// The view of a game whose system folder a PKG tool named Sc0: a sce_sys with the game's own files and Sc0's over
+/// them, a few small ones. `view`: the one made for mods, if any.
+pub fn system_view(game: str, view: Option<str>, system: str, out: str, mut notes: Vec<str>) -> str needs { Disk, std.tasks.Tasks } fails { Trouble } {
+    let place = if std.text.eq_ignore_ascii_case(drive_of(out), drive_of(game)) { out.clone() } else { folder_of(game) }
+    let path = if view is .Some(v) { v.clone() } else { new_view(place)? }
+    try {
+        if view.is_none() {
+            let plan = Plan {}
+            for e in try { std.sys.Fs.list(game)? } catch { std.sys.IoError { kind, path } => fail refused(kind, path) } {
+                let name = std.text.ascii_lower_str(e.name)
+                if name == "sce_sys" || name == "sc0" { continue }
+                if is_folder("$game\\${e.name}") { plan.links.push(("$path\\${e.name}", "$game\\${e.name}")) } else { plan.files.push(("$path\\${e.name}", "$game\\${e.name}")) }
+            }
+            let _ = plan.make("$out\\$COPIES")?
+        }
+        let own = "$path\\sce_sys"
+        if is_link(own) { let _ = remove(own) }
+        for from in ["$game\\sce_sys", system.clone()] { if is_folder(from) { copy_tree(from, own)? } }
+        notes.push("Game files: $system serves as sce_sys (a PKG tool's layout)")
+        path
+    } catch { Trouble { why } => { let _ = remove(path); fail Trouble { why } } }
+}
+
+/// Views left behind by a game that did not end through this program (ended in the Task Manager, the PC turned
+/// off): removed while no game runs.
+pub fn remove_old_views(game: str, out: str, mut notes: Vec<str>) needs { Disk, std.sys.Env } {
+    let old: Vec<str> = []
+    for place in [out.clone(), folder_of(game), "${temporary()}\\bbport-game-view"] {
+        for n in folders(place) { let path = "$place\\$n"; if n.starts_with(VIEW) && !is_link(path) && !holds(old, path) { old.push(path) } }
+    }
+    if old.len() == 0 || running(["bb-blood.exe", "bb-probe.exe"]) { return }
+    let gone: u64 = 0
+    for path in old { if remove(path) { gone += 1 } else { notes.push("Mods: $path could not be removed") } }
+    if gone > 0 { notes.push("Mods: removed $gone game view(s) an earlier game left behind") }
+}
+
+test "a view of a game with mods" {
+    let here = "out\\prep\\mods-test"
+    provide { System, std.sys.Host, std.tasks.PoolTasks } {
+        assert remove(here)
+        for (path, text) in [
+            ("game\\eboot.bin", "e"), ("game\\sce_sys\\param.sfo", "p"), ("game\\dvdroot_ps4\\chr\\a.dcx", "a"), ("game\\dvdroot_ps4\\chr\\b.dcx", "b"), ("game\\dvdroot_ps4\\map\\m.dcx", "m")
+            ("mods\\One\\inner\\CHR\\A.dcx", "a1"), ("mods\\One\\inner\\readme.txt", "r"), ("mods\\Two\\dvdroot_ps4\\chr\\a.dcx", "a2"), ("mods\\Two\\dvdroot_ps4\\new\\n.dcx", "n"), ("mods\\Off\\chr\\b.dcx", "x")
+            ("mods.json", "{\"disabled\": [\"Off\"], \"order\": [\"Two\"]}")
+        ] { let path = "$here\\$path"; make_folder(folder_of(path))?; write_text(path, text)? }
+        let full = std.sys.Fs.resolve(here) ?? ""
+        let notes: Vec<str> = []
+        let sources = mod_folders("$full\\game", [], "$full\\mods", "$full\\mods.json", true)?
+        assert sources.len() == 2 && sources[0].0 == "Two"
+        let view = make_view("$full\\game", "$full\\out", sources, mut notes)? ?? ""
+        assert read_file("$view\\dvdroot_ps4\\chr\\a.dcx")?.view_of().to_vec() == b"a1".to_vec()
+        assert read_file("$view\\dvdroot_ps4\\chr\\b.dcx")?.view_of().to_vec() == b"b".to_vec()
+        assert is_file("$view\\dvdroot_ps4\\new\\n.dcx") && is_link("$view\\dvdroot_ps4\\map") && is_link("$view\\sce_sys")
+        assert holds(notes, "Mods: 1 game files replaced, 1 added")
+        assert remove(view)
+        assert !exists(view) && is_file("$full\\game\\dvdroot_ps4\\map\\m.dcx") && is_file("$full\\mods\\Two\\dvdroot_ps4\\new\\n.dcx")
+        let sources: Vec<(str, str)> = [("bad", "$full\\game")]
+        let why = try { let _ = make_view("$full\\game", "$full\\out", sources, mut notes)?; "" } catch { Trouble { why } => why }
+        assert why.contains("Executable/system replacement is unsupported")
+        assert folders("$full\\out").len() == 0
+        assert remove(here)
+    }
+}

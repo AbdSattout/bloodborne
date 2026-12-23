@@ -1,0 +1,180 @@
+/// The trophies' pictures for the in-game pop-up: the PNGs of the player's own trophy00.trp, as 128 x 128 pixels.
+/// The pop-up has no PNG reader. They are scaled as Pillow does it (Lanczos), to the same bytes.
+namespace prep
+
+const SIDE: u64 = 128
+
+priv fn big(d: [u8], at: u64) -> u64 fails { Trouble } { std.bytes.load_u32_be(part(d, at, 4)?, 0).to_u64() }
+
+/// The pictures in the trophy file, by name ("TROP001.PNG").
+priv fn pictures(d: [u8]) -> Map<str, (u64, u64)> fails { Trouble } {
+    let out = Map.new<str, (u64, u64)>()
+    let count = big(d, 16)?
+    if big(d, 0)? != 0xdca24d00 || big(d, 4)? != 3 || big(d, 20)? != 64 || count > 4096 { fail Trouble { why: "it is not a trophy file" } }
+    for i in 0..count {
+        let e = part(d, 96 + i * 64, 64)?
+        let (at, size) = (big(e, 32)? << 32 | big(e, 36)?, big(e, 40)? << 32 | big(e, 44)?)
+        if big(e, 48)? != 0 || at > d.len() || size == 0 || size > std.num.min(d.len() - at, 4 * 1024 * 1024) { continue }
+        let end = std.bytes.find_byte(e, 0, 32, 0)
+        out.insert(std.text.from_utf8_lossy(e[0..end]), (at, size))
+    }
+    out
+}
+
+/// A picture's pixels: red, green, blue and alpha.
+priv struct Picture { width: u64, height: u64, pixels: Vec<u8> }
+
+/// Reads the kinds the game has: 8 bits, with or without alpha, not interlaced.
+priv fn read_png(d: [u8]) -> Picture fails { Trouble } {
+    if !std.bytes.starts_with(d, b"\x89PNG\r\n\x1a\n") { fail Trouble { why: "it is not a PNG" } }
+    let (width, height) = (big(d, 16)?, big(d, 20)?)
+    let kind = u8_at(d, 25)?
+    if u8_at(d, 24)? != 8 || (kind != 2 && kind != 6) || u8_at(d, 28)? != 0 || width == 0 || height == 0 || width > 4096 || height > 4096 { fail Trouble { why: "it is a PNG of another kind" } }
+    let packed: Vec<u8> = []
+    let at: u64 = 8
+    while at + 8 <= d.len() {
+        let n = big(d, at)?
+        if std.bytes.starts_with(d[at + 4..], b"IDAT") { packed.push_bytes(part(d, at + 8, n)?) }
+        at += 12 + n
+    }
+    let step: u64 = if kind == 6 { 4 } else { 3 }
+    let line = width * step
+    let raw = try { std.compress.deflate.inflate_zlib(packed.view_of(), std.compress.deflate.Options { max_out: height * (line + 1), ..std.compress.deflate.Options.default() })? } catch { _ => fail Trouble { why: "the PNG is damaged" } }
+    if raw.len() != height * (line + 1) { fail Trouble { why: "the PNG is damaged" } }
+    let above = Vec.filled(line, 0u8)
+    let out = Vec.with_capacity<u8>(width * height * 4)
+    for y in 0..height {
+        let from = y * (line + 1)
+        let filter = raw[from]
+        let row = raw[from + 1..from + 1 + line].to_vec()
+        for x in 0..line {
+            let left = if x >= step { row[x - step].to_i32() } else { 0 }
+            let up = above[x].to_i32()
+            let corner = if x >= step { above[x - step].to_i32() } else { 0 }
+            let more = match filter {
+                0 => 0
+                1 => left
+                2 => up
+                3 => (left + up) / 2
+                4 => {
+                    let p = left + up - corner
+                    let (a, b, c) = ((p - left).abs(), (p - up).abs(), (p - corner).abs())
+                    if a <= b && a <= c { left } else if b <= c { up } else { corner }
+                }
+                _ => fail Trouble { why: "the PNG is damaged" }
+            }
+            row[x] = ((row[x].to_i32() + more) & 255).to_u8()
+        }
+        for x in 0..width { for c in 0..3u64 { out.push(row[x * step + c]) }; out.push(if step == 4 { row[x * 4 + 3] } else { 255 }) }
+        above = row
+    }
+    Picture { width, height, pixels: out }
+}
+
+priv fn sinc(x: f64) -> f64 { if x == 0.0 { 1.0 } else { let a = x * 3.14159265358979323846; std.f64.sin(a) / a } }
+
+/// For each of `to` pixels out of `from`: the first one it is made of and their weights, in 22 bits.
+priv fn weights(from: u64, to: u64) -> Vec<(u64, Vec<i64>)> {
+    let scale = from.to_f64() / to.to_f64()
+    let wide = std.num.max(scale, 1.0f64)
+    let support = 3.0 * wide
+    let narrow = 1.0 / wide
+    let out: Vec<(u64, Vec<i64>)> = []
+    for i in 0..to {
+        let center = (i.to_f64() + 0.5) * scale
+        let first = std.num.max((center - support + 0.5).to_i64(), 0)
+        let last = std.num.min((center + support + 0.5).to_i64(), from.to_i64())
+        let all: Vec<f64> = []
+        let sum = 0.0
+        for x in 0..last - first {
+            let at = ((x + first).to_f64() - center + 0.5) * narrow
+            let w = if at >= -3.0 && at < 3.0 { sinc(at) * sinc(at / 3.0) } else { 0.0 }
+            all.push(w)
+            sum += w
+        }
+        let fixed: Vec<i64> = []
+        for w in all { let k = (if sum != 0.0 { w / sum } else { w }); fixed.push((k * 4194304.0 + (if k < 0.0 { -0.5f64 } else { 0.5f64 })).to_i64()) }
+        out.push((first.cast_unsigned(), fixed))
+    }
+    out
+}
+
+priv fn clipped(n: i64) -> u8 { let v = (n + 2097152) >> 22; if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() } }
+
+/// The picture at SIDE x SIDE. Colours count by their alpha while they are mixed.
+priv fn Picture.scaled(p: Picture) -> Vec<u8> {
+    if p.width == SIDE && p.height == SIDE { return p.pixels.clone() }
+    let d = p.pixels.clone()
+    for i in 0..d.len() / 4 {
+        let a = d[i * 4 + 3].to_u32()
+        for c in 0..3u64 { let v = d[i * 4 + c].to_u32() * a + 128; d[i * 4 + c] = (((v >> 8) + v) >> 8).to_u8() }
+    }
+    if p.width != SIDE {
+        let across = weights(p.width, SIDE)
+        let next = Vec.with_capacity<u8>(SIDE * p.height * 4)
+        for y in 0..p.height { for w in across { for c in 0..4u64 {
+            let n: i64 = 0
+            for k in 0..w.1.len() { n += d[(y * p.width + w.0 + k) * 4 + c].to_i64() * w.1[k] }
+            next.push(clipped(n))
+        } } }
+        d = next
+    }
+    if p.height != SIDE {
+        let down = weights(p.height, SIDE)
+        let next = Vec.with_capacity<u8>(SIDE * SIDE * 4)
+        for w in down { for x in 0..SIDE { for c in 0..4u64 {
+            let n: i64 = 0
+            for k in 0..w.1.len() { n += d[((w.0 + k) * SIDE + x) * 4 + c].to_i64() * w.1[k] }
+            next.push(clipped(n))
+        } } }
+        d = next
+    }
+    for i in 0..d.len() / 4 {
+        let a = d[i * 4 + 3].to_u32()
+        if a == 0 || a == 255 { continue }
+        for c in 0..3u64 { d[i * 4 + c] = std.num.min(255 * d[i * 4 + c].to_u32() / a, 255).to_u8() }
+    }
+    d
+}
+
+/// The pictures in `folder`, made again only when the game's trophy file is another one: source.txt has its size
+/// and time, and the trophies written.
+pub fn write_icons(folder: str, game: str, mut notes: Vec<str>) needs { Disk, std.tasks.Tasks } fails { Trouble } {
+    let source = "$game\\sce_sys\\trophy\\trophy00.trp"
+    let info = try { std.sys.Fs.stat(source)? } catch { std.sys.IoError { kind, path } => fail refused(kind, path) }
+    let stamp = "${info.len} ${info.modified.ns} $SIDE"
+    let done = "$folder\\source.txt"
+    if is_file(done) {
+        let lines = std.text.from_utf8_lossy(read_file(done)?.view_of()).lines()
+        if lines.len() == 2 { if lines[0].trim() == stamp && lines[1].split(" ").all({ id => id.trim() == "" || file_size("$folder\\${id.trim()}.rgba") == SIDE * SIDE * 4 }) { return } }
+    }
+    make_folder(folder)?
+    let d = read_file(source)?
+    let there = pictures(d.view_of())?
+    let ids: Vec<u64> = []
+    for t in TROPHIES { ids.push(t.0) }
+    let made = std.tasks.par_map_dynamic(ids.view_of(), 1, { id => try {
+        let name = "$id"
+        while name.len() < 3 { name = "0$name" }
+        if there.lookup("TROP$name.PNG") is .Some(at) { Option.Some(read_png(part(d.view_of(), at.0, at.1)?)?.scaled()) } else { Option.None }
+    } catch { Trouble { .. } => Option.None } })
+    let written = ""
+    let count: u64 = 0
+    for i in 0..ids.len() {
+        let path = "$folder\\${ids[i]}.rgba"
+        if made[i] is .Some(pixels) {
+            write_file(path, pixels.view_of())?
+            written.push(if count > 0 { " ${ids[i]}" } else { "${ids[i]}" })
+            count += 1
+        } else if exists(path) { let _ = delete_file(path) }
+    }
+    write_text(done, "$stamp\r\n$written\r\n")?
+    notes.push("Trophy pictures for the pop-up: $count of ${ids.len()} from trophy00.trp")
+}
+
+/// The pop-up's texts: its language and heading, and each trophy's number, grade, name and description.
+pub fn trophy_texts() -> str {
+    let out = "lang\ten\r\nheading\tTrophy earned\r\n"
+    for t in TROPHIES { out.push("${t.0}\t${t.1}\t${t.2}\t${t.3}\r\n") }
+    out
+}
