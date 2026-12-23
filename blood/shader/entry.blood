@@ -1,0 +1,104 @@
+/// The game's way in: C++'s pipeline cache hands a shader over as sections of words and gets sections back
+/// (host/ported_gpu/bb_shader_blood.cpp). The `Unit` is kept between the calls, at an address C++ holds.
+namespace shader
+
+/// What stays from one shader to the next.
+priv struct Desk { unit: Unit = Unit {}, asked: Sections = Sections {}, answer: Sections = Sections {}, words: Vec<u32> = [] }
+
+/// The sections of `s.words`, which are new.
+priv fn Sections.list_again(mut s: Sections) {
+    s.list.clear()
+    if s.words.len() < 3 || s.words[0] != SECTIONS_MAGIC { return () }
+    let at: u64 = 3
+    for _ in 0..s.words[2] {
+        if at + 5 > s.words.len() { break }
+        let len = s.words[at + 4].to_u64()
+        if at + 5 + len > s.words.len() { break }
+        s.list.push(Section { name: [s.words[at], s.words[at + 1], s.words[at + 2], s.words[at + 3]], at: at + 5, len: len })
+        at += 5 + len
+    }
+}
+priv fn Sections.start(mut s: Sections) {
+    s.words.clear()
+    s.list.clear()
+    for x in [SECTIONS_MAGIC, 1, 0] { s.words.push(x) }
+}
+/// The piece that is missing, four letters in a word.
+priv fn Desk.say_missing(mut d: Desk, what: str) {
+    d.words.clear()
+    let text: [u8] = what
+    let n = (text.len() + 3) / 4
+    for i in 0..n {
+        let w: u32 = 0
+        for k in 0..4u64 { w |= (if i * 4 + k < text.len() { text[i * 4 + k].to_u32() } else { 32 }) << (k * 8).to_u32() }
+        d.words.push(w)
+    }
+    if n == 0 { d.words.push(0x2020_203f) }
+    d.answer.start()
+    d.answer.add("missing", d.words)
+}
+priv fn Desk.translate(mut d: Desk) needs { GuestMemory } fails { Missing } {
+    d.answer.start()
+    if d.asked.has("aux") {
+        let at: u64 = 0
+        d.unit.runtime = Runtime.read(d.asked.get("runtime"), mut at)
+        emit_auxiliary(mut d.unit, d.asked.get("aux")[0])?
+        d.answer.add("out.spirv", d.unit.spirv)
+        return ()
+    }
+    if !d.asked.has("code") { fail Missing { what: "entry: no code" } }
+    d.unit.load(d.asked)
+    d.unit.memory.live = true
+    d.unit.translate_all()?
+    d.words.clear()
+    Info.write(d.unit.info, mut d.words)
+    d.answer.add("out.info", d.words)
+    d.words.clear()
+    Runtime.write(d.unit.runtime, mut d.words)
+    d.answer.add("out.runtime", d.words)
+    d.words.clear()
+    Bindings.write(d.unit.binding, mut d.words)
+    d.answer.add("out.binding", d.words)
+    d.unit.write_between(stage.Flatten, mut d.words)
+    d.answer.add("out.walker", d.words)
+    d.answer.add("out.flat", d.unit.flat)
+    d.answer.add("out.spirv", d.unit.spirv)
+}
+
+@target(os: "windows")
+pub shareable extern service EntryMemory {
+    fn copy_in(@ptr mut to: [u32], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn copy_back(to: u64, @ptr from: [u32], bytes: u64) -> u64 = "memcpy";
+}
+
+@target(os: "windows")
+@c_fn("bb_shader_open")
+pub fn shader_open() -> u64 { std.hot.box_new_shared<Desk>(Desk {}) }
+/// Works on the sections at `words`; the number of words of the answer, which `shader_answer` copies.
+@target(os: "windows")
+@c_fn("bb_shader_translate")
+pub fn shader_translate(desk: u64, words: u64, count: u64) -> u64 {
+    provide { EntryMemory, GuestMemory } {
+        std.hot.with_box_mut<Desk, u64>(desk, |mut d| {
+            fill(mut d.asked.words, count, 0)
+            let _ = EntryMemory.copy_in(mut d.asked.words, words, count * 4)
+            d.asked.list_again()
+            let missing = try { d.translate()?; "" } catch { Missing { what } => what }
+            if !missing.is_empty() { d.say_missing(missing) }
+            d.answer.words.len()
+        })
+    }
+}
+@target(os: "windows")
+@c_fn("bb_shader_answer")
+pub fn shader_answer(desk: u64, out: u64, count: u64) {
+    provide { EntryMemory } {
+        std.hot.with_box<Desk, ()>(desk, |d| { let _ = EntryMemory.copy_back(out, d.answer.words[0..count], count * 4) })
+    }
+}
+@target(os: "windows")
+pub shareable extern service EntryOwn {
+    @c_symbol("bb_shader_open") fn open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_shader_translate") fn translate() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_shader_answer") fn answer() -> std.ffi.CFn<u64>;
+}
