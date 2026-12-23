@@ -1,14 +1,10 @@
 // shim/bbgpu.cpp is gpu/start.blood now. What is here is for the C++ that is left: the list of online's functions, the
 // kernel's few functions that online calls, the game's memory by its C++ name, and faults for the shader recompiler.
-#include <chrono>
 #include <cstring>
 #include <string>
-#include <thread>
 #include <vector>
 #include "port_gpu.h"
 #include "bbport_copy.h"
-#include "bbport_write_log.h"
-#include "common/elf_info.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/kernel/orbis_error.h"
 #include "core/libraries/libs.h"
@@ -18,11 +14,9 @@
 
 extern "C" {
 int runtime_memory_is_mapped(uintptr_t address, u64 size);
-int runtime_memory_write_backing(uintptr_t address, const void *data, u64 size);
 void runtime_memory_read_backing(uintptr_t address, void *data, u64 size);
 u64 runtime_memory_clamp(uintptr_t address, u64 size);
 int runtime_memory_region(uintptr_t address, uintptr_t *start, uintptr_t *end, int *mapped);
-u64 runtime_process_time_us(void);
 typedef void (*RuntimeGpuRange)(uintptr_t address, u64 size);
 void runtime_memory_set_gpu_hooks(RuntimeGpuRange map, RuntimeGpuRange unmap, RuntimeGpuRange invalidate);
 }
@@ -49,15 +43,10 @@ void bb_gpu_sdk(u32 version) { sdk_version = version; }
 }
 
 namespace Libraries::Kernel {
-u64 PS4_SYSV_ABI sceKernelGetProcessTime() { return runtime_process_time_us(); }
 s32 PS4_SYSV_ABI sceKernelIsNeoMode() { return 0; }
 s32 PS4_SYSV_ABI sceKernelGetCompiledSdkVersion(s32 *version) {
     if (!version) return ORBIS_KERNEL_ERROR_EINVAL;
     *version = s32(sdk_version);
-    return ORBIS_OK;
-}
-s32 PS4_SYSV_ABI sceKernelUsleep(u32 us) {
-    std::this_thread::sleep_for(std::chrono::microseconds(us));
     return ORBIS_OK;
 }
 } // namespace Libraries::Kernel
@@ -93,9 +82,5 @@ void MemoryManager::CopySparseMemory(VAddr from, u8 *to, u64 size) {
     constexpr u64 Chunk = 512 * 1024;
     if (size < 4 * Chunk || !BbCopy::Enabled()) return CopyPart(from, to, size);
     BbCopy::ParallelFor((size + Chunk - 1) / Chunk, [&](size_t i) { CopyPart(from + i * Chunk, to + i * Chunk, std::min(Chunk, size - i * Chunk)); });
-}
-bool MemoryManager::TryWriteBacking(void *address, const void *data, u64 size) {
-    BbWriteLog::Note(reinterpret_cast<uintptr_t>(address), data, size, BbWriteLog::Backing);
-    return runtime_memory_write_backing(reinterpret_cast<uintptr_t>(address), data, size) != 0;
 }
 } // namespace Core

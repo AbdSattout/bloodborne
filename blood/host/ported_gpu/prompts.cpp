@@ -1,13 +1,5 @@
-// What gpu/prompts.blood and gpu/prompt_icons.blood have of C++: the font, whose stb_truetype stays C. And what the
-// texture cache tells them.
+// What gpu/prompts.blood and gpu/prompt_icons.blood have of C++: the font, whose stb_truetype stays C.
 #include "port_gpu.h"
-#include "bbport_prompts.h"
-#include "common/types.h"
-
-BLOOD(void, gpu_prompts_upload, (u64 address, u64 size, u32 width, u32 height, u32 levels, u32 bits))
-void BbPrompts::OnUpload(uintptr_t address, size_t size, uint32_t width, uint32_t height, uint32_t levels, uint32_t bits) {
-    gpu_prompts_upload(address, size, width, height, levels, bits);
-}
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
