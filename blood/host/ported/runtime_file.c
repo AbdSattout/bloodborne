@@ -6,6 +6,4 @@ PORT(int, runtime_file_translate, (const char *guest, char *out, size_t size), (
 PORT(int64_t, runtime_file_open, (const char *path, int flags, int mode), (path, flags, mode))
 PORT(int64_t, runtime_file_close, (int fd), (fd))
 PORT(int64_t, runtime_file_read, (int fd, void *buffer, uint64_t size), (fd, buffer, size))
-PORT(int, runtime_file_mount, (const char *guest, const char *host), (guest, host))
-PORT(void, runtime_file_unmount, (const char *guest), (guest))
 PORT(void, runtime_file_report, (void), ())

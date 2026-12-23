@@ -1,0 +1,559 @@
+/// Saves, in folders of the host:
+///   <user>/savedata/<user id>/<title id>/<name>/         the files the game writes
+///   <user>/savedata/<user id>/<title id>/<name>.sce_sys/ param.bin and icon0.png
+///   <user>/savedata/<user id>/<title id>.memory/         memory.dat, one block of a fixed size
+/// A mounted save is the game's /savedata0 to /savedata15.
+/// Nothing here empties a file of a save to write it again: a new version is a file of its own until it is
+/// complete, then takes the old one's place. Replaces src/runtime_savedata.c.
+namespace runtime
+
+const SAVE: u64 = guest.V_SAVEDATA
+const SAVE_LOCK: u64 = SAVE
+const SAVE_INITIALIZED: u64 = SAVE + 8
+const SAVE_MOUNTS: u64 = SAVE + 16
+const SAVE_MEMORY_WRITES: u64 = SAVE + 24
+/// The path of memory.dat, a C string, and the size the game gave it.
+const SAVE_MEMORY_PATH: u64 = SAVE + 32
+const SAVE_MEMORY_SIZE: u64 = SAVE + 40
+/// The title's id, a C string of up to 15 bytes. Empty until it is known.
+const SAVE_TITLE: u64 = SAVE + 48
+/// 16 mounts: the folder of the save and that of its parameters, as C strings; 0 when free.
+const SAVE_SLOTS: u64 = SAVE + 0x100
+const SAVE_SLOT_META: u64 = 8
+const SAVE_SLOT_BYTES: u64 = 16
+const SAVE_MAX_SLOTS: u64 = 16
+
+const SAVE_PARAMETER: u32 = 0x809f_0000
+const SAVE_NOT_INITIALIZED: u32 = 0x809f_0001
+const SAVE_NOT_MOUNTED: u32 = 0x809f_0004
+const SAVE_EXISTS: u32 = 0x809f_0007
+const SAVE_NOT_FOUND: u32 = 0x809f_0008
+const SAVE_INTERNAL: u32 = 0x809f_000b
+const SAVE_MOUNT_FULL: u32 = 0x809f_000c
+const SAVE_BAD_MOUNTED: u32 = 0x809f_000d
+const SAVE_INVALID_USER: u32 = 0x809f_0011
+const SAVE_MEMORY_NOT_READY: u32 = 0x809f_0012
+
+// How to mount.
+const SAVE_READ_ONLY: u32 = 1
+const SAVE_CREATE: u32 = 4
+const SAVE_CREATE_OR_OPEN: u32 = 32
+
+/// A save's name with its end.
+const SAVE_NAME_BYTES: u64 = 32
+
+// Param: title, subtitle and detail as C strings, a number of the game's, the time of the last change.
+const PARAM_SUBTITLE: u64 = 128
+const PARAM_DETAIL: u64 = 256
+const PARAM_NUMBER: u64 = 1280
+const PARAM_TIME: u64 = 1288
+const PARAM_BYTES: u64 = 1328
+
+// What the game asks a mount, a deletion or a search with starts with the same three.
+const SAVE_USER: u64 = 0
+const SAVE_TITLE_AT: u64 = 8
+const SAVE_NAME_AT: u64 = 16
+const MOUNT_MODE: u64 = 40
+const SEARCH_KEY: u64 = 24
+const SEARCH_ORDER: u64 = 28
+
+const MOUNTED_STATUS: u64 = 28
+const MOUNTED_BYTES: u64 = 64
+
+const FOUND_HITS: u64 = 0
+const FOUND_NAMES: u64 = 8
+const FOUND_CAPACITY: u64 = 16
+const FOUND_SET: u64 = 20
+const FOUND_PARAMS: u64 = 24
+const FOUND_INFOS: u64 = 32
+const SAVE_INFO_BYTES: u64 = 48
+
+/// A save in a search: its name, then its Param.
+const SAVE_ENTRY_BYTES: u64 = SAVE_NAME_BYTES + PARAM_BYTES
+
+@target(os: "windows")
+pub shareable extern service SaveC {
+    fn sort(at: u64, n: u64, bytes: u64, compare: u64, how: u64) = "qsort_s";
+    /// "Quit to Desktop" waits for the last save.
+    fn save_done() = "runtime_quit_on_save_done";
+}
+
+pub bundle SaveOs = { FileOs, SaveC, SaveOwn }
+pub bundle SaveSys = { SaveOs, std.Unsafe }
+
+// Paths and files.
+
+priv fn save_title() -> str needs { SaveSys } { if guest.r8(SAVE_TITLE) == 0 { "UNKNOWN" } else { guest.text(SAVE_TITLE) } }
+
+/// The folder of a user's saves. `title` is the game's C string, or null for its own title.
+priv fn save_root(user: i32, title: u64) -> str needs { SaveSys } {
+    "${file_user()}/savedata/$user/${if title != 0 && guest.r8(title) != 0 { guest.text(title) } else { save_title() }}"
+}
+
+/// The name at `at` if it can be a folder's here: no path, no "..", not hidden.
+priv fn save_name(at: u64) -> Option<str> needs { SaveSys } {
+    if at == 0 { return .None }
+    for i in 0..SAVE_NAME_BYTES {
+        let c = guest.r8(at + i)
+        if c == 0 { return if i == 0 { .None } else { .Some(guest.text(at)) } }
+        if c == '/' || c == '\\' || c == '.' && (i == 0 || guest.r8(at + i - 1) == '.') { return .None }
+    }
+    .None
+}
+
+/// Makes a folder and those above it. True if it is there.
+priv fn save_make_dirs(path: str) -> bool needs { SaveSys } {
+    for i in 1..path.len() { if path.byte(i) == '/' { let _ = FileC.make_dir(guest.wide(path[0..i])) } }
+    FileC.make_dir(guest.wide(path)) == 0 || guest.ri32(FileC.why()) == 17
+}
+
+/// Makes `size` bytes at `at` the content of a host file. The old content stays unless all of it is written.
+priv fn save_write(path: str, at: u64, size: u64) -> bool needs { SaveSys } {
+    let name = "$path.bbtmp"
+    let copy = guest.wide(name)
+    let h = file_open_host(name, CRT_WRONLY | CRT_CREAT | CRT_TRUNC)
+    let e = std.num.min(h, 0)
+    if h >= 0 {
+        let n = file_io(FileC.handle(h.to_i32()), at, size, 0, true)
+        e = if n < 0 { n } else if n.to_u64() != size { -28 } else if FileC.commit(h.to_i32()) != 0 { file_errno() } else { 0 }
+        let _ = FileC.close(h.to_i32())
+        if e == 0 { e = file_put_in_place(copy, guest.wide(path)) }
+        if e != 0 { let _ = FileC.unlink(copy) }
+    }
+    if e != 0 { guest.complain("Runtime: save file $path not replaced (error ${0 - e}); the old one is kept") }
+    e == 0
+}
+
+/// Writes the Param at `param` with the time of now.
+priv fn save_write_param(meta: str, param: u64) needs { SaveSys } {
+    let copy = guest.Kernel.malloc(PARAM_BYTES)
+    if copy == 0 { return }
+    defer guest.Kernel.free(copy)
+    let _ = guest.Kernel.copy(copy, param, PARAM_BYTES)
+    guest.wi64(copy + PARAM_TIME, KernelC.time(0))
+    let _ = save_write("$meta/param.bin", copy, PARAM_BYTES)
+}
+
+/// Reads a save's Param to `out`, with the file's time in it. Zeros for what is not there. False if the
+/// file is there and cannot be read.
+priv fn save_read_param(meta: str, out: u64) -> bool needs { SaveSys } {
+    let _ = guest.Kernel.fill(out, 0, PARAM_BYTES)
+    let h = file_open_host("$meta/param.bin", 0)
+    if h < 0 { return h == -2 }
+    let n = file_io(FileC.handle(h.to_i32()), out, PARAM_BYTES, 0, false)
+    let st: [u64; 7] = [0u64; 7]
+    if FileC.stat_file(h.to_i32(), mut st[0..7]) == 0 { guest.w64(out + PARAM_TIME, st[5]) }
+    let _ = FileC.close(h.to_i32())
+    n >= 0
+}
+
+const SAVE_SOUND_TITLES: [str; 9] = ["CUSA00207", "CUSA00208", "CUSA00299", "CUSA00900", "CUSA01363", "CUSA03014", "CUSA03023", "CUSA03173", "CUSA03179"]
+const SAVE_SOUND_FLAG: i64 = 0x204e
+
+/// Bloodborne's "sound hack" (rainvmaker, from the Diegolix29 shadPS4 fork): the save has a flag, and while
+/// it is clear parts of the sound never play, such as the player's weapons. It is set before the game
+/// reads the save. BB_SOUND_HACK=0 leaves saves as they are.
+priv fn save_sound_flag() needs { SaveSys } {
+    let set = FileC.getenv(b"BB_SOUND_HACK\0")
+    if set != 0 && guest.r8(set) == '0' { return }
+    let title = save_title()
+    if !(for t in SAVE_SOUND_TITLES { if t == title { break true } } else { false }) { return }
+    let users = "${file_user()}/savedata"
+    let .Some(all) = file_list(users) else { return }
+    let byte = guest.Kernel.calloc(1, 1)
+    if byte == 0 { return }
+    defer guest.Kernel.free(byte)
+    for e in all {
+        if e.name.starts_with(".") { continue }
+        let path = "$users/${e.name}/$title/SPRJ0005/userdata0010"
+        let h = file_open_host(path, CRT_RDWR)
+        if h < 0 { continue }
+        let file = FileC.handle(h.to_i32())
+        if file_io(file, byte, 1, SAVE_SOUND_FLAG, false) == 1 && guest.r8(byte) != 1 {
+            let old = guest.r8(byte)
+            guest.w8(byte, 1)
+            if file_io(file, byte, 1, SAVE_SOUND_FLAG, true) == 1 { guest.say("Runtime: Bloodborne sound flag set in $path (was $old)") }
+        }
+        let _ = FileC.close(h.to_i32())
+    }
+}
+
+/// Takes the title's id, before the game starts.
+@target(os: "windows")
+@c_fn("bb_save_configure")
+pub fn save_configure(title: u64) {
+    provide { std.Unsafe } { provide { SaveOs } {
+        if title != 0 && guest.r8(title) != 0 {
+            let n = std.num.min(guest.Kernel.strlen(title), 15)
+            let _ = guest.Kernel.fill(SAVE_TITLE, 0, 16)
+            let _ = guest.Kernel.copy(SAVE_TITLE, title, n)
+        }
+        save_sound_flag()
+    } }
+}
+
+// The game's functions.
+
+priv fn save_ready() -> bool needs { SaveSys } { guest.load32(SAVE_INITIALIZED) != 0 }
+
+@target(os: "windows")
+@c_fn("bb_save_initialize")
+pub fn save_initialize(_param: u64) -> u32 {
+    provide { std.Unsafe } { provide { SaveOs } { guest.store32(SAVE_INITIALIZED, 1) } }
+    0
+}
+
+@target(os: "windows")
+@c_fn("bb_save_terminate")
+pub fn save_terminate() -> u32 {
+    provide { std.Unsafe } { provide { SaveOs } { if guest.swap32(SAVE_INITIALIZED, 0) == 0 { SAVE_NOT_INITIALIZED } else { 0 } } }
+}
+
+@target(os: "windows")
+@c_fn("bb_save_mount")
+pub fn save_mount(ask: u64, out: u64) -> u32 {
+    provide { std.Unsafe } { provide { SaveOs } {
+        if ask == 0 { return SAVE_PARAMETER }
+        if !save_ready() { return SAVE_NOT_INITIALIZED }
+        let user = guest.ri32(ask + SAVE_USER)
+        if user < 0 { return SAVE_INVALID_USER }
+        let .Some(name) = save_name(guest.r64(ask + SAVE_NAME_AT)) else { return SAVE_PARAMETER }
+        if out == 0 { return SAVE_PARAMETER }
+        let mode = guest.r32(ask + MOUNT_MODE)
+        let host = "${save_root(user, guest.r64(ask + SAVE_TITLE_AT))}/$name"
+        let meta = "$host.sce_sys"
+        guest.Kernel.lock(SAVE_LOCK)
+        defer guest.Kernel.unlock(SAVE_LOCK)
+        let exists = file_kind(host) == FILE_DIR
+        if (mode & SAVE_CREATE) != 0 && exists { return SAVE_EXISTS }
+        if (mode & (SAVE_CREATE | SAVE_CREATE_OR_OPEN)) == 0 && !exists { return SAVE_NOT_FOUND }
+        let slot = SAVE_MAX_SLOTS
+        for i in 0..SAVE_MAX_SLOTS {
+            let used = guest.r64(SAVE_SLOTS + i * SAVE_SLOT_BYTES)
+            if used == 0 { slot = std.num.min(slot, i) } else if file_same(used, host) { return SAVE_BAD_MOUNTED }
+        }
+        if slot == SAVE_MAX_SLOTS { return SAVE_MOUNT_FULL }
+        if !exists {
+            if !save_make_dirs(host) || !save_make_dirs(meta) { return SAVE_INTERNAL }
+            let empty = guest.Kernel.calloc(1, PARAM_BYTES)
+            if empty != 0 { save_write_param(meta, empty); guest.Kernel.free(empty) }
+        }
+        let point = "/savedata$slot"
+        let s = SAVE_SLOTS + slot * SAVE_SLOT_BYTES
+        guest.w64(s, guest.cstr(host))
+        guest.w64(s + SAVE_SLOT_META, guest.cstr(meta))
+        let _ = guest.Kernel.fill(out, 0, MOUNTED_BYTES)
+        guest.put_bytes(out, std.bytes.of_str(point))
+        guest.w32(out + MOUNTED_STATUS, if exists { 0 } else { 1 })
+        let _ = file_mount(point, host)
+        let _ = guest.add64(SAVE_MOUNTS, 1)
+        guest.say("Runtime: save data '$name' mounted at $point (${if exists { "existing" } else { "created" }}${if (mode & SAVE_READ_ONLY) != 0 { ", read-only" } else { "" }})")
+        0
+    } }
+}
+
+/// The slot of the mount point at `point`, or 0. The number is read as C's `atoi` does. With the lock held.
+priv fn save_slot(point: u64) -> u64 needs { SaveSys } {
+    if !file_begins(point, "/savedata") { return 0 }
+    let at = point + 9
+    while guest.r8(at) == ' ' || guest.r8(at) >= 9 && guest.r8(at) <= 13 { at += 1 }
+    let minus = guest.r8(at) == '-'
+    if minus || guest.r8(at) == '+' { at += 1 }
+    let n: u64 = 0
+    while guest.r8(at) >= '0' && guest.r8(at) <= '9' && n < SAVE_MAX_SLOTS { n = n * 10 + (guest.r8(at) - '0').to_u64(); at += 1 }
+    if n >= SAVE_MAX_SLOTS || minus && n != 0 { return 0 }
+    let s = SAVE_SLOTS + n * SAVE_SLOT_BYTES
+    if guest.r64(s) == 0 { 0 } else { s }
+}
+
+@target(os: "windows")
+@c_fn("bb_save_umount")
+pub fn save_umount(point: u64) -> u32 {
+    provide { std.Unsafe } { provide { SaveOs } {
+        if !save_ready() { return SAVE_NOT_INITIALIZED }
+        guest.Kernel.lock(SAVE_LOCK)
+        let s = save_slot(point)
+        if s != 0 {
+            file_unmount(guest.text(point))
+            guest.Kernel.free(guest.r64(s))
+            guest.Kernel.free(guest.r64(s + SAVE_SLOT_META))
+            guest.w64(s, 0)
+        }
+        guest.Kernel.unlock(SAVE_LOCK)
+        if s == 0 { return SAVE_NOT_FOUND }
+        // Without the lock: it asks for `save_mounted`.
+        SaveC.save_done()
+        0
+    } }
+}
+
+/// How many saves are mounted.
+@target(os: "windows")
+@c_fn("bb_save_mounted")
+pub fn save_mounted() -> u32 {
+    provide { std.Unsafe } { provide { SaveOs } {
+        guest.Kernel.lock(SAVE_LOCK)
+        defer guest.Kernel.unlock(SAVE_LOCK)
+        let n: u32 = 0
+        for i in 0..SAVE_MAX_SLOTS { if guest.r64(SAVE_SLOTS + i * SAVE_SLOT_BYTES) != 0 { n += 1 } }
+        n
+    } }
+}
+
+/// Copies text of up to `size` bytes into a field of `room` bytes, and ends it there.
+priv fn save_put_text(field: u64, room: u64, text: u64, size: u64) needs { SaveSys } {
+    // C takes the size as a precision: an `int`, and a negative one is no limit.
+    let limit = if (size & 0x8000_0000) != 0 { room - 1 } else { std.num.min(size & 0x7fff_ffff, room - 1) }
+    let n: u64 = 0
+    while n < limit && guest.r8(text + n) != 0 { n += 1 }
+    let _ = guest.Kernel.copy(field, text, n)
+    guest.w8(field + n, 0)
+}
+
+@target(os: "windows")
+@c_fn("bb_save_set_param")
+pub fn save_set_param(point: u64, kind: u32, from: u64, size: u64) -> u32 {
+    provide { std.Unsafe } { provide { SaveOs } {
+        if !save_ready() { return SAVE_NOT_INITIALIZED }
+        if from == 0 { return SAVE_PARAMETER }
+        guest.Kernel.lock(SAVE_LOCK)
+        defer guest.Kernel.unlock(SAVE_LOCK)
+        let s = save_slot(point)
+        if s == 0 { return SAVE_NOT_MOUNTED }
+        if kind > 4 || kind == 0 && size < PARAM_BYTES || kind == 4 && size < 4 { return SAVE_PARAMETER }
+        let meta = guest.text(guest.r64(s + SAVE_SLOT_META))
+        let p = guest.Kernel.malloc(PARAM_BYTES)
+        if p == 0 { return SAVE_INTERNAL }
+        defer guest.Kernel.free(p)
+        // The rest must not be lost because it cannot be read now.
+        if !save_read_param(meta, p) && kind != 0 { return SAVE_INTERNAL }
+        match kind {
+            0 => { let _ = guest.Kernel.copy(p, from, PARAM_BYTES) },
+            1 => save_put_text(p, 128, from, size),
+            2 => save_put_text(p + PARAM_SUBTITLE, 128, from, size),
+            3 => save_put_text(p + PARAM_DETAIL, 1024, from, size),
+            _ => guest.w32(p + PARAM_NUMBER, guest.r32(from)),
+        }
+        save_write_param(meta, p)
+        0
+    } }
+}
+
+/// `icon`: the picture, the room it is in, and its size.
+@target(os: "windows")
+@c_fn("bb_save_icon")
+pub fn save_icon(point: u64, icon: u64) -> u32 {
+    provide { std.Unsafe } { provide { SaveOs } {
+        if !save_ready() { return SAVE_NOT_INITIALIZED }
+        if icon == 0 || guest.r64(icon) == 0 { return SAVE_PARAMETER }
+        guest.Kernel.lock(SAVE_LOCK)
+        defer guest.Kernel.unlock(SAVE_LOCK)
+        let s = save_slot(point)
+        if s == 0 { return SAVE_NOT_MOUNTED }
+        if save_write("${guest.text(guest.r64(s + SAVE_SLOT_META))}/icon0.png", guest.r64(icon), guest.r64(icon + 16)) { 0 } else { SAVE_INTERNAL }
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_save_delete")
+pub fn save_delete(ask: u64) -> u32 {
+    provide { std.Unsafe } { provide { SaveOs } {
+        if !save_ready() { return SAVE_NOT_INITIALIZED }
+        if ask == 0 { return SAVE_PARAMETER }
+        let .Some(name) = save_name(guest.r64(ask + SAVE_NAME_AT)) else { return SAVE_PARAMETER }
+        let host = "${save_root(guest.ri32(ask + SAVE_USER), guest.r64(ask + SAVE_TITLE_AT))}/$name"
+        if file_kind(host) == 0 { return SAVE_NOT_FOUND }
+        file_remove_tree(host)
+        file_remove_tree("$host.sce_sys")
+        guest.say("Runtime: save data '$name' deleted")
+        0
+    } }
+}
+
+/// SQL's LIKE: `%` is any text, `_` any byte.
+priv fn save_like(s: str, p: str) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    // Where the last `%` was, and how much it stands for.
+    let star = p.len()
+    let from: u64 = 0
+    while i < s.len() {
+        if j < p.len() && p.byte(j) == '%' { star = j; from = i; j += 1 }
+        else if j < p.len() && (p.byte(j) == '_' || p.byte(j) == s.byte(i)) { i += 1; j += 1 }
+        else if star < p.len() { from += 1; i = from; j = star + 1 }
+        else { return false }
+    }
+    while j < p.len() && p.byte(j) == '%' { j += 1 }
+    j == p.len()
+}
+
+/// Order of two saves in a search. `how` has the key, and above 32 bits whether it goes down.
+@target(os: "windows")
+@c_fn("bb_save_compare")
+pub fn save_compare(how: u64, a: u64, b: u64) -> i32 {
+    provide { std.Unsafe } { provide { SaveOs } {
+        let c = match how & 0xffff_ffff {
+            1 => save_order(guest.r32(a + SAVE_NAME_BYTES + PARAM_NUMBER).to_i64(), guest.r32(b + SAVE_NAME_BYTES + PARAM_NUMBER).to_i64()),
+            3 => save_order(guest.ri64(a + SAVE_NAME_BYTES + PARAM_TIME), guest.ri64(b + SAVE_NAME_BYTES + PARAM_TIME)),
+            _ => save_order(guest.Kernel.compare(a, b, SAVE_NAME_BYTES).to_i64(), 0),
+        }
+        if (how >> 32) != 0 { 0 - c } else { c }
+    } }
+}
+priv fn save_order(a: i64, b: i64) -> i32 { if a < b { -1 } else if a > b { 1 } else { 0 } }
+
+@target(os: "windows")
+@c_fn("bb_save_search")
+pub fn save_search(ask: u64, out: u64) -> u32 {
+    provide { std.Unsafe } { provide { SaveOs } {
+        if !save_ready() { return SAVE_NOT_INITIALIZED }
+        if ask == 0 || out == 0 { return SAVE_PARAMETER }
+        let root = save_root(guest.ri32(ask + SAVE_USER), guest.r64(ask + SAVE_TITLE_AT))
+        let like = guest.r64(ask + SAVE_NAME_AT)
+        let pattern = if like == 0 || guest.r8(like) == 0 { "%" } else { guest.text(like) }
+        let names: Vec<str> = []
+        if file_list(root) is .Some(all) {
+            for e in all {
+                if e.name.starts_with(".") || e.name.len() >= SAVE_NAME_BYTES || e.name.len() > 8 && e.name.ends_with(".sce_sys") { continue }
+                if save_like(e.name, pattern) { names.push(e.name.clone()) }
+            }
+        }
+        let count = names.len()
+        let entries = guest.Kernel.calloc(count + 1, SAVE_ENTRY_BYTES)
+        if entries == 0 { return SAVE_INTERNAL }
+        defer guest.Kernel.free(entries)
+        for i in 0..count {
+            let e = entries + i * SAVE_ENTRY_BYTES
+            guest.put_bytes(e, std.bytes.of_str(names[i]))
+            let _ = save_read_param("$root/${names[i]}.sce_sys", e + SAVE_NAME_BYTES)
+        }
+        // The C library's sort, for the same order of equal ones.
+        let down: u64 = if guest.r32(ask + SEARCH_ORDER) != 0 { 1 } else { 0 }
+        if count > 1 { SaveC.sort(entries, count, SAVE_ENTRY_BYTES, SaveOwn.compare().raw(), guest.r32(ask + SEARCH_KEY).to_u64() | down << 32) }
+        guest.w32(out + FOUND_HITS, count.to_u32())
+        let set = std.num.min(count, guest.r32(out + FOUND_CAPACITY).to_u64())
+        let to_names = guest.r64(out + FOUND_NAMES)
+        let to_params = guest.r64(out + FOUND_PARAMS)
+        let to_infos = guest.r64(out + FOUND_INFOS)
+        for i in 0..set {
+            let e = entries + i * SAVE_ENTRY_BYTES
+            if to_names != 0 { let _ = guest.Kernel.copy(to_names + i * SAVE_NAME_BYTES, e, SAVE_NAME_BYTES) }
+            if to_params != 0 { let _ = guest.Kernel.copy(to_params + i * PARAM_BYTES, e + SAVE_NAME_BYTES, PARAM_BYTES) }
+            if to_infos != 0 {
+                let _ = guest.Kernel.fill(to_infos + i * SAVE_INFO_BYTES, 0, SAVE_INFO_BYTES)
+                // Blocks, and free ones.
+                guest.w64(to_infos + i * SAVE_INFO_BYTES, 32_768)
+                guest.w64(to_infos + i * SAVE_INFO_BYTES + 8, 16_384)
+            }
+        }
+        guest.w32(out + FOUND_SET, set.to_u32())
+        0
+    } }
+}
+
+// SaveDataMemory: one block of a fixed size for each user and title.
+
+/// Makes the block `size` bytes long at least. What is in it stays.
+@target(os: "windows")
+@c_fn("bb_save_memory_setup")
+pub fn save_memory_setup(user: i32, size: u64, param: u64) -> u32 {
+    provide { std.Unsafe } { provide { SaveOs } {
+        if !save_ready() { return SAVE_NOT_INITIALIZED }
+        if size == 0 { return SAVE_PARAMETER }
+        let dir = "${save_root(user, 0)}.memory"
+        if !save_make_dirs(dir) || size > 0x7fff_ffff_ffff_ffff { return SAVE_INTERNAL }
+        let path = "$dir/memory.dat"
+        guest.Kernel.lock(SAVE_LOCK)
+        defer guest.Kernel.unlock(SAVE_LOCK)
+        guest.Kernel.free(guest.r64(SAVE_MEMORY_PATH))
+        guest.w64(SAVE_MEMORY_PATH, guest.cstr(path))
+        let h = file_open_host(path, CRT_RDWR | CRT_CREAT)
+        if h < 0 { return SAVE_INTERNAL }
+        let length = FileC.length(h.to_i32())
+        let ok = length >= 0 && (length >= size.to_i64() || FileC.set_length(h.to_i32(), size.to_i64()) == 0)
+        let _ = FileC.close(h.to_i32())
+        if !ok { return SAVE_INTERNAL }
+        guest.w64(SAVE_MEMORY_SIZE, size)
+        if param != 0 { save_write_param(dir, param) }
+        guest.say("Runtime: save data memory ready ($size bytes)")
+        0
+    } }
+}
+
+/// Reads or writes a part of the block. It never gets shorter.
+priv fn save_memory_io(at: u64, size: u64, offset: i64, write: bool) -> u32 needs { SaveSys } {
+    if !save_ready() { return SAVE_NOT_INITIALIZED }
+    if at == 0 || offset < 0 { return SAVE_PARAMETER }
+    guest.Kernel.lock(SAVE_LOCK)
+    defer guest.Kernel.unlock(SAVE_LOCK)
+    let room = guest.r64(SAVE_MEMORY_SIZE)
+    if room == 0 { return SAVE_MEMORY_NOT_READY }
+    if size > room || offset.to_u64() > room - size { return SAVE_PARAMETER }
+    let h = file_open_host(guest.text(guest.r64(SAVE_MEMORY_PATH)), CRT_RDWR)
+    if h < 0 { return SAVE_INTERNAL }
+    if !write { file_touch(at, size) }
+    let n = file_io(FileC.handle(h.to_i32()), at, size, offset, write)
+    let _ = FileC.close(h.to_i32())
+    if n != size.to_i64() { return SAVE_INTERNAL }
+    if write { let _ = guest.add64(SAVE_MEMORY_WRITES, 1) }
+    0
+}
+
+@target(os: "windows")
+@c_fn("bb_save_memory_get")
+pub fn save_memory_get(_user: i32, at: u64, size: u64, offset: i64) -> u32 { provide { std.Unsafe } { provide { SaveOs } { save_memory_io(at, size, offset, false) } } }
+
+@target(os: "windows")
+@c_fn("bb_save_memory_set")
+pub fn save_memory_set(_user: i32, at: u64, size: u64, offset: i64) -> u32 { provide { std.Unsafe } { provide { SaveOs } { save_memory_io(at, size, offset, true) } } }
+
+@target(os: "windows")
+@c_fn("bb_save_report")
+pub fn save_report() {
+    provide { std.Unsafe } { provide { SaveOs } {
+        guest.say("Runtime: save data mounts=${guest.r64(SAVE_MOUNTS)}, memory writes=${guest.r64(SAVE_MEMORY_WRITES)}")
+    } }
+}
+
+@target(os: "windows")
+pub shareable extern service SaveOwn {
+    @c_symbol("bb_save_initialize") fn initialize() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_save_terminate") fn terminate() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_save_mount") fn mount() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_save_umount") fn umount() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_save_set_param") fn set_param() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_save_icon") fn icon() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_save_delete") fn delete() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_save_search") fn search() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_save_compare") fn compare() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_save_memory_setup") fn memory_setup() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_save_memory_get") fn memory_get() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_save_memory_set") fn memory_set() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_save_configure") fn configure() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_save_mounted") fn mounted() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_save_report") fn report() -> std.ffi.CFn<u64>;
+}
+
+pub fn save_imports() -> Vec<guest.Import> needs { SaveOwn } {
+    [
+        guest.Import { name: "sceSaveDataInitialize", sig: "i", at: SaveOwn.initialize().raw() }
+        guest.Import { name: "sceSaveDataTerminate", sig: "", at: SaveOwn.terminate().raw() }
+        guest.Import { name: "sceSaveDataMount", sig: "ii", at: SaveOwn.mount().raw() }
+        guest.Import { name: "sceSaveDataUmount", sig: "i", at: SaveOwn.umount().raw() }
+        guest.Import { name: "sceSaveDataSetParam", sig: "iiii", at: SaveOwn.set_param().raw() }
+        guest.Import { name: "sceSaveDataSaveIcon", sig: "ii", at: SaveOwn.icon().raw() }
+        guest.Import { name: "sceSaveDataDelete", sig: "i", at: SaveOwn.delete().raw() }
+        guest.Import { name: "sceSaveDataDirNameSearch", sig: "ii", at: SaveOwn.search().raw() }
+        guest.Import { name: "sceSaveDataSetupSaveDataMemory", sig: "iii", at: SaveOwn.memory_setup().raw() }
+        guest.Import { name: "sceSaveDataGetSaveDataMemory", sig: "iiii", at: SaveOwn.memory_get().raw() }
+        guest.Import { name: "sceSaveDataSetSaveDataMemory", sig: "iiii", at: SaveOwn.memory_set().raw() }
+    ]
+}
+
+pub fn save_ports() -> Vec<guest.Port> needs { SaveOwn } {
+    [
+        guest.Port { name: "runtime_savedata_configure", at: SaveOwn.configure().raw() }
+        guest.Port { name: "runtime_savedata_mounted", at: SaveOwn.mounted().raw() }
+        guest.Port { name: "runtime_savedata_report", at: SaveOwn.report().raw() }
+    ]
+}
