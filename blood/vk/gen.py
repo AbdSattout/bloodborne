@@ -12,7 +12,8 @@ GPU = HERE.parent.parent / "gpu"
 MORE_COMMANDS = """vkGetInstanceProcAddr vkGetDeviceProcAddr vkCreateInstance vkEnumerateInstanceVersion
 vkDestroyInstance vkDestroyDevice vkCreateFence vkDestroyFence vkWaitForFences vkResetFences vkFreeMemory
 vkGetBufferDeviceAddress vkCmdUpdateBuffer vkFlushMappedMemoryRanges vkInvalidateMappedMemoryRanges""".split()
-MORE_STRUCTS = "VkFenceCreateInfo VkMappedMemoryRange VkSubmitInfo2 VkCommandBufferSubmitInfo VkSemaphoreSubmitInfo".split()
+MORE_STRUCTS = """VkFenceCreateInfo VkMappedMemoryRange VkSubmitInfo2 VkCommandBufferSubmitInfo VkSemaphoreSubmitInfo
+VkImportSemaphoreWin32HandleInfoKHR VkMemoryWin32HandlePropertiesKHR""".split()
 BASIC = {"uint8_t": "u8", "uint16_t": "u16", "uint32_t": "u32", "uint64_t": "u64", "int32_t": "i32", "int64_t": "i64",
          "float": "f32", "double": "f64", "size_t": "u64", "char": "u8", "int": "i32", "void": "()", "VkBool32": "u32",
          "VkDeviceSize": "u64", "VkDeviceAddress": "u64", "VkSampleMask": "u32", "VkFlags": "u32", "VkFlags64": "u64",

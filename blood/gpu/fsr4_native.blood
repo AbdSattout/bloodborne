@@ -1,0 +1,374 @@
+/// FSR 4.1.1 and 4.1.2 through AMD's DLLs for DirectX 12: Vulkan's side. The scene is copied into textures and a
+/// buffer of DirectX's (fsr4_dx12_frame.blood), what is recorded is submitted there, and the next commands wait for
+/// DirectX's fence on the GPU. From vk_fsr411_native.cpp.
+namespace gpu
+
+const N4_INSTANCE: u64 = 0
+const N4_SCHEDULER: u64 = 8
+/// DirectX's side, 0 before the first frame.
+const N4_DX12: u64 = 16
+/// Its buffer and memory as Vulkan has them.
+const N4_BUFFER: u64 = 24
+const N4_MEMORY: u64 = 32
+/// Its textures likewise, 0 where one is not shared: color, depth, motion, output.
+const N4_IMAGES: u64 = 40
+const N4_IMAGE_MEMORY: u64 = 72
+const N4_VIEW: u64 = 104 // of the output
+/// The two fences as timeline semaphores, and the last value of the first.
+const N4_INPUT_READY: u64 = 112
+const N4_OUTPUT_READY: u64 = 120
+const N4_INPUT_VALUE: u64 = 128
+const N4_ERROR: u64 = 136
+/// The images have never been written.
+const N4_FIRST: u64 = 144
+/// Vulkan has the output now and must give it back before the next frame.
+const N4_LEASED: u64 = 145
+/// What it is made for: X4_WANTED_BYTES.
+const N4_WANTED: u64 = 152
+const N4_BYTES: u64 = N4_WANTED + X4_WANTED_BYTES
+
+const N4_EXTERNAL: u32 = 0xffff_fffe // the queues of another API
+const N4_WHOLE: u64 = 0xffff_ffff_ffff_ffff
+
+fn native4_new(instance: u64, scheduler: u64) -> u64 needs { Fsr4Sys } {
+    let n = guest.Kernel.calloc(1, N4_BYTES)
+    guest.w64(n + N4_INSTANCE, instance)
+    guest.w64(n + N4_SCHEDULER, scheduler)
+    guest.w8(n + N4_FIRST, 1)
+    n
+}
+fn native4_free(n: u64) needs { Fsr4Sys } {
+    if n == 0 { return }
+    let s = guest.r64(n + N4_SCHEDULER)
+    native4_give_back(n, fsr4_commands(s))
+    if guest.r64(n + N4_BUFFER) != 0 { fsr4_finish(s, F4_AT_NATIVE_END) }
+    native4_clear(n)
+    fsr4_keep(n + N4_ERROR, "")
+    guest.Kernel.free(n)
+}
+/// The GPU is done with it.
+priv fn native4_clear(n: u64) needs { Fsr4Sys } {
+    let d = device()
+    for at in [N4_INPUT_READY, N4_OUTPUT_READY] {
+        if guest.r64(n + at) != 0 { vk.destroy_semaphore(d, guest.r64(n + at), 0) }
+        guest.w64(n + at, 0)
+    }
+    guest.w64(n + N4_INPUT_VALUE, 0)
+    if guest.r64(n + N4_VIEW) != 0 { vk.destroy_image_view(d, guest.r64(n + N4_VIEW), 0) }
+    guest.w64(n + N4_VIEW, 0)
+    guest.w8(n + N4_LEASED, 0)
+    for i in 0u64..4 {
+        let at = n + N4_IMAGES + i * 8
+        if guest.r64(at) != 0 { vk.destroy_image(d, guest.r64(at), 0) }
+        guest.w64(at, 0)
+    }
+    for i in 0u64..4 {
+        let at = n + N4_IMAGE_MEMORY + i * 8
+        if guest.r64(at) != 0 { vk.free_memory(d, guest.r64(at), 0) }
+        guest.w64(at, 0)
+    }
+    guest.w8(n + N4_FIRST, 1)
+    if guest.r64(n + N4_BUFFER) != 0 { vk.destroy_buffer(d, guest.r64(n + N4_BUFFER), 0) }
+    if guest.r64(n + N4_MEMORY) != 0 { vk.free_memory(d, guest.r64(n + N4_MEMORY), 0) }
+    guest.w64(n + N4_BUFFER, 0)
+    guest.w64(n + N4_MEMORY, 0)
+    dx12_free(guest.r64(n + N4_DX12))
+    guest.w64(n + N4_DX12, 0)
+}
+
+fn native4_check(result: i32, what: str) needs { Fsr4Sys } fails { Fsr4Stop } {
+    if result != vk.SUCCESS { fail Fsr4Stop { kind: 0, why: "$what: ${device_result(result)}" } }
+}
+priv fn native4_format(format: u32) -> u32 needs { Fsr4Sys } fails { Fsr4Stop } {
+    match format {
+        vk.FORMAT_R16G16B16A16_SFLOAT => DXGI_RGBA16F
+        vk.FORMAT_B10G11R11_UFLOAT_PACK32 => DXGI_R11G11B10F
+        vk.FORMAT_R8G8B8A8_UNORM => DXGI_RGBA8
+        vk.FORMAT_R8G8B8A8_SRGB => DXGI_RGBA8_SRGB
+        vk.FORMAT_B8G8R8A8_UNORM => DXGI_BGRA8
+        vk.FORMAT_B8G8R8A8_SRGB => DXGI_BGRA8_SRGB
+        vk.FORMAT_D32_SFLOAT | vk.FORMAT_D32_SFLOAT_S8_UINT | vk.FORMAT_R32_SFLOAT => DXGI_R32F
+        vk.FORMAT_D16_UNORM => DXGI_R16
+        _ => { fail Fsr4Stop { kind: 0, why: "FSR 4.1.1 native: unsupported Vulkan image format ${device_name(NAME_FORMAT, format.to_u64())}" } }
+    }
+}
+
+// ---- what both sides have
+
+fn native4_usage(i: u64) -> u32 {
+    let copies = vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
+    if i == 3 { copies | vk.IMAGE_USAGE_STORAGE_BIT } else { copies }
+}
+priv fn native4_importable(format: u32, usage: u32, w: u32, h: u32) -> bool needs { Fsr4Sys } {
+    let s = vk.Scratch.new(1024)
+    defer up_done(mut s)
+    let from = s.put(vk.PhysicalDeviceExternalImageFormatInfo { handle_type: vk.EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT })
+    let info = s.put(vk.PhysicalDeviceImageFormatInfo2 { p_next: from, format, r#type: vk.IMAGE_TYPE_2D, tiling: vk.IMAGE_TILING_OPTIMAL, usage })
+    let external = s.put(vk.ExternalImageFormatProperties {})
+    let limits = s.put(vk.ImageFormatProperties2 { p_next: external })
+    if vk.get_physical_device_image_format_properties2(physical_device(), info, limits) != vk.SUCCESS { return false }
+    let can = vk.get<vk.ExternalImageFormatProperties>(external).external_memory_properties
+    let most = vk.get<vk.ImageFormatProperties2>(limits).image_format_properties.max_extent
+    can.external_memory_features & vk.EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT != 0 && can.compatible_handle_types & vk.EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT != 0
+        && w <= most.width && h <= most.height
+}
+/// Memory of the GPU's own that both the resource and the handle can have.
+priv fn native4_memory_type(bits: u32) -> Option<u32> needs { Fsr4Sys } {
+    let p = guest.Kernel.calloc(1, 1024)
+    defer guest.Kernel.free(p)
+    vk.get_physical_device_memory_properties(physical_device(), p)
+    for i in 0u32..guest.r32(p) {
+        if bits >> i & 1 != 0 && guest.r32(p + 4 + i.to_u64() * 8) & vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0 { return .Some(i) }
+    }
+    .None
+}
+
+const N4_BUFFER_SAYS: [str; 3] = ["Query shared D3D12 buffer memory", "No compatible D3D12/Vulkan device-local memory type", "Import D3D12 memory into Vulkan"]
+const N4_IMAGE_SAYS: [str; 3] = ["Query D3D12 texture memory", "No shared-texture memory type", "Import shared texture memory"]
+/// Gives a buffer or an image the memory behind DirectX's handle: the buffer or image, its needs, the memory's place.
+priv fn native4_import(mut s: vk.Scratch, buffer: u64, image: u64, needs_at: u64, handle: u64, says: [str; 3], out: u64) needs { Fsr4Sys } fails { Fsr4Stop } {
+    let kind = vk.EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT
+    let properties = s.put(vk.MemoryWin32HandlePropertiesKHR {})
+    native4_check(vk.get_memory_win32_handle_properties_khr(device(), kind, handle, properties), says[0])?
+    let wanted = vk.get<vk.MemoryRequirements>(needs_at)
+    let .Some(memory_type) = native4_memory_type(wanted.memory_type_bits & vk.get<vk.MemoryWin32HandlePropertiesKHR>(properties).memory_type_bits) else { fail Fsr4Stop { kind: 0, why: says[1].clone() } }
+    let dedicated = s.put(vk.MemoryDedicatedAllocateInfo { image, buffer })
+    let from = s.put(vk.ImportMemoryWin32HandleInfoKHR { p_next: dedicated, handle_type: kind, handle })
+    native4_check(vk.allocate_memory(device(), s.put(vk.MemoryAllocateInfo { p_next: from, allocation_size: wanted.size, memory_type_index: memory_type }), 0, out), says[2])?
+}
+priv fn native4_share_buffer(n: u64, x: u64) needs { Fsr4Sys } fails { Fsr4Stop } {
+    let s = vk.Scratch.new(1024)
+    defer up_done(mut s)
+    let external = s.put(vk.ExternalMemoryBufferCreateInfo { handle_types: vk.EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT })
+    let info = s.put(vk.BufferCreateInfo { p_next: external, size: guest.r64(x + X4_BUFFER_BYTES), usage: vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT })
+    let made = s.put(0u64)
+    native4_check(vk.create_buffer(device(), info, 0, made), "Create Vulkan interop buffer")?
+    let buffer = guest.r64(made)
+    guest.w64(n + N4_BUFFER, buffer)
+    let wanted = s.put(vk.MemoryRequirements {})
+    vk.get_buffer_memory_requirements(device(), buffer, wanted)
+    native4_import(mut s, buffer, 0, wanted, guest.r64(x + X4_BUFFER_HANDLE), N4_BUFFER_SAYS, made)?
+    guest.w64(n + N4_MEMORY, guest.r64(made))
+    native4_check(vk.bind_buffer_memory(device(), buffer, guest.r64(made), 0), "Bind shared D3D12/Vulkan buffer")?
+}
+priv fn native4_share_image(n: u64, x: u64, i: u64, format: u32) needs { Fsr4Sys } fails { Fsr4Stop } {
+    let handle = guest.r64(x + X4_TEXTURE_HANDLES + i * 8)
+    if handle == 0 { return }
+    let s = vk.Scratch.new(1024)
+    defer up_done(mut s)
+    let external = s.put(vk.ExternalMemoryImageCreateInfo { handle_types: vk.EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT })
+    let size = x + if i == 3 { X4_OUT } else { X4_RENDER }
+    let info = s.put(vk.ImageCreateInfo {
+        p_next: external, image_type: vk.IMAGE_TYPE_2D, format, extent: vk.Extent3D { width: guest.r32(size), height: guest.r32(size + 4), depth: 1 }, mip_levels: 1, array_layers: 1,
+        samples: vk.SAMPLE_COUNT_1_BIT, tiling: vk.IMAGE_TILING_OPTIMAL, usage: native4_usage(i),
+    })
+    let made = s.put(0u64)
+    native4_check(vk.create_image(device(), info, 0, made), "Create imported Vulkan texture")?
+    let image = guest.r64(made)
+    guest.w64(n + N4_IMAGES + i * 8, image)
+    let wanted = s.put(vk.MemoryRequirements {})
+    vk.get_image_memory_requirements(device(), image, wanted)
+    native4_import(mut s, 0, image, wanted, handle, N4_IMAGE_SAYS, made)?
+    guest.w64(n + N4_IMAGE_MEMORY + i * 8, guest.r64(made))
+    native4_check(vk.bind_image_memory(device(), image, guest.r64(made), 0), "Bind shared texture")?
+    if i != 3 { return }
+    let view = s.put(vk.ImageViewCreateInfo { image, view_type: vk.IMAGE_VIEW_TYPE_2D, format, subresource_range: fsr4_range() })
+    native4_check(vk.create_image_view(device(), view, 0, made), "Create shared output view")?
+    guest.w64(n + N4_VIEW, guest.r64(made))
+}
+priv fn native4_share_fence(at: u64, handle: u64) needs { Fsr4Sys } fails { Fsr4Stop } {
+    let s = vk.Scratch.new(256)
+    defer up_done(mut s)
+    let timeline = s.put(vk.SemaphoreTypeCreateInfo { semaphore_type: vk.SEMAPHORE_TYPE_TIMELINE })
+    let made = s.put(0u64)
+    native4_check(vk.create_semaphore(device(), s.put(vk.SemaphoreCreateInfo { p_next: timeline }), 0, made), "Create shared timeline semaphore")?
+    guest.w64(at, guest.r64(made))
+    let from = s.put(vk.ImportSemaphoreWin32HandleInfoKHR { semaphore: guest.r64(made), handle_type: vk.EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT, handle })
+    native4_check(vk.import_semaphore_win32_handle_khr(device(), from), "Import D3D12 timeline fence")?
+}
+
+/// Makes both sides anew when the frame is of another kind than the last.
+priv fn native4_ready(n: u64, mut f: UpFsr4Frame) needs { Fsr4Sys } fails { Fsr4Stop } {
+    let next = guest.Kernel.calloc(1, X4_WANTED_BYTES)
+    defer guest.Kernel.free(next)
+    let color = native4_format(f.color.format)?
+    guest.w32(next + X4_RENDER, f.render_width)
+    guest.w32(next + X4_RENDER + 4, f.render_height)
+    guest.w32(next + X4_OUT, f.output.width)
+    guest.w32(next + X4_OUT + 4, f.output.height)
+    guest.w32(next + X4_DEPTH_FORMAT, native4_format(f.depth.format)?)
+    guest.w8(next + X4_HDR, f.hdr)
+    guest.w32(next + X4_MODEL, if set_i(SETTINGS_UPSCALER) == UPSCALER_FSR412 { X4_MODEL_411 + 1 } else { X4_MODEL_411 })
+    // Colors that are not HDR are taken as they are stored: a view in sRGB would undo their curve before AMD does.
+    if f.hdr == 0 && color == DXGI_RGBA8_SRGB { color = DXGI_RGBA8 }
+    if f.hdr == 0 && color == DXGI_BGRA8_SRGB { color = DXGI_BGRA8 }
+    guest.w32(next + X4_COLOR_FORMAT, color)
+    // All before the mask: what makes one frame's kind another's.
+    if guest.r64(n + N4_DX12) != 0 && guest.Kernel.compare(n + N4_WANTED, next, X4_SHARED_MASK) == 0 { return }
+
+    let formats = [if color == DXGI_RGBA8 { vk.FORMAT_R8G8B8A8_UNORM } else if color == DXGI_BGRA8 { vk.FORMAT_B8G8R8A8_UNORM } else { f.color.format },
+        vk.FORMAT_R32_SFLOAT, vk.FORMAT_R16G16_SFLOAT, vk.FORMAT_R16G16B16A16_SFLOAT]
+    // Depth stays in the buffer: the game's has a stencil. BB_FSR411_SHARED_TEXTURES=0: all of them.
+    let mask: u32 = if fsr4_env("BB_FSR411_SHARED_TEXTURES", '0') { 0 } else { 0b1101 }
+    for i in [0u64, 2, 3] {
+        let size = next + if i == 3 { X4_OUT } else { X4_RENDER }
+        if !native4_importable(formats[i], native4_usage(i), guest.r32(size), guest.r32(size + 4)) { mask = 0 }
+    }
+    guest.w32(next + X4_SHARED_MASK, mask)
+    let luid = fsr4_luid()
+    if luid is .None { fail Fsr4Stop { kind: 0, why: "Vulkan adapter has no DXGI LUID" } }
+    guest.w64(next + X4_LUID, luid ?? 0)
+    if guest.r64(n + N4_DX12) != 0 || guest.r64(n + N4_BUFFER) != 0 {
+        let s = guest.r64(n + N4_SCHEDULER)
+        fsr4_finish(s, F4_AT_NATIVE_CHANGE)
+        f.commands = fsr4_commands(s)
+        native4_clear(n)
+    }
+    let _ = guest.Kernel.copy(n + N4_WANTED, next, X4_WANTED_BYTES)
+    f.reset = 1
+    let x = dx12_new(next)
+    guest.w64(n + N4_DX12, x)
+    if guest.r8(x + X4_READY) == 0 { fail Fsr4Stop { kind: 0, why: fsr4_text(x + X4_ERROR) } }
+    native4_share_buffer(n, x)?
+    for i in 0u64..4 { native4_share_image(n, x, i, formats[i])? }
+    fsr4_say(if guest.r64(n + N4_IMAGES + 24) != 0 { "FSR 4.1.1 native: shared color/motion textures, direct shared output, buffer for depth" } else { "FSR 4.1.1 native: shared-buffer compatibility path" })
+    if guest.r8(guest.r64(n + N4_INSTANCE) + INST_NATIVE_FSR411_ASYNC) != 0 {
+        native4_share_fence(n + N4_INPUT_READY, guest.r64(x + X4_INPUT_HANDLE))?
+        native4_share_fence(n + N4_OUTPUT_READY, guest.r64(x + X4_OUTPUT_HANDLE))?
+    }
+    fsr4_say("FSR 4.1.1 native: shared GPU buffer ${std.text.fmt_f64_fixed_ties_even(guest.r64(x + X4_BUFFER_BYTES).to_f64() / 1048576.0, 1)} MiB, no Linux assets required")
+}
+/// The adapter's number at DirectX, when Vulkan knows it.
+fn fsr4_luid() -> Option<u64> needs { Fsr4Sys } {
+    let s = vk.Scratch.new(2048)
+    defer up_done(mut s)
+    let id = s.put(vk.PhysicalDeviceIDProperties {})
+    vk.get_physical_device_properties2(physical_device(), s.put(vk.PhysicalDeviceProperties2 { p_next: id }))
+    if vk.get<vk.PhysicalDeviceIDProperties>(id).device_luid_valid == 0 { .None } else { .Some(guest.r64(id + 48)) }
+}
+
+// ---- whose it is
+
+/// The commands' queue takes something from DirectX or gives it back, for `stage` and `access`.
+priv fn native4_hand_image(n: u64, cmd: u64, image: u64, acquire: bool, stage: u64, access: u64, old: u32) needs { Fsr4Sys } {
+    let s = vk.Scratch.new(256)
+    let ours = guest.r32(guest.r64(n + N4_INSTANCE) + INST_QUEUE_FAMILY_INDEX)
+    let change = vk.ImageMemoryBarrier2 { old_layout: old, new_layout: vk.IMAGE_LAYOUT_GENERAL, image, subresource_range: fsr4_range(),
+        src_queue_family_index: if acquire { N4_EXTERNAL } else { ours }, dst_queue_family_index: if acquire { ours } else { N4_EXTERNAL } }
+    if acquire { change.dst_stage_mask = stage; change.dst_access_mask = access } else { change.src_stage_mask = stage; change.src_access_mask = access }
+    vk.cmd_pipeline_barrier2(cmd, s.put(vk.DependencyInfo { image_memory_barrier_count: 1, p_image_memory_barriers: s.put(change) }))
+    up_done(mut s)
+}
+@inline fn native4_copies(write: bool) -> u64 { if write { vk.ACCESS_2_TRANSFER_WRITE_BIT } else { vk.ACCESS_2_TRANSFER_READ_BIT } }
+priv fn native4_hand_buffer(n: u64, cmd: u64, acquire: bool, write: bool) needs { Fsr4Sys } {
+    let s = vk.Scratch.new(256)
+    let ours = guest.r32(guest.r64(n + N4_INSTANCE) + INST_QUEUE_FAMILY_INDEX)
+    let access = native4_copies(write)
+    let stage = vk.PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+    let change = vk.BufferMemoryBarrier2 { buffer: guest.r64(n + N4_BUFFER), size: N4_WHOLE,
+        src_queue_family_index: if acquire { N4_EXTERNAL } else { ours }, dst_queue_family_index: if acquire { ours } else { N4_EXTERNAL } }
+    if acquire { change.dst_stage_mask = stage; change.dst_access_mask = access } else { change.src_stage_mask = stage; change.src_access_mask = access }
+    vk.cmd_pipeline_barrier2(cmd, s.put(vk.DependencyInfo { buffer_memory_barrier_count: 1, p_buffer_memory_barriers: s.put(change) }))
+    up_done(mut s)
+}
+/// The output, for whatever shows it.
+priv fn native4_hand_output(n: u64, cmd: u64, acquire: bool) needs { Fsr4Sys } {
+    native4_hand_image(n, cmd, guest.r64(n + N4_IMAGES + 24), acquire, vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT, FSR4_ANY_ACCESS, vk.IMAGE_LAYOUT_GENERAL)
+}
+/// Everything that reads the frame is recorded: DirectX may write the next.
+fn native4_give_back(n: u64, cmd: u64) needs { Fsr4Sys } {
+    if guest.r8(n + N4_LEASED) == 0 { return }
+    native4_hand_output(n, cmd, false)
+    guest.w8(n + N4_LEASED, 0)
+}
+/// An image of ours before and after a copy.
+priv fn native4_wait_image(cmd: u64, image: UpImage, copied: bool, write: bool) needs { Fsr4Sys } {
+    let s = vk.Scratch.new(256)
+    let all = vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT
+    let copy = vk.PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+    let range = fsr4_range()
+    range.aspect_mask = image.aspect
+    let general = vk.IMAGE_LAYOUT_GENERAL
+    let change = if copied {
+        vk.ImageMemoryBarrier2 { src_stage_mask: copy, src_access_mask: native4_copies(true), dst_stage_mask: all, dst_access_mask: FSR4_ANY_ACCESS, old_layout: general, new_layout: general,
+            src_queue_family_index: FSR4_IGNORED, dst_queue_family_index: FSR4_IGNORED, image: image.image, subresource_range: fsr4_range() }
+    } else {
+        vk.ImageMemoryBarrier2 { src_stage_mask: all, src_access_mask: FSR4_ANY_ACCESS, dst_stage_mask: copy, dst_access_mask: native4_copies(write), old_layout: general, new_layout: general,
+            src_queue_family_index: FSR4_IGNORED, dst_queue_family_index: FSR4_IGNORED, image: image.image, subresource_range: range }
+    }
+    vk.cmd_pipeline_barrier2(cmd, s.put(vk.DependencyInfo { image_memory_barrier_count: 1, p_image_memory_barriers: s.put(change) }))
+    up_done(mut s)
+}
+
+// ---- a frame
+
+/// Records and submits. The frame's command buffer is another one after it, and its output may be DirectX's texture
+/// (`native4_give_back`). When it cannot, N4_ERROR says why.
+fn native4_record(n: u64, frame: u64) -> bool needs { Fsr4Sys } {
+    let f = vk.get<UpFsr4Frame>(frame)
+    let why = try { native4_try(n, mut f)?; "" } catch { Fsr4Stop { why, .. } => why }
+    fsr4_put(frame, f)
+    fsr4_keep(n + N4_ERROR, why)
+    why.is_empty()
+}
+priv fn native4_place(x: u64, i: u64, aspect: u32) -> vk.BufferImageCopy needs { std.Unsafe } {
+    let p = dx12_place(x, i)
+    let (w, h) = (guest.r32(p + X4_PLACE_WIDTH), guest.r32(p + X4_PLACE_HEIGHT))
+    vk.BufferImageCopy {
+        buffer_offset: guest.r64(p), buffer_row_length: guest.r32(p + X4_PLACE_PITCH) / guest.r32(x + X4_TEXEL_BYTES + i * 4), buffer_image_height: h,
+        image_subresource: vk.ImageSubresourceLayers { aspect_mask: aspect, layer_count: 1 }, image_extent: vk.Extent3D { width: w, height: h, depth: 1 },
+    }
+}
+priv fn native4_try(n: u64, mut f: UpFsr4Frame) needs { Fsr4Sys } fails { Fsr4Stop } {
+    if guest.r8(n + N4_LEASED) != 0 { fail Fsr4Stop { kind: 0, why: "Shared FSR output was not released by its consumers" } }
+    native4_ready(n, mut f)?
+    let x = guest.r64(n + N4_DX12)
+    let scheduler = guest.r64(n + N4_SCHEDULER)
+    let buffer = guest.r64(n + N4_BUFFER)
+    let general = vk.IMAGE_LAYOUT_GENERAL
+    let copies = vk.PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+    let s = vk.Scratch.new(1024)
+    defer up_done(mut s)
+    let cmd = f.commands
+    native4_hand_buffer(n, cmd, true, true)
+    let inputs = [f.color, f.depth, f.motion]
+    for i in 0u64..3 {
+        let input = inputs[i]
+        let part = native4_place(x, i, input.aspect)
+        if input.width < part.image_extent.width || input.height < part.image_extent.height { fail Fsr4Stop { kind: 0, why: "FSR 4.1.1 input is smaller than the render dimensions" } }
+        native4_wait_image(cmd, input, false, false)
+        let image = guest.r64(n + N4_IMAGES + i * 8)
+        if image != 0 {
+            native4_hand_image(n, cmd, image, true, copies, native4_copies(true), if guest.r8(n + N4_FIRST) != 0 { vk.IMAGE_LAYOUT_UNDEFINED } else { general })
+            let copy = s.put(vk.ImageCopy { src_subresource: part.image_subresource, dst_subresource: vk.ImageSubresourceLayers { aspect_mask: vk.IMAGE_ASPECT_COLOR_BIT, layer_count: 1 }, extent: part.image_extent })
+            vk.cmd_copy_image(cmd, input.image, general, image, general, 1, copy)
+            native4_hand_image(n, cmd, image, false, copies, native4_copies(true), general)
+        } else {
+            vk.cmd_copy_image_to_buffer(cmd, input.image, general, buffer, 1, s.put(part))
+        }
+    }
+    guest.w8(n + N4_FIRST, 0)
+    native4_hand_buffer(n, cmd, false, true)
+    if guest.r64(n + N4_INPUT_READY) == 0 || guest.r64(n + N4_OUTPUT_READY) == 0 { fail Fsr4Stop { kind: 0, why: "D3D12 fence import is unavailable" } }
+    let value = guest.r64(n + N4_INPUT_VALUE) + 1
+    guest.w64(n + N4_INPUT_VALUE, value)
+    fsr4_flush(scheduler, guest.r64(n + N4_INPUT_READY), value)
+    // What follows belongs into the next command buffer: AMD's driver crashed on more in the submitted one.
+    cmd = fsr4_commands(scheduler)
+    f.commands = cmd
+    let done = dx12_dispatch(x, f, value)
+    if done == 0 { fail Fsr4Stop { kind: 0, why: fsr4_text(x + X4_ERROR) } }
+    fsr4_wait_external(scheduler, guest.r64(n + N4_OUTPUT_READY), done)
+    let output = guest.r64(n + N4_IMAGES + 24)
+    if output != 0 {
+        native4_hand_output(n, cmd, true)
+        guest.w8(n + N4_LEASED, 1)
+        f.output = UpImage { image: output, view: guest.r64(n + N4_VIEW), width: guest.r32(x + X4_OUT), height: guest.r32(x + X4_OUT + 4), format: vk.FORMAT_R16G16B16A16_SFLOAT }
+        return
+    }
+    native4_hand_buffer(n, cmd, true, false)
+    native4_wait_image(cmd, f.output, false, true)
+    vk.cmd_copy_buffer_to_image(cmd, buffer, f.output.image, general, 1, s.put(native4_place(x, 3, vk.IMAGE_ASPECT_COLOR_BIT)))
+    native4_hand_buffer(n, cmd, false, false)
+    native4_wait_image(cmd, f.output, true, true)
+}

@@ -89,11 +89,22 @@ inline void Mark(u64 key, const char *label, u32 hashed) {
         profiler->Mark(hashed ? key ^ std::hash<std::string_view>{}(label) : key, [label] { return std::string{label}; });
     }
 }
+// ---- FSR 4
+inline Fsr4Upscaler *Fsr4New(const Instance *i, Scheduler *s, u32 refresh) { return new Fsr4Upscaler(*i, *s, refresh != 0); }
+inline void Fsr4Free(Fsr4Upscaler *f) { delete f; }
+inline u32 Fsr4Record(Fsr4Upscaler *f, Fsr4Upscaler::Frame *frame) { return f->Record(*frame); }
+inline void Fsr4Release(Fsr4Upscaler *f, VkCommandBuffer cmdbuf) { f->ReleaseOutput(cmdbuf); }
+inline const char *Fsr4Problem(const Fsr4Upscaler *f) { return f->Problem(); }
+inline u32 Fsr4Fatal(const Fsr4Upscaler *f) { return f->Fatal(); }
 inline const u64 *All() {
     static u64 doors[75];
     Sdks(doors);
     doors[7] = u64(&DeferPriority);
     doors[33] = u64(&Mark);
+    // Blood's own but with BB_TEST_FSR4=c++.
+    static const bool original = [] { const char *v = std::getenv("BB_TEST_FSR4"); return v && !std::strcmp(v, "c++"); }();
+    u64 *fsr4 = doors + 34;
+    for (u64 door : {u64(&Fsr4New), u64(&Fsr4Free), u64(&Fsr4Record), u64(&Fsr4Release), u64(&Fsr4Problem), u64(&Fsr4Fatal)}) *fsr4++ = original ? door : 0;
     u64 *at = doors + 1;
     for (u64 door : {u64(&Commands), u64(&EndRendering), u64(&Finish), u64(&WaitSubmitted), u64(&Record), u64(&Defer)}) *at++ = door;
     at = doors + 8;

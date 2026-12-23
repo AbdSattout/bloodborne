@@ -1,0 +1,147 @@
+/// AMD's own DLLs of FSR 4.1 exist for DirectX 12 only. Here: whether this PC can run them beside Vulkan, and calls of
+/// COM's objects. From fsr411_dx12/fsr411_support.cpp. A frame is in fsr4_dx12_frame.blood.
+namespace gpu
+
+// ---- COM
+
+const DX_FACTORY: [u64; 2] = [0x464f_ef36_1bc6_ea02, 0x8a16_e539_ca21_0cbf]
+const DX_ADAPTER: [u64; 2] = [0x4626_3839_2903_8f61, 0x051a_0179_6808_fd91]
+const DX_DEVICE: [u64; 2] = [0x4b57_1db6_1898_19f1, 0xf785_9b33_2118_54be]
+
+/// Calls the function at this place in the object's table.
+fn dx(object: u64, slot: u64, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0, f: u64 = 0, g: u64 = 0, h: u64 = 0) -> u64 needs { Fsr4Sys } {
+    Fsr4Os.call(guest.r64(guest.r64(object) + slot * 8), object, a, b, c, d, e, f, g, h)
+}
+@inline fn dx_failed(result: u64) -> bool { result & 0x8000_0000 != 0 }
+fn dx_check(result: u64, what: str) fails { Fsr4Stop } {
+    if dx_failed(result) { fail Fsr4Stop { kind: 0, why: "$what: HRESULT 0x${std.text.fmt_hex_u64(result & 0xffff_ffff, 8)}" } }
+}
+fn dx_release(at: u64) needs { Fsr4Sys } { if guest.r64(at) != 0 { let _ = dx(guest.r64(at), 2) }; guest.w64(at, 0) }
+fn dx_close(at: u64) needs { guest.Sys } { if guest.r64(at) != 0 { let _ = guest.Kernel.close(guest.r64(at)) }; guest.w64(at, 0) }
+fn dx_library(dll: str, name: str) -> u64 needs { Fsr4Sys } {
+    let module = Fsr4Os.load_system(guest.wide(dll))
+    if module == 0 { 0 } else { fsr4_export(module, name) }
+}
+/// Both give what COM's functions do.
+fn dx_factory(mut s: vk.Scratch, at: u64) -> u64 needs { Fsr4Sys } {
+    let f = dx_library("dxgi.dll", "CreateDXGIFactory1")
+    if f == 0 { DX_MISSING } else { Fsr4Os.call(f, s.put(DX_FACTORY), at, 0, 0, 0, 0, 0, 0, 0) }
+}
+fn dx_device(mut s: vk.Scratch, adapter: u64, at: u64) -> u64 needs { Fsr4Sys } {
+    let f = dx_library("d3d12.dll", "D3D12CreateDevice")
+    if f == 0 { DX_MISSING } else { Fsr4Os.call(f, adapter, 0xc000, s.put(DX_DEVICE), at, 0, 0, 0, 0, 0) } // feature level 12_0
+}
+const DX_MISSING: u64 = 0x8007_007e
+
+const DXGI_FACTORY_ADAPTER: u64 = 12
+const DXGI_FACTORY_BY_LUID: u64 = 26
+const DXGI_ADAPTER_DESC: u64 = 10
+// Of DXGI_ADAPTER_DESC1, 312 bytes: its name is the first, 128 units.
+const DXGI_DESC_VENDOR: u64 = 256
+const DXGI_DESC_FLAGS: u64 = 304
+
+// ---- whether it can run
+
+/// Whether Vulkan here can share memory and fences with DirectX 12.
+pub fn dx12_probe_sharing(physical: u64) needs { Fsr4Sys } fails { Fsr4Stop } {
+    let s = vk.Scratch.new(2048)
+    defer up_done(mut s)
+    let id = s.put(vk.PhysicalDeviceIDProperties {})
+    let properties = s.put(vk.PhysicalDeviceProperties2 { p_next: id })
+    vk.get_physical_device_properties2(physical, properties)
+    if vk.get<vk.PhysicalDeviceProperties2>(properties).properties.vendor_id != DEVICE_AMD { fail Fsr4Stop { kind: FSR4_NO_GPU, why: "AMD GPU required" } }
+    if vk.get<vk.PhysicalDeviceIDProperties>(id).device_luid_valid == 0 { fail Fsr4Stop { kind: FSR4_NO_SHARING, why: "Vulkan/DX12 adapter LUID" } }
+    let count = s.put(0u32)
+    if vk.enumerate_device_extension_properties(physical, 0, count, 0) != vk.SUCCESS { fail Fsr4Stop { kind: FSR4_NO_OTHER, why: "Vulkan extension query" } }
+    let all = guest.Kernel.calloc(guest.r32(count).to_u64() + 1, 260)
+    defer guest.Kernel.free(all)
+    if vk.enumerate_device_extension_properties(physical, 0, count, all) != vk.SUCCESS { fail Fsr4Stop { kind: FSR4_NO_OTHER, why: "Vulkan extension query" } }
+    let memory = false
+    let fences = false
+    for i in 0u64..guest.r32(count).to_u64() {
+        let name = guest.text(all + i * 260)
+        if name == "VK_KHR_external_memory_win32" { memory = true }
+        if name == "VK_KHR_external_semaphore_win32" { fences = true }
+    }
+    if !memory || !fences { fail Fsr4Stop { kind: FSR4_NO_SHARING, why: "Vulkan/DX12 shared memory" } }
+    let timeline = s.put(vk.SemaphoreTypeCreateInfo { semaphore_type: vk.SEMAPHORE_TYPE_TIMELINE })
+    let can = s.put(vk.ExternalSemaphoreProperties {})
+    vk.get_physical_device_external_semaphore_properties(physical, s.put(vk.PhysicalDeviceExternalSemaphoreInfo { p_next: timeline, handle_type: vk.EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT }), can)
+    if vk.get<vk.ExternalSemaphoreProperties>(can).external_semaphore_features & vk.EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT == 0 {
+        fail Fsr4Stop { kind: FSR4_NO_SHARING, why: "Vulkan/DX12 shared GPU fence" }
+    }
+    // A program that brings its own DirectX has the core of it beside it.
+    if fsr4_export(Fsr4Os.loaded(0), "D3D12SDKVersion") != 0 && !fsr4_is_file(files_join(fsr4_beside(), "D3D12Core.dll")) {
+        fail Fsr4Stop { kind: FSR4_NO_FILES, why: "D3D12Core.dll" }
+    }
+}
+
+// What a question opens: factory, adapter, device, DLL.
+const PROBE4_FACTORY: u64 = 0
+const PROBE4_ADAPTER: u64 = 8
+const PROBE4_DEVICE: u64 = 16
+const PROBE4_MODULE: u64 = 24
+const PROBE4_BYTES: u64 = 32
+priv fn probe4_free(r: u64) needs { Fsr4Sys } {
+    for at in [PROBE4_DEVICE, PROBE4_ADAPTER, PROBE4_FACTORY] { dx_release(r + at) }
+    if guest.r64(r + PROBE4_MODULE) != 0 { let _ = Fsr4Os.unload(guest.r64(r + PROBE4_MODULE)) }
+    guest.Kernel.free(r)
+}
+priv fn probe4_mode(changed: bool, old: u32) needs { Fsr4Os } { let was: u32 = 0; if changed { let _ = Fsr4Os.error_mode(old, mut was) } }
+/// DirectX 12 on Vulkan's adapter. 4.1.1's question is `strict`: a LUID of 0 and an adapter in software are refused.
+priv fn probe4_device(r: u64, mut s: vk.Scratch, luid: u64, strict: bool) needs { Fsr4Sys } fails { Fsr4Stop } {
+    if dx_failed(dx_factory(mut s, r + PROBE4_FACTORY)) { fail Fsr4Stop { kind: FSR4_NO_DRIVER, why: "DXGI factory" } }
+    if strict && luid == 0 || dx_failed(dx(guest.r64(r + PROBE4_FACTORY), DXGI_FACTORY_BY_LUID, luid, s.put(DX_ADAPTER), r + PROBE4_ADAPTER)) {
+        fail Fsr4Stop { kind: FSR4_NO_SHARING, why: "Vulkan/DX12 adapter LUID" }
+    }
+    let desc = s.room(312)
+    if dx_failed(dx(guest.r64(r + PROBE4_ADAPTER), DXGI_ADAPTER_DESC, desc)) { fail Fsr4Stop { kind: if strict { FSR4_NO_SHARING } else { FSR4_NO_OTHER }, why: "DXGI adapter" } }
+    if guest.r32(desc + DXGI_DESC_VENDOR) != DEVICE_AMD || strict && guest.r32(desc + DXGI_DESC_FLAGS) & 2 != 0 { fail Fsr4Stop { kind: FSR4_NO_GPU, why: "AMD GPU required" } }
+    if dx_failed(dx_device(mut s, guest.r64(r + PROBE4_ADAPTER), r + PROBE4_DEVICE)) { fail Fsr4Stop { kind: FSR4_NO_DRIVER, why: "D3D12 feature level 12_0" } }
+}
+
+/// Whether AMD's DLL of 4.1.1, beside the program, runs it on the adapter with this LUID.
+pub fn dx12_probe_411(luid: u64) needs { Fsr4Sys } fails { Fsr4Stop } {
+    let old: u32 = 0
+    let changed = Fsr4Os.error_mode(3, mut old) != 0
+    defer probe4_mode(changed, old)
+    let r = guest.Kernel.calloc(1, PROBE4_BYTES)
+    defer probe4_free(r)
+    let path = files_join(fsr4_beside(), SDK24_DX12)
+    if !fsr4_is_file(path) { fail Fsr4Stop { kind: FSR4_NO_FILES, why: SDK24_DX12 } }
+    let module = fsr4_library(path)
+    if module == 0 { fail Fsr4Stop { kind: FSR4_NO_RUNTIME, why: "$SDK24_DX12: Windows error ${guest.Kernel.last_error()}; check runtime dependencies" } }
+    guest.w64(r + PROBE4_MODULE, module)
+    let s = vk.Scratch.new(2048)
+    defer up_done(mut s)
+    let api = s.room(FFX_FUNCTIONS)
+    ffx_load(api, module)
+    for at in [FFX_QUERY, FFX_CREATE, FFX_DESTROY, FFX_DISPATCH] { if guest.r64(api + at) == 0 { fail Fsr4Stop { kind: FSR4_NO_RUNTIME, why: "FidelityFX API exports" } } }
+    probe4_device(r, mut s, luid, true)?
+    let count = s.put(0u64)
+    let query = s.put(FfxVersions { device: guest.r64(r + PROBE4_DEVICE), count })
+    if ffx(api, FFX_QUERY, 0, query) != 0 || guest.r64(count) == 0 || guest.r64(count) > 64 { fail Fsr4Stop { kind: FSR4_NO_PROVIDER, why: "AMD FSR 4.1.1 provider enumeration" } }
+    let n = guest.r64(count)
+    guest.w64(query + 40, s.room(n * 8))
+    let names = s.room(n * 8)
+    guest.w64(query + 48, names)
+    if ffx(api, FFX_QUERY, 0, query) != 0 { fail Fsr4Stop { kind: FSR4_NO_PROVIDER, why: "AMD FSR 4.1.1 provider enumeration" } }
+    for i in 0..n { if dx12_is_411(guest.r64(names + i * 8)) { return } }
+    fail Fsr4Stop { kind: FSR4_NO_PROVIDER, why: "AMD FSR 4.1.1 provider unavailable on this GPU/driver" }
+}
+/// Neither the DLL's version in whole numbers, which is slower, nor its FSR 3.
+fn dx12_is_411(name: u64) -> bool needs { guest.Sys } {
+    if name == 0 { return false }
+    let t = guest.text(name)
+    std.text.contains(t, "4.1.1") && !std.text.contains(t, "i8") && !std.text.contains(t, "Int8")
+}
+
+/// Whether SDK 2.4 runs 4.1.2 on the adapter with this LUID.
+pub fn dx12_probe_412(luid: u64) needs { Fsr4Sys } fails { Fsr4Stop } {
+    let r = guest.Kernel.calloc(1, PROBE4_BYTES)
+    defer probe4_free(r)
+    let s = vk.Scratch.new(1024)
+    defer up_done(mut s)
+    probe4_device(r, mut s, luid, false)?
+    let _ = sdk24_select(sdk24_open(true)?, guest.r64(r + PROBE4_DEVICE))?
+}

@@ -1,0 +1,267 @@
+/// AMD's FSR SDK 2.4: its upscaler DLLs in the folder fsr24 beside the program (BB_TEST_FSR24_DIR gives another), for
+/// Vulkan and for DirectX 12, and FSR 4.1.2 through the one for Vulkan. From fsr411_dx12/sdk24_upscaling.h and
+/// vk_fsr412_driver.cpp.
+///
+/// The effect's DLL is loaded by its path: AMD's own loader takes one of the same name that is there already, which
+/// may be that of 4.1.1.
+namespace gpu
+
+// A DLL that is loaded stays until the end: `sdk24_open`. First its functions.
+const SDK24_MODULE: u64 = FFX_FUNCTIONS
+const SDK24_BYTES: u64 = 64
+const SDK24_LOCK: u64 = FSR4_SDKS + 2 * SDK24_BYTES
+const SDK24_VULKAN: str = "amd_fidelityfx_upscaler_vk.dll"
+const SDK24_DX12: str = "amd_fidelityfx_upscaler_dx12.dll"
+/// 4.1.2 as the DLLs number it.
+const SDK24_412: u64 = 0x100_1002
+
+fn sdk24_folder() -> Vec<u16> needs { Fsr4Sys } fails { Fsr4Stop } {
+    let given = files_env("BB_TEST_FSR24_DIR") ?? []
+    if given.len() != 0 { return move given }
+    let beside = fsr4_beside()
+    if beside.len() == 0 { fail Fsr4Stop { kind: FSR4_NO_FILES, why: "Cannot locate the SDK 2.4 runtime folder" } }
+    files_join(beside, "fsr24")
+}
+/// Whether the one for Vulkan is there: the device then has what it needs.
+fn sdk24_present() -> bool needs { Fsr4Sys } {
+    let folder: Vec<u16> = try { sdk24_folder()? } catch { Fsr4Stop { .. } => return false }
+    fsr4_is_file(files_join(folder, SDK24_VULKAN))
+}
+
+@inline fn fsr4_slash(c: u16) -> bool { c == '\\' || c == '/' }
+fn sdk24_whole(path: [u16]) -> bool { path.len() >= 3 && path[1] == ':' && fsr4_slash(path[2]) || path.len() >= 2 && fsr4_slash(path[0]) && fsr4_slash(path[1]) }
+/// The path from the drive on. `tidy`: without `.` and `..`, for comparing.
+fn sdk24_absolute(path: Vec<u16>, tidy: bool) -> Vec<u16> needs { Fsr4Sys } {
+    if sdk24_whole(path) && !tidy { return path.clone() }
+    let out: Vec<u16> = [0u16 for _ in 0..32768]
+    if tidy {
+        out.truncate(std.num.min(Fsr4Os.full_path(files_z(path), 32768, mut out, 0).to_u64(), 32767))
+        return move out
+    }
+    out.truncate(std.num.min(FilesWin.current_dir(32768, mut out).to_u64(), 32767))
+    files_join(out, guest.narrow(path))
+}
+
+/// The DLL's functions.
+fn sdk24_open(dx12: bool) -> u64 needs { Fsr4Sys } fails { Fsr4Stop } {
+    guest.Kernel.lock(SDK24_LOCK)
+    defer guest.Kernel.unlock(SDK24_LOCK)
+    let api = FSR4_SDKS + if dx12 { SDK24_BYTES } else { 0u64 }
+    if guest.r64(api + SDK24_MODULE) != 0 { return api }
+    let name = if dx12 { SDK24_DX12 } else { SDK24_VULKAN }
+    let path = sdk24_absolute(files_join(sdk24_folder()?, name), false)
+    if !fsr4_is_file(path) { fail Fsr4Stop { kind: FSR4_NO_FILES, why: "Missing SDK 2.4 file: $name" } }
+    let module = fsr4_library(path)
+    if module == 0 { fail Fsr4Stop { kind: FSR4_NO_RUNTIME, why: "Cannot load SDK 2.4 $name: Windows error ${guest.Kernel.last_error()}" } }
+    let loaded = fsr4_module_path(module)
+    if loaded.len() == 0 || Fsr4Os.same_text(files_z(sdk24_absolute(loaded, true)), files_z(sdk24_absolute(path, true))) != 0 {
+        let _ = Fsr4Os.unload(module)
+        fail Fsr4Stop { kind: FSR4_NO_RUNTIME, why: "SDK 2.4 load resolved to a different upscaler DLL" }
+    }
+    let functions: [u64; 5] = [0u64; 5]
+    for i in 0u64..5 { functions[i] = fsr4_export(module, FFX_NAMES[i]) }
+    for f in functions {
+        if f == 0 {
+            let _ = Fsr4Os.unload(module)
+            fail Fsr4Stop { kind: FSR4_NO_RUNTIME, why: "SDK 2.4 upscaler API exports missing" }
+        }
+    }
+    for i in 0u64..5 { guest.w64(api + i * 8, functions[i]) }
+    guest.w64(api + SDK24_MODULE, module)
+    let given = (files_env("BB_TEST_FSR24_DIR") ?? []).len() != 0
+    fsr4_say("FSR SDK 2.4 runtime: ${if dx12 { "AMD DX12" } else { "AMD Vulkan" }}, source=${if given { "BB_TEST_FSR24_DIR" } else { "package" }}, module=${guest.narrow(path)}")
+    api
+}
+
+fn sdk24_is_412(name: u64) -> bool needs { guest.Sys } {
+    if name == 0 { return false }
+    let b = guest.bytes(name, guest.Kernel.strlen(name))
+    if b.len() < 5 { return false }
+    for i in 0u64..5 { if b[i] != b"4.1.2"[i] { return false } }
+    b.len() == 5 || b[5] == ' ' || b[5] == '-' || b[5] == '*'
+}
+
+struct Sdk24Version { id: u64, name: str }
+/// Which of the DLL's versions is 4.1.2, for `device`: DirectX's, or Vulkan's three words.
+fn sdk24_select(api: u64, device: u64) -> Sdk24Version needs { Fsr4Sys } fails { Fsr4Stop } {
+    let s = vk.Scratch.new(2048)
+    defer up_done(mut s)
+    let count = s.put(0u64)
+    let query = s.put(FfxVersions { device, count })
+    if ffx(api, FFX_QUERY, 0, query) != 0 || guest.r64(count) == 0 || guest.r64(count) > 64 {
+        fail Fsr4Stop { kind: FSR4_NO_PROVIDER, why: "SDK 2.4 upscaler enumeration unavailable on this GPU/driver" }
+    }
+    let room = guest.r64(count)
+    let ids = s.room(room * 8)
+    let names = s.room(room * 8)
+    guest.w64(query + 40, ids)
+    guest.w64(query + 48, names)
+    if ffx(api, FFX_QUERY, 0, query) != 0 || guest.r64(count) > room {
+        fail Fsr4Stop { kind: FSR4_NO_PROVIDER, why: "SDK 2.4 upscaler enumeration changed; retry the support check" }
+    }
+    for i in 0..guest.r64(count) {
+        let name = guest.r64(names + i * 8)
+        fsr4_say("SDK 2.4 upscaler provider: ${if name != 0 { guest.text(name) } else { "(none)" }}")
+        if sdk24_is_412(name) { return Sdk24Version { id: guest.r64(ids + i * 8), name: guest.text(name) } }
+    }
+    fail Fsr4Stop { kind: FSR4_NO_PROVIDER, why: "SDK 2.4: FSR 4.1.2 unavailable on this GPU/driver" }
+}
+/// That the context at `context` is what was asked for.
+fn sdk24_verify(api: u64, context: u64, wanted: u64) -> str needs { Fsr4Sys } fails { Fsr4Stop } {
+    let s = vk.Scratch.new(64)
+    defer up_done(mut s)
+    let query = s.put(FfxProvider {})
+    let good = ffx(api, FFX_QUERY, context, query) == 0
+    let got = vk.get<FfxProvider>(query)
+    if !good || !sdk24_is_412(got.name) || got.id != wanted {
+        fail Fsr4Stop { kind: FSR4_NO_PROVIDER, why: "SDK 2.4 context did not select the requested FSR 4.1.2 provider" }
+    }
+    guest.text(got.name)
+}
+fn sdk24_say_memory(api: u64, context: u64, backend: str) needs { Fsr4Sys } {
+    let s = vk.Scratch.new(64)
+    let memory = s.room(16)
+    let code = ffx(api, FFX_QUERY, context, s.put(FfxWord { kind: FFX_UPSCALE_MEMORY, value: memory }))
+    if code == 0 {
+        fsr4_say("FSR 4.1.2 $backend SDK memory: total=${guest.r64(memory)} bytes, aliasable=${guest.r64(memory + 8)} bytes")
+    } else {
+        fsr4_say("FSR 4.1.2 $backend SDK memory query unavailable: code=$code")
+    }
+    up_done(mut s)
+}
+/// What `ffxCreateContextDescUpscale` has besides for messages and their checks (BB_FSR24_DEBUG=1).
+fn sdk24_checks() -> u32 needs { guest.Sys } { if (guest.env("BB_FSR24_DEBUG") ?? "") == "1" { FFX_DEBUG } else { 0 } }
+@target(os: "windows")
+@c_fn("bb_gpu_fsr4_sdk24_message")
+pub fn sdk24_message_c(kind: u32, message: u64) {
+    provide { std.Unsafe } { provide { Fsr4Bundle } { if message != 0 { fsr4_say("FSR SDK 2.4 message $kind: ${guest.narrow(files_at(message))}") } } }
+}
+
+// ---- FSR 4.1.2 through AMD's DLL for Vulkan
+
+const D4_INSTANCE: u64 = 0
+const D4_SCHEDULER: u64 = 8
+/// The DLL's functions.
+const D4_API: u64 = 16
+/// AMD's context, 0 without.
+const D4_CONTEXT: u64 = 24
+const D4_ERROR: u64 = 32
+/// What the context was made for.
+const D4_OUT: u64 = 40 // two u32
+const D4_RENDER: u64 = 48 // two u32
+const D4_HDR: u64 = 56
+/// What it was made with, which AMD may read later: FfxUpscale, FfxBackend, FfxWord twice.
+const D4_CREATE: u64 = 64
+const D4_BACKEND: u64 = 112
+const D4_VERSION: u64 = 152
+const D4_OVERRIDE: u64 = 176
+/// The scheduler's ticks of the frames in flight.
+const D4_TICKS: u64 = 256
+const D4_INPUTS: u64 = D4_TICKS + FSR4_QUEUE_BYTES
+const D4_BYTES: u64 = D4_INPUTS + IN4_BYTES
+const D4_IN_FLIGHT: u64 = 3
+
+fn driver412_new(instance: u64, scheduler: u64) -> u64 needs { Fsr4Sys } {
+    let d = guest.Kernel.calloc(1, D4_BYTES)
+    guest.w64(d + D4_INSTANCE, instance)
+    guest.w64(d + D4_SCHEDULER, scheduler)
+    d
+}
+fn driver412_free(d: u64) needs { Fsr4Sys } {
+    if d == 0 { return }
+    if guest.r64(d + D4_CONTEXT) != 0 {
+        fsr4_finish(guest.r64(d + D4_SCHEDULER), F4_AT_DRIVER_END)
+        let _ = ffx(guest.r64(d + D4_API), FFX_DESTROY, d + D4_CONTEXT, 0)
+    }
+    fsr4_keep(d + D4_ERROR, "")
+    inputs_free(d + D4_INPUTS)
+    guest.Kernel.free(d)
+}
+
+priv fn driver412_create(d: u64, f: UpFsr4Frame) needs { Fsr4Sys } fails { Fsr4Stop } {
+    let i = guest.r64(d + D4_INSTANCE)
+    if guest.r8(i + INST_FSR412_VULKAN_DEVICE_READY) == 0 {
+        fail Fsr4Stop { kind: 0, why: "SDK 2.4 Vulkan device features unavailable; restart the game after restoring SDK files" }
+    }
+    let api = sdk24_open(false)?
+    guest.w64(d + D4_API, api)
+    fsr4_put(d + D4_BACKEND, FfxBackend { kind: FFX_BACKEND_VK, next: d + D4_VERSION, device: device(), physical: physical_device(), get: fsr4_proc_addr() })
+    let chosen = sdk24_select(api, d + D4_BACKEND + 16)?
+    fsr4_put(d + D4_VERSION, FfxWord { kind: FFX_UPSCALE_VERSION, next: d + D4_OVERRIDE, value: SDK24_412 })
+    fsr4_put(d + D4_OVERRIDE, FfxWord { kind: FFX_OVERRIDE, value: chosen.id })
+    fsr4_put(d + D4_CREATE, FfxUpscale {
+        next: d + D4_BACKEND, flags: FFX_AUTO_EXPOSURE | FFX_DEPTH_INVERTED | sdk24_checks() | if f.hdr != 0 { FFX_HDR } else { FFX_NON_LINEAR },
+        render: [f.render_width, f.render_height], output: [f.output.width, f.output.height], message: Fsr4Own.sdk24_message().raw(),
+    })
+    let s = vk.Scratch.new(16)
+    defer up_done(mut s)
+    let context = s.put(0u64)
+    let code = ffx(api, FFX_CREATE, context, d + D4_CREATE)
+    errdefer driver412_drop(api, context)
+    if code != 0 || guest.r64(context) == 0 { fail Fsr4Stop { kind: FSR4_NO_RUNTIME, why: "SDK 2.4 context creation returned $code" } }
+    let name = sdk24_verify(api, context, chosen.id)?
+    guest.w64(d + D4_CONTEXT, guest.r64(context))
+    sdk24_say_memory(api, d + D4_CONTEXT, "AMD Vulkan")
+    guest.w32(d + D4_OUT, f.output.width)
+    guest.w32(d + D4_OUT + 4, f.output.height)
+    guest.w32(d + D4_RENDER, f.render_width)
+    guest.w32(d + D4_RENDER + 4, f.render_height)
+    guest.w8(d + D4_HDR, f.hdr)
+    fsr4_say("FSR 4.1.2 AMD Vulkan: ACTIVE $name, ${f.render_width}x${f.render_height} -> ${f.output.width}x${f.output.height}, ${if f.hdr != 0 { "HDR" } else { "sRGB" }}; SDK 2.4 public API")
+}
+/// One that never ran: nothing to wait for.
+priv fn driver412_drop(api: u64, context: u64) needs { Fsr4Sys } { if guest.r64(context) != 0 { let _ = ffx(api, FFX_DESTROY, context, 0) } }
+
+/// Records a frame; `frame` is an UpFsr4Frame, whose command buffer may be another one after it. When it cannot,
+/// D4_ERROR says why.
+fn driver412_record(d: u64, frame: u64) -> bool needs { Fsr4Sys } {
+    let why = try { driver412_try(d, frame)?; "" } catch { Fsr4Stop { why, .. } => why }
+    fsr4_keep(d + D4_ERROR, why)
+    if !why.is_empty() { fsr4_say("FSR 4.1.2 AMD Vulkan SDK: $why") }
+    why.is_empty()
+}
+priv fn driver412_try(d: u64, frame: u64) needs { Fsr4Sys } fails { Fsr4Stop } {
+    let s = guest.r64(d + D4_SCHEDULER)
+    let f = vk.get<UpFsr4Frame>(frame)
+    if guest.r64(d + D4_CONTEXT) != 0 && (guest.r32(d + D4_OUT) != f.output.width || guest.r32(d + D4_OUT + 4) != f.output.height
+        || guest.r32(d + D4_RENDER) != f.render_width || guest.r32(d + D4_RENDER + 4) != f.render_height || guest.r8(d + D4_HDR) != f.hdr) {
+        fsr4_finish(s, F4_AT_DRIVER_CHANGE)
+        guest.w64(frame, fsr4_commands(s))
+        let _ = ffx(guest.r64(d + D4_API), FFX_DESTROY, d + D4_CONTEXT, 0)
+        guest.w64(d + D4_CONTEXT, 0)
+        guest.w64(d + D4_TICKS, 0)
+    }
+    if guest.r64(d + D4_CONTEXT) == 0 { driver412_create(d, f)? }
+    while guest.r64(d + D4_TICKS) >= D4_IN_FLIGHT {
+        fsr4_wait(s, guest.r64(d + D4_TICKS + 8), F4_AT_DRIVER_SLOT)
+        fsr4_pop(d + D4_TICKS)
+    }
+    let cmd = guest.r64(frame)
+    f.commands = cmd
+    let (color, depth) = inputs_prepare(d + D4_INPUTS, s, f, F4_AT_DRIVER_INPUTS)
+    if f.motion.width != f.render_width || f.motion.height != f.render_height {
+        fail Fsr4Stop { kind: 0, why: "FSR 4.1.2 AMD Vulkan requires render-sized motion vectors" }
+    }
+    let room = vk.Scratch.new(512)
+    let ask = room.put(ffx_frame(f, cmd, ffx_image(color, FFX_RGBA16F, f.render_width, f.render_height, FFX_READ), ffx_image(depth, FFX_R32F, f.render_width, f.render_height, FFX_READ),
+        ffx_image(f.motion.image, FFX_RG16F, f.motion.width, f.motion.height, FFX_READ), ffx_image(f.output.image, FFX_RGBA16F, f.output.width, f.output.height, FFX_WRITE, FFX_USAGE_WRITE)))
+    inputs_transition(cmd, [color, depth, f.motion.image], true)
+    let code = ffx(guest.r64(d + D4_API), FFX_DISPATCH, d + D4_CONTEXT, ask)
+    inputs_transition(cmd, [color, depth, f.motion.image], false)
+    up_done(mut room)
+    if code != 0 { fail Fsr4Stop { kind: 0, why: "AMD Vulkan 4.1.2 dispatch returned $code" } }
+    fsr4_push(d + D4_TICKS, fsr4_tick(s))
+}
+
+/// Whether the device can run it: 0, or why not (FSR4_NO_...; 9: the files came after the device was made).
+fn driver412_status(instance: u64) -> i32 needs { Fsr4Sys } {
+    if guest.r32(instance + INST_PROPERTIES + 8) != DEVICE_AMD { return fsr4_code(FSR4_NO_GPU) }
+    if sdk24_present() && guest.r8(instance + INST_FSR412_VULKAN_DEVICE_READY) == 0 { return 9 }
+    let s = vk.Scratch.new(32)
+    defer up_done(mut s)
+    let ours = s.room(24)
+    guest.w64(ours, device())
+    guest.w64(ours + 8, physical_device())
+    guest.w64(ours + 16, fsr4_proc_addr())
+    try { let _ = sdk24_select(sdk24_open(false)?, ours)?; 0 } catch { Fsr4Stop { kind, .. } => fsr4_code(kind) }
+}
