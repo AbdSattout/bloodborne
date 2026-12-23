@@ -1,0 +1,350 @@
+/// Memory that is needed for one command: uploads, readbacks and scratch for the GPU. Up to 16 MiB come from rings of
+/// blocks, larger ones from buffers that are kept a while. The whole of vk_staging_buffer_pool.cpp.
+///
+/// For other pieces: `p` is the address of a `Vulkan::StagingBufferPool` (STAGING_BYTES), C++'s or one's own memory. The
+/// game has one, in the runtime.
+///
+///     gpu.staging_new(p, instance, scheduler)
+///     let r = gpu.staging_request(p, bytes, gpu.HOST_UNCACHED, 16, false)    // or DEVICE_LOCAL, HOST_CACHED
+///     // r.mapped: for the CPU, 0 for DEVICE_LOCAL; for commands gpu.buffer_handle(r.buffer) at r.offset
+///     gpu.staging_flush(r)                        // after writing; staging_invalidate(r) before reading
+///     gpu.staging_tick(p)                         // once a frame
+///     gpu.staging_free(p)                         // the GPU must be done
+///
+/// What a request gives is good for the commands of the current tick. With `true` at the end it is kept until
+/// `gpu.staging_give_back(p, r.buffer, r.kind)`. One thread, the scheduler's.
+namespace gpu
+
+const STAGING_KINDS: u64 = 3
+const STAGING_ROOM: u64 = 0x100_0000
+const STAGING_RING_IDLE_FRAMES: u64 = 3000
+const STAGING_VRAM_IDLE_FRAMES: u64 = 600
+const STAGING_LARGE_IDLE_FRAMES: u64 = 3000
+/// Blocks that are made at the start on every PC.
+const STAGING_FIRST_BLOCKS: u64 = 8
+const STAGING_LARGE_STEP: u64 = 0x1_0000
+const STAGING_MB: u64 = 0x10_0000
+const STAGING_GB: u64 = 0x4000_0000
+const STAGING_SECOND: u64 = 1_000_000_000
+
+/// C++'s StagingBufferRef.
+@repr(C) @derive(Copy)
+pub struct Staging { pub buffer: u64, pub offset: u64, pub size: u64, pub mapped: u64, pub kind: u32 }
+
+// The clock of the video memory's ring, in place of C++'s queue of marks, which stays empty: a block of its own, whose
+// address is where C++ kept the seconds.
+const STAGING_CLOCK: u64 = STAGING_VRAM_IDLE
+/// How long a block is kept unused, in ns.
+const STAGING_CLOCK_IDLE: u64 = 0
+/// Vector of a frame and its time, about once a second. The oldest that counts is the last one that is old enough.
+const STAGING_CLOCK_MARKS: u64 = 8
+/// The bytes of older ones before it.
+const STAGING_CLOCK_FIRST: u64 = 32
+const STAGING_CLOCK_BYTES: u64 = 40
+
+/// BB_FRAME_STATS=1, once it was asked for: 1 no, 2 yes.
+const GROUND_STATS: u64 = V_GROUND + 32
+
+@inline @overflow(wrap) priv fn staging_ring(p: u64, kind: u64) -> u64 { p + STAGING_RINGS + kind * STAGING_RING_BYTES }
+@inline @overflow(wrap) priv fn staging_cache(p: u64, kind: u64) -> u64 { p + STAGING_LARGE_CACHES + kind * VECTOR_BYTES }
+
+/// The number in an environment variable as C reads it.
+priv fn ground_env(name: str) -> Option<u64> needs { GroundSys } {
+    if guest.env(name) is .Some(text) {
+        let b = std.bytes.of_str(text)
+        b.push(0)
+        return .Some(Ground.ground_number(b, 0, 10))
+    }
+    .None
+}
+
+pub fn staging_new(p: u64, instance: u64, scheduler: u64) needs { GroundSys } {
+    let _ = guest.Kernel.fill(p, 0, STAGING_BYTES)
+    guest.w64(p + STAGING_INSTANCE, instance)
+    guest.w64(p + STAGING_SCHEDULER, scheduler)
+    staging_open(p)
+}
+
+/// The members beside C++'s containers and references. The rings are made at the start: a block made while the game runs
+/// waits for the driver, 5 to 12 ms. Small graphics cards keep little and make it when needed.
+@overflow(wrap) priv fn staging_open(p: u64) needs { GroundSys } {
+    let vram: u64 = 0
+    let host: u64 = 0
+    let c = ground_scratch(1024)
+    let memory = c.room(std.mem.size_of<vk.PhysicalDeviceMemoryProperties>())
+    vk.get_physical_device_memory_properties(physical_device(), memory)
+    let heaps = vk.get<vk.PhysicalDeviceMemoryProperties>(memory)
+    ground_done(mut c)
+    for i in 0..heaps.memory_heap_count.to_u64() {
+        let heap = heaps.memory_heaps[i]
+        if heap.flags & vk.MEMORY_HEAP_DEVICE_LOCAL_BIT != 0 { vram = std.num.max(vram, heap.size) } else { host = std.num.max(host, heap.size) }
+    }
+    let small = ground_properties().device_type != vk.PHYSICAL_DEVICE_TYPE_DISCRETE_GPU || vram < 7 * STAGING_GB
+
+    let keep = (ground_env("BB_STAGING_KEEP_MB") ?? 512) * STAGING_MB / STAGING_ROOM
+    let keep_vram = (ground_env("BB_STAGING_KEEP_VRAM_MB") ?? if small { 32 } else if vram >= 12 * STAGING_GB { 512 } else { 256 }) * STAGING_MB / STAGING_ROOM
+    guest.w64(p + STAGING_KEEP_BLOCKS, keep)
+    guest.w64(p + STAGING_KEEP_VRAM_BLOCKS, keep_vram)
+    guest.w64(p + STAGING_FRAME, 0)
+    let clock = guest.Kernel.calloc(1, STAGING_CLOCK_BYTES)
+    guest.w64(clock + STAGING_CLOCK_IDLE, (ground_env("BB_STAGING_VRAM_IDLE_S") ?? if small { 0 } else { 30 }) * STAGING_SECOND)
+    guest.w64(p + STAGING_CLOCK, clock)
+
+    let blocks = if !small && host >= 8 * STAGING_GB { std.num.max(keep, STAGING_FIRST_BLOCKS) } else { STAGING_FIRST_BLOCKS }
+    for _ in 0..blocks {
+        let buffer = guest.r64(staging_add_block(p, HOST_UNCACHED.to_u64()) + STAGING_BLOCK_BUFFER)
+        // The first access to the memory is what costs.
+        if buffer_mapped(buffer) != 0 { let _ = guest.Kernel.fill(buffer_mapped(buffer), 0, buffer_size(buffer)) }
+    }
+    let vram_blocks = if small { 0 } else { keep_vram }
+    for _ in 0..vram_blocks { let _ = staging_add_block(p, DEVICE_LOCAL.to_u64()) }
+    guest.say("Staging: ${blocks * STAGING_ROOM >> 20} MiB upload ring and ${vram_blocks * STAGING_ROOM >> 20} MiB VRAM ring made at startup (BB_STAGING_KEEP_MB, BB_STAGING_KEEP_VRAM_MB)")
+}
+
+pub fn staging_free(p: u64) needs { GroundSys } {
+    for kind in 0..STAGING_KINDS {
+        let blocks = staging_ring(p, kind) + STAGING_RING_BLOCKS
+        while vector_bytes(blocks) != 0 { staging_drop_block(blocks, vector_end(blocks) - STAGING_BLOCK_BYTES) }
+        vector_free(blocks)
+        let cache = staging_cache(p, kind)
+        while vector_bytes(cache) != 0 { staging_drop_large(cache, vector_end(cache) - STAGING_LARGE_BYTES) }
+        vector_free(cache)
+    }
+    let clock = guest.r64(p + STAGING_CLOCK)
+    vector_free(clock + STAGING_CLOCK_MARKS)
+    guest.Kernel.free(clock)
+    guest.w64(p + STAGING_CLOCK, 0)
+}
+
+/// A new block at the end of a ring. The address is good until the next one is made.
+@cold priv fn staging_add_block(p: u64, kind: u64) -> u64 needs { GroundSys } {
+    let s = guest.Kernel.malloc(STREAM_BYTES)
+    if s == 0 { guest.halt("out of memory") }
+    stream_new(s, guest.r64(p + STAGING_SCHEDULER), kind.to_u32(), STAGING_ROOM)
+    let block = vector_push(staging_ring(p, kind) + STAGING_RING_BLOCKS, STAGING_BLOCK_BYTES)
+    guest.w64(block + STAGING_BLOCK_BUFFER, s)
+    guest.w64(block + STAGING_BLOCK_LAST_USED_FRAME, guest.r64(p + STAGING_FRAME))
+    block
+}
+priv fn staging_drop_block(blocks: u64, block: u64) needs { GroundSys } {
+    let s = guest.r64(block + STAGING_BLOCK_BUFFER)
+    stream_free(s)
+    guest.Kernel.free(s)
+    vector_remove(blocks, block, STAGING_BLOCK_BYTES)
+}
+priv fn staging_drop_large(cache: u64, entry: u64) needs { GroundSys } {
+    let b = guest.r64(entry + STAGING_LARGE_BUFFER)
+    buffer_free(b)
+    guest.Kernel.free(b)
+    vector_remove(cache, entry, STAGING_LARGE_BYTES)
+}
+
+/// `kept`: until it is given back, and not only for this tick.
+pub fn staging_request(p: u64, bytes: u64, kind: u32, alignment: u64, kept: bool) -> Staging needs { GroundSys } {
+    if kept || bytes > STAGING_ROOM { return staging_large(p, bytes, kind, kept) }
+    staging_from_ring(p, bytes, kind, alignment)
+}
+
+@inline pub fn staging_flush(r: Staging) needs { GroundSys } { buffer_flush(r.buffer, r.offset, r.size) }
+@inline pub fn staging_invalidate(r: Staging) needs { GroundSys } { buffer_invalidate(r.buffer, r.offset, r.size) }
+
+@inline @overflow(wrap) priv fn staging_from_ring(p: u64, bytes: u64, kind: u32, alignment: u64) -> Staging needs { GroundSys } {
+    let ring = staging_ring(p, kind.to_u64())
+    let blocks = ring + STAGING_RING_BLOCKS
+    let n = vector_bytes(blocks) / STAGING_BLOCK_BYTES
+    // Video memory fills its first blocks first, so that those of a burst fall idle and are given up.
+    let i = if kind == DEVICE_LOCAL { 0 } else { guest.r64(ring + STAGING_RING_CURRENT) }
+    let block: u64 = 0
+    let offset = NO_ROOM
+    for _ in 0..n {
+        if i >= n { i = 0 }
+        block = vector_begin(blocks) + i * STAGING_BLOCK_BYTES
+        offset = stream_reserve(guest.r64(block + STAGING_BLOCK_BUFFER), bytes, alignment, false)
+        if offset != NO_ROOM { break }
+        i += 1
+    }
+    if offset == NO_ROOM {
+        block = staging_add_block(p, kind.to_u64())
+        i = n
+        offset = stream_reserve(guest.r64(block + STAGING_BLOCK_BUFFER), bytes, alignment, false)
+    }
+    guest.w64(ring + STAGING_RING_CURRENT, i)
+    guest.w64(block + STAGING_BLOCK_LAST_USED_FRAME, guest.r64(p + STAGING_FRAME))
+    let buffer = guest.r64(block + STAGING_BLOCK_BUFFER)
+    let mapped = buffer_mapped(buffer)
+    Staging { buffer: buffer, offset: offset, size: bytes, mapped: if mapped == 0 { 0 } else { mapped + offset }, kind: kind }
+}
+
+/// In steps of a quarter to an eighth of the size, so that a buffer fits the next request too.
+@overflow(wrap) priv fn staging_round(bytes: u64) -> u64 {
+    let highest = if bytes == 0 { 0 } else { 1u64 << (63 - std.u64.leading_zeros(bytes)) }
+    ground_round_up(bytes, std.num.max(highest / 4, STAGING_LARGE_STEP))
+}
+
+@cold @overflow(wrap) priv fn staging_large(p: u64, bytes: u64, kind: u32, kept: bool) -> Staging needs { GroundSys } {
+    let cache = staging_cache(p, kind.to_u64())
+    let scheduler = guest.r64(p + STAGING_SCHEDULER)
+    let most = std.num.max(bytes + bytes / 4, staging_round(bytes))
+    // The smallest that is free and not much too large.
+    let best: u64 = 0
+    let best_size: u64 = 0
+    let entry = vector_begin(cache)
+    while entry < vector_end(cache) {
+        let size = buffer_size(guest.r64(entry + STAGING_LARGE_BUFFER))
+        if guest.r8(entry + STAGING_LARGE_HELD) == 0 && size >= bytes && size <= most && (best == 0 || size < best_size)
+            && ground_is_free(scheduler, guest.r64(entry + STAGING_LARGE_TICK)) {
+            best = entry
+            best_size = size
+        }
+        entry += STAGING_LARGE_BYTES
+    }
+    if best == 0 {
+        let b = guest.Kernel.malloc(BUFFER_BYTES)
+        if b == 0 { guest.halt("out of memory") }
+        buffer_new(b, 0, staging_round(bytes), kind, "StagingBufferPool:Dedicated")
+        best = vector_push(cache, STAGING_LARGE_BYTES)
+        guest.w64(best + STAGING_LARGE_BUFFER, b)
+    }
+    staging_mark(p, best, kept)
+    let buffer = guest.r64(best + STAGING_LARGE_BUFFER)
+    Staging { buffer: buffer, offset: 0, size: bytes, mapped: buffer_mapped(buffer), kind: kind }
+}
+
+priv fn staging_mark(p: u64, entry: u64, kept: bool) needs { GroundSys } {
+    guest.w64(entry + STAGING_LARGE_TICK, ground_tick(guest.r64(p + STAGING_SCHEDULER)))
+    guest.w64(entry + STAGING_LARGE_LAST_USED_FRAME, guest.r64(p + STAGING_FRAME))
+    guest.w64(entry + STAGING_LARGE_HELD, if kept { 1 } else { 0 })
+}
+
+/// Ends what a request with `kept` began: others may have the buffer once the current tick is over.
+pub fn staging_give_back(p: u64, buffer: u64, kind: u32) needs { GroundSys } {
+    let cache = staging_cache(p, kind.to_u64())
+    let entry = vector_begin(cache)
+    while entry < vector_end(cache) && guest.r64(entry + STAGING_LARGE_BUFFER) != buffer { entry += STAGING_LARGE_BYTES }
+    if entry >= vector_end(cache) || guest.r8(entry + STAGING_LARGE_HELD) == 0 { guest.halt("FreeDeferred on an allocation that is not held") }
+    staging_mark(p, entry, false)
+}
+
+/// The end of a frame: gives up what was idle for long.
+@overflow(wrap) pub fn staging_tick(p: u64) needs { GroundSys } {
+    let frame = guest.r64(p + STAGING_FRAME) + 1
+    guest.w64(p + STAGING_FRAME, frame)
+    let idle = staging_idle_frames(guest.r64(p + STAGING_CLOCK), frame)
+    for kind in 0..STAGING_KINDS {
+        let vram = kind == DEVICE_LOCAL.to_u64()
+        staging_trim(p, staging_ring(p, kind), if vram { guest.r64(p + STAGING_KEEP_VRAM_BLOCKS) } else { guest.r64(p + STAGING_KEEP_BLOCKS) }, if vram { idle } else { STAGING_RING_IDLE_FRAMES })
+    }
+    let scheduler = guest.r64(p + STAGING_SCHEDULER)
+    for kind in 0..STAGING_KINDS {
+        let cache = staging_cache(p, kind)
+        let entry = vector_begin(cache)
+        while entry < vector_end(cache) {
+            if guest.r8(entry + STAGING_LARGE_HELD) == 0 && frame - guest.r64(entry + STAGING_LARGE_LAST_USED_FRAME) >= STAGING_LARGE_IDLE_FRAMES
+                && ground_is_free(scheduler, guest.r64(entry + STAGING_LARGE_TICK)) {
+                staging_drop_large(cache, entry)
+            } else { entry += STAGING_LARGE_BYTES }
+        }
+    }
+    if frame % 300 == 0 && ground_stats() { staging_report(p) }
+}
+
+/// For how many frames a block of video memory must be unused: as many as the idle time had, and never fewer than
+/// STAGING_VRAM_IDLE_FRAMES. Until that time has passed, no number is enough.
+@overflow(wrap) priv fn staging_idle_frames(clock: u64, frame: u64) -> u64 needs { guest.Sys } {
+    let now = std.perf.now_ns()
+    let marks = clock + STAGING_CLOCK_MARKS
+    let idle = guest.r64(clock + STAGING_CLOCK_IDLE)
+    let first = guest.r64(clock + STAGING_CLOCK_FIRST)
+    if vector_bytes(marks) == 0 || now - guest.r64(vector_end(marks) - 8) >= STAGING_SECOND {
+        let mark = vector_push(marks, 16)
+        guest.w64(mark, frame)
+        guest.w64(mark + 8, now)
+    }
+    while vector_bytes(marks) - first > 16 && now - guest.r64(vector_begin(marks) + first + 24) >= idle { first += 16 }
+    if first >= 4096 {
+        vector_remove(marks, vector_begin(marks), first)
+        first = 0
+    }
+    guest.w64(clock + STAGING_CLOCK_FIRST, first)
+    let oldest = vector_begin(marks) + first
+    if now - guest.r64(oldest + 8) >= idle { std.num.max(STAGING_VRAM_IDLE_FRAMES, frame - guest.r64(oldest)) } else { std.u64.MAX }
+}
+
+@overflow(wrap) priv fn staging_trim(p: u64, ring: u64, keep: u64, idle: u64) needs { GroundSys } {
+    let blocks = ring + STAGING_RING_BLOCKS
+    let frame = guest.r64(p + STAGING_FRAME)
+    let i = vector_bytes(blocks) / STAGING_BLOCK_BYTES
+    while i > 0 && vector_bytes(blocks) / STAGING_BLOCK_BYTES > keep {
+        i -= 1
+        let block = vector_begin(blocks) + i * STAGING_BLOCK_BYTES
+        if frame - guest.r64(block + STAGING_BLOCK_LAST_USED_FRAME) < idle
+            || !ground_is_free(guest.r64(p + STAGING_SCHEDULER), stream_last_tick(guest.r64(block + STAGING_BLOCK_BUFFER))) { continue }
+        staging_drop_block(blocks, block)
+        let current = guest.r64(ring + STAGING_RING_CURRENT)
+        if i < current { guest.w64(ring + STAGING_RING_CURRENT, current - 1) } else if i == current { guest.w64(ring + STAGING_RING_CURRENT, 0) }
+    }
+    if guest.r64(ring + STAGING_RING_CURRENT) >= vector_bytes(blocks) / STAGING_BLOCK_BYTES { guest.w64(ring + STAGING_RING_CURRENT, 0) }
+}
+
+priv fn ground_stats() -> bool needs { guest.Sys } {
+    if guest.r64(GROUND_STATS) == 0 { guest.w64(GROUND_STATS, if (guest.env("BB_FRAME_STATS") ?? "").starts_with("1") { 2 } else { 1 }) }
+    guest.r64(GROUND_STATS) == 2
+}
+
+/// With BB_FRAME_STATS=1, every 300 frames: what the pool holds and what of each memory heap is used.
+@cold @overflow(wrap) priv fn staging_report(p: u64) needs { GroundSys } {
+    let rings: [u64; 3] = [0u64; 3]
+    let large: [u64; 3] = [0u64; 3]
+    for kind in 0..STAGING_KINDS {
+        rings[kind] = vector_bytes(staging_ring(p, kind) + STAGING_RING_BLOCKS) / STAGING_BLOCK_BYTES * STAGING_ROOM >> 20
+        let entry = vector_begin(staging_cache(p, kind))
+        while entry < vector_end(staging_cache(p, kind)) {
+            large[kind] += buffer_size(guest.r64(entry + STAGING_LARGE_BUFFER))
+            entry += STAGING_LARGE_BYTES
+        }
+        large[kind] = large[kind] >> 20
+    }
+    let c = ground_scratch(2048)
+    let memory = c.room(std.mem.size_of<vk.PhysicalDeviceMemoryProperties>())
+    vk.get_physical_device_memory_properties(physical_device(), memory)
+    let properties = vk.get<vk.PhysicalDeviceMemoryProperties>(memory)
+    // VmaBudget, 40 bytes: two counts, the bytes in blocks and in allocations, then the use and the budget.
+    let budgets = c.room(16 * 40)
+    vk.Vma.heap_budgets(allocator(), budgets)
+    let heaps = ""
+    for i in 0..properties.memory_heap_count.to_u64() {
+        let heap = properties.memory_heaps[i]
+        let local = if heap.flags & vk.MEMORY_HEAP_DEVICE_LOCAL_BIT != 0 { " (device-local)" } else { "" }
+        heaps.push("; heap $i$local: used ${guest.r64(budgets + i * 40 + 24) >> 20} MiB (${guest.r64(budgets + i * 40 + 8) >> 20} MiB in allocator blocks) of ${heap.size >> 20} MiB")
+    }
+    ground_done(mut c)
+    guest.say("Staging: host ring ${rings[1]} MiB, host large ${large[1]} MiB, cached ${rings[2] + large[2]} MiB, VRAM ring ${rings[0]} MiB, VRAM large ${large[0]} MiB${heaps[0..std.num.min(heaps.len(), 511)]}")
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_staging_new")
+pub fn staging_new_c(p: u64) { provide { std.Unsafe } { provide { vk.Os, Ground } { staging_open(p) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_staging_free")
+pub fn staging_free_c(p: u64) { provide { std.Unsafe } { provide { vk.Os, Ground } { staging_free(p) } } }
+/// `out`: C++'s StagingBufferRef.
+@target(os: "windows")
+@c_fn("bb_gpu_staging_request")
+pub fn staging_request_c(p: u64, out: u64, bytes: u64, kind: u32, alignment: u64, kept: u32) {
+    provide { std.Unsafe } { provide { vk.Os, Ground } { std.ffi.MutPtr.from_raw<Staging>(out).write(staging_request(p, bytes, kind, alignment, kept != 0)) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_staging_give_back")
+pub fn staging_give_back_c(p: u64, buffer: u64, kind: u32) { provide { std.Unsafe } { provide { vk.Os, Ground } { staging_give_back(p, buffer, kind) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_staging_tick")
+pub fn staging_tick_c(p: u64) { provide { std.Unsafe } { provide { vk.Os, Ground } { staging_tick(p) } } }
+
+@target(os: "windows")
+pub shareable extern service StagingOwn {
+    @c_symbol("bb_gpu_staging_new") fn new() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_staging_free") fn free() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_staging_request") fn request() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_staging_give_back") fn give_back() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_staging_tick") fn tick() -> std.ffi.CFn<u64>;
+}

@@ -248,44 +248,44 @@ static void Name(const std::string &name, char *out, u64 room) { std::snprintf(o
 
 using namespace Vulkan;
 extern "C" {
-int gpu_motion_image_create(VideoCore::UniqueImage *image, const VkImageCreateInfo *info, int must) {
+int host_motion_image_create(VideoCore::UniqueImage *image, const VkImageCreateInfo *info, int must) {
     const auto ci = std::bit_cast<vk::ImageCreateInfo>(*info);
     if (!must) return image->TryCreate(ci);
     image->Create(ci);
     return 1;
 }
-void gpu_motion_image_destroy(VideoCore::UniqueImage *image) { image->Destroy(); }
-void gpu_motion_end_rendering(Scheduler *s) { s->EndRendering(); }
-void gpu_motion_finish(Scheduler *s, u32 site) { s->Finish(At(site)); }
-void gpu_motion_wait(Scheduler *s, u64 tick, u32 site) { s->Wait(tick, At(site)); }
-int gpu_motion_is_free(Scheduler *s, u64 tick) { return s->IsFree(tick); }
-u64 gpu_motion_tick(Scheduler *s) { return s->CurrentTick(); }
-VkCommandBuffer gpu_motion_command_buffer(Scheduler *s) { return s->CommandBuffer(); }
-void gpu_motion_record(Scheduler *s, void (*f)(VkCommandBuffer, void *), const void *data, u64 bytes) {
+void host_motion_image_destroy(VideoCore::UniqueImage *image) { image->Destroy(); }
+void host_motion_end_rendering(Scheduler *s) { s->EndRendering(); }
+void host_motion_finish(Scheduler *s, u32 site) { s->Finish(At(site)); }
+void host_motion_wait(Scheduler *s, u64 tick, u32 site) { s->Wait(tick, At(site)); }
+int host_motion_is_free(Scheduler *s, u64 tick) { return s->IsFree(tick); }
+u64 host_motion_tick(Scheduler *s) { return s->CurrentTick(); }
+VkCommandBuffer host_motion_command_buffer(Scheduler *s) { return s->CommandBuffer(); }
+void host_motion_record(Scheduler *s, void (*f)(VkCommandBuffer, void *), const void *data, u64 bytes) {
     if (bytes <= 32) return RecordCommand<32>(*s, f, data, bytes);
     if (bytes <= 192) return RecordCommand<192>(*s, f, data, bytes);
     ASSERT(bytes <= 1024);
     RecordCommand<1024>(*s, f, data, bytes);
 }
-void gpu_motion_defer(Scheduler *s, void (*f)(u64, u64, u64), u64 a, u64 b, u64 c) { s->DeferOperation([=] { f(a, b, c); }); }
-void gpu_motion_dynamic_state_changed(Scheduler *s) { s->GetDynamicState().Invalidate(); }
-void gpu_motion_transit(Runtime *r, VideoCore::Image *image, u32 layout, u64 stages, u64 access, int level) {
+void host_motion_defer(Scheduler *s, void (*f)(u64, u64, u64), u64 a, u64 b, u64 c) { s->DeferOperation([=] { f(a, b, c); }); }
+void host_motion_dynamic_state_changed(Scheduler *s) { s->GetDynamicState().Invalidate(); }
+void host_motion_transit(Runtime *r, VideoCore::Image *image, u32 layout, u64 stages, u64 access, int level) {
     std::optional<VideoCore::SubresourceRange> range;
     if (level >= 0) range = VideoCore::SubresourceRange{.base = {u32(level), 0}, .extent = {1, 1}};
     r->Transit(image, vk::ImageLayout(layout), vk::PipelineStageFlags2(stages), vk::AccessFlags2(access), range);
 }
-void gpu_motion_flush_barriers(Runtime *r) { r->FlushBarriers(); }
-void gpu_motion_mark(Runtime *r, void *room, const VideoCore::Image *image, int to_native) {
+void host_motion_flush_barriers(Runtime *r) { r->FlushBarriers(); }
+void host_motion_mark(Runtime *r, void *room, const VideoCore::Image *image, int to_native) {
     static_assert(sizeof(Runtime::TransferMark) <= 16);
     new (room) Runtime::TransferMark(*r, to_native ? "scene proxy resolve" : "scene proxy fill", *image);
 }
-void gpu_motion_unmark(Runtime::TransferMark *mark) { mark->~TransferMark(); }
-VideoCore::Image *gpu_motion_image(VideoCore::TextureCache *t, u32 id) { return &t->GetImage(id); }
-VideoCore::Image *gpu_motion_lookup(SceneTargets *s, u32 id, u64 uid) { return SceneLookup(*s, id, uid); }
-u64 gpu_motion_reclaim(SceneTargets *s, u64 bytes) { return SceneReclaim(*s, bytes); }
-void gpu_motion_track(SceneTargets *s, u64 uid) { SceneTrack(*s, uid); }
-u64 gpu_motion_ranges_size(ObjectMotion *o) { return RangesSize(*o); }
-void gpu_motion_ranges_trim(ObjectMotion *o) { RangesTrim(*o); }
-void gpu_motion_format_name(u32 format, char *out, u64 n) { Name(vk::to_string(vk::Format(format)), out, n); }
-void gpu_motion_result_name(int result, char *out, u64 n) { Name(vk::to_string(vk::Result(result)), out, n); }
+void host_motion_unmark(Runtime::TransferMark *mark) { mark->~TransferMark(); }
+VideoCore::Image *host_motion_image(VideoCore::TextureCache *t, u32 id) { return &t->GetImage(id); }
+VideoCore::Image *host_motion_lookup(SceneTargets *s, u32 id, u64 uid) { return SceneLookup(*s, id, uid); }
+u64 host_motion_reclaim(SceneTargets *s, u64 bytes) { return SceneReclaim(*s, bytes); }
+void host_motion_track(SceneTargets *s, u64 uid) { SceneTrack(*s, uid); }
+u64 host_motion_ranges_size(ObjectMotion *o) { return RangesSize(*o); }
+void host_motion_ranges_trim(ObjectMotion *o) { RangesTrim(*o); }
+void host_motion_format_name(u32 format, char *out, u64 n) { Name(vk::to_string(vk::Format(format)), out, n); }
+void host_motion_result_name(int result, char *out, u64 n) { Name(vk::to_string(vk::Result(result)), out, n); }
 }

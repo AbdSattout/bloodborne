@@ -1,0 +1,296 @@
+/// What the game ties to a frame of 1/30 s follows each frame's real time at any frame rate: the instructions that
+/// read such a constant read a value on a page beside the image instead, and that is written for every flip. From
+/// shim/bbport_frame_rate.cpp and .h, which say where the sites come from. BB_FRAME_VALUES=0 turns it off.
+namespace gpu
+
+const FRAME30: f32 = 1.0f32 / 30.0f32
+/// The shortest frame the values are made for.
+const SHORTEST_FRAME: f32 = 1.0f32 / 1000.0f32
+
+// Variables.
+const RATE_LIVE: u64 = V_VIDEO_OUT + 0x8000
+/// The image, once its instructions are changed.
+const RATE_IMAGE: u64 = V_VIDEO_OUT + 0x8008
+const RATE_STEP: u64 = V_VIDEO_OUT + 0x8010
+
+// How the game's main loop takes a frame's step (`MainStep`): its own code or a "no deltatime" patch steps by a fixed
+// time; the frame rate patches step by the time the game measured, between its target and a bound. The built-in
+// presets keep the fixed time while the target is 1/30 s.
+const STEP_FORM: u64 = 0
+const STEP_FIXED: u64 = 4
+const STEP_BOUND: u64 = 8
+pub const STEP_BYTES: u64 = 12
+const FORM_UNKNOWN: u32 = 0
+const FORM_FIXED: u32 = 1
+const FORM_UNLESS30: u32 = 2
+const FORM_CLAMP: u32 = 3
+
+// What the changed instructions read (`Live`).
+const LIVE_DT: u64 = 0
+const LIVE_APPROACH30: u64 = 4
+const LIVE_APPROACH10: u64 = 8
+const LIVE_STEP_DOWN: u64 = 12
+const LIVE_STEP_UP: u64 = 16
+const LIVE_DECAY08: u64 = 20
+const LIVE_GROW12: u64 = 24
+
+@target(os: "windows")
+pub shareable extern service RateOs {
+    fn powf(x: f32, y: f32) -> f32 = "powf";
+    fn flush_code(process: u64, at: u64, bytes: u64) -> i32 = "FlushInstructionCache";
+}
+
+/// Writes the values for a frame of `dt` seconds: applied every frame, they give what the game's give at 30 FPS in
+/// the same time.
+pub fn rate_store(live: u64, dt: f32) needs { std.Unsafe, RateOs } {
+    let approach30 = FRAME30
+    let approach10 = 0.1f32
+    let step = 0.1f32
+    let decay08 = 0.8f32
+    let grow12 = 1.2f32
+    // The game's own constants, to the bit, for 1/30 s.
+    if dt != FRAME30 {
+        let frames = dt * 30.0f32
+        approach30 = 1.0f32 - RateOs.powf(1.0f32 - FRAME30, frames)
+        approach10 = 1.0f32 - RateOs.powf(0.9f32, frames)
+        step = 0.1f32 * frames
+        decay08 = RateOs.powf(0.8f32, frames)
+        grow12 = RateOs.powf(1.2f32, frames)
+    }
+    guest.wf32(live + LIVE_DT, dt)
+    guest.wf32(live + LIVE_APPROACH30, approach30)
+    guest.wf32(live + LIVE_APPROACH10, approach10)
+    guest.wf32(live + LIVE_STEP_DOWN, -step)
+    guest.wf32(live + LIVE_STEP_UP, step)
+    guest.wf32(live + LIVE_DECAY08, decay08)
+    guest.wf32(live + LIVE_GROW12, grow12)
+}
+
+const MAIN_STEP_AT: u64 = 0x201_8e36
+pub const MAIN_STEP_END: u64 = 0x201_8e6b
+
+priv fn rate_same(at: u64, code: [u8]) -> bool needs { std.Unsafe } {
+    for i in 0..code.len() { if guest.r8(at + i) != code[i] { return false } }
+    true
+}
+
+/// Reads the main loop's step from its instructions into `out`.
+pub fn rate_main_step(image: u64, size: u64, out: u64) needs { std.Unsafe } {
+    guest.w32(out + STEP_FORM, FORM_UNKNOWN)
+    guest.wf32(out + STEP_FIXED, FRAME30)
+    guest.wf32(out + STEP_BOUND, FRAME30)
+    let at = image + MAIN_STEP_AT
+    // mov dword [rbp - 0x38], fixed
+    if size < MAIN_STEP_END || !rate_same(at, b"\xc7\x45\xc8") { return }
+    guest.w32(out + STEP_FIXED, guest.r32(at + 3))
+    let code = at + 7
+    let form = FORM_UNKNOWN
+    // lea rax, [game state]; cmp qword [rax], 0; jne
+    if rate_same(code, b"\x48\x8d\x05\xcc\x76\x52\x03\x48\x83\x38\x00\x75\x21") {
+        form = FORM_FIXED
+    // cmp dword [rbx + 0x18], 1/30; je; mov dword [rbp - 0x38], 1/30; movss xmm0, [rbx + 0x264];
+    // maxss xmm0, [rbx + 0x18]; minss xmm0, [rbp - 0x38]; movss [rbp - 0x38], xmm0; lea rax, ..
+    } else if rate_same(code, b"\x81\x7b\x18\x89\x88\x08\x3d\x74\x1e\xc7\x45\xc8\x89\x88\x08\x3d\xf3\x0f\x10\x83\x64\x02\x00\x00")
+        && rate_same(code + 24, b"\xf3\x0f\x5f\x43\x18\xf3\x0f\x5d\x45\xc8\xf3\x0f\x11\x45\xc8\x48\x8d\x05\xa5\x76\x52\x03") {
+        form = FORM_UNLESS30
+    // movss xmm0, [rbx + 0x264]; maxss xmm0, [rbx + 0x18]; minss xmm0, [rip + bound];
+    // movss [rbp - 0x38], xmm0; movss [rip + ..], xmm0; lea rax, ..; 5 nops
+    } else if rate_same(code, b"\xf3\x0f\x10\x83\x64\x02\x00\x00\xf3\x0f\x5f\x43\x18\xf3\x0f\x5d\x05")
+        && rate_same(code + 21, b"\xf3\x0f\x11\x45\xc8\xf3\x0f\x11\x05")
+        && rate_same(code + 34, b"\x48\x8d\x05\xaa\x76\x52\x03\x90\x90\x90\x90\x90") {
+        let bound_at = (MAIN_STEP_AT + 7 + 21).to_i64() + guest.ri32(code + 17).to_i64()
+        if bound_at < 0 || bound_at.to_u64() + 4 > size { return }
+        guest.w32(out + STEP_BOUND, guest.r32(image + bound_at.to_u64()))
+        form = FORM_CLAMP
+    }
+    let fixed = guest.rf32(out + STEP_FIXED)
+    let bound = guest.rf32(out + STEP_BOUND)
+    if fixed > 0.0f32 && fixed <= 1.0f32 && bound > 0.0f32 && bound <= 1.0f32 { guest.w32(out + STEP_FORM, form) }
+}
+
+/// The step the main loop takes for a frame the game measured at `measured` s with its target at `target` s, as its
+/// instructions work it out (maxss and minss take the second when one is no number).
+pub fn rate_step_for(m: u64, measured: f32, target: f32) -> f32 needs { std.Unsafe } {
+    let form = guest.r32(m + STEP_FORM)
+    let step = FRAME30
+    if form == FORM_FIXED || (form == FORM_UNLESS30 && std.f32.to_bits(target) == std.f32.to_bits(FRAME30)) {
+        step = guest.rf32(m + STEP_FIXED)
+    } else if form == FORM_UNLESS30 || form == FORM_CLAMP {
+        let bound = if form == FORM_CLAMP { guest.rf32(m + STEP_BOUND) } else { FRAME30 }
+        step = if measured > target { measured } else { target }
+        step = if step < bound { step } else { bound }
+    }
+    if step >= SHORTEST_FRAME { step } else { SHORTEST_FRAME }
+}
+
+/// The distance from `from` to `to` for an instruction's 32 bits, or nothing when it is too far.
+@overflow(wrap) priv fn rate_distance(from: u64, to: u64) -> Option<u32> {
+    let d = to - from
+    if d + 0x8000_0000 < 0x1_0000_0000 { .Some((d & 0xffff_ffff).to_u32()) } else { .None }
+}
+
+/// The 32-bit displacement as an address's distance.
+@inline @overflow(wrap) priv fn rate_extend(v: u32) -> u64 { (v ^ 0x8000_0000).to_u64() - 0x8000_0000 }
+
+/// The VEX instruction at `site` reads the image's `constant`, and nothing follows its 32-bit displacement: it reads
+/// `value` instead. False, and nothing written, for other code.
+@overflow(wrap) pub fn rate_redirect(image: u64, site: u64, constant: u64, value: u64) -> bool needs { std.Unsafe } {
+    let code = image + site
+    let length: u64 = 0
+    if guest.r8(code) == 0xc5 && guest.r8(code + 3) & 0xc7 == 0x05 { length = 8 }
+    else if guest.r8(code) == 0xc4 && guest.r8(code + 4) & 0xc7 == 0x05 { length = 9 }
+    else { return false }
+    let next = code + length
+    if next + rate_extend(guest.r32(next - 4)) != image + constant { return false }
+    let .Some(to) = rate_distance(next, value) else { return false }
+    guest.w32(next - 4, to)
+    true
+}
+
+/// `mov dword [rbp - 0x30], imm32` at `site`, followed by `mov rdi, [r12 + 0xd0]`, so that edi is free: a jump to
+/// 14 bytes at `stub` that store the 32 bits at `value` instead. False, and nothing written, for other code.
+@overflow(wrap) pub fn rate_detour(image: u64, site: u64, stub: u64, value: u64) -> bool needs { std.Unsafe } {
+    let code = image + site
+    if !rate_same(code, b"\xc7\x45\xd0") || !rate_same(code + 7, b"\x49\x8b\xbc\x24\xd0\x00\x00\x00") { return false }
+    let .Some(load) = rate_distance(stub + 6, value) else { return false }
+    let .Some(back) = rate_distance(stub + 14, code + 7) else { return false }
+    let .Some(there) = rate_distance(code + 5, stub) else { return false }
+    // mov edi, [rip + load]; mov [rbp - 0x30], edi; jmp back
+    guest.w16(stub, 0x3d8b)
+    guest.w32(stub + 2, load)
+    guest.w16(stub + 6, 0x7d89)
+    guest.w8(stub + 8, 0xd0)
+    guest.w8(stub + 9, 0xe9)
+    guest.w32(stub + 10, back)
+    // jmp stub; a nop of 2 bytes
+    guest.w8(code, 0xe9)
+    guest.w32(code + 1, there)
+    guest.w16(code + 5, 0x9066)
+    true
+}
+
+/// The game's frame pacer: a pointer in the image, set when the main loop starts. Its target is at 0x18, the frame
+/// time it measured at 0x264.
+const PACER_POINTER: u64 = 0x554_04f8
+
+/// Site, constant, value: one row for each instruction.
+const REDIRECTS: [u32; 69] = [
+    // A step of one frame of 30 FPS, or "one frame":
+    0xab_9f0d, 0x47e_fdcc, 0, // a time step, one frame when unset
+    0xdc_a3ed, 0x488_8688, 0, // a budget for a frame
+    0x104_4943, 0x48c_c3f4, 0, // an update by one frame
+    0x12a_4416, 0x492_577c, 0, // a timer
+    0x15d_c1f7, 0x492_6c9c, 0,
+    0x173_456e, 0x492_70e4, 0, // an update by one frame
+    0x17f_9d26, 0x492_7554, 0,
+    0x180_f647, 0x492_75f4, 0, // a timer
+    0x18b_c4f7, 0x492_7c4c, 0, // an update by one frame (twice)
+    0x18b_c50d, 0x492_7c4c, 0,
+    0x1db_c308, 0x492_8e98, 0, // frames counted at one frame's time
+    0x227_784b, 0x492_9b80, 0, // timers
+    0x227_7892, 0x492_9b80, 0,
+    // Body parts the physics moves, each part every frame: their timers.
+    0x151_5fab, 0x492_6364, 0,
+    0x151_6030, 0x492_6364, 0,
+    // Ramps by 0.1 a frame:
+    0x190_84f5, 0x492_7fd4, 12,
+    0x190_8522, 0x492_7fd4, 12,
+    0x190_8518, 0x492_7fe0, 16,
+    0x190_854c, 0x492_7fe0, 16,
+    // The follow camera's approaches:
+    0x143_e2b2, 0x492_5e94, 4,
+    0x143_af8c, 0x492_5e68, 8,
+    // The run's wall check: x0.8 a frame while blocked, x1.2 a frame back up to 1 after.
+    0x151_4c4d, 0x492_6334, 20,
+    0x151_4c77, 0x492_6338, 24,
+]
+const REDIRECTED: u64 = 23
+/// A subsystem stepped by a fixed time (1/30 s, 1/240 s in Uncap FPS++).
+const FIXED_STEP_SITE: u64 = 0x157_2a7d
+const HIGHEST_SITE: u64 = 0x227_7892 + 9
+const RATE_PAGE: u64 = 4096
+/// The values' page, then the page with the stub.
+const RATE_BLOCK: u64 = 0x1_0000
+
+/// A block within 512 MiB below the image, where its instructions reach.
+priv fn rate_map_near(image: u64) -> u64 needs { guest.Sys } {
+    for k in 1u64..=64 {
+        if image <= k << 23 { break }
+        let p = guest.Kernel.alloc(image - (k << 23), RATE_BLOCK, 0x3000, 4)
+        if p != 0 { return p }
+    }
+    0
+}
+
+priv fn rate_hex(v: u64) -> str { "0x${std.text.fmt_hex_u64(v, 1)}" }
+
+/// Points the game's constants for a frame at live values: at load, after the patches, while the image is still
+/// writable.
+pub fn rate_patch(image: u64, size: u64) needs { guest.Sys, RateOs, FormatOs } {
+    if (guest.env("BB_FRAME_VALUES") ?? "").starts_with("0") {
+        guest.say("Frame rate values: off (BB_FRAME_VALUES=0)")
+        return
+    }
+    if image == 0 || size < HIGHEST_SITE { return }
+    let m = RATE_STEP
+    rate_main_step(image, size, m)
+    let form = guest.r32(m + STEP_FORM)
+    if form == FORM_UNKNOWN {
+        guest.say("Frame rate values: the main loop's step at +${rate_hex(MAIN_STEP_AT)} is in a form not known here: as the patches have them")
+        return
+    }
+    if form == FORM_FIXED && guest.rf32(m + STEP_FIXED) == FRAME30 {
+        guest.say("Frame rate values: the game's own fixed 1/30 s step: left as it is")
+        return
+    }
+    let block = rate_map_near(image)
+    if block == 0 {
+        guest.say("Frame rate values: no memory next to the game's code: as the patches have them")
+        return
+    }
+    rate_store(block, FRAME30)
+    let redirected: u64 = 0
+    for i in 0..REDIRECTED {
+        let site = REDIRECTS[i * 3].to_u64()
+        if rate_redirect(image, site, REDIRECTS[i * 3 + 1].to_u64(), block + REDIRECTS[i * 3 + 2].to_u64()) { redirected += 1 }
+        else { guest.say("Frame rate values: +${rate_hex(site)} is not the expected code, left as it is") }
+    }
+    let site = image + FIXED_STEP_SITE
+    let saved = guest.bytes(site, 7)
+    let stub = block + RATE_PAGE
+    let note = "is not the expected code, left as it is"
+    if rate_detour(image, FIXED_STEP_SITE, stub, block + LIVE_DT) {
+        let old: u32 = 0
+        if guest.Kernel.protect(stub, RATE_PAGE, 0x20, mut old) != 0 {
+            let _ = RateOs.flush_code(0xffff_ffff_ffff_ffff, stub, RATE_PAGE)
+            note = "too"
+        } else {
+            // It has not run yet: undone.
+            guest.put_bytes(site, saved)
+            note = "is left as it is (its stub page could not be made executable)"
+        }
+    }
+    if form == FORM_FIXED { rate_store(block, rate_step_for(m, 0.0f32, 0.0f32)) }
+    guest.w64(RATE_LIVE, block)
+    guest.store64(RATE_IMAGE, image)
+    let fixed = std.f64.to_bits(guest.rf32(m + STEP_FIXED).to_f64())
+    let how = match form {
+        FORM_FIXED => format("a fixed %.6f s", [fixed]),
+        FORM_UNLESS30 => format("the measured time between the target and 1/30 s, %.6f s at a 1/30 s target", [fixed]),
+        _ => format("the measured time between the target and %.6f s", [std.f64.to_bits(guest.rf32(m + STEP_BOUND).to_f64())]),
+    }
+    guest.say("Frame rate values: $redirected of $REDIRECTED per-frame values follow the main loop's step ($how); the fixed step at +${rate_hex(FIXED_STEP_SITE)} $note")
+}
+
+/// Video out showed a frame: the values follow the game's frame time.
+pub fn rate_on_flip() needs { std.Unsafe, guest.Atom, RateOs } {
+    let image = guest.load64(RATE_IMAGE)
+    if image == 0 || guest.r32(RATE_STEP + STEP_FORM) == FORM_FIXED { return }
+    let pacer = guest.r64(image + PACER_POINTER)
+    if pacer == 0 { return }
+    rate_store(guest.r64(RATE_LIVE), rate_step_for(RATE_STEP, guest.rf32(pacer + 0x264), guest.rf32(pacer + 0x18)))
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_frame_rate_patch")
+pub fn rate_patch_c(image: u64, size: u64) { provide { std.Unsafe } { provide { guest.Os, RateOs, FormatOs } { rate_patch(image, size) } } }

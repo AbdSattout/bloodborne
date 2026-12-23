@@ -15,14 +15,202 @@ pub struct SpvLib {
     pub shared_all: [u32; 3] = [0; 3]
 }
 pub fn Spv.define_functions(mut s: Spv, u: Unit) fails { Missing } {
-    let _ = s.bound
-    if u.info.uses_pack_10_11_11 { fail Missing { what: "spirv: function f32_to_uf11" } }
-    if u.info.uses_unpack_10_11_11 { fail Missing { what: "spirv: function uf11_to_f32" } }
-    if u.info.uses_dma { fail Missing { what: "spirv: function get_bda_pointer" } }
-    if u.info.readconst_types & read_const.Immediate != 0 { fail Missing { what: "spirv: function read_const" } }
-    if u.info.readconst_types & read_const.Dynamic != 0 { fail Missing { what: "spirv: function read_const_dynamic" } }
+    if u.info.uses_pack_10_11_11 {
+        s.lib.f32_to_uf11 = s.define_to_ufloat(6, "f32_to_uf11")
+        s.lib.f32_to_uf10 = s.define_to_ufloat(5, "f32_to_uf10")
+    }
+    if u.info.uses_unpack_10_11_11 {
+        s.lib.uf11_to_f32 = s.define_from_ufloat(6, "uf11_to_f32")
+        s.lib.uf10_to_f32 = s.define_from_ufloat(5, "uf10_to_f32")
+    }
+    if u.info.uses_dma {
+        if s.io.bda_pagetable == NIL || s.io.fault_buffer == NIL { fail Missing { what: "spirv: direct memory access without its buffers" } }
+        s.lib.get_bda_pointer = s.define_get_bda_pointer(u.profile.sparse_page_shift)
+    }
+    if u.info.readconst_types & read_const.Immediate != 0 { s.lib.read_const = s.define_read_const(false) }
+    if u.info.readconst_types & read_const.Dynamic != 0 { s.lib.read_const_dynamic = s.define_read_const(true) }
 }
+/// Begins a function; behind it come its parameters, its name and a label.
+priv fn Spv.function(mut s: Spv, result: u32, params: [u32]) -> u32 {
+    let words: [u32; 4] = [result, 0, 0, 0]
+    let n: u64 = 1
+    for p in params { words[n] = p; n += 1 }
+    let signature = s.type(spv.OpTypeFunction, words[0..n])
+    s.op(spv.OpFunction, result, [spv.FunctionControlMaskNone, signature])
+}
+priv fn Spv.parameter(mut s: Spv, t: u32) -> u32 { s.op(spv.OpFunctionParameter, t, []) }
+priv fn Spv.enter(mut s: Spv, id: u32, text: str) {
+    let _ = s.name(id, text)
+    let label = s.new_label()
+    s.place(label)
+}
+priv fn Spv.leave(mut s: Spv, v: u32) {
+    s.act(spv.OpReturnValue, [v])
+    s.act(spv.OpFunctionEnd, [])
+}
+
+// Floats without a sign, of 5 bits exponent (Mesa's format_r11g11b10f.h)
+
+priv fn Spv.define_to_ufloat(mut s: Spv, bits: u32, text: str) -> u32 {
+    let (f, w, i, b) = (s.f[1], s.u[1], s.i[1], s.b[1])
+    let id = s.function(w, [f])
+    let value = s.parameter(f)
+    s.enter(id, text)
+    let raw = s.op(spv.OpBitcast, w, [value])
+    let exponent = s.op(spv.OpBitcast, i, [s.op(spv.OpBitFieldSExtract, w, [raw, s.const_u32(23), s.const_u32(8)])])
+    let sign = s.op(spv.OpBitFieldUExtract, w, [raw, s.const_u32(31), s.const_u32(1)])
+    let is_zero = s.op(spv.OpLogicalOr, b, [s.op(spv.OpIEqual, b, [raw, s.const_u32(0)]), s.op(spv.OpIEqual, b, [sign, s.const_u32(1)])])
+    let is_nan = s.op(spv.OpIsNan, b, [value])
+    let is_inf = s.op(spv.OpIsInf, b, [value])
+    let is_tiny = s.op(spv.OpSLessThanEqual, b, [exponent, s.const_i32(-15)])
+
+    let scaled = s.op(spv.OpFMul, f, [value, s.const_f32((1u32 << bits + 14).to_f32())])
+    let tiny_mantissa = s.op(spv.OpConvertFToU, w, [s.op_glsl(glsl.RoundEven, f, [scaled])])
+    let tiny_over = s.op(spv.OpINotEqual, b, [s.op(spv.OpShiftRightLogical, w, [tiny_mantissa, s.const_u32(bits)]), s.const_u32(0)])
+    let tiny = s.op(spv.OpSelect, w, [tiny_over, s.const_u32(1u32 << bits), tiny_mantissa])
+
+    let power = s.op(spv.OpISub, i, [s.const_i32(bits.cast_signed()), exponent])
+    let mantissa = s.op(spv.OpConvertFToU, w, [s.op_glsl(glsl.RoundEven, f, [s.op_glsl(glsl.Ldexp, f, [value, power])])])
+    let over = s.op(spv.OpUGreaterThanEqual, b, [mantissa, s.const_u32(2u32 << bits)])
+    let rounded = s.op(spv.OpSelect, w, [over, s.op(spv.OpShiftRightLogical, w, [mantissa, s.const_u32(1)]), mantissa])
+    let low = s.op(spv.OpBitwiseAnd, w, [rounded, s.const_u32((1u32 << bits) - 1)])
+    let raised = s.op(spv.OpSelect, i, [over, s.op(spv.OpIAdd, i, [exponent, s.const_i32(1)]), exponent])
+    let high = s.op(spv.OpBitcast, w, [s.op(spv.OpIAdd, i, [raised, s.const_i32(15)])])
+    let normal = s.op(spv.OpBitFieldInsert, w, [low, high, s.const_u32(bits), s.const_u32(5)])
+
+    // The constants of the outer selections come before what the inner ones make.
+    let zero = s.const_u32(0)
+    let nan = s.const_u32(31u32 << bits | 1)
+    let inf = s.const_u32(31u32 << bits)
+    let v = s.op(spv.OpSelect, w, [is_tiny, tiny, normal])
+    v = s.op(spv.OpSelect, w, [is_inf, inf, v])
+    v = s.op(spv.OpSelect, w, [is_nan, nan, v])
+    s.leave(s.op(spv.OpSelect, w, [is_zero, zero, v]))
+    id
+}
+priv fn Spv.define_from_ufloat(mut s: Spv, bits: u32, text: str) -> u32 {
+    let (f, w, b) = (s.f[1], s.u[1], s.b[1])
+    let id = s.function(f, [w])
+    let value = s.parameter(w)
+    s.enter(id, text)
+    let exponent = s.op(spv.OpBitFieldUExtract, w, [value, s.const_u32(bits), s.const_u32(5)])
+    let mantissa = s.op(spv.OpBitFieldUExtract, w, [value, s.const_u32(0), s.const_u32(bits)])
+    let mantissa_f = s.op(spv.OpConvertUToF, f, [mantissa])
+    let some = s.op(spv.OpINotEqual, b, [mantissa, s.zero])
+    let tiny = s.op(spv.OpSelect, f, [some, s.op(spv.OpFMul, f, [s.const_f32(1.0 / (1u32 << 14 + bits).to_f32()), mantissa_f]), s.f_zero])
+    let special = s.op(spv.OpBitcast, f, [s.op(spv.OpBitwiseOr, w, [mantissa, s.const_u32(0x7f80_0000)])])
+    let power = s.op(spv.OpISub, w, [exponent, s.const_u32(15)])
+    let one = s.const_f32(1.0)
+    let down = s.op(spv.OpConvertUToF, f, [s.op(spv.OpShiftLeftLogical, w, [s.one, s.op(spv.OpSNegate, w, [power])])])
+    let scale_down = s.op(spv.OpFDiv, f, [one, down])
+    let scale_up = s.op(spv.OpConvertUToF, f, [s.op(spv.OpShiftLeftLogical, w, [s.one, power])])
+    let scale = s.op(spv.OpSelect, f, [s.op(spv.OpSLessThan, b, [power, s.zero]), scale_down, scale_up])
+    let part = s.op(spv.OpFDiv, f, [mantissa_f, s.const_f32((1u32 << bits).to_f32())])
+    let normal = s.op(spv.OpFMul, f, [scale, s.op(spv.OpFAdd, f, [one, part])])
+    let is_tiny = s.op(spv.OpIEqual, b, [exponent, s.zero])
+    let is_special = s.op(spv.OpIEqual, b, [exponent, s.const_u32(31)])
+    s.leave(s.op(spv.OpSelect, f, [is_tiny, tiny, s.op(spv.OpSelect, f, [is_special, special, normal])]))
+    id
+}
+
+// Direct memory access
+
+/// The device's address for one of the game's, by a table of pages; 0 for a page it has not yet, which is noted.
+priv fn Spv.define_get_bda_pointer(mut s: Spv, page_shift: u32) -> u32 {
+    let (w, d) = (s.u[1], s.u64_)
+    let page_bits = s.const_u64(page_shift.to_u64())
+    let page_mask = s.const_u64((1u64 << page_shift) - 1)
+    let id = s.function(d, [d])
+    let address = s.parameter(d)
+    s.enter(id, "get_bda_pointer")
+    let fault = s.new_label()
+    let available = s.new_label()
+    let merge = s.new_label()
+    let page = s.op(spv.OpUConvert, w, [s.op(spv.OpShiftRightLogical, d, [address, page_bits])])
+    let table = s.io.buffers[s.io.bda_pagetable]
+    let base = s.load(d, s.op(spv.OpAccessChain, table.pointer[AS_U64], [table.id[AS_U64], s.zero, page]))
+    let is_fault = s.op(spv.OpIEqual, s.b[1], [base, s.u64_zero])
+    s.selection(merge)
+    s.branch_if(is_fault, fault, available)
+
+    s.place(fault)
+    let faults = s.io.buffers[s.io.fault_buffer]
+    let word = s.op(spv.OpShiftRightLogical, w, [page, s.const_u32(5)])
+    let bit = s.op(spv.OpBitwiseAnd, w, [page, s.const_u32(31)])
+    let mask = s.op(spv.OpShiftLeftLogical, w, [s.one, bit])
+    let at = s.op(spv.OpAccessChain, faults.pointer[AS_U32], [faults.id[AS_U32], s.zero, word])
+    let noted = s.op(spv.OpBitwiseOr, w, [s.load(w, at), mask])
+    s.store(at, noted)
+    s.branch(merge)
+
+    s.place(available)
+    let v = s.op(spv.OpIAdd, d, [base, s.op(spv.OpBitwiseAnd, d, [address, page_mask])])
+    s.branch(merge)
+
+    s.place(merge)
+    s.leave(s.op(spv.OpPhi, d, [v, available, s.u64_zero, fault]))
+    id
+}
+/// A word `offset` words behind a pointer; where the device has not that page, the one of the flattened tables, or 0.
+priv fn Spv.define_read_const(mut s: Spv, dynamic: bool) -> u32 {
+    let (w, d) = (s.u[1], s.u64_)
+    let id = if dynamic { s.function(w, [s.u[2], w]) } else { s.function(w, [s.u[2], w, w]) }
+    let base = s.parameter(s.u[2])
+    let offset = s.parameter(w)
+    let flat = if dynamic { 0 } else { s.parameter(w) }
+    s.enter(id, if dynamic { "read_const_dynamic" } else { "read_const" })
+    let low = s.op(spv.OpUConvert, d, [s.op(spv.OpCompositeExtract, w, [base, 0])])
+    let high = s.op(spv.OpUConvert, d, [s.op(spv.OpCompositeExtract, w, [base, 1])])
+    let start = s.op(spv.OpBitwiseOr, d, [low, s.op(spv.OpShiftLeftLogical, d, [high, s.const_u32(32)])])
+    let bytes = s.op(spv.OpShiftLeftLogical, w, [offset, s.const_u32(2)])
+    let address = s.op(spv.OpIAdd, d, [start, s.op(spv.OpUConvert, d, [bytes])])
+
+    // EmitDwordMemoryRead.
+    let available = s.new_label()
+    let fallback = s.new_label()
+    let merge = s.new_label()
+    let at = s.op(spv.OpFunctionCall, d, [s.lib.get_bda_pointer, address])
+    let is_available = s.op(spv.OpINotEqual, s.b[1], [at, s.u64_zero])
+    s.selection(merge)
+    s.branch_if(is_available, available, fallback)
+    s.place(available)
+    let v = s.op(spv.OpLoad, w, [s.op(spv.OpConvertUToPtr, s.physical_u32, [at]), spv.MemoryAccessAlignedMask, 4])
+    s.branch(merge)
+    s.place(fallback)
+    let other = if dynamic { s.zero } else { s.load_flat(flat) }
+    s.branch(merge)
+    s.place(merge)
+    s.leave(s.op(spv.OpPhi, w, [other, fallback, v, available]))
+    id
+}
+
+// Shared memory
+
+/// One variable for each size of element; several lie over each other, which takes a struct.
 pub fn Spv.define_shared_memory(mut s: Spv, u: Unit) fails { Missing } {
-    let _ = s.bound
-    if u.info.shared_types != 0 { fail Missing { what: "spirv: shared memory" } }
+    let types = u.info.shared_types
+    if types == 0 { return () }
+    if u.info.hw_stage != hw.Compute { fail Missing { what: "spirv: shared memory outside a compute shader" } }
+    let several = types.popcount() > 1
+    let bytes = u.runtime.cs.shared_memory_size + u.info.shared_memory_scratch_size
+    for x in [(ty.U16, 0u32, s.u16_, "shared_mem_u16"), (ty.U32, 1, s.u[1], "shared_mem_u32"), (ty.U64, 2, s.u64_, "shared_mem_u64")] {
+        if types & x.0 == 0 { continue }
+        let size = 2u32 << x.1
+        let array = s.array(x.2, s.const_u32((bytes + size - 1) / size))
+        let all = array
+        if several {
+            all = s.type(spv.OpTypeStruct, [array])
+            s.decorate(all, spv.DecorationBlock, [])
+            s.decorate_member(all, 0, spv.DecorationOffset, [0])
+        }
+        s.lib.shared_all[x.1] = s.pointer(spv.StorageClassWorkgroup, all)
+        s.lib.shared_element[x.1] = s.pointer(spv.StorageClassWorkgroup, x.2)
+        let id = s.global(s.lib.shared_all[x.1], spv.StorageClassWorkgroup, 0)
+        s.lib.shared[x.1] = s.name(id, x.3)
+        s.io.interfaces.push(id)
+        if several {
+            s.decorate(array, spv.DecorationArrayStride, [size])
+            s.decorate(id, spv.DecorationAliased, [])
+        }
+    }
 }
