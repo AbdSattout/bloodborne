@@ -481,6 +481,47 @@ REF u32 ref_rest_mapped(Side *s, u32 what, u64 at, u64 n) {
     else s->r.mapped_ranges -= decltype(s->r.mapped_ranges)::interval_type::right_open(at, at + n);
     return 0;
 }
+// Random depth and colour buffers in the registers, and their descriptions as Resolve and DepthStencilCopy make them:
+// where depth is read, where it is written, two render targets. Returns the hint of the depth buffer.
+REF u32 ref_rest_describe(Side *s, u64 seed, VideoCore::TextureCache::ImageDesc *out) {
+    using Desc = VideoCore::TextureCache::ImageDesc;
+    Rand r{seed};
+    auto &g = s->cp.regs;
+    auto &z = g.depth_buffer;
+    z = {};
+    z.z_info.format = r(2) ? AmdGpu::DepthBuffer::ZFormat::Z32Float : AmdGpu::DepthBuffer::ZFormat::Z16;
+    z.stencil_info.format = AmdGpu::DepthBuffer::StencilFormat(r(2));
+    z.z_info.num_samples = r(3);
+    z.z_info.tile_mode_index = r(3);
+    z.z_info.tile_surface_enable = r(2);
+    z.z_read_base = r() >> 4; z.stencil_read_base = r() >> 4; z.z_write_base = r() >> 4; z.stencil_write_base = r() >> 4;
+    z.depth_size = {.pitch_tile_max = r(300), .height_tile_max = r(200)};
+    z.depth_slice.tile_max = (z.depth_size.pitch_tile_max + 1) * (z.depth_size.height_tile_max + 1) - 1;
+    g.depth_view = {.slice_start = r(3), .slice_max = r(6)};
+    g.depth_control = {.depth_write_enable = r(2)};
+    const u32 htile = r();
+    std::memcpy(&g.depth_htile_data_base, &htile, 4);
+    s->cp.last_db_extent = {.raw = r.once(3) ? 0 : (1 + r(2000)) | (1 + r(1500)) << 16};
+    std::memset((void *)out, 0, 4 * sizeof(Desc));
+    for (u32 k = 0; k < 2; ++k)
+        new (out + k) Desc(g.depth_buffer, g.depth_view, g.depth_control, g.depth_htile_data_base.GetAddress(), s->cp.last_db_extent, k == 1);
+    for (u32 k = 0; k < 2; ++k) {
+        auto &c = g.color_buffers[k];
+        c = {};
+        c.base_address = r() >> 4;
+        c.pitch.tile_max = r(200);
+        c.slice.tile_max = (c.pitch.tile_max + 1) * (1 + r(100)) - 1;
+        c.view = {.slice_start = r(3), .slice_max = 3 + r(3)};
+        const bool wide = r(2);
+        c.info.format = u32(wide ? AmdGpu::DataFormat::Format16_16_16_16 : AmdGpu::DataFormat::Format8_8_8_8);
+        c.info.number_type = u32(wide && r(2) ? AmdGpu::NumberFormat::Float : AmdGpu::NumberFormat::Unorm);
+        c.attrib.tile_mode_index = r(2) ? AmdGpu::TileMode::DisplayLinearAligned : AmdGpu::TileMode(14);
+        c.cmask_base_address = r(3) ? r() : 0; c.fmask_base_address = r(3) ? r() : 0;
+        s->cp.last_cb_extent[k] = {.raw = r.once(3) ? 0 : (1 + r(1500)) | (1 + r(700)) << 16};
+        new (out + 2 + k) Desc(c, s->cp.last_cb_extent[k]);
+    }
+    return s->cp.last_db_extent.raw;
+}
 REF void *ref_rest_label(u32 which) { return which == 0 ? (void *)OnBegin : which == 1 ? (void *)OnInsert : (void *)OnEnd; }
 
 // ns of `n` calls.
