@@ -1,0 +1,131 @@
+// The passes of a made-up FSR 4.1.1 recording for gpu/fsr4_replay.blood's test: each has the resources that AMD's has,
+// by name, and writes something that depends on all of them. make.sh compiles it with KIND. All of it is counted in whole
+// numbers: the driver may round a shader's fractions another way when it compiles it once more.
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#define SPD 0
+#define PREPASS 1
+#define MODEL 2
+#define CLEAR 3
+#define POSTPASS 4
+#define RCAS 5
+#if KIND == SPD
+layout(local_size_x = 1) in;
+#elif KIND == PREPASS || KIND == RCAS
+layout(local_size_x = 16, local_size_y = 16) in;
+#elif KIND == POSTPASS
+layout(local_size_x = 32, local_size_y = 32) in;
+#else
+layout(local_size_x = 64) in;
+#endif
+
+uint with(uint h, uint v) { h = (h ^ v) * 0x9e3779b1u; return h ^ h >> 15; }
+uint with(uint h, uvec2 v) { return with(with(h, v.x), v.y); }
+uint with(uint h, vec2 v) { return with(h, floatBitsToUint(v)); }
+// Colors have 16 bits each.
+uint with(uint h, vec4 v) { return with(with(h, packHalf2x16(v.xy)), packHalf2x16(v.zw)); }
+vec4 color(uint h) { return vec4(uvec4(h, h >> 8, h >> 16, h >> 24) & 0xffu) / 256.0; }
+
+layout(set = 0, binding = 0) uniform sampler s_LinearClamp;
+#if KIND == SPD
+layout(set = 0, binding = 1) uniform texture2D r_input_color;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D rw_auto_exposure_texture;
+layout(set = 0, binding = 3, r32ui) uniform uimage2D rw_spd_global_atomic;
+layout(set = 0, binding = 4, r32f) uniform writeonly image2D rw_autoexp_mip_5;
+layout(set = 0, binding = 5) uniform type_Spd { uint mips, groups; uvec2 offset; vec2 inverse_size; float exposure, pad; } AutoExposureSPDConstants;
+#define C AutoExposureSPDConstants
+void main() {
+    uint h = with(gl_WorkGroupID.x, texelFetch(r_input_color, ivec2(gl_WorkGroupID.xy) * 64, 0));
+    h = with(with(with(with(h, uvec2(C.mips, C.groups)), C.offset), C.inverse_size), vec2(C.exposure, C.pad));
+    if (C.mips == 77) h ^= uint(textureLod(sampler2D(r_input_color, s_LinearClamp), vec2(0.5), 0).x);
+    imageAtomicAdd(rw_spd_global_atomic, ivec2(0), C.groups);
+    imageStore(rw_autoexp_mip_5, ivec2(gl_WorkGroupID.xy), color(h));
+    if (gl_WorkGroupID.xy == uvec2(1)) for (int i = 0; i < 2; ++i) imageStore(rw_auto_exposure_texture, ivec2(i, 0), color(h + i));
+}
+#endif
+
+#if KIND == PREPASS || KIND == POSTPASS
+layout(set = 0, binding = 1) uniform type_Mlsr {
+    vec2 inverse_size, scale, inverse_scale, jitter, motion_scale, texture_size, most_render, cancel;
+    uint width, height, reset, render_width, render_height;
+    float exposure, last_exposure;
+    uint sharpen;
+    float sharpness, pad;
+} MLSR_Optimized_Constants;
+#define M MLSR_Optimized_Constants
+uint constants() {
+    uint h = with(with(with(with(1u, M.inverse_size), M.scale), M.inverse_scale), M.jitter);
+    h = with(with(with(with(h, M.motion_scale), M.texture_size), M.most_render), M.cancel);
+    h = with(with(with(with(h, uvec2(M.width, M.height)), uvec2(M.reset, M.render_width)), uvec2(M.render_height, M.sharpen)), vec2(M.exposure, M.last_exposure));
+    return with(h, vec2(M.sharpness, M.pad));
+}
+#endif
+#if KIND == PREPASS || KIND == MODEL || KIND == CLEAR || KIND == POSTPASS
+layout(set = 0, binding = 2) buffer type_Scratch { uint word[]; } ScratchBuffer;
+// The prepass writes all of it before anybody reads.
+#define ROOM 0x40000u
+#endif
+#if KIND == MODEL || KIND == CLEAR
+layout(set = 0, binding = 3) uniform type_Sizes { uvec4 size[17]; } CsTensorSizes;
+#endif
+
+#if KIND == PREPASS
+layout(set = 0, binding = 4) uniform texture2D r_input_color;
+layout(set = 0, binding = 5) uniform texture2D r_velocity;
+// As dxil-spirv names a second view of the same.
+layout(set = 0, binding = 6) uniform texture2D r_depth_1;
+layout(set = 0, binding = 7) uniform texture2D r_history_color;
+layout(set = 0, binding = 8) uniform texture2D r_recurrent_0;
+layout(set = 0, binding = 9) uniform texture2D r_auto_exposure_texture;
+layout(set = 0, binding = 10, rgba16f) uniform writeonly image2D rw_reprojected_color;
+void main() {
+    const uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= M.width || p.y >= M.height) return;
+    const ivec2 low = ivec2(p * uvec2(M.render_width, M.render_height) / uvec2(M.width, M.height));
+    uint h = with(constants(), texelFetch(r_input_color, low, 0));
+    h = with(h, texelFetch(r_velocity, low, 0).xy);
+    h = with(h, floatBitsToUint(texelFetch(r_depth_1, low, 0).x));
+    if (M.reset == 0) h = with(h, texelFetch(r_history_color, ivec2(p), 0));
+    h = with(h, uint(texelFetch(r_recurrent_0, ivec2(p), 0).x * 255.0 + 0.5));
+    h = with(h, floatBitsToUint(texelFetch(r_auto_exposure_texture, ivec2(p.x & 1, 0), 0).x));
+    if (M.width == 7) h ^= uint(textureLod(sampler2D(r_input_color, s_LinearClamp), vec2(0.5), 0).x);
+    imageStore(rw_reprojected_color, ivec2(p), color(h));
+    if (p.y * M.width + p.x < ROOM) ScratchBuffer.word[p.y * M.width + p.x] = h;
+}
+#endif
+#if KIND == MODEL
+layout(set = 0, binding = 4) readonly buffer type_Initializer { uint word[]; } InitializerBuffer;
+void main() {
+    const uint at = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64 + gl_GlobalInvocationID.x;
+    if (at < ROOM) ScratchBuffer.word[at] = with(with(ScratchBuffer.word[at], InitializerBuffer.word[at & 0x7fff]), CsTensorSizes.size[at % 17].xy);
+}
+#endif
+#if KIND == CLEAR
+void main() { ScratchBuffer.word[gl_GlobalInvocationID.x] ^= gl_GlobalInvocationID.x + CsTensorSizes.size[gl_GlobalInvocationID.x % 17].y; }
+#endif
+#if KIND == POSTPASS
+layout(set = 0, binding = 4) uniform texture2D r_reprojected_color;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D rw_history_color;
+layout(set = 0, binding = 6, rgba8) uniform writeonly image2D rw_recurrent_0;
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D rw_mlsr_output_color;
+void main() {
+    const uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= M.width || p.y >= M.height) return;
+    uint h = with(constants(), texelFetch(r_reprojected_color, ivec2(p), 0));
+    h = with(h, ScratchBuffer.word[(p.y * M.width + p.x) % ROOM]);
+    imageStore(rw_history_color, ivec2(p), color(h));
+    imageStore(rw_recurrent_0, ivec2(p), vec4(uvec4(h, h >> 8, h >> 16, h >> 24) & 0xffu) / 255.0);
+    imageStore(rw_mlsr_output_color, ivec2(p), color(h * 3));
+}
+#endif
+#if KIND == RCAS
+layout(set = 0, binding = 1) uniform type_Rcas { uvec4 config; float exposure; } cbRCAS;
+layout(set = 0, binding = 2) uniform texture2D r_rcas_input;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D rw_rcas_output;
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    uint h = with(with(1u, texelFetch(r_rcas_input, p, 0)), texelFetch(r_rcas_input, max(p - ivec2(1), ivec2(0)), 0));
+    h = with(with(with(h, cbRCAS.config.xy), cbRCAS.config.zw), floatBitsToUint(cbRCAS.exposure));
+    if (all(lessThan(p, imageSize(rw_rcas_output)))) imageStore(rw_rcas_output, p, color(h));
+}
+#endif
