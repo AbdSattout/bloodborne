@@ -59,6 +59,7 @@ this name. Then either
   The glue is then in the original's translation unit and can also reach its `static` functions. This is the way for
   every large file: a function, a build, a game, a commit.
 
+`quick.sh` compiles again what is older than itself or than anything of ours it includes (`tools/old.py`).
 `quick.sh` and `CMakeLists.txt` find glue files and their compiler flags by themselves. Only one glue file can cut a given
 original; two people on one file means two commits after each other.
 
