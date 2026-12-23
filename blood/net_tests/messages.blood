@@ -1,0 +1,112 @@
+/// shadNet's messages: random ones, some of them broken, read and written again by both sides. Both must refuse the
+/// same ones and write the same bytes. One difference is known: of a number with more than 64 bits, or a field's with
+/// more than 29, C++ drops the upper bits and Blood refuses the message. No encoder writes such.
+namespace net_tests
+
+@derive(Copy)
+struct MessageField { number: u64, many: bool, kind: MessageKind }
+@derive(Copy)
+enum MessageKind { Number, Bool, Text, Bytes, Message(u64) }
+
+priv fn message_fields(line: str) -> Vec<MessageField> {
+    let all: Vec<MessageField> = []
+    for f in line.split(",") {
+        let b = std.bytes.of_str(f)
+        if b.len() < 3 { continue }
+        let numbers: [u64; 2] = [0u64; 2]
+        let half: u64 = 0
+        let many = false
+        let kind: MessageKind = .Number
+        for c in b {
+            if c == 42 || c == 32 { many = c == 42; half = 1; continue }
+            match c {
+                110 => kind = .Number,
+                98 => kind = .Bool,
+                115 => kind = .Text,
+                121 => kind = .Bytes,
+                _ => { numbers[half] = numbers[half] * 10 + (c - 48).to_u64(); if half == 1 { kind = .Message(numbers[1]) } },
+            }
+        }
+        all.push(MessageField { number: numbers[0], many: many, kind: kind })
+    }
+    all
+}
+
+priv fn varint(mut b: Vec<u8>, v: u64) {
+    let x = v
+    while x > 127 { b.push(((x & 127) | 128).to_u8()); x >>= 7 }
+    b.push(x.to_u8())
+}
+priv fn number(mut r: Random) -> u64 {
+    match r.below(5) {
+        0 => 0,
+        1 => r.below(200).to_u64(),
+        2 => r.next().to_u64(),
+        3 => 0u64.wrapping_sub(r.below(300).to_u64()),
+        _ => (r.next().to_u64() << 32) | r.next().to_u64(),
+    }
+}
+priv fn text(mut r: Random, any: bool) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for _ in 0..r.below(12) { b.push(if any { (r.next() & 255).to_u8() } else { (32 + r.below(95)).to_u8() }) }
+    if !any && r.below(8) == 0 { b.push_str("é漢🩸") }
+    b
+}
+priv fn put(mut b: Vec<u8>, tag: u64, part: [u8]) { varint(mut b, (tag << 3) | 2); varint(mut b, part.len()); b.push_bytes(part) }
+
+priv fn message_random(all: Vec<Vec<MessageField>>, which: u64, mut r: Random, depth: u32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for f in all[which] {
+        let times = if f.many { r.below(4) } else if r.below(4) == 0 { 0 } else if r.below(12) == 0 { 2 } else { 1 }
+        if f.many && f.kind is .Number && r.below(3) != 0 {
+            let packed: Vec<u8> = []
+            for _ in 0..times { varint(mut packed, number(mut r)) }
+            put(mut b, f.number, packed)
+            continue
+        }
+        for _ in 0..times {
+            match f.kind {
+                .Number => { varint(mut b, f.number << 3); varint(mut b, number(mut r)) },
+                .Bool => { varint(mut b, f.number << 3); varint(mut b, if r.below(9) == 0 { number(mut r) } else { r.below(2).to_u64() }) },
+                .Text => put(mut b, f.number, text(mut r, r.below(150) == 0)),
+                .Bytes => put(mut b, f.number, text(mut r, true)),
+                .Message(m) => if depth < 4 { put(mut b, f.number, message_random(all, m, mut r, depth + 1)) },
+            }
+        }
+        // What a newer server may add.
+        if r.below(30) == 0 { varint(mut b, (90 + r.below(9).to_u64()) << 3); varint(mut b, number(mut r)) }
+        if r.below(30) == 0 { put(mut b, 80 + r.below(9).to_u64(), text(mut r, true)) }
+    }
+    b
+}
+
+pub fn messages(mut t: Test) needs { Os, std.Unsafe } {
+    let all: Vec<Vec<MessageField>> = []
+    for line in MESSAGE_FIELDS { all.push(message_fields(line)) }
+    let _ = Ref.call(t.original("ref_messages_quiet"), 0, 0, 0, 0, 0)
+    let door = t.original("ref_message")
+    let r = Random.new(11)
+    let from = guest.Kernel.malloc(0x10_0000)
+    let to = guest.Kernel.malloc(0x10_0000)
+    let refused: u64 = 0
+    let stricter: u64 = 0
+    for which in 0u32..MESSAGE_COUNT {
+        for i in 0..300 {
+            let b = message_random(all, which.to_u64(), mut r, 0)
+            if r.below(6) == 0 && b.len() > 0 { b.truncate(r.below(b.len().to_u32()).to_u64()) }
+            let broken = r.below(20) == 0 && b.len() > 0
+            if broken { b[r.below(b.len().to_u32()).to_u64()] = (r.next() & 255).to_u8() }
+            guest.put_bytes(from, b)
+            let n = Ref.call(door, which.to_u64(), from, b.len(), to, 0x10_0000)
+            let failed = false
+            let ours = try { recode(which, b)? } catch { proto.Error { .. } => { failed = true; [] } }
+            if broken && failed && n != std.u64.MAX { stricter += 1; continue }
+            t.same("message $which, $i (${hex(b)}): refused", if failed { 1 } else { 0 }, if n == std.u64.MAX { 1 } else { 0 })
+            if failed || n == std.u64.MAX { refused += 1; continue }
+            t.same_bytes("message $which, $i (${hex(b)})", ours, guest.bytes(to, n))
+        }
+    }
+    guest.say("  $refused of ${MESSAGE_COUNT * 300} random messages refused, $stricter by Blood alone")
+    guest.Kernel.free(from)
+    guest.Kernel.free(to)
+}
