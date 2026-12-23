@@ -16,8 +16,10 @@ awk '/^build bbhost.dll/{on=1} on && /LINK_LIBRARIES =/{sub(/.*LINK_LIBRARIES = 
 mkdir -p out/bin guest/lib && llvm-strip --strip-debug -o out/bin/bbhost.dll out/host/bbhost.dll
 llvm-dlltool -m i386:x86-64 -d host/bbhost.def -l guest/lib/bbhost.lib
 cp -u /clang64/lib/libSDL3.dll.a guest/lib/SDL3.lib
-# The MSYS2 DLLs it needs, beside it. The Vulkan loader is the graphics driver's own.
-todo=(out/bin/bbhost.dll); declare -A seen=([vulkan-1.dll]=1)
+# FFmpeg's libraries, which only Blood calls (gpu/video.blood).
+for l in avformat avcodec avutil swscale swresample; do cp -u /clang64/lib/lib$l.dll.a guest/lib/$l.lib; cp -u /clang64/bin/$l-*.dll out/bin/; done
+# The MSYS2 DLLs that all these need, beside them. The Vulkan loader is the graphics driver's own.
+todo=(out/bin/{bbhost,avformat-*,avcodec-*,avutil-*,swscale-*,swresample-*}.dll); declare -A seen=([vulkan-1.dll]=1)
 while ((${#todo[@]})); do
     f=${todo[0]}; todo=("${todo[@]:1}")
     for d in $(llvm-objdump -p "$f" | awk '/DLL Name:/{print $3}'); do
