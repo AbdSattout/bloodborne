@@ -1,0 +1,300 @@
+/// Two connections joined by a list instead of a network, each of them once in Blood and once in C++. Everything is done to
+/// both: the same data, times, losses, repetitions, orders, and segments nobody sent. After each step both must have
+/// sent the same segments and be in the same state. A byte's value follows from its place in the stream, so what is read
+/// can be checked by itself too.
+namespace net_tests
+
+@target(os: "windows")
+pub shareable extern service StreamTestOwn {
+    @c_symbol("bb_net_test_emit") fn emit() -> std.ffi.CFn<u64>;
+}
+/// Adds a segment to a list in memory: how many bytes are used, then length and bytes of each.
+const EMITTED_BYTES: u64 = 0x40_0000
+@target(os: "windows") @c_fn("bb_net_test_emit")
+pub fn emit_c(owner: u64, at: u64, n: u64) {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let used = guest.r64(owner)
+        if used + n + 12 > EMITTED_BYTES { guest.halt("too many segments at once") }
+        guest.w32(owner + 8 + used, n.to_u32())
+        let _ = guest.Kernel.copy(owner + 12 + used, at, n)
+        guest.w64(owner, used + 4 + n)
+    } }
+}
+
+struct StreamPacket { at: i64, to: u64, bytes: Vec<u8> }
+
+@derive(Copy)
+struct StreamDoors { new: u64, free: u64, act: u64, segment: u64, move_bytes: u64, ask: u64 }
+
+struct Pair {
+    doors: StreamDoors,
+    blood: [u64; 2],
+    original: [u64; 2],
+    sent_blood: [u64; 2],
+    sent_original: [u64; 2],
+    first: [u32; 2],
+    /// Of the last segment each has sent.
+    last_seq: [u32; 2],
+    last_ack: [u32; 2],
+    sent: [u64; 2],
+    read: [u64; 2],
+    way: Vec<StreamPacket>,
+    loss: u32,
+    twice: u32,
+    slow: u32,
+    now: i64,
+    scratch: u64,
+    segments: u64,
+    dead: bool,
+}
+
+@overflow(wrap) priv fn stream_byte(place: u64) -> u8 { (place * 7 + (place >> 8) * 3 + (place >> 16)).to_u8() }
+priv fn be32(at: u64) -> u32 needs { Os, std.Unsafe } { (guest.r8(at).to_u32() << 24) | (guest.r8(at + 1).to_u32() << 16) | (guest.r8(at + 2).to_u32() << 8) | guest.r8(at + 3).to_u32() }
+priv fn put_be(at: u64, v: u32, bytes: u64) needs { Os, std.Unsafe } { for i in 0..bytes { guest.w8(at + i, (v >> (8 * (bytes - 1 - i)).to_u32()).to_u8()) } }
+
+/// What both have sent since the last time goes on its way, and the states are compared.
+priv fn Pair.look(mut p: Pair, mut t: Test, what: str, mut r: Random) needs { Os, std.Unsafe } {
+    let bad = t.bad
+    for side in 0u64..2 {
+        if p.blood[side] == 0 { continue }
+        let n = guest.r64(p.sent_blood[side])
+        let same = n == guest.r64(p.sent_original[side]) && guest.Kernel.compare(p.sent_blood[side], p.sent_original[side], n + 8) == 0
+        if !same { t.same_bytes("$what: side $side sent", guest.bytes(p.sent_blood[side] + 8, std.num.min(n, 200)), guest.bytes(p.sent_original[side] + 8, std.num.min(guest.r64(p.sent_original[side]), 200))) }
+        t.same("$what: side $side sent the same", if same { 1 } else { 0 }, 1)
+        let at: u64 = 0
+        while at < n {
+            let bytes = guest.r32(p.sent_blood[side] + 8 + at).to_u64()
+            let from = p.sent_blood[side] + 12 + at
+            at += 4 + bytes
+            p.segments += 1
+            p.last_seq[side] = be32(from + 4).wrapping_add((bytes - 20).to_u32())
+            if (guest.r8(from + 13) & 16) != 0 { p.last_ack[side] = be32(from + 8) }
+            let copies: u32 = if r.below(1000) < p.twice { 2 } else { 1 }
+            for _ in 0..copies {
+                if r.below(1000) < p.loss { continue }
+                p.way.push(StreamPacket { at: p.now + 5_000_000 + r.below(p.slow).to_i64(), to: 1 - side, bytes: guest.bytes(from, bytes) })
+            }
+        }
+        guest.w64(p.sent_blood[side], 0)
+        guest.w64(p.sent_original[side], 0)
+        let h = p.blood[side]
+        t.same("$what: side $side, deadline", net.stream_deadline(h).to_u64(), Ref.call(p.doors.ask, p.original[side], 0, 0, 0, 0))
+        let flags: u64 = 0
+        if net.stream_readable(h) { flags |= 1 }
+        if net.stream_writable(h) { flags |= 2 }
+        if net.stream_ended(h) { flags |= 4 }
+        t.same("$what: side $side, state", net.stream_state(h).to_u64() | (flags << 16) | (net.stream_error(h).to_u64() << 32), Ref.call(p.doors.ask, p.original[side], 1, 0, 0, 0))
+        t.same("$what: side $side, waiting and repeated", net.stream_waiting(h).to_u64() | (net.stream_again(h).to_u64() << 32), Ref.call(p.doors.ask, p.original[side], 2, 0, 0, 0))
+    }
+    if t.bad != bad { p.dead = true }
+}
+
+priv fn Pair.make(mut p: Pair, side: u64, mut r: Random) needs { Os, std.Unsafe } {
+    let addresses = if side == 0 { 0x0200_007f_0100_007fu64 } else { 0x0100_007f_0200_007f }
+    let own = 1000 + side.to_u32()
+    let other = 1001 - side.to_u32()
+    // Often just before the numbers begin again.
+    p.first[side] = if r.below(3) == 0 { 0u32.wrapping_sub(r.below(40_000)) } else { r.next() }
+    p.blood[side] = net.stream_new(addresses, own.to_u16(), other.to_u16(), p.first[side], StreamTestOwn.emit().raw(), p.sent_blood[side])
+    p.original[side] = Ref.call(p.doors.new, addresses, (own | (other << 16)).to_u64(), p.first[side].to_u64(), StreamTestOwn.emit().raw(), p.sent_original[side])
+}
+priv fn Pair.act(p: Pair, side: u64, what: u64) needs { Os, std.Unsafe } {
+    let h = p.blood[side]
+    match what { 0 => net.stream_connect(h, p.now), 1 => net.stream_timer(h, p.now), 2 => net.stream_shutdown(h, p.now), 3 => net.stream_close(h, p.now), _ => net.stream_abort(h) }
+    let _ = Ref.call(p.doors.act, p.original[side], what, p.now.to_u64(), 0, 0)
+}
+priv fn Pair.arrive(mut p: Pair, mut t: Test, side: u64, bytes: [u8], mut r: Random) needs { Os, std.Unsafe } {
+    guest.put_bytes(p.scratch, bytes)
+    let accept: u64 = 0
+    if p.blood[side] == 0 { p.make(side, mut r); accept = 1 }
+    let there: u64 = 0
+    if net.segment_read(p.scratch, bytes.len()) is .Some(s) {
+        there = 1
+        if accept == 1 { net.stream_accept(p.blood[side], s, p.now) } else { net.stream_segment(p.blood[side], s, p.now) }
+    }
+    t.same("a segment is one", there, Ref.call(p.doors.segment, p.original[side], p.scratch, bytes.len(), accept, p.now.to_u64()) & 255)
+}
+priv fn Pair.send(mut p: Pair, mut t: Test, what: str, side: u64, n: u64) needs { Os, std.Unsafe } {
+    for i in 0..n { guest.w8(p.scratch + i, stream_byte(p.sent[side] + i)) }
+    let (done, error) = net.stream_send(p.blood[side], p.scratch, n, p.now)
+    t.same("$what: side $side sends $n", done | (error.to_u64() << 32), Ref.call(p.doors.move_bytes, p.original[side], 0, p.scratch, n, p.now.to_u64()))
+    p.sent[side] += done
+}
+priv fn Pair.receive(mut p: Pair, mut t: Test, what: str, side: u64, n: u64, peek: bool) needs { Os, std.Unsafe } {
+    let (done, error) = net.stream_receive(p.blood[side], p.scratch, n, peek)
+    let theirs = p.scratch + 0x2_0000
+    t.same("$what: side $side reads $n", done | (error.to_u64() << 32), Ref.call(p.doors.move_bytes, p.original[side], if peek { 2 } else { 1 }, theirs, n, p.now.to_u64()))
+    let good = guest.Kernel.compare(p.scratch, theirs, done) == 0
+    for i in 0..done { if guest.r8(p.scratch + i) != stream_byte(p.read[side] + i) { good = false; break } }
+    t.same("$what: side $side reads what was sent", if good { 1 } else { 0 }, 1)
+    if !peek { p.read[side] += done }
+}
+
+/// A segment that nobody sent, near what the side expects.
+@overflow(wrap) priv fn Pair.forge(p: Pair, side: u64, mut r: Random) -> Vec<u8> needs { Os, std.Unsafe } {
+    let seq = p.last_ack[side] + match r.below(6) { 0 | 1 => 0, 2 => 0 - r.below(3000), 3 => r.below(4000), 4 => r.below(66_000), _ => r.next() }
+    let ack = p.last_seq[side] + match r.below(5) { 0 | 1 => 0, 2 => 0 - r.below(4000), 3 => r.below(3), _ => r.next() }
+    let flags: u32 = match r.below(12) { 0 => 1, 1 => 2, 2 => 4, 3 => 18, 4 => 20, 5 => 17, 6 => r.below(64), 7 => 0, _ => 16 }
+    let window: u32 = match r.below(4) { 0 => 0, 1 => r.below(3000), _ => 65535 }
+    let options = r.below(4) * 4
+    let n = if r.below(2) == 0 { 0 } else { r.below(1400) }
+    let at = p.scratch
+    put_be(at, 1001 - side.to_u32(), 2)
+    put_be(at + 2, 1000 + side.to_u32(), 2)
+    put_be(at + 4, seq, 4)
+    put_be(at + 8, ack, 4)
+    put_be(at + 12, ((5 + options / 4) << 12) | flags, 2)
+    put_be(at + 14, window, 2)
+    put_be(at + 16, r.next(), 4)
+    for i in 0..options.to_u64() { guest.w8(at + 20 + i, match r.below(4) { 0 => 1, 1 => 2, 2 => 4, _ => r.next().to_u8() }) }
+    let start: u32 = if (flags & 2) != 0 { 0 } else { 1 }
+    let place = (seq - p.first[1 - side] - start).to_u64()
+    // Before the stream's first byte the value does not matter: it is never read.
+    let head = 20 + options.to_u64()
+    for i in 0..n.to_u64() { guest.w8(at + head + i, stream_byte((place + i) & 0xffff_ffff)) }
+    let whole = head + n.to_u64()
+    guest.bytes(at, if r.below(40) == 0 { r.below(whole.to_u32() + 1).to_u64() } else { whole })
+}
+
+pub fn stream(mut t: Test) needs { Os, std.Unsafe } {
+    let doors = StreamDoors {
+        new: t.original("ref_stream_new"), free: t.original("ref_stream_free"), act: t.original("ref_stream_do"),
+        segment: t.original("ref_stream_segment"), move_bytes: t.original("ref_stream_move"), ask: t.original("ref_stream_ask"),
+    }
+    let r = Random.new(2024)
+    let sinks = [guest.Kernel.calloc(1, EMITTED_BYTES), guest.Kernel.calloc(1, EMITTED_BYTES), guest.Kernel.calloc(1, EMITTED_BYTES), guest.Kernel.calloc(1, EMITTED_BYTES)]
+    let scratch = guest.Kernel.calloc(1, 0x4_0000)
+    let ends: [u64; 10] = [0u64; 10]
+    let errors: Map<i32, u64> = Map.new()
+    let segments: u64 = 0
+    let carried: u64 = 0
+    for run in 0..1500 {
+        if t.bad > 5 { break }
+        for s in sinks { guest.w64(s, 0) }
+        let forged = run % 3 == 2
+        let p = Pair {
+            doors: doors, blood: [0u64, 0], original: [0u64, 0], sent_blood: [sinks[0], sinks[1]], sent_original: [sinks[2], sinks[3]],
+            first: [0u32, 0], last_seq: [0u32, 0], last_ack: [0u32, 0], sent: [0u64, 0], read: [0u64, 0], way: [],
+            loss: match r.below(4) { 0 => 0, 1 => 20, 2 => 100, _ => 300 }, twice: r.below(3) * 30, slow: 1 + r.below(3) * 40_000_000,
+            now: 1_000_000_000 + r.next().to_i64() * 1000, scratch: scratch, segments: 0, dead: false,
+        }
+        p.make(0, mut r)
+        p.act(0, 0)
+        // Both at once, now and then.
+        if r.below(12) == 0 { p.make(1, mut r); p.act(1, 0) }
+        p.look(mut t, "run $run, start", mut r)
+        let reader = r.below(4)
+        let steps = 300 + r.below(1500)
+        let ending = steps * 3 / 4
+        for step in 0..steps {
+            if p.dead { break }
+            let what = "run $run, step $step"
+            let side = r.below(2).to_u64()
+            let there = p.blood[side] != 0
+            match r.below(20) {
+                0 | 1 | 2 => if there { p.send(mut t, what, side, match r.below(5) { 0 => 0, 1 => r.below(50_000).to_u64(), 2 => 100, _ => r.below(3000).to_u64() }) },
+                // One side may read slowly, so that windows close.
+                3 | 4 | 5 => if there && (reader != side.to_u32() || r.below(12) == 0) { p.receive(mut t, what, side, match r.below(4) { 0 => r.below(100).to_u64(), 1 => 65536, _ => r.below(20_000).to_u64() }, r.below(5) == 0) },
+                6 => if there && step > ending && r.below(6) == 0 { p.act(side, 2) },
+                7 => if there && step > ending && r.below(12) == 0 { p.act(side, 3) },
+                8 => if there && step > ending && r.below(60) == 0 { p.act(side, 4) },
+                9 | 10 => if forged && there && r.below(3) == 0 { let b = p.forge(side, mut r); p.arrive(mut t, side, b, mut r) },
+                11 => p.now += r.below(30_000_000).to_i64(),
+                12 => if there { p.act(side, 1) },
+                _ => {
+                    // The next thing that is due: a segment, or somebody's timer.
+                    let next: i64 = net.NEVER
+                    let which: u64 = 0
+                    for i in 0..p.way.len() { if p.way[i].at < next { next = p.way[i].at; which = i } }
+                    let timer: i64 = net.NEVER
+                    let whose: u64 = 0
+                    for s in 0u64..2 { if p.blood[s] != 0 && net.stream_deadline(p.blood[s]) < timer { timer = net.stream_deadline(p.blood[s]); whose = s } }
+                    if next == net.NEVER && timer == net.NEVER { continue }
+                    p.now = std.num.max(p.now, std.num.min(next, timer))
+                    if timer <= next { p.act(whose, 1) }
+                    else {
+                        let packet = p.way.swap_remove(which) ?? StreamPacket { at: 0, to: 0, bytes: [] }
+                        p.arrive(mut t, packet.to, packet.bytes, mut r)
+                    }
+                },
+            }
+            p.look(mut t, what, mut r)
+        }
+        segments += p.segments
+        for side in 0u64..2 {
+            if p.blood[side] == 0 { continue }
+            carried += p.read[side]
+            ends[net.stream_state(p.blood[side]).to_u64()] += 1
+            let e = net.stream_error(p.blood[side])
+            let _ = errors.insert(e, (errors.lookup(e) ?? 0) + 1)
+            net.stream_free(p.blood[side])
+            let _ = Ref.call(doors.free, p.original[side], 0, 0, 0, 0)
+        }
+    }
+    let list = ""
+    for i in 0u64..10 { list.push(" ${ends[i]}") }
+    let failed = ""
+    for e in errors.keys_view() { if e != 0 { failed.push(" $e: ${errors.lookup(e) ?? 0}") } }
+    guest.say("  $segments segments carried $carried bytes; ended in the states 0 to 9:$list; with errors:$failed")
+
+    // Segments without a connection, some of them no segments.
+    let door = t.original("ref_stream_refuse")
+    for i in 0..20_000 {
+        let n = r.below(80).to_u64()
+        for k in 0..n { guest.w8(scratch + k, r.next().to_u8()) }
+        if r.below(3) != 0 && n > 12 { guest.w8(scratch + 12, (0x50 + (r.below(3) << 4)).to_u8()) }
+        let addresses = (r.next().to_u64() << 32) | r.next().to_u64()
+        let answer: u64 = 0
+        if net.segment_read(scratch, n) is .Some(s) { if net.segment_refuse(s, addresses, scratch + 100) { answer = 20 } }
+        let theirs = Ref.call(door, scratch, n, addresses, scratch + 200, 0)
+        t.same("refusal $i", answer, theirs)
+        if answer == 20 { t.same_bytes("refusal $i", guest.bytes(scratch + 100, 20), guest.bytes(scratch + 200, 20)) }
+    }
+    stream_time(doors, sinks[0], scratch)
+    for s in sinks { guest.Kernel.free(s) }
+    guest.Kernel.free(scratch)
+}
+
+/// How long 64 MB take from one to the other without a network.
+priv fn stream_time(doors: StreamDoors, sink: u64, scratch: u64) needs { Os, std.Unsafe } {
+    for original in [false, true] {
+        let h: [u64; 2] = [0u64, 0]
+        let sinks = [sink, sink + 0x20_0000]
+        for i in 0u64..2 {
+            guest.w64(sinks[i], 0)
+            h[i] = if original { Ref.call(doors.new, 5, 1, 9, StreamTestOwn.emit().raw(), sinks[i]) } else { net.stream_new(5, 1, 0, 9, StreamTestOwn.emit().raw(), sinks[i]) }
+        }
+        let now: i64 = 1_000_000_000
+        if original { let _ = Ref.call(doors.act, h[0], 0, now.to_u64(), 0, 0) } else { net.stream_connect(h[0], now) }
+        let accepted = false
+        let moved: u64 = 0
+        let began = std.perf.now_ns()
+        while moved < 0x400_0000 {
+            now += 1000
+            for i in 0u64..2 {
+                let at: u64 = 0
+                let n = guest.r64(sinks[i])
+                while at < n {
+                    let bytes = guest.r32(sinks[i] + 8 + at).to_u64()
+                    let from = sinks[i] + 12 + at
+                    at += 4 + bytes
+                    let accept = i == 0 && !accepted
+                    if original { let _ = Ref.call(doors.segment, h[1 - i], from, bytes, if accept { 1 } else { 0 }, now.to_u64()) }
+                    else if net.segment_read(from, bytes) is .Some(s) { if accept { net.stream_accept(h[1], s, now) } else { net.stream_segment(h[1 - i], s, now) } }
+                    accepted = true
+                }
+                guest.w64(sinks[i], 0)
+            }
+            if original {
+                let _ = Ref.call(doors.move_bytes, h[0], 0, scratch, 20_000, now.to_u64())
+                moved += Ref.call(doors.move_bytes, h[1], 1, scratch + 0x2_0000, 65536, now.to_u64()) & 0xffff_ffff
+            } else {
+                let _ = net.stream_send(h[0], scratch, 20_000, now)
+                moved += net.stream_receive(h[1], scratch + 0x2_0000, 65536, false).0
+            }
+        }
+        let took = std.perf.now_ns() - began
+        guest.say("  ${if original { "C++" } else { "Blood" }}: ${took / (moved / 1200)} ns for each 1200 bytes")
+        for i in 0u64..2 { if original { let _ = Ref.call(doors.free, h[i], 0, 0, 0, 0) } else { net.stream_free(h[i]) } }
+    }
+}

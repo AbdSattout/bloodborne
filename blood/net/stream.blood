@@ -1,0 +1,905 @@
+/// The TCP of players' streams, which runs inside the UDP packets: from core/net/p2p_tcp.cpp (RFC 9293 with NewReno,
+/// delayed acknowledgements, probes of a closed window). It has no clock, no socket and no lock: the caller gives the time in
+/// nanoseconds, hands in what arrives, calls `stream_timer` at `stream_deadline`, and gets each finished segment as a call
+/// of `emit(owner, address, bytes)`, which must not call back into the connection.
+///
+/// A connection is one block of memory, its first part the `Stream` below. A function here takes that out, works on it and
+/// puts it back.
+namespace net
+
+// States, as the original's `TcpState`.
+pub const STREAM_CLOSED: u32 = 0
+pub const STREAM_SYN_SENT: u32 = 1
+pub const STREAM_SYN_RECEIVED: u32 = 2
+pub const STREAM_ESTABLISHED: u32 = 3
+pub const STREAM_FIN_WAIT_1: u32 = 4
+pub const STREAM_FIN_WAIT_2: u32 = 5
+pub const STREAM_CLOSE_WAIT: u32 = 6
+pub const STREAM_CLOSING: u32 = 7
+pub const STREAM_LAST_ACK: u32 = 8
+pub const STREAM_TIME_WAIT: u32 = 9
+
+// The PS4's error numbers that this and the transport give.
+pub const P2P_OK: i32 = 0
+pub const P2P_INVAL: i32 = 22
+pub const P2P_PIPE: i32 = 32
+pub const P2P_WOULD_BLOCK: i32 = 35
+pub const P2P_CONN_RESET: i32 = 54
+pub const P2P_NOT_CONN: i32 = 57
+pub const P2P_TIMED_OUT: i32 = 60
+pub const P2P_CONN_REFUSED: i32 = 61
+
+pub const SEGMENT_FIN: u8 = 1
+pub const SEGMENT_SYN: u8 = 2
+pub const SEGMENT_RST: u8 = 4
+const SEGMENT_PSH: u8 = 8
+pub const SEGMENT_ACK: u8 = 16
+/// The longest header we write.
+const SEGMENT_HEADER: u64 = 24
+
+/// Sizes and times: the PS4's for its streams between players.
+pub const STREAM_RECEIVE: u32 = 65535
+pub const STREAM_SEND: u32 = 0x8000
+pub const STREAM_MSS: u32 = 1200
+const STREAM_FIRST_RTO: i64 = 1_000_000_000
+const STREAM_LEAST_RTO: i64 = 200_000_000
+const STREAM_MOST_RTO: i64 = 60_000_000_000
+const STREAM_DELAYED_ACK: i64 = 40_000_000
+const STREAM_TIME_WAIT_NS: i64 = 2_000_000_000
+const STREAM_SYN_RETRIES: u32 = 6
+const STREAM_DATA_RETRIES: u32 = 12
+
+/// No deadline.
+pub const NEVER: i64 = 0x7fff_ffff_ffff_ffff
+
+/// What has arrived with a hole before it lies in the ring already, at its place; this many pieces of it are remembered.
+/// The rest is dropped and comes again.
+const STREAM_PIECES: u64 = 1024
+/// Where the segment being written lies in the block, and the block's size.
+const STREAM_SEGMENT: u64 = 512
+const STREAM_BLOCK: u64 = 512 + 24 + 1200
+const RECEIVE_RING: u32 = 0x1_0000
+
+@derive(Copy)
+struct Stream {
+    block: u64,
+    emit: u64,
+    owner: u64,
+    /// Our address and above it the other's, as `codec_addresses` gives them.
+    addresses: u64,
+    local_port: u16,
+    remote_port: u16,
+    state: u32 = STREAM_CLOSED,
+    error: i32 = P2P_OK,
+
+    // Sending: numbers of our first byte, the first that is not acknowledged, the next to send, the end of all ever sent,
+    // and the first in the ring.
+    first: u32,
+    una: u32,
+    next: u32,
+    end: u32,
+    base: u32,
+    window: u32 = 0,
+    window_seq: u32 = 0,
+    window_ack: u32 = 0,
+    mss: u32 = 536,
+    send_ring: u64 = 0,
+    send_head: u32 = 0,
+    send_n: u32 = 0,
+    fin_queued: bool = false,
+
+    congestion: u32 = 0,
+    threshold: u32 = 0x7fff_ffff,
+    duplicates: u32 = 0,
+    recovery: bool = false,
+    recover: u32 = 0,
+    rtt: i64 = 0,
+    rtt_spread: i64 = 0,
+    rto: i64 = STREAM_FIRST_RTO,
+    rtt_known: bool = false,
+    timing: bool = false,
+    timed_seq: u32 = 0,
+    timed_at: i64 = 0,
+    retries: u32 = 0,
+    persist_ns: i64 = 0,
+    retransmit_at: i64 = NEVER,
+    persist_at: i64 = NEVER,
+    ack_at: i64 = NEVER,
+    time_wait_at: i64 = NEVER,
+
+    // Receiving: the number of the other's SYN, and of the byte that should come next.
+    other_first: u32 = 0,
+    wanted: u32 = 0,
+    receive_ring: u64 = 0,
+    receive_head: u32 = 0,
+    receive_n: u32 = 0,
+    pieces: u32 = 0,
+    other_fin: bool = false,
+    other_fin_seq: u32 = 0,
+    fin_received: bool = false,
+    unacked: u32 = 0,
+    told_window: u32 = 0,
+    again: u32 = 0,
+}
+
+pub shareable extern service StreamCall {
+    @indirect fn emit(f: u64, owner: u64, segment: u64, n: u64);
+}
+pub bundle StreamSys = { StreamCall, guest.Sys }
+
+// ---- numbers that wrap
+
+@inline @overflow(wrap) priv fn seq_lt(a: u32, b: u32) -> bool { (a - b).to_i32() < 0 }
+@inline @overflow(wrap) priv fn seq_le(a: u32, b: u32) -> bool { (a - b).to_i32() <= 0 }
+
+// ---- segments
+
+@derive(Copy)
+pub struct Segment {
+    pub from: u16,
+    pub to: u16,
+    pub seq: u32,
+    pub ack: u32,
+    pub flags: u8,
+    pub window: u32,
+    /// The longest content the other takes, when it says so.
+    pub mss: Option<u32> = .None,
+    pub at: u64,
+    pub n: u32,
+}
+@inline priv fn Segment.has(s: Segment, flags: u8) -> bool { (s.flags & flags) != 0 }
+/// How many numbers it takes: its content, and one each for the start and the end of a stream.
+@overflow(wrap) priv fn Segment.length(s: Segment) -> u32 {
+    let start: u32 = if s.has(SEGMENT_SYN) { 1 } else { 0 }
+    let end: u32 = if s.has(SEGMENT_FIN) { 1 } else { 0 }
+    s.n + start + end
+}
+
+@inline priv fn swap16(v: u32) -> u32 { ((v & 0xff) << 8) | ((v >> 8) & 0xff) }
+@inline priv fn swap32(v: u32) -> u32 { (swap16(v & 0xffff) << 16) | swap16(v >> 16) }
+
+/// Reads the segment of `n` bytes at `at`. The checksum is not looked at, as in the original: routers change the addresses
+/// it covers.
+pub fn segment_read(at: u64, n: u64) -> Option<Segment> needs { std.Unsafe } {
+    if n < 20 { return .None }
+    let header = (guest.r8(at + 12) >> 4).to_u64() * 4
+    if header < 20 || header > n { return .None }
+    let s = Segment {
+        from: swap16(guest.r16(at).to_u32()).to_u16(), to: swap16(guest.r16(at + 2).to_u32()).to_u16(),
+        seq: swap32(guest.r32(at + 4)), ack: swap32(guest.r32(at + 8)), flags: guest.r8(at + 13), window: swap16(guest.r16(at + 14).to_u32()),
+        at: at + header, n: (n - header).to_u32(),
+    }
+    let i: u64 = 20
+    while i < header {
+        let kind = guest.r8(at + i)
+        if kind == 0 { break }
+        if kind == 1 { i += 1; continue }
+        if i + 1 >= header { break }
+        let length = guest.r8(at + i + 1).to_u64()
+        if length < 2 || i + length > header { break }
+        if kind == 2 && length == 4 { s.mss = .Some(swap16(guest.r16(at + i + 2).to_u32())) }
+        i += length
+    }
+    .Some(s)
+}
+
+/// The sum of 16-bit words as they lie in memory. TCP's is of swapped ones, which is the same number swapped.
+priv fn segment_sum(at: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i + 4 <= n { sum += guest.r32(at + i).to_u64(); i += 4 }
+    if i + 2 <= n { sum += guest.r16(at + i).to_u64(); i += 2 }
+    if i < n { sum += guest.r8(at + i).to_u64() }
+    sum
+}
+
+/// Writes a header before the `n` bytes that lie at `at + 20`, or at `at + 24` with an `mss`. Returns the whole length.
+priv fn segment_write(at: u64, addresses: u64, from: u16, to: u16, seq: u32, ack: u32, flags: u8, window: u32, mss: bool, n: u32) -> u64 needs { std.Unsafe } {
+    let header: u64 = if mss { SEGMENT_HEADER } else { 20 }
+    guest.w16(at, swap16(from.to_u32()).to_u16())
+    guest.w16(at + 2, swap16(to.to_u32()).to_u16())
+    guest.w32(at + 4, swap32(seq))
+    guest.w32(at + 8, swap32(ack))
+    guest.w8(at + 12, (header * 4).to_u8())
+    guest.w8(at + 13, flags)
+    guest.w16(at + 14, swap16(window).to_u16())
+    guest.w32(at + 16, 0)
+    if mss { guest.w32(at + 20, 0x402 | (swap16(STREAM_MSS) << 16)) }
+    let all = header + n.to_u64()
+    // The addresses, the length and the number of TCP are part of it.
+    let sum = segment_sum(at, all) + (addresses & 0xffff_ffff) + (addresses >> 32) + swap16(all.to_u32()).to_u64() + 0x600
+    while (sum >> 16) != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    guest.w16(at + 16, (sum ^ 0xffff).to_u16())
+    all
+}
+
+/// The answer to a segment for which there is no connection, 20 bytes to `to`; false if there is none to give.
+@overflow(wrap) pub fn segment_refuse(s: Segment, addresses: u64, to: u64) -> bool needs { std.Unsafe } {
+    if s.has(SEGMENT_RST) { return false }
+    let _ = if s.has(SEGMENT_ACK) { segment_write(to, addresses, s.to, s.from, s.ack, 0, SEGMENT_RST, 0, false, 0) }
+        else { segment_write(to, addresses, s.to, s.from, 0, s.seq + s.length(), SEGMENT_RST | SEGMENT_ACK, 0, false, 0) }
+    true
+}
+
+// ---- the block
+
+@inline priv fn stream_get(at: u64) -> Stream needs { std.Unsafe } { std.ffi.Ptr.from_raw<Stream>(at).read() }
+@inline priv fn stream_put(c: Stream) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<Stream>(c.block).write(c) }
+
+/// A new connection. `first` is the number its bytes start with, which should not be guessable.
+@overflow(wrap) pub fn stream_new(addresses: u64, local_port: u16, remote_port: u16, first: u32, emit: u64, owner: u64) -> u64 needs { StreamSys } {
+    let at = guest.Kernel.malloc(STREAM_BLOCK)
+    if at == 0 { guest.halt("no memory for a player's stream") }
+    stream_put(Stream { block: at, emit: emit, owner: owner, addresses: addresses, local_port: local_port, remote_port: remote_port, first: first, una: first, next: first, end: first, base: first + 1 })
+    at
+}
+pub fn stream_free(at: u64) needs { StreamSys } {
+    let c = stream_get(at)
+    guest.Kernel.free(c.send_ring)
+    guest.Kernel.free(c.receive_ring)
+    guest.Kernel.free(at)
+}
+
+pub fn stream_state(at: u64) -> u32 needs { std.Unsafe } { stream_get(at).state }
+pub fn stream_error(at: u64) -> i32 needs { std.Unsafe } { stream_get(at).error }
+/// Whether the other has said that it sends nothing more.
+pub fn stream_ended(at: u64) -> bool needs { std.Unsafe } { stream_get(at).fin_received }
+/// How many segments were sent more than once.
+pub fn stream_again(at: u64) -> u32 needs { std.Unsafe } { stream_get(at).again }
+pub fn stream_waiting(at: u64) -> u32 needs { std.Unsafe } { stream_get(at).receive_n }
+pub fn stream_readable(at: u64) -> bool needs { std.Unsafe } {
+    let c = stream_get(at)
+    c.receive_n != 0 || c.fin_received || c.error != P2P_OK || c.state == STREAM_CLOSED
+}
+/// Also when it is over: whoever waits then sees the error.
+pub fn stream_writable(at: u64) -> bool needs { std.Unsafe } {
+    let c = stream_get(at)
+    if c.error != P2P_OK || c.state == STREAM_CLOSED { return true }
+    (c.state == STREAM_ESTABLISHED || c.state == STREAM_CLOSE_WAIT) && !c.fin_queued && c.send_n < STREAM_SEND
+}
+/// When `stream_timer` is due, or NEVER.
+pub fn stream_deadline(at: u64) -> i64 needs { std.Unsafe } {
+    let c = stream_get(at)
+    std.num.min(std.num.min(c.retransmit_at, c.persist_at), std.num.min(c.ack_at, c.time_wait_at))
+}
+
+// ---- small questions
+
+@inline priv fn Stream.synchronized(c: Stream) -> bool { c.state > STREAM_SYN_RECEIVED }
+/// The window we have for the other.
+@inline priv fn Stream.room(c: Stream) -> u32 { if c.receive_n >= STREAM_RECEIVE { 0 } else { STREAM_RECEIVE - c.receive_n } }
+@inline @overflow(wrap) priv fn Stream.fin_seq(c: Stream) -> u32 { c.base + c.send_n }
+@inline priv fn Stream.fin_sent(c: Stream) -> bool { c.fin_queued && seq_lt(c.fin_seq(), c.end) }
+@inline priv fn Stream.fin_acked(c: Stream) -> bool { c.fin_queued && seq_lt(c.fin_seq(), c.una) }
+
+// ---- sending
+
+/// Sends the segment whose content already lies behind the header's place.
+priv fn Stream.emit_segment(mut c: Stream, seq: u32, flags: u8, n: u32, mss: bool) needs { StreamSys } {
+    let window = c.room()
+    let acks = (flags & SEGMENT_ACK) != 0
+    let at = c.block + STREAM_SEGMENT
+    let all = segment_write(at, c.addresses, c.local_port, c.remote_port, seq, if acks { c.wanted } else { 0 }, flags, window, mss, n)
+    if acks {
+        c.told_window = window
+        c.unacked = 0
+        c.ack_at = NEVER
+    }
+    StreamCall.emit(c.emit, c.owner, at, all)
+}
+/// With the end of all ever sent, not `next`, which goes back after a timeout: BSD drops acknowledgements with an old number.
+priv fn Stream.send_ack(mut c: Stream) needs { StreamSys } { c.emit_segment(c.end, SEGMENT_ACK, 0, false) }
+priv fn Stream.send_reset(c: Stream, seq: u32) needs { StreamSys } {
+    let at = c.block + STREAM_SEGMENT
+    let all = segment_write(at, c.addresses, c.local_port, c.remote_port, seq, 0, SEGMENT_RST, 0, false, 0)
+    StreamCall.emit(c.emit, c.owner, at, all)
+}
+@overflow(wrap) priv fn Stream.send_data(mut c: Stream, seq: u32, n: u32) needs { StreamSys } {
+    ring_read(c.send_ring, STREAM_SEND, c.send_head + (seq - c.base), c.block + STREAM_SEGMENT + 20, n)
+    let push = if seq + n == c.fin_seq() { SEGMENT_PSH } else { 0 }
+    c.emit_segment(seq, SEGMENT_ACK | push, n, false)
+}
+
+/// Copies between memory and a ring, whose size is a power of two.
+@overflow(wrap) priv fn ring_read(ring: u64, size: u32, from: u32, to: u64, n: u32) needs { guest.Sys } {
+    if n == 0 { return }
+    let at = from & (size - 1)
+    let one = std.num.min(n, size - at)
+    let _ = guest.Kernel.copy(to, ring + at.to_u64(), one.to_u64())
+    if n > one { let _ = guest.Kernel.copy(to + one.to_u64(), ring, (n - one).to_u64()) }
+}
+@overflow(wrap) priv fn ring_write(ring: u64, size: u32, to: u32, from: u64, n: u32) needs { guest.Sys } {
+    if n == 0 { return }
+    let at = to & (size - 1)
+    let one = std.num.min(n, size - at)
+    let _ = guest.Kernel.copy(ring + at.to_u64(), from, one.to_u64())
+    if n > one { let _ = guest.Kernel.copy(ring, from + one.to_u64(), (n - one).to_u64()) }
+}
+
+@inline priv fn Stream.arm(mut c: Stream, now: i64) { if c.retransmit_at == NEVER { c.retransmit_at = now + c.rto } }
+
+@overflow(wrap) priv fn Stream.advance(mut c: Stream, n: u32) {
+    c.next += n
+    if seq_lt(c.end, c.next) { c.end = c.next }
+}
+
+/// Sends as much as both windows let through.
+@overflow(wrap) priv fn Stream.try_send(mut c: Stream, now: i64) needs { StreamSys } {
+    if c.state < STREAM_ESTABLISHED || c.state == STREAM_FIN_WAIT_2 || c.state == STREAM_TIME_WAIT { return }
+    while !(c.fin_sent() && c.next == c.fin_seq() + 1) {
+        let offset = c.next - c.base
+        let available = if offset < c.send_n { c.send_n - offset } else { 0 }
+        let flight = c.next - c.una
+        let window = std.num.min(c.window, c.congestion)
+        let usable = if window > flight { window - flight } else { 0 }
+        let n = std.num.min(std.num.min(available, usable), c.mss)
+        if n == 0 {
+            if available == 0 && c.fin_queued && c.next == c.fin_seq() {
+                c.emit_segment(c.next, SEGMENT_FIN | SEGMENT_ACK, 0, false)
+                c.advance(1)
+                c.arm(now)
+            } else if available > 0 && c.window == 0 && c.end == c.una && c.persist_at == NEVER {
+                c.persist_ns = c.rto
+                c.persist_at = now + c.persist_ns
+            }
+            return
+        }
+        c.send_data(c.next, n)
+        // What is sent again is not timed.
+        if !c.timing && c.next == c.end {
+            c.timing = true
+            c.timed_seq = c.next
+            c.timed_at = now
+        }
+        c.advance(n)
+        c.arm(now)
+    }
+}
+
+@overflow(wrap) priv fn Stream.send_first_again(mut c: Stream) needs { StreamSys } {
+    c.again += 1
+    c.timing = false
+    let offset = c.una - c.base
+    if offset < c.send_n { c.send_data(c.una, std.num.min(c.send_n - offset, c.mss)) }
+    else if c.fin_sent() { c.emit_segment(c.fin_seq(), SEGMENT_FIN | SEGMENT_ACK, 0, false) }
+}
+
+// ---- opening
+
+/// Sends the SYN, or its answer, and measures the time until it is acknowledged.
+@overflow(wrap) priv fn Stream.open(mut c: Stream, state: u32, flags: u8, now: i64) needs { StreamSys } {
+    c.state = state
+    c.next = c.first + 1
+    c.end = c.next
+    c.emit_segment(c.first, flags, 0, true)
+    c.timing = true
+    c.timed_seq = c.first
+    c.timed_at = now
+    c.arm(now)
+}
+pub fn stream_connect(at: u64, now: i64) needs { StreamSys } {
+    let c = stream_get(at)
+    c.open(STREAM_SYN_SENT, SEGMENT_SYN, now)
+    stream_put(c)
+}
+/// For a listener: `s` is a SYN.
+pub fn stream_accept(at: u64, s: Segment, now: i64) needs { StreamSys } {
+    let c = stream_get(at)
+    c.learn(s, c.first)
+    c.open(STREAM_SYN_RECEIVED, SEGMENT_SYN | SEGMENT_ACK, now)
+    stream_put(c)
+}
+
+/// What the other's SYN says.
+@overflow(wrap) priv fn Stream.learn(mut c: Stream, s: Segment, ack: u32) {
+    c.other_first = s.seq
+    c.wanted = s.seq + 1
+    c.mss = std.num.min(s.mss ?? 536, STREAM_MSS)
+    c.congestion = std.num.min(4 * c.mss, std.num.max(2 * c.mss, 4380))
+    c.window = s.window
+    c.window_seq = s.seq
+    c.window_ack = ack
+}
+
+@overflow(wrap) priv fn Stream.opening(mut c: Stream, s: Segment, now: i64) needs { StreamSys } {
+    if s.has(SEGMENT_ACK) && !(seq_lt(c.first, s.ack) && seq_le(s.ack, c.end)) {
+        if !s.has(SEGMENT_RST) { c.send_reset(s.ack) }
+        return
+    }
+    if s.has(SEGMENT_RST) {
+        if s.has(SEGMENT_ACK) { c.terminate(P2P_CONN_REFUSED) }
+        return
+    }
+    if !s.has(SEGMENT_SYN) { return }
+    c.learn(s, s.ack)
+    if s.has(SEGMENT_ACK) {
+        c.una = s.ack
+        if c.timing && seq_lt(c.timed_seq, s.ack) {
+            c.sample(now - c.timed_at)
+            c.timing = false
+        }
+        c.retries = 0
+        c.retransmit_at = NEVER
+        c.state = STREAM_ESTABLISHED
+        c.send_ack()
+        c.try_send(now)
+    } else {
+        // Both opened at once.
+        c.state = STREAM_SYN_RECEIVED
+        c.emit_segment(c.first, SEGMENT_SYN | SEGMENT_ACK, 0, true)
+    }
+}
+
+// ---- receiving
+
+@overflow(wrap) priv fn Stream.acceptable(c: Stream, seq: u32, n: u32) -> bool {
+    let window = c.room()
+    if window == 0 { return n == 0 && seq == c.wanted }
+    seq - c.wanted < window || (n != 0 && seq + n - 1 - c.wanted < window)
+}
+
+/// Takes a segment for this connection.
+pub fn stream_segment(at: u64, s: Segment, now: i64) needs { StreamSys } {
+    let c = stream_get(at)
+    c.take_segment(s, now)
+    stream_put(c)
+}
+
+@overflow(wrap) priv fn Stream.take_segment(mut c: Stream, s: Segment, now: i64) needs { StreamSys } {
+    if c.state == STREAM_CLOSED { return }
+    if c.state == STREAM_SYN_SENT { c.opening(s, now); return }
+    if c.state == STREAM_TIME_WAIT {
+        if s.has(SEGMENT_FIN) && !s.has(SEGMENT_RST) {
+            c.send_ack()
+            c.time_wait_at = now + STREAM_TIME_WAIT_NS
+        }
+        return
+    }
+    // The same SYN again: our answer was lost.
+    if c.state == STREAM_SYN_RECEIVED && (s.flags & (SEGMENT_SYN | SEGMENT_ACK | SEGMENT_RST)) == SEGMENT_SYN && s.seq == c.other_first {
+        c.again += 1
+        c.emit_segment(c.first, SEGMENT_SYN | SEGMENT_ACK, 0, true)
+        return
+    }
+    let ack_only = false
+    if !c.acceptable(s.seq, s.length()) {
+        if c.room() == 0 && s.seq == c.wanted && s.has(SEGMENT_ACK) && !s.has(SEGMENT_RST | SEGMENT_SYN) { ack_only = true }
+        else {
+            if !s.has(SEGMENT_RST) { c.send_ack() }
+            return
+        }
+    }
+    if s.has(SEGMENT_RST) {
+        if s.seq != c.wanted { c.send_ack(); return }
+        c.terminate(if c.state == STREAM_CLOSING || c.state == STREAM_LAST_ACK { P2P_OK } else if c.state == STREAM_SYN_RECEIVED { P2P_CONN_REFUSED } else { P2P_CONN_RESET })
+        return
+    }
+    if s.has(SEGMENT_SYN) { c.send_ack(); return }
+    if !s.has(SEGMENT_ACK) { return }
+    if c.state == STREAM_SYN_RECEIVED {
+        if !(seq_lt(c.una, s.ack) && seq_le(s.ack, c.end)) { c.send_reset(s.ack); return }
+        c.state = STREAM_ESTABLISHED
+        c.window = s.window
+        c.window_seq = s.seq
+        c.window_ack = s.ack
+    }
+    if !c.take_ack(s, now) { return }
+    // Our window is still closed.
+    if ack_only { c.send_ack(); return }
+    c.take_data(s, now)
+    c.try_send(now)
+}
+
+/// The acknowledgement in a segment. False when nothing more is to be done with it.
+@overflow(wrap) priv fn Stream.take_ack(mut c: Stream, s: Segment, now: i64) -> bool needs { StreamSys } {
+    if seq_lt(c.end, s.ack) { c.send_ack(); return false }
+    if seq_lt(c.una, s.ack) { c.new_ack(s.ack, now) }
+    else if s.ack == c.una && s.n == 0 && !s.has(SEGMENT_SYN | SEGMENT_FIN) && s.window == c.window && c.end != c.una { c.duplicate_ack() }
+    if seq_lt(c.window_seq, s.seq) || (c.window_seq == s.seq && seq_le(c.window_ack, s.ack)) {
+        c.window = s.window
+        c.window_seq = s.seq
+        c.window_ack = s.ack
+        if c.window > 0 { c.persist_at = NEVER }
+    }
+    if c.fin_acked() {
+        if c.state == STREAM_FIN_WAIT_1 { c.state = STREAM_FIN_WAIT_2 }
+        else if c.state == STREAM_CLOSING { c.time_wait(now); return false }
+        else if c.state == STREAM_LAST_ACK {
+            c.state = STREAM_CLOSED
+            c.stop_timers()
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap) priv fn Stream.new_ack(mut c: Stream, ack: u32, now: i64) needs { StreamSys } {
+    let acked = ack - c.una
+    let of_data = if seq_lt(c.base, ack) { std.num.min(ack - c.base, c.send_n) } else { 0 }
+    c.send_head = (c.send_head + of_data) & (STREAM_SEND - 1)
+    c.send_n -= of_data
+    c.base += of_data
+    c.una = ack
+    if seq_lt(c.next, c.una) { c.next = c.una }
+    if c.timing && seq_lt(c.timed_seq, ack) {
+        c.sample(now - c.timed_at)
+        c.timing = false
+    }
+    c.retries = 0
+    if c.recovery {
+        if seq_le(c.recover, ack) {
+            c.recovery = false
+            c.congestion = c.threshold
+        } else {
+            // Only a part of what was lost: the next piece at once.
+            c.send_first_again()
+            c.congestion = if c.congestion > acked { c.congestion - acked + c.mss } else { c.mss }
+        }
+    } else if c.congestion < c.threshold {
+        c.congestion += std.num.min(acked, c.mss)
+    } else {
+        c.congestion += std.num.max(1, c.mss * c.mss / std.num.max(c.congestion, 1))
+    }
+    c.congestion = std.num.min(c.congestion, 0x4000_0000)
+    c.duplicates = 0
+    c.retransmit_at = if c.una != c.end { now + c.rto } else { NEVER }
+}
+
+@overflow(wrap) priv fn Stream.duplicate_ack(mut c: Stream) needs { StreamSys } {
+    if c.recovery { c.congestion += c.mss; return }
+    c.duplicates += 1
+    if c.duplicates == 3 {
+        c.threshold = std.num.max((c.end - c.una) / 2, 2 * c.mss)
+        c.recover = c.end
+        c.recovery = true
+        c.send_first_again()
+        c.congestion = c.threshold + 3 * c.mss
+    }
+}
+
+@overflow(wrap) priv fn Stream.take_data(mut c: Stream, s: Segment, now: i64) needs { StreamSys } {
+    if c.state != STREAM_ESTABLISHED && c.state != STREAM_FIN_WAIT_1 && c.state != STREAM_FIN_WAIT_2 {
+        // The other has ended already: it sends that again.
+        if s.has(SEGMENT_FIN) { c.send_ack() }
+        return
+    }
+    let seq = s.seq
+    let at = s.at
+    let n = s.n
+    if s.has(SEGMENT_FIN) {
+        c.other_fin = true
+        c.other_fin_seq = s.seq + s.n
+    }
+    if seq_lt(seq, c.wanted) {
+        let known = std.num.min(c.wanted - seq, n)
+        at += known.to_u64()
+        n -= known
+        seq = c.wanted
+    }
+    let behind = seq - c.wanted
+    let window = c.room()
+    n = std.num.min(n, if behind < window { window - behind } else { 0 })
+
+    let ack_now = false
+    if n != 0 {
+        if c.receive_ring == 0 {
+            c.receive_ring = guest.Kernel.malloc(RECEIVE_RING.to_u64() + STREAM_PIECES * 8)
+            if c.receive_ring == 0 { guest.halt("no memory for a player's stream") }
+        }
+        if behind == 0 || c.add_piece(seq, n) { ring_write(c.receive_ring, RECEIVE_RING, c.receive_head + c.receive_n + behind, at, n) }
+        if behind == 0 {
+            c.receive_n += n
+            c.wanted += n
+            // A hole is filled.
+            if c.pieces != 0 { c.join_pieces(); ack_now = true }
+            c.unacked += 1
+        } else { ack_now = true }
+    }
+
+    if c.other_fin && c.other_fin_seq == c.wanted && !c.fin_received {
+        c.wanted += 1
+        c.fin_received = true
+        ack_now = true
+        if c.state == STREAM_ESTABLISHED { c.state = STREAM_CLOSE_WAIT }
+        else if c.state == STREAM_FIN_WAIT_1 && !c.fin_acked() { c.state = STREAM_CLOSING }
+        else { c.time_wait(now) }
+    }
+    if ack_now || c.unacked >= 2 { c.send_ack() }
+    else if c.unacked > 0 && c.ack_at == NEVER { c.ack_at = now + STREAM_DELAYED_ACK }
+}
+
+// The pieces behind the ring: number of the first byte, and how many; in order, none touches another.
+@inline priv fn Stream.piece(c: Stream, i: u32) -> u64 { c.receive_ring + RECEIVE_RING.to_u64() + i.to_u64() * 8 }
+
+/// Remembers a piece behind a hole. False when there is no place for one more.
+@overflow(wrap) priv fn Stream.add_piece(mut c: Stream, seq: u32, n: u32) -> bool needs { guest.Sys } {
+    let start = seq - c.wanted
+    let end = start + n
+    // The first that ends at our start or behind it, then all that begin before our end.
+    let i: u32 = 0
+    while i < c.pieces && guest.r32(c.piece(i)) - c.wanted + guest.r32(c.piece(i) + 4) < start { i += 1 }
+    let j = i
+    while j < c.pieces && guest.r32(c.piece(j)) - c.wanted <= end {
+        let other = guest.r32(c.piece(j)) - c.wanted
+        start = std.num.min(start, other)
+        end = std.num.max(end, other + guest.r32(c.piece(j) + 4))
+        j += 1
+    }
+    let after = c.pieces - j
+    let all = i + 1 + after
+    if all.to_u64() > STREAM_PIECES { return false }
+    if after != 0 && j != i + 1 { let _ = guest.Kernel.copy(c.piece(i + 1), c.piece(j), after.to_u64() * 8) }
+    guest.w32(c.piece(i), start + c.wanted)
+    guest.w32(c.piece(i) + 4, end - start)
+    c.pieces = all
+    true
+}
+
+/// Takes over the pieces that are no longer behind a hole.
+@overflow(wrap) priv fn Stream.join_pieces(mut c: Stream) needs { guest.Sys } {
+    let i: u32 = 0
+    while i < c.pieces && seq_le(guest.r32(c.piece(i)), c.wanted) {
+        let end = guest.r32(c.piece(i)) + guest.r32(c.piece(i) + 4)
+        if seq_lt(c.wanted, end) {
+            c.receive_n += end - c.wanted
+            c.wanted = end
+        }
+        i += 1
+    }
+    c.pieces -= i
+    if i != 0 && c.pieces != 0 { let _ = guest.Kernel.copy(c.piece(0), c.piece(i), c.pieces.to_u64() * 8) }
+}
+
+// ---- timers
+
+pub fn stream_timer(at: u64, now: i64) needs { StreamSys } {
+    let c = stream_get(at)
+    c.run_timers(now)
+    stream_put(c)
+}
+@overflow(wrap) priv fn Stream.run_timers(mut c: Stream, now: i64) needs { StreamSys } {
+    if now >= c.time_wait_at {
+        c.state = STREAM_CLOSED
+        c.stop_timers()
+        return
+    }
+    if now >= c.ack_at { c.send_ack() }
+    if now >= c.retransmit_at {
+        c.retransmit_at = NEVER
+        c.time_out(now)
+    }
+    if now >= c.persist_at {
+        c.emit_segment(c.una - 1, SEGMENT_ACK, 0, false)
+        c.persist_ns = std.num.min(c.persist_ns * 2, STREAM_MOST_RTO)
+        c.persist_at = now + c.persist_ns
+    }
+}
+
+@overflow(wrap) priv fn Stream.time_out(mut c: Stream, now: i64) needs { StreamSys } {
+    let opening = c.state == STREAM_SYN_SENT || c.state == STREAM_SYN_RECEIVED
+    let most = if opening { STREAM_SYN_RETRIES } else { STREAM_DATA_RETRIES }
+    c.retries += 1
+    if c.retries > most {
+        if c.synchronized() { c.send_reset(c.end) }
+        c.terminate(P2P_TIMED_OUT)
+        return
+    }
+    c.again += 1
+    c.timing = false
+    c.rto = std.num.min(c.rto * 2, STREAM_MOST_RTO)
+    if opening { c.emit_segment(c.first, if c.state == STREAM_SYN_SENT { SEGMENT_SYN } else { SEGMENT_SYN | SEGMENT_ACK }, 0, true) }
+    else {
+        c.threshold = std.num.max((c.end - c.una) / 2, 2 * c.mss)
+        c.congestion = c.mss
+        c.recovery = false
+        c.duplicates = 0
+        c.next = c.una
+        c.try_send(now)
+    }
+    c.retransmit_at = now + c.rto
+}
+
+@overflow(wrap) priv fn Stream.sample(mut c: Stream, took: i64) {
+    if !c.rtt_known {
+        c.rtt = took
+        c.rtt_spread = took / 2
+        c.rtt_known = true
+    } else {
+        let away = if c.rtt > took { c.rtt - took } else { took - c.rtt }
+        c.rtt_spread = (3 * c.rtt_spread + away) / 4
+        c.rtt = (7 * c.rtt + took) / 8
+    }
+    c.rto = std.num.clamp(c.rtt + std.num.max(4 * c.rtt_spread, 10_000_000), STREAM_LEAST_RTO, STREAM_MOST_RTO)
+}
+
+// ---- the end
+
+priv fn Stream.stop_timers(mut c: Stream) {
+    c.retransmit_at = NEVER
+    c.persist_at = NEVER
+    c.ack_at = NEVER
+    c.time_wait_at = NEVER
+}
+@overflow(wrap) priv fn Stream.time_wait(mut c: Stream, now: i64) {
+    c.stop_timers()
+    c.state = STREAM_TIME_WAIT
+    c.time_wait_at = now + STREAM_TIME_WAIT_NS
+}
+/// What has arrived can still be read, as on BSD.
+priv fn Stream.terminate(mut c: Stream, error: i32) {
+    c.error = error
+    c.state = STREAM_CLOSED
+    c.stop_timers()
+    c.send_n = 0
+    c.pieces = 0
+}
+priv fn Stream.abort(mut c: Stream) needs { StreamSys } {
+    if c.state != STREAM_CLOSED && c.state != STREAM_SYN_SENT && c.state != STREAM_TIME_WAIT { c.send_reset(c.end) }
+    c.terminate(P2P_OK)
+}
+priv fn Stream.shutdown(mut c: Stream, now: i64) needs { StreamSys } {
+    if c.fin_queued { return }
+    if c.state == STREAM_SYN_SENT { c.terminate(P2P_OK); return }
+    if c.state == STREAM_SYN_RECEIVED { c.abort(); return }
+    if c.state == STREAM_ESTABLISHED { c.state = STREAM_FIN_WAIT_1 }
+    else if c.state == STREAM_CLOSE_WAIT { c.state = STREAM_LAST_ACK }
+    else { return }
+    c.fin_queued = true
+    c.try_send(now)
+}
+/// Says that nothing more will be sent.
+pub fn stream_shutdown(at: u64, now: i64) needs { StreamSys } {
+    let c = stream_get(at)
+    c.shutdown(now)
+    stream_put(c)
+}
+/// Ends it; with a reset if something was not read, as on BSD.
+pub fn stream_close(at: u64, now: i64) needs { StreamSys } {
+    let c = stream_get(at)
+    if c.state == STREAM_SYN_SENT || (c.synchronized() && c.receive_n != 0) { c.abort() } else { c.shutdown(now) }
+    stream_put(c)
+}
+pub fn stream_abort(at: u64) needs { StreamSys } {
+    let c = stream_get(at)
+    c.abort()
+    stream_put(c)
+}
+
+// ---- the program's side
+
+/// Takes up to `n` bytes to send: how many, and an error.
+@overflow(wrap) pub fn stream_send(at: u64, from: u64, n: u64, now: i64) -> (u64, i32) needs { StreamSys } {
+    let c = stream_get(at)
+    if c.error != P2P_OK { return (0, c.error) }
+    if c.state == STREAM_SYN_SENT || c.state == STREAM_SYN_RECEIVED { return (0, P2P_WOULD_BLOCK) }
+    if c.fin_queued { return (0, P2P_PIPE) }
+    if c.state != STREAM_ESTABLISHED && c.state != STREAM_CLOSE_WAIT { return (0, P2P_NOT_CONN) }
+    let some = std.num.min((STREAM_SEND - c.send_n).to_u64(), n).to_u32()
+    if some == 0 { return (0, if n == 0 { P2P_OK } else { P2P_WOULD_BLOCK }) }
+    if c.send_ring == 0 {
+        c.send_ring = guest.Kernel.malloc(STREAM_SEND.to_u64())
+        if c.send_ring == 0 { guest.halt("no memory for a player's stream") }
+    }
+    ring_write(c.send_ring, STREAM_SEND, c.send_head + c.send_n, from, some)
+    c.send_n += some
+    c.try_send(now)
+    stream_put(c)
+    (some.to_u64(), P2P_OK)
+}
+
+/// Reads up to `n` bytes: how many, and an error. 0 bytes without an error is the end.
+pub fn stream_receive(at: u64, to: u64, n: u64, peek: bool) -> (u64, i32) needs { StreamSys } {
+    let c = stream_get(at)
+    if c.receive_n != 0 {
+        let some = std.num.min(n, c.receive_n.to_u64()).to_u32()
+        ring_read(c.receive_ring, RECEIVE_RING, c.receive_head, to, some)
+        if !peek {
+            c.receive_head = (c.receive_head + some) & (RECEIVE_RING - 1)
+            c.receive_n -= some
+            c.tell_window()
+            stream_put(c)
+        }
+        return (some.to_u64(), P2P_OK)
+    }
+    (0, if c.fin_received { P2P_OK } else if c.error != P2P_OK { c.error } else if c.state == STREAM_CLOSED { P2P_NOT_CONN } else { P2P_WOULD_BLOCK })
+}
+/// Only when the window has opened by much: small steps would make the other send small segments.
+@overflow(wrap) priv fn Stream.tell_window(mut c: Stream) needs { StreamSys } {
+    if !c.synchronized() || c.fin_received { return }
+    let much = std.num.min(STREAM_RECEIVE / 2, 2 * c.mss)
+    if c.room().to_i32() - c.told_window.to_i32() >= much.to_i32() { c.send_ack() }
+}
+
+// ---- for the C++ that is left
+
+@target(os: "windows")
+pub shareable extern service StreamOwn {
+    @c_symbol("bb_net_stream_new") fn new() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_stream_free") fn free() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_stream_do") fn act() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_stream_read") fn read() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_stream_segment") fn segment() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_stream_move") fn transfer() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_stream_ask") fn ask() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_stream_refuse") fn refuse() -> std.ffi.CFn<u64>;
+}
+pub fn stream_ports() -> Vec<guest.Port> needs { StreamOwn } {
+    [
+        guest.Port { name: "net_stream_new", at: StreamOwn.new().raw() },
+        guest.Port { name: "net_stream_free", at: StreamOwn.free().raw() },
+        guest.Port { name: "net_stream_do", at: StreamOwn.act().raw() },
+        guest.Port { name: "net_stream_read", at: StreamOwn.read().raw() },
+        guest.Port { name: "net_stream_segment", at: StreamOwn.segment().raw() },
+        guest.Port { name: "net_stream_move", at: StreamOwn.transfer().raw() },
+        guest.Port { name: "net_stream_ask", at: StreamOwn.ask().raw() },
+        guest.Port { name: "net_stream_refuse", at: StreamOwn.refuse().raw() },
+    ]
+}
+
+@target(os: "windows") @c_fn("bb_net_stream_new")
+pub fn stream_new_c(addresses: u64, local_port: u16, remote_port: u16, first: u32, emit: u64, owner: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, StreamCall } { stream_new(addresses, local_port, remote_port, first, emit, owner) } }
+}
+@target(os: "windows") @c_fn("bb_net_stream_free")
+pub fn stream_free_c(at: u64) { provide { std.Unsafe } { provide { guest.Os, StreamCall } { stream_free(at) } } }
+/// 0 connect, 1 timer, 2 shutdown, 3 close, 4 abort.
+@target(os: "windows") @c_fn("bb_net_stream_do")
+pub fn stream_do_c(at: u64, what: u32, now: i64) {
+    provide { std.Unsafe } { provide { guest.Os, StreamCall } {
+        match what { 0 => stream_connect(at, now), 1 => stream_timer(at, now), 2 => stream_shutdown(at, now), 3 => stream_close(at, now), _ => stream_abort(at) }
+    } }
+}
+/// A segment as 32-bit words for C++: ports, number, acknowledgement, flags, window, mss or all ones, length; then the
+/// content's address.
+@target(os: "windows") @c_fn("bb_net_stream_read")
+pub fn stream_read_c(at: u64, n: u64, to: u64) -> u32 {
+    provide { std.Unsafe } {
+        let .Some(s) = segment_read(at, n) else { return 0 }
+        let words = [s.from.to_u32(), s.to.to_u32(), s.seq, s.ack, s.flags.to_u32(), s.window, s.mss ?? 0xffff_ffff, s.n]
+        for i in 0u64..8 { guest.w32(to + 4 * i, words[i]) }
+        guest.w64(to + 32, s.at)
+        1
+    }
+}
+priv fn segment_of_c(at: u64) -> Segment needs { std.Unsafe } {
+    let mss = guest.r32(at + 24)
+    Segment {
+        from: guest.r32(at).to_u16(), to: guest.r32(at + 4).to_u16(), seq: guest.r32(at + 8), ack: guest.r32(at + 12), flags: guest.r32(at + 16).to_u8(),
+        window: guest.r32(at + 20), mss: if mss == 0xffff_ffff { .None } else { .Some(mss) }, n: guest.r32(at + 28), at: guest.r64(at + 32),
+    }
+}
+/// With `accept` it is the SYN for a listener.
+@target(os: "windows") @c_fn("bb_net_stream_segment")
+pub fn stream_segment_c(at: u64, segment: u64, accept: u32, now: i64) {
+    provide { std.Unsafe } { provide { guest.Os, StreamCall } {
+        let s = segment_of_c(segment)
+        if accept != 0 { stream_accept(at, s, now) } else { stream_segment(at, s, now) }
+    } }
+}
+/// 0 sends, 1 receives, 2 looks. The number of bytes, and the error above it.
+@target(os: "windows") @c_fn("bb_net_stream_move")
+pub fn stream_move_c(at: u64, what: u32, bytes: u64, n: u64, now: i64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, StreamCall } {
+        let (done, error) = if what == 0 { stream_send(at, bytes, n, now) } else { stream_receive(at, bytes, n, what == 2) }
+        done | (error.to_u64() << 32)
+    } }
+}
+/// 0 the deadline; 1 state, error and flags: 1 readable, 2 writable, 4 ended; 2 how many bytes wait and how often it sent again.
+@target(os: "windows") @c_fn("bb_net_stream_ask")
+pub fn stream_ask_c(at: u64, what: u32) -> u64 {
+    provide { std.Unsafe } { match what {
+        0 => stream_deadline(at).to_u64(),
+        1 => {
+            let flags: u64 = 0
+            if stream_readable(at) { flags |= 1 }
+            if stream_writable(at) { flags |= 2 }
+            if stream_ended(at) { flags |= 4 }
+            stream_state(at).to_u64() | (flags << 16) | (stream_error(at).to_u64() << 32)
+        },
+        _ => stream_waiting(at).to_u64() | (stream_again(at).to_u64() << 32),
+    } }
+}
+@target(os: "windows") @c_fn("bb_net_stream_refuse")
+pub fn stream_refuse_c(segment: u64, addresses: u64, to: u64) -> u32 {
+    provide { std.Unsafe } { if segment_refuse(segment_of_c(segment), addresses, to) { 1 } else { 0 } }
+}
