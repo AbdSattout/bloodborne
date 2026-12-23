@@ -1,0 +1,163 @@
+namespace vk_smoke
+
+const COUNT: u32 = 65_536
+
+pub bundle Os = { vk.Os, vk.Library }
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { Os } {
+        if !guest.open() || !vk.open(vk.loader()) { guest.halt("no Vulkan") }
+        let s = vk.Scratch.new(0x1_0000)
+        let out: [u64; 1] = [0u64]
+
+        let app = s.put(vk.ApplicationInfo { api_version: 0x40_3000 })
+        let instance = s.room(8)
+        vk.check(vk.create_instance(s.put(vk.InstanceCreateInfo { p_application_info: app }), 0, instance), "instance")
+        instance = guest.r64(instance)
+        vk.with_instance(instance)
+
+        let n = s.put(8u32)
+        let gpus = s.room(64)
+        let _ = vk.enumerate_physical_devices(instance, n, gpus)
+        if guest.r32(n) == 0 { guest.halt("no Vulkan device") }
+        let gpu = guest.r64(gpus)
+        let properties = s.room(std.mem.size_of<vk.PhysicalDeviceProperties>())
+        vk.get_physical_device_properties(gpu, properties)
+        let p = vk.get<vk.PhysicalDeviceProperties>(properties)
+        guest.say("device: ${name(p.device_name)}, Vulkan ${p.api_version >> 22}.${(p.api_version >> 12) & 1023}")
+
+        // The first family that computes.
+        guest.w32(n, 16)
+        let families = s.room(16 * std.mem.size_of<vk.QueueFamilyProperties>())
+        vk.get_physical_device_queue_family_properties(gpu, n, families)
+        let family: u32 = 0
+        while vk.get<vk.QueueFamilyProperties>(families + family.to_u64() * std.mem.size_of<vk.QueueFamilyProperties>()).queue_flags & vk.QUEUE_COMPUTE_BIT == 0 { family += 1 }
+
+        let queues = s.put(vk.DeviceQueueCreateInfo { queue_family_index: family, queue_count: 1, p_queue_priorities: s.put(1.0f32) })
+        let features = s.put(vk.PhysicalDeviceVulkan13Features { synchronization2: 1 })
+        let device = s.room(8)
+        vk.check(vk.create_device(gpu, s.put(vk.DeviceCreateInfo { p_next: features, queue_create_info_count: 1, p_queue_create_infos: queues }), 0, device), "device")
+        device = guest.r64(device)
+        vk.with_device(device)
+        let queue = s.room(8)
+        vk.get_device_queue(device, family, 0, queue)
+        queue = guest.r64(queue)
+
+        let functions = s.put(vk.VmaVulkanFunctions { get_instance_proc_addr: guest.r64(vk.TABLE + vk.AT_GET_INSTANCE_PROC_ADDR * 8), get_device_proc_addr: guest.r64(vk.TABLE + vk.AT_GET_DEVICE_PROC_ADDR * 8) })
+        vk.check(vk.Vma.create_allocator(s.put(vk.VmaAllocatorCreateInfo { physical_device: gpu, device: device, p_vulkan_functions: functions, instance: instance, vulkan_api_version: 0x40_3000 }), mut out), "allocator")
+        let allocator = out[0]
+        let buffer: [u64; 1] = [0u64]
+        let memory: [u64; 1] = [0u64]
+        let info = s.room(std.mem.size_of<vk.VmaAllocationInfo>())
+        vk.check(vk.Vma.create_buffer(allocator, s.put(vk.BufferCreateInfo { size: COUNT.to_u64() * 4, usage: vk.BUFFER_USAGE_STORAGE_BUFFER_BIT }),
+            s.put(vk.VmaAllocationCreateInfo { flags: vk.VMA_MAPPED | vk.VMA_HOST_RANDOM, usage: vk.VMA_AUTO }), mut buffer, mut memory, info), "buffer")
+        let mapped = vk.get<vk.VmaAllocationInfo>(info).p_mapped_data
+        let _ = guest.Kernel.fill(mapped, 0xaa, COUNT.to_u64() * 4)
+
+        let binding = s.put(vk.DescriptorSetLayoutBinding { descriptor_type: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptor_count: 1, stage_flags: vk.SHADER_STAGE_COMPUTE_BIT })
+        let layouts = s.room(8)
+        vk.check(vk.create_descriptor_set_layout(device, s.put(vk.DescriptorSetLayoutCreateInfo { binding_count: 1, p_bindings: binding }), 0, layouts), "set layout")
+        let range = s.put(vk.PushConstantRange { stage_flags: vk.SHADER_STAGE_COMPUTE_BIT, size: 8 })
+        let layout = s.room(8)
+        vk.check(vk.create_pipeline_layout(device, s.put(vk.PipelineLayoutCreateInfo { set_layout_count: 1, p_set_layouts: layouts, push_constant_range_count: 1, p_push_constant_ranges: range }), 0, layout), "pipeline layout")
+        layout = guest.r64(layout)
+        let code = s.put_all(SHADER[0..SHADER.len()])
+        let module = s.room(8)
+        vk.check(vk.create_shader_module(device, s.put(vk.ShaderModuleCreateInfo { code_size: SHADER.len() * 4, p_code: code }), 0, module), "shader")
+        let stage = vk.PipelineShaderStageCreateInfo { stage: vk.SHADER_STAGE_COMPUTE_BIT, r#module: guest.r64(module), p_name: guest.cstr("main") }
+        let pipeline = s.room(8)
+        vk.check(vk.create_compute_pipelines(device, 0, 1, s.put(vk.ComputePipelineCreateInfo { stage: stage, layout: layout }), 0, pipeline), "pipeline")
+
+        let sizes = s.put(vk.DescriptorPoolSize { r#type: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptor_count: 1 })
+        let pool = s.room(8)
+        vk.check(vk.create_descriptor_pool(device, s.put(vk.DescriptorPoolCreateInfo { max_sets: 1, pool_size_count: 1, p_pool_sizes: sizes }), 0, pool), "descriptor pool")
+        let set = s.room(8)
+        vk.check(vk.allocate_descriptor_sets(device, s.put(vk.DescriptorSetAllocateInfo { descriptor_pool: guest.r64(pool), descriptor_set_count: 1, p_set_layouts: layouts }), set), "descriptor set")
+        let whole = s.put(vk.DescriptorBufferInfo { buffer: buffer[0], range: 0xffff_ffff_ffff_ffff })
+        vk.update_descriptor_sets(device, 1, s.put(vk.WriteDescriptorSet { dst_set: guest.r64(set), descriptor_count: 1, descriptor_type: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, p_buffer_info: whole }), 0, 0)
+
+        let commands = s.room(8)
+        vk.check(vk.create_command_pool(device, s.put(vk.CommandPoolCreateInfo { flags: 2, queue_family_index: family }), 0, commands), "command pool")
+        let cb = s.room(8)
+        vk.check(vk.allocate_command_buffers(device, s.put(vk.CommandBufferAllocateInfo { command_pool: guest.r64(commands), command_buffer_count: 1 }), cb), "command buffer")
+        cb = guest.r64(cb)
+        let begin = s.put(vk.CommandBufferBeginInfo { flags: 1 })
+        vk.check(vk.begin_command_buffer(cb, begin), "begin")
+        vk.cmd_bind_pipeline(cb, vk.PIPELINE_BIND_POINT_COMPUTE, guest.r64(pipeline))
+        vk.cmd_bind_descriptor_sets(cb, vk.PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, set, 0, 0)
+        vk.cmd_push_constants(cb, layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, 8, s.put_all([3u32, 7u32]))
+        vk.cmd_dispatch(cb, COUNT / 64, 1, 1)
+        let to_host = s.put(vk.MemoryBarrier2 { src_stage_mask: vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, src_access_mask: vk.ACCESS_2_SHADER_WRITE_BIT,
+            dst_stage_mask: vk.PIPELINE_STAGE_2_HOST_BIT, dst_access_mask: vk.ACCESS_2_HOST_READ_BIT })
+        vk.cmd_pipeline_barrier2(cb, s.put(vk.DependencyInfo { memory_barrier_count: 1, p_memory_barriers: to_host }))
+        vk.check(vk.end_command_buffer(cb), "end")
+        let fence = s.room(8)
+        vk.check(vk.create_fence(device, s.put(vk.FenceCreateInfo {}), 0, fence), "fence")
+        vk.check(vk.queue_submit(queue, 1, s.put(vk.SubmitInfo { command_buffer_count: 1, p_command_buffers: s.put(cb) }), guest.r64(fence)), "submit")
+        vk.check(vk.wait_for_fences(device, 1, fence, 1, 5_000_000_000), "wait")
+        vk.check(vk.Vma.invalidate(allocator, memory[0], 0, 0xffff_ffff_ffff_ffff), "invalidate")
+        let wrong: u32 = 0
+        for i in 0..COUNT { if guest.r32(mapped + i.to_u64() * 4) != i * 3 + 7 { wrong += 1 } }
+        guest.say("compute: $COUNT values, $wrong wrong")
+
+        measure(cb, begin, layout)
+
+        vk.destroy_fence(device, guest.r64(fence), 0)
+        vk.destroy_command_pool(device, guest.r64(commands), 0)
+        vk.destroy_descriptor_pool(device, guest.r64(pool), 0)
+        vk.destroy_pipeline(device, guest.r64(pipeline), 0)
+        vk.destroy_shader_module(device, guest.r64(module), 0)
+        vk.destroy_pipeline_layout(device, layout, 0)
+        vk.destroy_descriptor_set_layout(device, guest.r64(layouts), 0)
+        vk.Vma.destroy_buffer(allocator, buffer[0], memory[0])
+        vk.Vma.destroy_allocator(allocator)
+        vk.destroy_device(device, 0)
+        vk.destroy_instance(instance, 0)
+        guest.say(if wrong == 0 { "PASS" } else { "FAIL" })
+        // The process ends without C's exit handlers: bbhost.dll was never started.
+        guest.Kernel.exit_now(if wrong == 0 { 0 } else { 1 })
+        0
+    } }
+}
+
+/// What a call costs: Vulkan's cheapest command, a barrier with its two structures, and a function that only
+/// returns, which leaves the call itself.
+priv fn measure(cb: u64, begin: u64, layout: u64) needs { Os, std.Unsafe } {
+    let s = vk.Scratch.new(4096)
+    let values = s.put_all([1u32, 2u32])
+    let calls: u32 = 200_000
+    let _ = vk.begin_command_buffer(cb, begin)
+    let t0 = std.perf.now_ns()
+    for _ in 0..calls { vk.cmd_push_constants(cb, layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, 8, values) }
+    let t1 = std.perf.now_ns()
+    let b = vk.Scratch.new(4096)
+    for _ in 0..calls {
+        b.reset()
+        let barrier = b.put(vk.MemoryBarrier2 { src_stage_mask: vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, src_access_mask: vk.ACCESS_2_SHADER_WRITE_BIT,
+            dst_stage_mask: vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, dst_access_mask: vk.ACCESS_2_SHADER_READ_BIT })
+        vk.cmd_pipeline_barrier2(cb, b.put(vk.DependencyInfo { memory_barrier_count: 1, p_memory_barriers: barrier }))
+    }
+    let t2 = std.perf.now_ns()
+    let _ = vk.end_command_buffer(cb)
+    say("vkCmdPushConstants", t1 - t0, calls)
+    say("vkCmdPipelineBarrier2, structures included", t2 - t1, calls)
+
+    let empty = guest.Kernel.alloc(0, 4096, 0x3000, 0x40)
+    guest.w8(empty, 0xc3)
+    guest.w64(vk.TABLE + vk.AT_CMD_DISPATCH * 8, empty)
+    let many: u32 = 100_000_000
+    let t3 = std.perf.now_ns()
+    for i in 0..many { vk.cmd_dispatch(cb, i, 1, 1) }
+    say("an empty function through the table", std.perf.now_ns() - t3, many)
+}
+
+priv fn say(what: str, ns: u64, n: u32) needs { Os, std.Unsafe } {
+    let tenths = ns * 10 / n.to_u64()
+    guest.say("$what: ${tenths / 10}.${tenths % 10} ns")
+}
+
+priv fn name(units: [u8]) -> str {
+    let n: u64 = 0
+    while n < units.len() && units[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(units[0..n])
+}

@@ -1,0 +1,176 @@
+/// The register side of the PM4 command stream: what a packet of a graphics command buffer writes to the register
+/// file. The command thread runs it for every packet, and the scanner and the workers of the draw preparation run it
+/// again, about 20,000 times a frame together. From Liverpool::ApplyGraphicsRegisterPacket (amdgpu/liverpool.cpp).
+namespace gpu
+
+// Packet headers: opcode in bits 8 to 15, words after the header minus one in 16 to 29, type in 30 and 31.
+pub const OP_NOP: u32 = 0x10
+pub const OP_CLEAR_STATE: u32 = 0x12
+pub const OP_INDEX_BUFFER_SIZE: u32 = 0x13
+pub const OP_INDEX_BASE: u32 = 0x26
+pub const OP_DRAW_INDEX_2: u32 = 0x27
+pub const OP_INDEX_TYPE: u32 = 0x2a
+pub const OP_DRAW_INDEX_AUTO: u32 = 0x2d
+pub const OP_NUM_INSTANCES: u32 = 0x2f
+pub const OP_DRAW_INDEX_OFFSET_2: u32 = 0x35
+pub const OP_EVENT_WRITE: u32 = 0x46
+pub const OP_SET_CONFIG_REG: u32 = 0x68
+pub const OP_SET_CONTEXT_REG: u32 = 0x69
+pub const OP_SET_SH_REG: u32 = 0x76
+pub const OP_SET_UCONFIG_REG: u32 = 0x79
+
+@inline pub fn pm4_type(header: u32) -> u32 { header >> 30 }
+@inline pub fn pm4_opcode(header: u32) -> u32 { (header >> 8) & 0xff }
+/// Words after the header.
+@inline @overflow(wrap) pub fn pm4_words(header: u32) -> u32 { ((header >> 16) + 1) & 0x3fff }
+
+// Registers, as words of the register file (`union Regs`).
+const CONFIG: u32 = 0x2000
+const SH: u32 = 0x2c00
+const CONTEXT: u32 = 0xa000
+const UCONFIG: u32 = 0xc000
+const R_INDEX_BASE_HI: u32 = 0xa1f9
+const R_INDEX_BASE_LO: u32 = 0xa1fa
+const R_DRAW_INITIATOR: u32 = 0xa1fc
+const R_MAX_INDEX_SIZE: u32 = 0xa29e
+const R_INDEX_TYPE: u32 = 0xa29f
+const R_STRMOUT_CNTL: u32 = 0xc03f
+const R_NUM_INDICES: u32 = 0xc24c
+const R_NUM_INSTANCES: u32 = 0xc24d
+/// The compute program: it belongs to the queue, not to this file.
+const CS_FIRST: u32 = 0x200
+const CS_LAST: u32 = 0x250
+
+// `struct RegDirty`: a bit for every 32 registers written, then whether ClearState came first.
+const DIRTY_WORDS: u64 = 26
+const DIRTY_RESET: u64 = 208
+
+@inline @overflow(wrap) priv fn mark(dirty: u64, word: u32, count: u32) needs { std.Unsafe } {
+    if dirty == 0 || count == 0 || word >= REGS { return }
+    let last = (std.num.min(word + count, REGS) - 1) / 32
+    let block = word / 32
+    while block <= last {
+        let at = dirty + (block / 64).to_u64() * 8
+        guest.w64(at, guest.r64(at) | 1u64 << (block % 64).to_u64())
+        block += 1
+    }
+}
+
+@inline @overflow(wrap) priv fn set(regs: u64, dirty: u64, word: u32, v: u32) needs { std.Unsafe } {
+    guest.w32(regs + word.to_u64() * 4, v)
+    mark(dirty, word, 1)
+}
+
+/// A checksum of all register packets so far. Two threads with equal checksums have equal register files.
+@inline @overflow(wrap) pub fn pm4_hash(checksum: u64, words: u64, count: u32) -> u64 needs { std.Unsafe } {
+    let c = checksum
+    let at = words
+    let end = words + count.to_u64() * 4
+    while at < end {
+        c = (c ^ guest.r32(at).to_u64()) * 0x9e37_79b9_7f4a_7c15
+        c ^= c >> 29
+        at += 4
+    }
+    c
+}
+
+/// The registers of a Set...Reg packet. The packet's own length is not to be trusted: what does not fit the
+/// file is left out.
+@inline @overflow(wrap) priv fn set_registers(regs: u64, dirty: u64, packet: u64, first: u32, words: u32) needs { std.Unsafe } {
+    let word = first + (guest.r32(packet + 4) & 0xffff)
+    let count = words - 1
+    if words == 0 || word >= REGS { return }
+    count = std.num.min(count, REGS - word)
+    let to = regs + word.to_u64() * 4
+    let from = packet + 8
+    for i in 0..count.to_u64() { guest.w32(to + i * 4, guest.r32(from + i * 4)) }
+    mark(dirty, word, count)
+}
+
+/// Writes what the packet at `packet` sets into `regs`, notes it in `dirty` if that is not 0, and returns the new
+/// checksum.
+@overflow(wrap) pub fn pm4_apply(regs: u64, packet: u64, checksum: u64, dirty: u64) -> u64 needs { std.Unsafe } {
+    let header = guest.r32(packet)
+    let words = pm4_words(header)
+    match pm4_opcode(header) {
+        OP_SET_CONTEXT_REG => set_registers(regs, dirty, packet, CONTEXT, words),
+        OP_SET_SH_REG => {
+            let offset = guest.r32(packet + 4) & 0xffff
+            if offset < CS_FIRST || offset > CS_LAST { set_registers(regs, dirty, packet, SH, words) }
+        }
+        OP_SET_UCONFIG_REG => set_registers(regs, dirty, packet, UCONFIG, words),
+        OP_SET_CONFIG_REG => set_registers(regs, dirty, packet, CONFIG, words),
+        OP_CLEAR_STATE => {
+            regs_defaults(regs)
+            if dirty != 0 {
+                for i in 0..DIRTY_WORDS { guest.w64(dirty + i * 8, 0) }
+                guest.w8(dirty + DIRTY_RESET, 1)
+            }
+        }
+        OP_INDEX_TYPE => set(regs, dirty, R_INDEX_TYPE, guest.r32(packet + 4)),
+        OP_DRAW_INDEX_2 => {
+            set(regs, dirty, R_MAX_INDEX_SIZE, guest.r32(packet + 4))
+            index_base(regs, dirty, guest.r32(packet + 8), guest.r32(packet + 12))
+            set(regs, dirty, R_NUM_INDICES, guest.r32(packet + 16))
+            set(regs, dirty, R_DRAW_INITIATOR, guest.r32(packet + 20))
+        }
+        OP_DRAW_INDEX_OFFSET_2 => {
+            set(regs, dirty, R_MAX_INDEX_SIZE, guest.r32(packet + 4))
+            set(regs, dirty, R_NUM_INDICES, guest.r32(packet + 12))
+            set(regs, dirty, R_DRAW_INITIATOR, guest.r32(packet + 16))
+        }
+        OP_DRAW_INDEX_AUTO => {
+            set(regs, dirty, R_NUM_INDICES, guest.r32(packet + 4))
+            set(regs, dirty, R_DRAW_INITIATOR, guest.r32(packet + 8))
+        }
+        OP_NUM_INSTANCES => set(regs, dirty, R_NUM_INSTANCES, guest.r32(packet + 4)),
+        OP_INDEX_BASE => index_base(regs, dirty, guest.r32(packet + 4), guest.r32(packet + 8)),
+        OP_INDEX_BUFFER_SIZE => set(regs, dirty, R_NUM_INDICES, guest.r32(packet + 4)),
+        OP_EVENT_WRITE => {
+            // Only the stream-out flush: its update is done at once.
+            if guest.r32(packet + 4) & 0x3f != 31 { return checksum }
+            set(regs, dirty, R_STRMOUT_CNTL, guest.r32(regs + R_STRMOUT_CNTL.to_u64() * 4) | 1)
+        }
+        _ => return checksum,
+    }
+    pm4_hash(checksum, packet, words + 1)
+}
+
+/// The high part is a field of 8 bits; the bits beside it stay.
+@inline @overflow(wrap) priv fn index_base(regs: u64, dirty: u64, lo: u32, hi: u32) needs { std.Unsafe } {
+    let old = guest.r32(regs + R_INDEX_BASE_HI.to_u64() * 4)
+    guest.w32(regs + R_INDEX_BASE_HI.to_u64() * 4, (old & 0xffff_ff00) | (hi & 0xff))
+    guest.w32(regs + R_INDEX_BASE_LO.to_u64() * 4, lo)
+    mark(dirty, R_INDEX_BASE_HI, 2)
+}
+
+/// Runs the register side of a whole command buffer of `count` words, as the draw preparation's scanner does.
+/// Stops at what is no packet. Returns the checksum.
+@overflow(wrap) pub fn pm4_replay(regs: u64, words: u64, count: u32, checksum: u64, dirty: u64) -> u64 needs { std.Unsafe } {
+    let c = checksum
+    let at: u32 = 0
+    while at < count {
+        let packet = words + at.to_u64() * 4
+        let header = guest.r32(packet)
+        match pm4_type(header) {
+            3 => {
+                let next = at + pm4_words(header) + 1
+                if next > count { break }
+                c = pm4_apply(regs, packet, c, dirty)
+                at = next
+            }
+            2 => at += 1,
+            _ => break,
+        }
+    }
+    c
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_pm4_apply")
+pub fn pm4_apply_c(regs: u64, packet: u64, checksum: u64, dirty: u64) -> u64 { provide { std.Unsafe } { pm4_apply(regs, packet, checksum, dirty) } }
+
+@target(os: "windows")
+pub shareable extern service Pm4Own { @c_symbol("bb_gpu_pm4_apply") fn apply() -> std.ffi.CFn<u64>; }
+
+pub fn pm4_ports() -> Vec<guest.Port> needs { Pm4Own } { [guest.Port { name: "gpu_pm4_apply", at: Pm4Own.apply().raw() }] }

@@ -1,0 +1,99 @@
+/// Random command buffers through both packet readers: register file, dirty bits and checksum must be equal. Then
+/// the time for a mix like the game's.
+namespace gpu_tests
+
+const FILE: u64 = 0x3_4000
+const DIRTY: u64 = 216
+
+@overflow(wrap) priv fn header(op: u32, words: u32) -> u32 { 3u32 << 30 | ((words - 1) & 0x3fff) << 16 | op << 8 }
+
+priv struct Stream { at: u64, words: u32 }
+@overflow(wrap) priv fn Stream.push(mut s: Stream, v: u32) needs { std.Unsafe } { guest.w32(s.at + s.words.to_u64() * 4, v); s.words += 1 }
+
+/// A packet that sets 1 to `most` registers of one of the four groups, from one below `limit` on.
+@overflow(wrap) priv fn set_packet(mut s: Stream, mut r: Random, op: u32, limit: u32, most: u32) needs { std.Unsafe } {
+    let n = 1 + r.below(most)
+    s.push(header(op, n + 1))
+    s.push(r.below(limit) | (r.next() & 0xf000_0000))
+    for _ in 0..n { s.push(r.next()) }
+}
+
+@overflow(wrap) priv fn anything(mut s: Stream, mut r: Random, words: u32) needs { std.Unsafe } {
+    let ops = [gpu.OP_NOP, gpu.OP_CLEAR_STATE, gpu.OP_INDEX_BUFFER_SIZE, gpu.OP_INDEX_BASE, gpu.OP_DRAW_INDEX_2, gpu.OP_INDEX_TYPE,
+        gpu.OP_DRAW_INDEX_AUTO, gpu.OP_NUM_INSTANCES, gpu.OP_DRAW_INDEX_OFFSET_2, gpu.OP_EVENT_WRITE, 0x15, 0x37, 0x47, 0x49]
+    while s.words < words {
+        match r.below(12) {
+            0 => s.push(2u32 << 30),
+            1 | 2 | 3 => set_packet(mut s, mut r, gpu.OP_SET_CONTEXT_REG, 0x3c0, 40),
+            4 | 5 | 6 => set_packet(mut s, mut r, gpu.OP_SET_SH_REG, 0x2f0, 20),
+            7 => set_packet(mut s, mut r, gpu.OP_SET_UCONFIG_REG, 0xf00, 8),
+            8 => set_packet(mut s, mut r, gpu.OP_SET_CONFIG_REG, 0xa00, 8),
+            _ => {
+                let op = ops[r.below(14).to_u64()]
+                // ClearState empties everything before it: rare.
+                if op == gpu.OP_CLEAR_STATE && r.below(20) != 0 { continue }
+                let n = 5 + r.below(4)
+                s.push(header(op, n))
+                for k in 0..n { s.push(if op == gpu.OP_EVENT_WRITE && k == 0 && r.below(2) == 0 { 31 } else { r.next() }) }
+            }
+        }
+    }
+}
+
+/// As the game's buffers are: mostly a few user-data or state registers, then a draw.
+@overflow(wrap) priv fn like_the_game(mut s: Stream, mut r: Random, draws: u32) needs { std.Unsafe } {
+    for _ in 0..draws {
+        for _ in 0u32..14 { set_packet(mut s, mut r, gpu.OP_SET_SH_REG, 0x1c0, 4) }
+        for _ in 0u32..8 { set_packet(mut s, mut r, gpu.OP_SET_CONTEXT_REG, 0x380, 3) }
+        set_packet(mut s, mut r, gpu.OP_SET_CONTEXT_REG, 0x318, 11)
+        s.push(header(gpu.OP_NOP, 2)); s.push(0); s.push(0)
+        s.push(header(gpu.OP_INDEX_TYPE, 1)); s.push(0)
+        s.push(header(gpu.OP_DRAW_INDEX_2, 5))
+        for _ in 0u32..5 { s.push(r.next()) }
+    }
+}
+
+pub fn pm4(mut t: Test) needs { Os, std.Unsafe } {
+    let replay = t.original("ref_pm4_replay")
+    let defaults = t.original("ref_regs_defaults")
+    let a = room(FILE + DIRTY)
+    let b = room(FILE + DIRTY)
+    gpu.regs_defaults(a)
+    let _ = Ref.call(defaults, b, 0, 0, 0, 0)
+    t.same("defaults: first word that differs", first_difference(a, b, FILE / 8), FILE / 8)
+    let r = Random.new(0x5eed)
+    let commands = room(0x100_0000)
+    for round in 0u64..2000 {
+        let s = Stream { at: commands, words: 0 }
+        anything(mut s, mut r, 2000)
+        // Some buffers end in the middle of a packet.
+        let count = s.words - r.below(3)
+        let dirty = if round % 4 == 3 { 0 } else { FILE }
+        let ours = gpu.pm4_replay(a, commands, count, round, if dirty == 0 { 0 } else { a + dirty })
+        let theirs = Ref.call(replay, b, commands, count.to_u64(), round, if dirty == 0 { 0 } else { b + dirty })
+        t.same("checksum of buffer $round", ours, theirs)
+        t.same("buffer $round: first word that differs", first_difference(a, b, (FILE + DIRTY) / 8), (FILE + DIRTY) / 8)
+        // The flag's 7 bytes of padding are C++'s own.
+        for i in 0..DIRTY / 8 { guest.w64(a + FILE + i * 8, 0); guest.w64(b + FILE + i * 8, 0) }
+    }
+    let s = Stream { at: commands, words: 0 }
+    like_the_game(mut s, mut r, 280)
+    let packets: u64 = 280 * 26
+    let rounds: u64 = 300
+    let ours: u64 = 0
+    let theirs: u64 = 0
+    // In turn, so that both see the same clock speed.
+    for half in 0u64..10 {
+        let t0 = std.perf.now_ns()
+        for i in 0..rounds { t.checks += gpu.pm4_replay(a, commands, s.words, i, a + FILE) & 0 }
+        let t1 = std.perf.now_ns()
+        for i in 0..rounds { let _ = Ref.call(replay, b, commands, s.words.to_u64(), i, b + FILE) }
+        let t2 = std.perf.now_ns()
+        ours += t1 - t0
+        theirs += t2 - t1
+        let _ = half
+    }
+    let n = packets * rounds * 10
+    guest.say("  a packet (${s.words.to_u64() * 10 / packets} tenths of a word on average): Blood ${tenths(ours, n)} ns, C++ ${tenths(theirs, n)} ns")
+    t.same("after the timing", first_difference(a, b, FILE / 8), FILE / 8)
+}
