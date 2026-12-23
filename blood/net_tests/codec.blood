@@ -1,0 +1,132 @@
+/// Packets between players. The same series of keys given and taken back on both sides; what one side writes, both read;
+/// broken packets; what has no random part must be the same bytes.
+namespace net_tests
+
+const CODEC_PLAYERS: u32 = 5
+priv fn codec_player(i: u32) -> u64 { 0x100_007fu64 | (i.to_u64() << 24) | ((0x4a0e + (i.to_u64() % 2)) << 32) }
+
+priv fn codec_fill(mut r: Random, at: u64, n: u64) needs { Os, std.Unsafe } { for i in 0..n { guest.w8(at + i, r.next().to_u8()) } }
+/// One of 6 keys, so that the same come again, as the game's record of 20 bytes.
+priv fn codec_entry(mut r: Random, at: u64) needs { Os, std.Unsafe } {
+    let which = r.below(6)
+    for i in 0u32..16 { guest.w8(at + i.to_u64(), (which * 37 + i * 11).to_u8()) }
+    guest.w16(at + 16, r.next().to_u16())
+    guest.w8(at + 18, r.next().to_u8())
+    guest.w8(at + 19, r.below(3).to_u8())
+}
+
+pub fn codec(mut t: Test) needs { Os, std.Unsafe } {
+    let door_add = t.original("ref_codec_key_add")
+    let door_release = t.original("ref_codec_key_release")
+    let door_remove = t.original("ref_codec_keys_remove")
+    let door_set = t.original("ref_codec_common_set")
+    let door_get = t.original("ref_codec_common_get")
+    let door_id = t.original("ref_codec_id_set")
+    let door_read = t.original("ref_codec_read")
+    let door_write = t.original("ref_codec_write")
+    let door_addresses = t.original("ref_codec_addresses")
+    let r = Random.new(77)
+    let entry = guest.Kernel.calloc(1, 64)
+    let content = guest.Kernel.calloc(1, 0x1_0000)
+    let ours = guest.Kernel.calloc(1, 0x1_1000)
+    let theirs = guest.Kernel.calloc(1, 0x1_1000)
+    let copy = guest.Kernel.calloc(1, 0x1_1000)
+    let read = guest.Kernel.calloc(1, 0x1_1000)
+    let kinds: [u64; 4] = [0u64; 4]
+    net.sock_start()
+    for i in 0..60_000 {
+        let what = "packet $i"
+        let player = codec_player(r.below(CODEC_PLAYERS))
+        // Now and then something about the keys changes.
+        match r.below(24) {
+            0 | 1 => { codec_entry(mut r, entry); net.codec_key_add(player, entry); let _ = Ref.call(door_add, player, entry, 0, 0, 0) },
+            2 => {
+                codec_entry(mut r, entry)
+                let a = net.codec_key_release(player, entry, guest.r8(entry + 19))
+                t.same("$what: released", if a { 1 } else { 0 }, Ref.call(door_release, player, entry, guest.r8(entry + 19).to_u64(), 0, 0) & 255)
+            },
+            3 => if r.below(20) == 0 { let n = r.below(3); net.codec_keys_remove(n.to_u8()); let _ = Ref.call(door_remove, n.to_u64(), 0, 0, 0, 0) },
+            4 | 5 => {
+                codec_entry(mut r, entry)
+                let wildcard = r.below(2)
+                let key = if r.below(3) == 0 { 0 } else { entry }
+                net.codec_common_set(if wildcard == 1 { net.CODEC_WILDCARD } else { net.CODEC_DEFAULT }, key)
+                let _ = Ref.call(door_set, wildcard.to_u64(), key, 0, 0, 0)
+                let a = net.codec_common_get(if wildcard == 1 { net.CODEC_WILDCARD } else { net.CODEC_DEFAULT }, ours)
+                t.same("$what: a common key", if a { 1 } else { 0 }, Ref.call(door_get, wildcard.to_u64(), theirs, 0, 0, 0) & 255)
+                t.same_bytes("$what: the common key", guest.bytes(ours, 16), guest.bytes(theirs, 16))
+            },
+            6 => if r.below(4) == 0 {
+                codec_fill(mut r, entry, 16)
+                if r.below(2) == 0 { net.codec_id_clear(); let _ = Ref.call(door_id, 0, 0, 0, 0, 0) }
+                else { net.codec_id_set(entry); let _ = Ref.call(door_id, entry, 0, 0, 0, 0) }
+            },
+            _ => {},
+        }
+
+        // Both write it.
+        let n: u64 = match r.below(8) { 0 => 0, 1 => r.below(20).to_u64(), 2 => 1 + r.below(64).to_u64() * 16, 3 => if r.below(30) == 0 { r.below(0xf000).to_u64() } else { 1200 }, _ => r.below(1300).to_u64() }
+        codec_fill(mut r, content, n)
+        let kind = 1 + r.below(3)
+        let protection = r.below(4)
+        let from = r.next().to_u16()
+        let to = if r.below(50) == 0 { 0xffffu16 } else { r.next().to_u16() }
+        let a = match kind {
+            1 => net.codec_write_stream(content, n, player, protection, ours),
+            2 => net.codec_write_datagram(from, to, content, n, player, protection, ours),
+            _ => net.codec_write_signaling(content, n, ours),
+        }
+        let b = Ref.call(door_write, kind.to_u64() | (protection.to_u64() << 8) | (from.to_u64() << 32) | (to.to_u64() << 48), content, n, player, theirs)
+        t.same("$what of kind $kind: length", a, b)
+        if a != b { continue }
+        // With encryption 4 bytes are random and all behind them follow.
+        let same = a
+        if (protection & 1) != 0 && kind != 3 { same = if kind == 1 { 2 } else { 6 } }
+        t.same_bytes("$what of kind $kind", guest.bytes(ours, same), guest.bytes(theirs, same))
+
+        // Both read one of the two, whole or broken.
+        let packet = if r.below(2) == 0 { ours } else { theirs }
+        let size = a
+        match r.below(10) {
+            0 => size = r.below(a.to_u32() + 1).to_u64(),
+            1 | 2 => { let at = r.below(std.num.min(a, 20).to_u32()).to_u64(); guest.w8(packet + at, r.next().to_u8()) },
+            3 => { guest.w8(packet + 1, (guest.r8(packet + 1) & 0xf0) | (3 + r.below(9)).to_u8()) },
+            4 => if r.below(3) == 0 { codec_fill(mut r, packet, a); guest.w8(packet, 0xff) },
+            _ => {},
+        }
+        let sender = if r.below(12) == 0 { codec_player(r.below(CODEC_PLAYERS)) } else { player }
+        // The end of the buffer is where the test's page ends: nothing may be read behind a packet's bytes but the cipher's part.
+        let _ = guest.Kernel.fill(copy, 0xa5, size + 80)
+        let _ = guest.Kernel.copy(copy, packet, size)
+        let u = net.codec_read(copy, size, sender)
+        let got = Ref.call(door_read, packet, size, sender, read, entry + 32)
+        kinds[u.kind.to_u64()] += 1
+        t.same("$what of kind $kind: read as", u.kind.to_u64(), got & 255)
+        if u.kind == 0 || (got & 255) == 0 { continue }
+        t.same("$what: ports", u.from.to_u64() | (u.to.to_u64() << 16), got >> 32)
+        t.same_bytes("$what: content", guest.bytes(u.at, u.n), guest.bytes(read, guest.r64(entry + 32)))
+        t.same("$what: behind the packet", guest.r8(copy + size + 16).to_u64(), 0xa5)
+    }
+    guest.say("  read: ${kinds[1]} of streams, ${kinds[2]} for programs, ${kinds[3]} of signaling, ${kinds[0]} refused")
+
+    // More players than the list of addresses holds, all on this PC.
+    for i in 0u64..700 {
+        let player = 0x7fu64 | (((i * 7) % 300) << 16) | (1u64 << 24) | (0x4a0eu64 << 32)
+        t.same("addresses for ${std.text.fmt_hex_u64(player, 1)}", net.codec_addresses(player), Ref.call(door_addresses, player, 0, 0, 0, 0))
+    }
+
+    // Times: a full segment, encrypted and signed.
+    let player = codec_player(1)
+    codec_entry(mut r, entry)
+    net.codec_common_set(net.CODEC_WILDCARD, entry)
+    let _ = Ref.call(door_set, 1, entry, 0, 0, 0)
+    for protection in 0u64..4 {
+        let began = std.perf.now_ns()
+        for _ in 0..20_000 { let _ = net.codec_write_stream(content, 1220, player, protection.to_u32(), ours) }
+        let between = std.perf.now_ns()
+        for _ in 0..20_000 { let _ = Ref.call(door_write, 1 | (protection << 8), content, 1220, player, theirs) }
+        let end = std.perf.now_ns()
+        guest.say("  a packet of 1220 bytes, protection $protection: Blood ${(between - began) / 20_000} ns, C++ ${(end - between) / 20_000} ns")
+    }
+    for p in [entry, content, ours, theirs, copy, read] { guest.Kernel.free(p) }
+}
