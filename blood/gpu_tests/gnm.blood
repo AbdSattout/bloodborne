@@ -1,0 +1,312 @@
+/// libSceGnmDriver: random calls on both sides. Results, command buffers, and what is asked of the command
+/// processor, the video output and the interrupts must be equal. In ref/gnm.cpp these only write that down.
+namespace gpu_tests
+
+@target(os: "windows")
+pub shareable extern service GnmCrew {
+    @c_symbol("bb_gpu_tests_caller") fn caller() -> std.ffi.CFn<u64>;
+    @indirect fn call9(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64) -> u64;
+}
+
+/// Blood's functions, in the order of `functions` in ref/gnm.cpp.
+priv fn gnm_functions() -> Vec<u64> needs { gpu.GnmOwn } {
+    [
+        gpu.GnmOwn.set_ps().raw(), gpu.GnmOwn.update_ps().raw(), gpu.GnmOwn.set_vs().raw(), gpu.GnmOwn.update_vs().raw(),
+        gpu.GnmOwn.set_es().raw(), gpu.GnmOwn.set_gs().raw(), gpu.GnmOwn.update_gs().raw(), gpu.GnmOwn.set_hs().raw(),
+        gpu.GnmOwn.update_hs().raw(), gpu.GnmOwn.set_ls().raw(), gpu.GnmOwn.set_cs().raw(), gpu.GnmOwn.draw_init_200().raw(),
+        gpu.GnmOwn.dispatch_init().raw(), gpu.GnmOwn.set_marker().raw(), gpu.GnmOwn.push_marker().raw(),
+        gpu.GnmOwn.push_color_marker().raw(), gpu.GnmOwn.pop_marker().raw(), gpu.GnmOwn.wait_flip_done().raw(),
+        gpu.GnmOwn.submit_and_flip().raw(), gpu.GnmOwn.submit().raw(), gpu.GnmOwn.submit_done().raw(),
+        gpu.GnmOwn.submits_allowed().raw(), gpu.GnmOwn.ding_dong().raw(), gpu.GnmOwn.map_queue().raw(),
+        gpu.GnmOwn.map_queue_priority().raw(), gpu.GnmOwn.unmap_queue().raw(), gpu.GnmOwn.add_event().raw(),
+        gpu.GnmOwn.delete_event().raw(), gpu.GnmOwn.event_type().raw(), gpu.GnmOwn.tessellation_ring().raw(),
+        gpu.GnmOwn.cu_mask().raw(), gpu.GnmOwn.cu_index().raw(), gpu.GnmOwn.pa_enabled().raw(), gpu.GnmOwn.capturing().raw(),
+        gpu.GnmOwn.capture().raw(), gpu.GnmOwn.validate().raw(), gpu.GnmOwn.flush().raw(), gpu.GnmOwn.status().raw(),
+        gpu.GnmOwn.event_time().raw(), gpu.GnmOwn.set_color_marker().raw(), gpu.GnmOwn.request_flip().raw(),
+        gpu.GnmOwn.gs_ring_sizes().raw(), gpu.GnmOwn.mip_setup().raw(), gpu.GnmOwn.mip_request().raw(), gpu.GnmOwn.mip_stop().raw(),
+    ]
+}
+const F_SUBMIT_AND_FLIP: u64 = 18
+const F_SUBMIT: u64 = 19
+const F_SUBMIT_DONE: u64 = 20
+const F_ALLOWED: u64 = 21
+const F_DING_DONG: u64 = 22
+const F_MAP: u64 = 23
+const F_UNMAP: u64 = 25
+const F_ADD_EVENT: u64 = 26
+const F_EVENT_TYPE: u64 = 28
+const F_TESSELLATION: u64 = 29
+const F_CU_MASK: u64 = 30
+const F_FLUSH: u64 = 36
+
+const GNM_BUFFERS: u64 = 0x10_0000
+/// One side: its functions, its command buffers and its record.
+priv struct Gnm { functions: Vec<u64>, at: u64, log: u64 }
+
+/// An argument: a number, or an address in the side's own command buffers.
+@derive(Copy)
+priv struct GnmArg { v: u64, mine: bool }
+priv fn gnm_n(v: u64) -> GnmArg { GnmArg { v: v, mine: false } }
+priv fn gnm_at(offset: u64) -> GnmArg { GnmArg { v: offset, mine: true } }
+
+priv fn Gnm.call(g: Gnm, f: u64, args: [GnmArg]) -> u64 needs { Os, std.Unsafe } {
+    let a: [u64; 9] = [0u64; 9]
+    for i in 0..args.len() { a[i] = if args[i].mine { g.at + args[i].v } else { args[i].v } }
+    let result = GnmCrew.call9(g.functions[f], a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8])
+    if f == F_TESSELLATION { result } else if f == F_DING_DONG || f == F_FLUSH { 0 }
+    // Two of the original's functions answer with a bool.
+    else if f == 32 || f == 33 { result & 0xff } else { result & 0xffff_ffff }
+}
+
+/// The same call on both sides.
+priv fn gnm_both(mut t: Test, a: Gnm, b: Gnm, f: u64, args: [GnmArg]) needs { Os, std.Unsafe } {
+    t.same("function $f: result", a.call(f, args), b.call(f, args))
+}
+
+priv fn gnm_records(mut t: Test, what: str, a: Gnm, b: Gnm) needs { Os, std.Unsafe } {
+    let count = guest.r64(a.log)
+    t.same("$what: length of the record", count, guest.r64(b.log))
+    for i in 0..std.num.min(count, 4096) { t.same("$what: record $i", guest.r64(a.log + 8 + i * 8), guest.r64(b.log + 8 + i * 8)) }
+    guest.w64(a.log, 0)
+    guest.w64(b.log, 0)
+}
+
+priv fn gnm_buffers(mut t: Test, what: str, a: Gnm, b: Gnm, bytes: u64) needs { Os, std.Unsafe } {
+    t.same("$what: first 8 bytes that differ", first_difference(a.at, b.at, bytes / 8), bytes / 8)
+}
+
+/// The functions that write packets.
+priv fn gnm_packets(mut t: Test, a: Gnm, b: Gnm) needs { Os, std.Unsafe } {
+    let r = Random.new(0x96e)
+    let regs = guest.Kernel.calloc(1, 64)
+    let text = guest.Kernel.calloc(1, 256)
+    let limits = [0x28u32, 0x28, 0x1d, 0x1d, 0x14, 0x1d, 0x1d, 0x1e, 0x1d, 0x17, 0x19, 0x100, 0x100, 0, 0, 0, 6, 7]
+    for round in 0u64..60_000 {
+        if round % 64 == 0 {
+            for i in 0u64..0x100 { let v = (r.next().to_u64() << 32) | r.next().to_u64(); guest.w64(a.at + i * 8, v); guest.w64(b.at + i * 8, v) }
+        }
+        for i in 0u64..16 { guest.w32(regs + i * 4, r.next()) }
+        if r.below(40) != 0 { guest.w32(regs + 4, 0) }
+        let f = r.below(18).to_u64()
+        let size = limits[f]
+        let more = r.next()
+        // Modifiers: none, only the bits that are allowed, now and then any.
+        let modifier = match r.below(40) { 0 => more, x if x < 16 => more & 0x0300_03c0, x if x < 24 => more & 0x3c0, _ => 0 }
+        let last = modifier
+        if f == 7 || f == 8 { last = more }
+        let source = if r.below(40) == 0 { 0 } else { regs }
+        if f >= 13 && f <= 15 {
+            let length = r.below(100).to_u64()
+            for i in 0..length { guest.w8(text + i, (1 + r.below(255)).to_u8()) }
+            guest.w8(text + length, 0)
+            size = if f == 15 { ((length + 12) >> 2) + ((length + 16) >> 3) * 2 + 2 } else { ((length + 8) >> 2) + ((length + 12) >> 3) * 2 + 2 }.to_u32()
+            source = if source == 0 { 0 } else { text }
+            last = more
+        }
+        if f == 17 { source = r.below(4).to_u64(); last = r.below(16) }
+        if r.below(10) == 0 { size += r.below(3); size -= std.num.min(size, r.below(3)) }
+        let cmd = if r.below(100) == 0 && f != 11 && f != 12 && f != 17 { gnm_n(0) } else { gnm_at(r.below(64).to_u64() * 4) }
+        gnm_both(mut t, a, b, f, [cmd, gnm_n(size.to_u64()), gnm_n(source), gnm_n(last.to_u64())])
+        gnm_buffers(mut t, "round $round, function $f, size $size", a, b, 0x800)
+        if t.bad > 20 { return }
+    }
+    gnm_records(mut t, "packets", a, b)
+}
+
+/// Submissions, flips and compute rings.
+priv fn gnm_submissions(mut t: Test, a: Gnm, b: Gnm) needs { Os, std.Unsafe } {
+    let r = Random.new(0x5b)
+    let world = t.original("ref_gnm_world")
+    let doors = Ref.call(t.original("ref_gnm_doors"), 0, 0, 0, 0, 0)
+    let rings = guest.Kernel.alloc(0, 0x1_0000, 0x3000, 4)
+    let name = guest.cstr("events")
+    let make = Queues { create: gpu.EqueueOwn.create().raw(), delete: 0, wait: 0, add: 0, remove: 0, trigger: 0 }
+    let queue = make.make(name)
+    make.create = t.original("ref_equeue_create")
+    let theirs = make.make(name)
+    let kinds = [0x6875_0777u32, 0x6875_0778, 0x6875_0780, 0x6875_0781, 0x6875_0001]
+    // Which event kinds are on: C++ stops when one is turned on twice.
+    let on: u64 = 0
+    let mapped: u32 = 0
+    // In the side's memory: four buffers of 4 KiB, then the lists of addresses and sizes for draw and constant.
+    let lists: u64 = 0x8000
+    for round in 0u64..60_000 {
+        if round % 100 == 0 {
+            for i in 0u64..0x1000 { let v = (r.next().to_u64() << 32) | r.next().to_u64(); guest.w64(a.at + i * 8, v); guest.w64(b.at + i * 8, v) }
+            let sdk = [0x170_0000u64, 0x200_0071, 0x350_0000, 0x400_0000, 0][r.below(5).to_u64()]
+            let flips = [0u64, 0, 0, 0x8029_0012, 0x8029_0001][r.below(5).to_u64()]
+            let _ = Ref.call(world, 1, flips, sdk, 0, 0)
+            let _ = Ref.call(gpu.GnmOwn.open().raw(), sdk, doors, 0, 0, 0)
+        }
+        let what = r.below(20)
+        match what {
+            x if x < 10 => {
+                let flip = what >= 4
+                let count = 1 + r.below(3).to_u64()
+                for i in 0..count {
+                    let from = [r.below(4).to_u64() * 0x1000 + r.below(16).to_u64() * 4, r.below(4).to_u64() * 0x1000]
+                    let bytes = [if flip { 256 + r.below(0xe00) } else { 1 + r.below(0xf00) }, r.below(0xf00)]
+                    if r.below(100) == 0 { bytes[r.below(2).to_u64()] = [0u32, 0x3f_fffd, 0xffff_ffff][r.below(3).to_u64()] }
+                    for side in [a.at, b.at] {
+                        guest.w64(side + lists + i * 8, side + from[0])
+                        guest.w32(side + lists + 0x100 + i * 4, bytes[0])
+                        guest.w64(side + lists + 0x200 + i * 8, if from[1] == 0x3000 { 0 } else { side + from[1] })
+                        guest.w32(side + lists + 0x300 + i * 4, if from[1] == 0x3000 { 0 } else { bytes[1] })
+                    }
+                    if flip && i == count - 1 && bytes[0] >= 256 && bytes[0] <= 0x3f_fffc {
+                        let kind = kinds[r.below(5).to_u64()]
+                        let words: [u32; 7] = [0xc03e_1000, kind, r.next() & 0xffff_fffc, r.next(), r.next(), r.next(), r.next()]
+                        if kind != 0x6875_0778 { words[2] |= r.below(4) }
+                        for side in [a.at, b.at] {
+                            for k in 0u64..7 { guest.w32(side + from[0] + (bytes[0] / 4 - 64).to_u64() * 4 + k * 4, words[k]) }
+                        }
+                    }
+                }
+                let args = [gnm_n(count), gnm_at(lists), gnm_at(lists + 0x100), gnm_at(lists + 0x200), gnm_at(lists + 0x300), gnm_n(r.below(3).to_u64()), gnm_n(r.below(8).to_u64()),
+                    gnm_n(r.below(3).to_u64()), gnm_n(r.next().to_u64() << 20)]
+                match r.below(100) {
+                    0 => args[1] = gnm_n(0),
+                    1 => args[2] = gnm_n(0),
+                    2 => args[3] = gnm_n(0),
+                    x if x >= 3 && x < 20 => args[4] = gnm_n(0),
+                    x if x >= 20 && x < 35 => { args[3] = gnm_n(0); args[4] = gnm_n(0) },
+                    // Nothing to submit: only without a flip.
+                    35 => if !flip { args[0] = gnm_n(0) },
+                    _ => {},
+                }
+                // Null constant buffers with sizes are the game's mistake: C++ stops on some of them, too.
+                if !flip && args[3].v == 0 && !args[3].mine { args[4] = gnm_n(0) }
+                gnm_both(mut t, a, b, if flip { F_SUBMIT_AND_FLIP } else { F_SUBMIT }, args)
+            },
+            10 | 11 => { gnm_both(mut t, a, b, F_SUBMIT_DONE, []); gnm_both(mut t, a, b, F_ALLOWED, []) },
+            12 | 13 | 14 => gnm_both(mut t, a, b, F_DING_DONG, [gnm_n(r.below(mapped + 1).to_u64()), gnm_n((r.below(9) * 64).to_u64())]),
+            15 => {
+                let good = r.below(4) != 0
+                if good && mapped >= 56 { continue }
+                let args = [gnm_n(r.below(7).to_u64()), gnm_n(r.below(8).to_u64()), gnm_n(rings + r.below(16).to_u64() * 256), gnm_n(512), gnm_n(0)]
+                if !good {
+                    match r.below(5) { 0 => args[0].v = 7, 1 => args[1].v = 8, 2 => args[2].v += 8, 3 => args[3].v = [0u64, 3, 513][r.below(3).to_u64()], _ => {} }
+                }
+                args[4] = gnm_at(lists + 0x400 + r.below(16).to_u64() * 4 + (if good { 0 } else { 1 }))
+                gnm_both(mut t, a, b, F_MAP + r.below(2).to_u64(), args)
+                if good { mapped += 1 }
+            },
+            // The last one, so that the next to come gets its place.
+            16 => if mapped > 3 { gnm_both(mut t, a, b, F_UNMAP, [gnm_n(mapped.to_u64())]); mapped -= 1 },
+            17 => {
+                let id = [0u64, 1, 5, 6, 0x40, 8][r.below(6).to_u64()]
+                let bit = 1u64 << (id & 31)
+                let f = F_ADD_EVENT + (if on & bit != 0 { 1 } else { 0 })
+                let ok = r.below(8) != 0
+                if ok { on ^= bit }
+                t.same("event $id: result", a.call(f, [gnm_n(if ok { queue } else { 5 }), gnm_n(id), gnm_n(round)]), b.call(f, [gnm_n(if ok { theirs } else { 5 }), gnm_n(id), gnm_n(round)]))
+            },
+            18 => { guest.w64(a.at + lists + 0x510, round); guest.w64(b.at + lists + 0x510, round); gnm_both(mut t, a, b, F_EVENT_TYPE, [gnm_at(lists + 0x500)]) },
+            _ => {
+                let f = 30 + r.below(15).to_u64()
+                gnm_both(mut t, a, b, f, [gnm_n(0), gnm_n(r.next().to_u64())])
+            },
+        }
+        gnm_records(mut t, "round $round, kind $what", a, b)
+        // The lists hold each side's own addresses.
+        gnm_buffers(mut t, "round $round, kind $what", a, b, lists)
+        t.same("round $round: place read by the rings", first_difference(a.at + lists + 0x400, b.at + lists + 0x400, 16), 16)
+        if t.bad > 20 { return }
+    }
+    t.same("tessellation ring", a.call(F_TESSELLATION, []), 0x7_f000_0000)
+    guest.w64(a.log, 0)
+    guest.w64(b.log, 0)
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_tests_caller")
+pub fn gnm_caller(j: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, Ref } { let _ = Ref.call(guest.r64(j), 1, guest.r64(j + 8), guest.r64(j + 16), 0, 0); guest.store64(j + 24, 1); 0 } }
+}
+
+/// After the end of a frame whose work is not done, a submission waits for the GPU's interrupt.
+priv fn gnm_waits(mut t: Test, a: Gnm, b: Gnm) needs { Os, std.Unsafe } {
+    let world = t.original("ref_gnm_world")
+    let _ = Ref.call(world, 0, 0, 0x200_0071, 0, 0)
+    let _ = Ref.call(gpu.GnmOwn.open().raw(), 0x200_0071, Ref.call(t.original("ref_gnm_doors"), 0, 0, 0, 0, 0), 0, 0, 0)
+    let idle = [gpu.GnmOwn.idle().raw(), t.original("ref_gnm_idle")]
+    for k in 0u64..2 {
+        let g = if k == 0 { a } else { b }
+        let _ = g.call(F_SUBMIT_DONE, [])
+        t.same("submissions allowed while the GPU works", g.call(F_ALLOWED, []), 0)
+        let jobs: Vec<u64> = []
+        for i in 0u64..3 {
+            guest.w64(g.at + 0x8000 + i * 8, g.at)
+            guest.w32(g.at + 0x8100 + i * 4, 64)
+            let j = guest.Kernel.calloc(1, 40)
+            guest.w64(j, g.functions[F_SUBMIT])
+            guest.w64(j + 8, g.at + 0x8000 + i * 8)
+            guest.w64(j + 16, g.at + 0x8100 + i * 4)
+            guest.w64(j + 32, bridge.Win.thread(0, 0, GnmCrew.caller(), j, 0, 0))
+            jobs.push(j)
+        }
+        guest.Kernel.sleep(60)
+        for j in jobs { t.same("a submission before its time", guest.load64(j + 24), 0) }
+        let _ = Ref.call(idle[k], 0, 0, 0, 0, 0)
+        for j in jobs {
+            if bridge.Win.wait(guest.r64(j + 32), 20_000) != 0 { guest.halt("a submission does not go on") }
+            let _ = bridge.Win.close(guest.r64(j + 32))
+        }
+        t.same("submissions allowed when it is idle", g.call(F_ALLOWED, []), 1)
+    }
+    gnm_records(mut t, "waiting submissions", a, b)
+    let _ = Ref.call(world, 1, 0, 0x200_0071, 0, 0)
+}
+
+priv fn gnm_speed(t: Test, a: Gnm, b: Gnm) needs { Os, std.Unsafe } {
+    let regs = guest.Kernel.calloc(1, 64)
+    let count: u64 = 2_000_000
+    let best = [0xffff_ffff_ffffu64, 0xffff_ffff_ffff, 0xffff_ffff_ffff, 0xffff_ffff_ffff]
+    let vs = a.functions[2]
+    let ps = a.functions[0]
+    let shaders = t.original("ref_gnm_shaders")
+    for i in 0u64..2 {
+        let g = if i == 0 { a } else { b }
+        guest.w64(g.at + 0x8000, g.at)
+        guest.w32(g.at + 0x8100, 4)
+    }
+    for _ in 0u32..5 {
+        let start = equeue_now_ns()
+        for _ in 0..count {
+            let _ = Ref.call(vs, a.at, 0x1d, regs, 0, 0)
+            let _ = Ref.call(ps, a.at + 0x100, 0x28, regs, 0, 0)
+        }
+        best[0] = std.num.min(best[0], equeue_now_ns() - start)
+        start = equeue_now_ns()
+        let _ = Ref.call(shaders, b.at, regs, regs, count, 0)
+        best[1] = std.num.min(best[1], equeue_now_ns() - start)
+        for i in 0u64..2 {
+            let g = if i == 0 { a } else { b }
+            let f = g.functions[F_SUBMIT]
+            start = equeue_now_ns()
+            for _ in 0..count { let _ = Ref.call(f, 1, g.at + 0x8000, g.at + 0x8100, 0, 0) }
+            best[2 + i] = std.num.min(best[2 + i], equeue_now_ns() - start)
+        }
+    }
+    let allowed = a.functions[F_ALLOWED]
+    let start = equeue_now_ns()
+    for _ in 0..count { let _ = Ref.call(allowed, 0, 0, 0, 0, 0) }
+    guest.say("  a call alone ${tenths(equeue_now_ns() - start, count)} ns")
+    guest.say("  a vertex and a pixel shader ${tenths(best[0], count)} ns, C++ ${tenths(best[1], count)}; a submission without the command processor ${tenths(best[2], count)} ns, C++ ${tenths(best[3], count)}")
+}
+
+pub fn gnm(mut t: Test) needs { Os, std.Unsafe } {
+    let log = t.original("ref_gnm_log")
+    let function = t.original("ref_gnm_function")
+    let a = Gnm { functions: gnm_functions(), at: room(GNM_BUFFERS), log: 0 }
+    let b = Gnm { functions: [Ref.call(function, i, 0, 0, 0, 0) for i in 0u64..45], at: room(GNM_BUFFERS), log: 0 }
+    a.log = Ref.call(log, 1, a.at, 0, 0, 0)
+    b.log = Ref.call(log, 0, b.at, 0, 0, 0)
+    let _ = Ref.call(t.original("ref_gnm_world"), 1, 0, 0x200_0071, 0, 0)
+    let _ = Ref.call(gpu.GnmOwn.open().raw(), 0x200_0071, Ref.call(t.original("ref_gnm_doors"), 0, 0, 0, 0, 0), 0, 0, 0)
+    gnm_packets(mut t, a, b)
+    gnm_submissions(mut t, a, b)
+    gnm_waits(mut t, a, b)
+    // With the log on, only its lines are of interest: each call's come twice, from Blood and from C++.
+    if guest.env("BB_GPU_LOG").is_none() { gnm_speed(t, a, b) }
+}

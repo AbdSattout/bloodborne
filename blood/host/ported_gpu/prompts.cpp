@@ -1,5 +1,5 @@
 // shim/bbport_prompts.cpp and bbport_prompt_icons.cpp are gpu/prompts.blood and gpu/prompt_icons.blood now. What
-// they need of C++: the font (stb_truetype stays C), the hash, the setting and the game's memory.
+// they need of C++: the font (stb_truetype stays C), the hash and the game's memory.
 #include <xxhash.h>
 #include "port_gpu.h"
 #include "bbport_prompts.h"
@@ -57,7 +57,6 @@ unsigned char *bb_gpu_prompts_font_bitmap(float scale, float shift, int point, i
 void bb_gpu_prompts_font_free(unsigned char *bitmap) { stbtt_FreeBitmap(bitmap, nullptr); }
 
 u64 bb_gpu_prompts_hash(const void *at, u64 bytes) { return XXH3_64bits(at, bytes); }
-const void *bb_gpu_prompts_setting() { return &BbSettings::Get().button_prompts; }
 static_assert(sizeof(BbSettings::Get().button_prompts) == 4 && BbSettings::PromptsAuto == 0 && BbSettings::PromptsSwitch == 4);
 int bb_gpu_prompts_mapped(u64 at, u64 bytes) { return Core::Memory::Instance()->IsValidMapping(at, bytes); }
 void bb_gpu_prompts_invalidate(u64 at, u64 bytes) { Core::Memory::Instance()->InvalidateMemory(at, bytes); }

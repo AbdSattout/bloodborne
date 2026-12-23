@@ -1,0 +1,184 @@
+/// Vulkan's views and samplers from the game's: image_view.cpp and sampler.cpp.
+namespace gpu
+
+const IMAGE_DEPTH: u32 = vk.IMAGE_ASPECT_DEPTH_BIT
+const IMAGE_STENCIL: u32 = vk.IMAGE_ASPECT_STENCIL_BIT
+
+pub fn image_type_name(kind: u64) -> str {
+    match kind {
+        0 => "Invalid", 8 => "Color1D", 9 => "Color2D", 10 => "Color3D", 11 => "Cube", 12 => "Color1DArray",
+        13 => "Color2DArray", 14 => "Color2DMsaa", 15 => "Color2DMsaaArray", _ => "",
+    }
+}
+
+priv fn image_view_type(kind: u64) -> u32 needs { guest.Sys } {
+    match kind {
+        TYPE_1D => vk.IMAGE_VIEW_TYPE_1D, TYPE_1D_ARRAY => vk.IMAGE_VIEW_TYPE_1D_ARRAY,
+        TYPE_2D | TYPE_MSAA => vk.IMAGE_VIEW_TYPE_2D, TYPE_2D_ARRAY => vk.IMAGE_VIEW_TYPE_2D_ARRAY,
+        TYPE_3D => vk.IMAGE_VIEW_TYPE_3D,
+        _ => { unreachable("image_view.cpp:29 ConvertImageViewType", ""); 0 }
+    }
+}
+
+/// Whether an image of this type can be seen as that view.
+priv fn image_view_fits(view: u64, image: u64) -> bool {
+    match view {
+        TYPE_1D | TYPE_1D_ARRAY => image == TYPE_1D,
+        TYPE_3D => image == TYPE_3D,
+        _ => image == TYPE_2D || image == TYPE_3D,
+    }
+}
+
+/// The formats a T# has for reading depth, and for reading stencil.
+@inline priv fn image_reads_depth(f: u32) -> bool {
+    f == vk.FORMAT_D32_SFLOAT || f == vk.FORMAT_R32_SFLOAT || f == vk.FORMAT_R32_UINT || f == vk.FORMAT_D16_UNORM || f == vk.FORMAT_R16_UNORM
+}
+@inline priv fn image_reads_stencil(f: u32) -> bool { f == vk.FORMAT_S8_UINT || f == vk.FORMAT_R8_UINT || f == vk.FORMAT_R8_UNORM }
+
+pub fn image_name(kind: u32, handle: u64, name: str) needs { vk.Sys } {
+    if !vk.has(vk.AT_SET_DEBUG_UTILS_OBJECT_NAME_EXT) { return }
+    let text = guest.cstr(name)
+    let s = vk.Scratch.new(64)
+    let at = s.put(vk.DebugUtilsObjectNameInfoEXT { object_type: kind, object_handle: handle, p_object_name: text })
+    let _ = vk.set_debug_utils_object_name_ext(device(), at)
+    guest.Kernel.free(at)
+    guest.Kernel.free(text)
+}
+
+/// The Vulkan view for a VIEW of an IMAGE. `instance` is C++'s; `min_lod`: the device has views with a minimal LOD.
+@overflow(wrap) pub fn image_view_make(instance: u64, view: u64, image: u64, min_lod: bool) -> u64 needs { vk.Sys, ImageCpp } {
+    let storage = guest.r8(view + VIEW_IS_STORAGE) != 0
+    let usage = guest.r32(image + IMAGE_USAGE_FLAGS)
+    if !storage { usage &= ~vk.IMAGE_USAGE_STORAGE_BIT }
+    let level = guest.r32(view + VIEW_RANGE_BASE_LEVEL)
+    let levels = guest.r32(view + VIEW_RANGE_EXTENT_LEVELS)
+    let layer = guest.r32(view + VIEW_RANGE_BASE_LAYER)
+    let layers = guest.r32(view + VIEW_RANGE_EXTENT_LAYERS)
+    let s = vk.Scratch.new(512)
+    let start = s.room(0)
+    let next: u64 = 0
+    let lod = guest.r32(view + VIEW_MIN_LOD)
+    if lod != 0 && min_lod {
+        let last = (level + levels - 1).to_f32()
+        next = s.put(vk.ImageViewMinLodCreateInfoEXT { min_lod: std.num.min(lod.to_f32() / 256.0, last) })
+    }
+    // A shader reads a depth buffer through a T# with a colour format.
+    let format = guest.r32(view + VIEW_FORMAT)
+    let aspect = guest.r32(image + IMAGE_ASPECT_MASK)
+    let has = aspect
+    if has & IMAGE_DEPTH != 0 && image_reads_depth(format) {
+        format = guest.r32(image + IMAGE_INFO + INFO_PIXEL_FORMAT)
+        aspect = IMAGE_DEPTH
+    }
+    if has & IMAGE_STENCIL != 0 && image_reads_stencil(format) {
+        format = guest.r32(image + IMAGE_INFO + INFO_PIXEL_FORMAT)
+        aspect = IMAGE_STENCIL
+    }
+    // Nothing writes sRGB to a storage image, and AMD's driver loses the device over such a view: UNORM has the same bytes.
+    if storage {
+        format = match format {
+            vk.FORMAT_R8G8B8A8_SRGB => vk.FORMAT_R8G8B8A8_UNORM, vk.FORMAT_B8G8R8A8_SRGB => vk.FORMAT_B8G8R8A8_UNORM,
+            vk.FORMAT_A8B8G8R8_SRGB_PACK32 => vk.FORMAT_A8B8G8R8_UNORM_PACK32, vk.FORMAT_R8_SRGB => vk.FORMAT_R8_UNORM,
+            vk.FORMAT_R8G8_SRGB => vk.FORMAT_R8G8_UNORM, _ => format,
+        }
+    }
+    let kind = guest.r64(view + VIEW_TYPE)
+    let of = guest.r64(image + IMAGE_INFO + INFO_TYPE)
+    let ci = s.put(vk.ImageViewCreateInfo {
+        p_next: s.put(vk.ImageViewUsageCreateInfo { p_next: next, usage: usage })
+        image: guest.r64(guest.r64(image + IMAGE_BACKING) + BACKING_IMAGE + UNIQUE_IMAGE_IMAGE)
+        view_type: image_view_type(kind)
+        format: ImageCpp.supported_format(instance, format, guest.r64(image + IMAGE_FORMAT_FEATURES))
+        components: std.ffi.Ptr.from_raw<vk.ComponentMapping>(view + VIEW_MAPPING).read()
+        subresource_range: vk.ImageSubresourceRange { aspect_mask: aspect, base_mip_level: level, level_count: levels, base_array_layer: layer, layer_count: layers }
+    })
+    if !image_view_fits(kind, of) {
+        log_error("Render.Vulkan", "image_view.cpp:161 ImageView", "image view type ${image_type_name(kind)} is incompatible with image type ${image_type_name(of)}")
+    }
+    let out = s.room(8)
+    let result = vk.create_image_view(device(), ci, 0, out)
+    if result != vk.SUCCESS { image_failed("image_view.cpp:166 ImageView", "Failed to create image view: ", result) }
+    let handle = guest.r64(out)
+    guest.Kernel.free(start)
+    let info = image + IMAGE_INFO
+    let which = if aspect & IMAGE_DEPTH != 0 { "Depth" } else if aspect & IMAGE_STENCIL != 0 { "Stencil" } else { "Color" }
+    image_name(vk.OBJECT_TYPE_IMAGE_VIEW, handle,
+        "ImageView ${image_size_text(info)} ${image_place_text(info)} $level:${level + levels - 1} $layer:${layer + layers - 1} ($which)")
+    handle
+}
+
+/// Its place in the game's memory.
+priv fn image_place_text(info: u64) -> str needs { std.Unsafe } {
+    "${image_hex(guest.r64(info + INFO_GUEST_ADDRESS))}:${image_hex(guest.r32(info + INFO_GUEST_SIZE).to_u64())}"
+}
+
+priv fn image_size_text(info: u64) -> str needs { std.Unsafe } {
+    "${guest.r32(info + INFO_SIZE_WIDTH)}x${guest.r32(info + INFO_SIZE_HEIGHT)}x${guest.r32(info + INFO_SIZE_DEPTH)}"
+}
+
+@cold pub fn image_failed(at: str, what: str, result: i32) needs { ImageSys } {
+    assert_failed(at, "$what${image_text(IMAGE_TEXT_RESULT, (result.to_i64() & 0xffff_ffff).to_u64())}")
+}
+
+/// What the device can do about samplers.
+pub struct ImageSampling { pub anisotropy: bool, pub custom_border: bool, pub max_anisotropy: f32, pub max_lod_bias: f32 }
+
+const ANISOTROPY: [f32; 5] = [1.0, 2.0, 4.0, 8.0, 16.0]
+
+/// The Vulkan sampler for an S# at `sharp`. `borders`: the game's table of border colours. `compare`: for a shader
+/// that compares depths.
+pub fn image_sampler(sharp: u64, borders: u64, compare: bool, extra_bias: f32, can: ImageSampling) -> u64 needs { vk.Sys, ImageCpp } {
+    let w0 = guest.r64(sharp)
+    let w1 = guest.r64(sharp + 8)
+    let mag = ((w1 >> 20) & 3).to_u32()
+    let min = ((w1 >> 22) & 3).to_u32()
+    // Filters 2 and 3 are the anisotropic ones.
+    let anisotropic = can.anisotropy && (mag >= 2 || min >= 2)
+    let most: f32 = 1.0
+    if anisotropic {
+        let ratio = (w0 >> 9) & 7
+        if ratio > 4 { unreachable("resource.h:494 MaxAniso", "") }
+        most = std.num.max(1.0f32, std.num.min(ANISOTROPY[ratio], can.max_anisotropy))
+    }
+    let border = vk_border_color((w1 >> 62).to_u32())
+    if border == vk.BORDER_COLOR_FLOAT_CUSTOM_EXT && !can.custom_border {
+        log_warning("Render.Vulkan", "sampler.cpp:23 Sampler", "Custom border color is not supported, falling back to black")
+        border = vk.BORDER_COLOR_FLOAT_OPAQUE_BLACK
+    }
+    let s = vk.Scratch.new(256)
+    let start = s.room(0)
+    let next: u64 = 0
+    if border == vk.BORDER_COLOR_FLOAT_CUSTOM_EXT {
+        let at = ((borders & 0xff_ffff_ffff) << 8) + ((w1 >> 32) & 0xfff) * 16
+        next = s.put(vk.SamplerCustomBorderColorCreateInfoEXT {
+            custom_border_color: [guest.r32(at), guest.r32(at + 4), guest.r32(at + 8), guest.r32(at + 12)]
+            format: vk.FORMAT_R32G32B32A32_SFLOAT
+        })
+    }
+    // 14 bits with a sign, 8 of them after the point.
+    let bias = (((w1 & 0x3fff) ^ 0x2000).to_i64() - 0x2000).to_f32() / 256.0 + extra_bias
+    let out = s.room(8)
+    let ci = s.put(vk.SamplerCreateInfo {
+        p_next: next
+        mag_filter: vk_filter(mag)
+        min_filter: vk_filter(min)
+        mipmap_mode: vk_mip_mode(((w1 >> 26) & 3).to_u32())
+        address_mode_u: vk_address_mode((w0 & 7).to_u32())
+        address_mode_v: vk_address_mode(((w0 >> 3) & 7).to_u32())
+        address_mode_w: vk_address_mode(((w0 >> 6) & 7).to_u32())
+        mip_lod_bias: std.num.max(-can.max_lod_bias, std.num.min(bias, can.max_lod_bias))
+        anisotropy_enable: if anisotropic { 1 } else { 0 }
+        max_anisotropy: most
+        // The PS4 compares per instruction; in Vulkan a plain read of a sampler that compares is undefined.
+        compare_enable: if compare { 1 } else { 0 }
+        compare_op: vk_depth_compare(((w0 >> 12) & 7).to_u32())
+        min_lod: ((w0 >> 32) & 0xfff).to_f32() / 256.0
+        max_lod: ((w0 >> 44) & 0xfff).to_f32() / 256.0
+        border_color: border
+    })
+    let result = vk.create_sampler(device(), ci, 0, out)
+    if result != vk.SUCCESS { image_failed("sampler.cpp:68 Sampler", "Failed to create sampler: ", result) }
+    let handle = guest.r64(out)
+    guest.Kernel.free(start)
+    handle
+}

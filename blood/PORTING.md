@@ -57,12 +57,16 @@ From `blood/`, in Git Bash. `MAIN` is `/s/dev/blood-borne`, which has the built 
     # C side in seconds, with the graphics libraries of the main checkout:
     BB="$(cygpath -m /s/dev/blood-borne/blood)"
     (cd .. && /s/dev/blood-borne/.local/toolchain/sh.sh "BB_BUILT=$BB bash blood/host/quick.sh")
-    blood build tests.main -o out/bin/bb-tests.exe --release --lto full
+    blood build tests.main -o out/bin/bb-tests.exe --release --lto thin
     cp -u /s/dev/blood-borne/blood/out/ref/bbref.dll out/bin/
     (cd out/bin && ./bb-tests.exe bbref.dll x)
-    blood build loader.main -o out/bin/bb-blood.exe --release --lto full
+    blood build loader.main -o out/bin/bb-blood.exe --release --lto thin
     # The real game, by script; one at a time on this PC, it waits for its turn (about 2 minutes each):
     bash /s/dev/blood-borne/.local/game.sh "$PWD" 40      # then look at out/game/sheet.png
+
+`--lto thin` matters: without it the null check behind every `guest.r64` stays a call in larger programs. Never use
+`--lto full`: the standard library declares `strlen` as a function of a pointer that only reads, ours takes a number, and
+when both meet in one module the optimizer keeps old lengths across writes.
 
 A new checkout has no submodules and needs none. `quick.sh ref` rebuilds the reference DLL (main
 checkout only).

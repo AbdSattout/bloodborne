@@ -35,11 +35,11 @@ work="dist/$version"
 [[ ! -e "$work" ]] || { echo "$work is already there." >&2; exit 1; }
 mkdir -p "$work/app/game" "$work/packed" "$work/release"
 
-blood build launcher.main -o "$work/app/BloodborneBlood.exe" --release --lto full
+blood build launcher.main -o "$work/app/BloodborneBlood.exe" --release --lto thin
 python tools/finish.py "$work/app/BloodborneBlood.exe" "blood-borne" "$version" --window
-blood build loader.main -o "$work/app/game/bb-blood.exe" --release --lto full
+blood build loader.main -o "$work/app/game/bb-blood.exe" --release --lto thin
 python tools/finish.py "$work/app/game/bb-blood.exe" "blood-borne: the game" "$version"
-blood build prep.main -o "$work/app/game/bb-prep.exe" --release --lto full
+blood build prep.main -o "$work/app/game/bb-prep.exe" --release --lto thin
 python tools/finish.py "$work/app/game/bb-prep.exe" "blood-borne: preparing the game" "$version"
 cp -- out/bin/*.dll "$work/app/game/"
 rm -f "$work/app/game/"{bbref,padref}.dll

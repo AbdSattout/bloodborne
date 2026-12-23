@@ -1,0 +1,303 @@
+/// Event queues: the same calls on both sides must give the same events; threads that wait must wake once per
+/// event, in time, and not before.
+namespace gpu_tests
+
+@target(os: "windows")
+pub shareable extern service EqueueCrew {
+    @c_symbol("bb_gpu_tests_waiter") fn waiter() -> std.ffi.CFn<u64>;
+}
+
+/// One side: its functions in the C convention.
+@derive(Copy)
+pub struct Queues { pub create: u64, pub delete: u64, pub wait: u64, pub add: u64, pub remove: u64, pub trigger: u64 }
+
+pub fn Queues.make(q: Queues, name: u64) -> u64 needs { Os, std.Unsafe } {
+    let out = guest.Kernel.calloc(1, 8)
+    defer guest.Kernel.free(out)
+    if Ref.call(q.create, out, name, 0, 0, 0) & 0xffff_ffff != 0 { guest.halt("no event queue") }
+    guest.r64(out)
+}
+priv fn Queues.put(q: Queues, eq: u64, ident: u64, filter: u32, flags: u32, udata: u64) -> u64 needs { Os, std.Unsafe } {
+    if q.add != 0 { return Ref.call(q.add, eq, ident, filter.to_u64(), flags.to_u64(), udata) & 0xffff_ffff }
+    let at = gpu.equeue_find(eq)
+    if at == 0 { return 9 }
+    gpu.equeue_add(at, ident, filter, flags, 0, udata)
+    1
+}
+priv fn Queues.take(q: Queues, eq: u64, ident: u64, filter: u32) -> u64 needs { Os, std.Unsafe } {
+    if q.remove != 0 { return Ref.call(q.remove, eq, ident, filter.to_u64(), 0, 0) & 0xffff_ffff }
+    let at = gpu.equeue_find(eq)
+    if at == 0 { 9 } else if gpu.equeue_remove(at, ident, filter) { 1 } else { 0 }
+}
+priv fn Queues.fire(q: Queues, eq: u64, ident: u64, filter: u32, data: u64) -> u64 needs { Os, std.Unsafe } {
+    if q.trigger != 0 { return Ref.call(q.trigger, eq, ident, filter.to_u64(), data, 0) & 0xffff_ffff }
+    let at = gpu.equeue_find(eq)
+    if at == 0 { 9 } else if gpu.equeue_trigger(at, ident, filter, data) { 1 } else { 0 }
+}
+
+priv fn equeue_note_events(mut log: Vec<u64>, q: Queues, eq: u64, room: u64, num: u32, limit: u64) needs { Os, std.Unsafe } {
+    let _ = guest.Kernel.fill(room, 0x55, 640)
+    log.push(Ref.call(q.wait, eq, room + 16, num.to_u64(), room, limit) & 0xffff_ffff)
+    log.push(guest.r32(room).to_u64())
+    for i in 0u64..19 {
+        let e = room + 16 + i * 32
+        log.push(guest.r64(e))
+        log.push(guest.r64(e + 8))
+        // The video output's events have the time in 12 bits.
+        log.push(if guest.r16(e + 8) == 0xfff3 { guest.r64(e + 16) & 0xffff_ffff_ffff_f000 } else { guest.r64(e + 16) })
+        log.push(guest.r64(e + 24))
+    }
+}
+
+priv fn equeue_series(q: Queues) -> Vec<u64> needs { Os, std.Unsafe } {
+    let log: Vec<u64> = []
+    let room = guest.Kernel.calloc(1, 1024)
+    let zero = room + 800
+    let wait = room + 808
+    guest.w32(wait, 1500)
+    let name = guest.cstr("a queue")
+    for n in [name, 0, guest.cstr("12345678901234567890123456789012"), guest.cstr("123456789012345678901234567890123"), guest.cstr("")] {
+        guest.w64(room, 0x77)
+        log.push(Ref.call(q.create, room, n, 0, 0, 0) & 0xffff_ffff)
+        log.push(guest.r64(room))
+    }
+    log.push(Ref.call(q.create, 0, name, 0, 0, 0) & 0xffff_ffff)
+    let eq = q.make(name)
+    let high = eq | 0x7_0000_0000
+    for bad in [0u64, 0x3_ffff, eq + 1, 0xffff_ffff_ffff_ffff] {
+        equeue_note_events(mut log, q, bad, room, 1, zero)
+        log.push(Ref.call(q.delete, bad, 0, 0, 0, 0) & 0xffff_ffff)
+        log.push(q.put(bad, 1, gpu.EVENTS_GRAPHICS, 1, 0))
+    }
+    equeue_note_events(mut log, q, eq, room, 1, zero)
+    equeue_note_events(mut log, q, eq, room, 1, wait)
+    equeue_note_events(mut log, q, eq, room, 0, 0)
+    equeue_note_events(mut log, q, eq, room, 0xffff_fff0, 0)
+    log.push(Ref.call(q.wait, eq, 0, 1, room, 0) & 0xffff_ffff)
+    let r = Random.new(0xe0)
+    let queues = [eq, high, q.make(name), q.make(name)]
+    let filters = [gpu.EVENTS_VIDEO_OUT, gpu.EVENTS_VIDEO_OUT, gpu.EVENTS_GRAPHICS, 0xffff]
+    let idents = [6u64, 7, 0x40, 0, 0xfe, 0x106, 0xffff_ffff_ffff_ffff]
+    for step in 0u64..30_000 {
+        let at = queues[r.below(4).to_u64()]
+        let filter = filters[r.below(4).to_u64()]
+        let ident = idents[r.below(7).to_u64()]
+        match r.below(16) {
+            0 | 1 => log.push(q.put(at, ident, filter, [1u32, 1, 0x11, 0x31, 0, 0x8001][r.below(6).to_u64()], step)),
+            2 => log.push(q.take(at, ident, filter)),
+            3 | 4 => equeue_note_events(mut log, q, at, room, 1 + r.below(5), zero),
+            5 => {
+                // With a limit, but an event is there.
+                let _ = q.put(at, 6, gpu.EVENTS_GRAPHICS, 1, step)
+                let _ = q.fire(at, 6, gpu.EVENTS_GRAPHICS, step)
+                equeue_note_events(mut log, q, at, room, 1 + r.below(19), if r.below(2) == 0 { 0 } else { wait })
+            },
+            _ => {
+                let data = if r.below(8) == 0 { 0 } else { (r.next().to_u64() << 32) | (r.next() & 0xff00).to_u64() | (if r.below(4) == 0 { 0x41 } else { ident & 0xff }) }
+                log.push(q.fire(at, ident, filter, data))
+            },
+        }
+    }
+    log.push(Ref.call(q.delete, eq, 0, 0, 0, 0) & 0xffff_ffff)
+    log.push(Ref.call(q.delete, eq, 0, 0, 0, 0) & 0xffff_ffff)
+    equeue_note_events(mut log, q, eq, room, 1, zero)
+    log.push(q.make(name))
+    log
+}
+
+// What a waiting thread is given.
+const WJ_WAIT: u64 = 0
+const WJ_QUEUE: u64 = 8
+const WJ_TIMES: u64 = 16
+const WJ_LIMIT: u64 = 24
+/// Counts itself in here before each wait, and out here after it.
+const WJ_READY: u64 = 32
+const WJ_WOKEN: u64 = 40
+/// Added up: results, numbers of events, their data.
+const WJ_RESULTS: u64 = 48
+const WJ_EVENTS: u64 = 56
+const WJ_DATA: u64 = 64
+const WJ_THREAD: u64 = 72
+const WJ_BYTES: u64 = 80
+
+@target(os: "windows")
+@c_fn("bb_gpu_tests_waiter")
+pub fn equeue_waiter(j: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, Ref } {
+        let room = guest.Kernel.calloc(1, 256)
+        for _ in 0..guest.r64(j + WJ_TIMES) {
+            let _ = guest.add64(guest.r64(j + WJ_READY), 1)
+            let result = Ref.call(guest.r64(j + WJ_WAIT), guest.r64(j + WJ_QUEUE), room + 16, 4, room, guest.r64(j + WJ_LIMIT)) & 0xffff_ffff
+            guest.w64(j + WJ_RESULTS, guest.r64(j + WJ_RESULTS) + result)
+            guest.w64(j + WJ_EVENTS, guest.r64(j + WJ_EVENTS) + guest.r32(room).to_u64())
+            guest.w64(j + WJ_DATA, guest.r64(j + WJ_DATA) + guest.r64(room + 32))
+            let _ = guest.add64(guest.r64(j + WJ_WOKEN), 1)
+        }
+        0
+    } }
+}
+
+/// Starts threads that wait `times` times. `counts` is where they count: ready, woken.
+priv fn equeue_waiters(q: Queues, eq: u64, n: u64, times: u64, limit: u64, counts: u64) -> Vec<u64> needs { Os, std.Unsafe } {
+    let jobs: Vec<u64> = []
+    for _ in 0..n {
+        let j = guest.Kernel.calloc(1, WJ_BYTES)
+        guest.w64(j + WJ_WAIT, q.wait)
+        guest.w64(j + WJ_QUEUE, eq)
+        guest.w64(j + WJ_TIMES, times)
+        guest.w64(j + WJ_LIMIT, limit)
+        guest.w64(j + WJ_READY, counts)
+        guest.w64(j + WJ_WOKEN, counts + 8)
+        guest.w64(j + WJ_THREAD, bridge.Win.thread(0, 0, EqueueCrew.waiter(), j, 0, 0))
+        jobs.push(j)
+    }
+    jobs
+}
+
+priv fn equeue_joined(mut log: Vec<u64>, jobs: Vec<u64>, each: bool) needs { Os, std.Unsafe } {
+    let sums = [0u64, 0, 0]
+    for j in jobs {
+        if bridge.Win.wait(guest.r64(j + WJ_THREAD), 60_000) != 0 { guest.halt("a thread hangs in an event queue") }
+        let _ = bridge.Win.close(guest.r64(j + WJ_THREAD))
+        for k in 0u64..3 { sums[k] += guest.r64(j + WJ_RESULTS + k * 8) }
+        if each { log.push(guest.r64(j + WJ_EVENTS)) }
+        guest.Kernel.free(j)
+    }
+    for k in 0u64..3 { log.push(sums[k]) }
+}
+
+priv fn equeue_reaches(at: u64, value: u64) needs { Os, std.Unsafe } {
+    let tries: u64 = 0
+    while guest.load64(at) < value {
+        guest.pause()
+        tries += 1
+        if tries > 20_000_000_000 { guest.halt("a thread is not woken") }
+    }
+}
+
+pub fn equeue_now_ns() -> u64 needs { Os } {
+    let t: u64 = 0
+    let f: u64 = 1
+    let _ = guest.Kernel.counter(mut t)
+    let _ = guest.Kernel.frequency(mut f)
+    t / f * 1_000_000_000 + t % f * 1_000_000_000 / f
+}
+
+priv fn equeue_threads(q: Queues) -> Vec<u64> needs { Os, std.Unsafe } {
+    let log: Vec<u64> = []
+    let eq = q.make(guest.cstr("threads"))
+    let counts = guest.Kernel.calloc(4, 8)
+    let limit = counts + 16
+    guest.w32(limit, 30_000_000)
+    let _ = q.put(eq, 0x40, gpu.EVENTS_GRAPHICS, 1, 5)
+    // One event wakes one of three; the others go on waiting. Without a limit, then with one.
+    for l in [0u64, limit] {
+        guest.w64(counts, 0)
+        guest.w64(counts + 8, 0)
+        let jobs = equeue_waiters(q, eq, 3, 1, l, counts)
+        equeue_reaches(counts, 3)
+        guest.Kernel.sleep(30)
+        log.push(guest.load64(counts + 8))
+        for k in 1u64..4 {
+            log.push(q.fire(eq, 0x40, gpu.EVENTS_GRAPHICS, k * 100))
+            equeue_reaches(counts + 8, k)
+            guest.Kernel.sleep(20)
+            log.push(guest.load64(counts + 8))
+        }
+        equeue_joined(mut log, jobs, true)
+    }
+    // An event nobody asked for wakes a thread, which goes back to sleep.
+    guest.w64(counts, 0)
+    guest.w64(counts + 8, 0)
+    let jobs = equeue_waiters(q, eq, 1, 1, 0, counts)
+    equeue_reaches(counts, 1)
+    guest.Kernel.sleep(20)
+    log.push(q.fire(eq, 0x41, gpu.EVENTS_GRAPHICS, 1))
+    guest.Kernel.sleep(20)
+    log.push(guest.load64(counts + 8))
+    log.push(q.fire(eq, 0x40, gpu.EVENTS_GRAPHICS, 1))
+    equeue_joined(mut log, jobs, true)
+    // Back and forth, as fast as it goes: every event is seen, none twice.
+    guest.w64(counts, 0)
+    guest.w64(counts + 8, 0)
+    let many: u64 = 100_000
+    let two = equeue_waiters(q, eq, 2, many / 2, 0, counts)
+    for k in 0..many {
+        let _ = q.fire(eq, 0x40, gpu.EVENTS_GRAPHICS, k)
+        equeue_reaches(counts + 8, k + 1)
+    }
+    equeue_joined(mut log, two, false)
+    log
+}
+
+/// The time a limit of `us` takes, in microseconds: the least and the middle of 15.
+priv fn equeue_limits(q: Queues, us: u32) -> Vec<u64> needs { Os, std.Unsafe } {
+    let eq = q.make(guest.cstr("limits"))
+    let room = guest.Kernel.calloc(1, 256)
+    guest.w32(room + 128, us)
+    let all: Vec<u64> = []
+    for _ in 0u32..15 {
+        let start = equeue_now_ns()
+        if Ref.call(q.wait, eq, room + 16, 1, room, room + 128) & 0xffff_ffff != 0x8002_003c { guest.halt("no time-out") }
+        all.push((equeue_now_ns() - start) / 1000)
+    }
+    all.sort()
+    [all[0], all[7]]
+}
+
+/// Nanoseconds for: an event that comes and is taken; a queue looked at with nothing there; a round trip to a
+/// thread that waits.
+priv fn equeue_times(q: Queues) -> Vec<u64> needs { Os, std.Unsafe } {
+    let eq = q.make(guest.cstr("times"))
+    let room = guest.Kernel.calloc(1, 256)
+    let _ = q.put(eq, 0x40, gpu.EVENTS_GRAPHICS, 1, 5)
+    let _ = q.put(eq, 6, gpu.EVENTS_VIDEO_OUT, 1, 5)
+    let n: u64 = 1_000_000
+    let best = [0xffff_ffff_ffffu64, 0xffff_ffff_ffff, 0xffff_ffff_ffff]
+    for _ in 0u32..5 {
+        let start = equeue_now_ns()
+        for i in 0..n {
+            let _ = q.fire(eq, 6, gpu.EVENTS_VIDEO_OUT, 0x1_0006)
+            let _ = Ref.call(q.wait, eq, room + 16, 4, room, 0)
+        }
+        best[0] = std.num.min(best[0], equeue_now_ns() - start)
+        start = equeue_now_ns()
+        for _ in 0..n { let _ = Ref.call(q.wait, eq, room + 16, 4, room, room + 128) }
+        best[1] = std.num.min(best[1], equeue_now_ns() - start)
+        let counts = guest.Kernel.calloc(2, 8)
+        let jobs = equeue_waiters(q, eq, 1, n / 50, 0, counts)
+        start = equeue_now_ns()
+        for k in 0..n / 50 {
+            let _ = q.fire(eq, 0x40, gpu.EVENTS_GRAPHICS, k)
+            equeue_reaches(counts + 8, k + 1)
+        }
+        best[2] = std.num.min(best[2], (equeue_now_ns() - start) * 50)
+        let none: Vec<u64> = []
+        equeue_joined(mut none, jobs, false)
+    }
+    [best[0], best[1], best[2], n]
+}
+
+priv fn equeue_compare(mut t: Test, what: str, a: Vec<u64>, b: Vec<u64>) needs { Os, std.Unsafe } {
+    t.same("$what: how many answers", a.len(), b.len())
+    for i in 0..std.num.min(a.len(), b.len()) { t.same("$what: answer $i", a[i], b[i]) }
+}
+
+pub fn equeue(mut t: Test) needs { Os, std.Unsafe } {
+    let ours = Queues { create: gpu.EqueueOwn.create().raw(), delete: gpu.EqueueOwn.delete().raw(), wait: gpu.EqueueOwn.wait().raw(), add: 0, remove: 0, trigger: 0 }
+    let theirs = Queues { create: t.original("ref_equeue_create"), delete: t.original("ref_equeue_delete"), wait: t.original("ref_equeue_wait"),
+        add: t.original("ref_equeue_add"), remove: t.original("ref_equeue_remove"), trigger: t.original("ref_equeue_trigger") }
+    equeue_compare(mut t, "series", equeue_series(ours), equeue_series(theirs))
+    equeue_compare(mut t, "threads", equeue_threads(ours), equeue_threads(theirs))
+    // With the log on, only its lines are of interest: Blood's, then the same from C++.
+    if guest.env("BB_GPU_LOG").is_some() { return }
+    for us in [300u32, 2000, 16_667] {
+        let a = equeue_limits(ours, us)
+        let b = equeue_limits(theirs, us)
+        t.same("limit of $us us is kept", if a[0] >= us.to_u64() { 1 } else { a[0] }, if b[0] >= us.to_u64() { 1 } else { b[0] })
+        guest.say("  a limit of $us us takes ${a[1]} us, in C++ ${b[1]}")
+    }
+    let a = equeue_times(ours)
+    let b = equeue_times(theirs)
+    guest.say("  event and wait ${tenths(a[0], a[3])} ns, C++ ${tenths(b[0], b[3])}; look ${tenths(a[1], a[3])} ns, C++ ${tenths(b[1], b[3])}; to a waiting thread and back ${tenths(a[2], a[3])} ns, C++ ${tenths(b[2], b[3])}")
+}
