@@ -2,8 +2,8 @@
 /// queues, nested buffers, the constant engine and garbage, through both, each with a rasterizer that only notes what it
 /// is asked for (ref/commands.cpp). The notes, the registers and the memory must be equal. Then the times.
 ///
-/// BB_TEST_STREAMS=folder: also recorded buffers, *.bin, one after the other. BB_TEST_ONLY: one of streams, loud
-/// (the same, saying where it is), garbage, display, many, prepared, times.
+/// BB_TEST_ONLY: one of streams, loud (the same, saying where it is), garbage, display, many, prepared, times. Worth a
+/// run each: BB_ASYNC_FENCES=1, BB_DCB_STATS=1, BB_DCB_CHECK=1.
 namespace gpu_tests
 
 // The memory the streams write to, at the same address for both sides: semaphores have 40 bits, and `main` reserves the
@@ -40,7 +40,7 @@ priv fn commands_doors(t: Test, side: str) -> Doors needs { Os, std.Unsafe } {
 priv struct Submit { queue: u32, at: u64, words: u32, constants: u64, constant_words: u32 }
 /// A queue's stream so far: where its open submission starts, and the nested buffers it is in.
 priv struct Queue { id: u32, s: Stream, start: u64, up: Vec<Stream>, value: u64, constants: u64, constant_words: u32 }
-priv struct Maker { r: Random, room: u64, queues: Vec<Queue>, submits: Vec<Submit>, semaphores: u64, waits: bool }
+priv struct Maker { r: Random, room: u64, queues: Vec<Queue>, submits: Vec<Submit>, semaphores: u64, waits: bool, bare: bool }
 
 @overflow(wrap) priv fn Maker.space(mut m: Maker, bytes: u64) -> u64 { let at = m.room; m.room += (bytes + 63) & 0xffff_ffff_ffff_ffc0; at }
 
@@ -141,8 +141,9 @@ priv fn Maker.signal(mut m: Maker, q: u64) needs { std.Unsafe } {
     let at = CT_LABELS + (id.to_u64() * 8 + m.r.below(8).to_u64()) * 8
     let how = m.r.below(4)
     let s = m.queues[q].s
-    if how == 0 { write_packet(mut s, at, 1 + m.r.below(2), value, mut m.r) }
-    else if id == 0 && how == 1 {
+    // Without a rasterizer the graphics queue writes one word too many.
+    if how == 0 && !(m.bare && id == 0) { write_packet(mut s, at, 1 + m.r.below(2), value, mut m.r) }
+    else if id == 0 && how == 1 && !m.bare {
         s.push(header(gpu.OP_EVENT_WRITE_EOS, 4))
         s.push(0x52f)
         s.push((at & 0xffff_ffff).to_u32())
@@ -174,7 +175,7 @@ priv fn Maker.wait(mut m: Maker, q: u64) needs { std.Unsafe } {
         m.queues[other].value += 1
         let value = m.queues[other].value
         let o = if other == q { s } else { m.queues[other].s }
-        if m.queues[other].id == 0 && m.r.below(3) != 0 { eop_packet(mut o, at, 1 + m.r.below(2), value, mut m.r) } else { write_packet(mut o, at, 1 + m.r.below(2), value, mut m.r) }
+        if m.queues[other].id == 0 && (m.bare || m.r.below(3) != 0) { eop_packet(mut o, at, 1 + m.r.below(2), value, mut m.r) } else { write_packet(mut o, at, 1 + m.r.below(2), value, mut m.r) }
         if other == q { s = o } else { m.queues[other].s = o }
         match m.r.below(3) {
             0 => wait_packet(mut s, at, 5, value.to_u32(), 0xffff_ffff),
@@ -239,7 +240,10 @@ priv fn Maker.wait(mut m: Maker, q: u64) needs { std.Unsafe } {
             s.push((at >> 32).to_u32() | (1 + r.below(2)) << 29)
             s.push(0x1_0000 | r.below(0x400))
         }
-        21 => write_packet(mut s, scratch(mut r), 1 + r.below(24), r.next().to_u64(), mut r),
+        21 => {
+            write_packet(mut s, scratch(mut r), 1 + r.below(24), r.next().to_u64(), mut r)
+            if m.bare { s.nop(1, mut r) }
+        }
         22 => {
             let n = 1 + r.below(3)
             s.push(header(gpu.OP_NOP, n))
@@ -298,7 +302,7 @@ priv fn Maker.wait(mut m: Maker, q: u64) needs { std.Unsafe } {
         9 => { s.push(header(gpu.OP_DISPATCH_INDIRECT, 3)); for _ in 0u32..3 { s.push(r.next()) } }
         10 => write_packet(mut s, scratch(mut r), 1 + r.below(24), r.next().to_u64(), mut r),
         11 => {
-            let how = 1 + r.below(5)
+            let how = 1 + r.below(if m.bare { 4 } else { 5 })
             let at = if how == 3 || how == 4 { CT_CLOCKS + r.below(0x100).to_u64() * 8 } else { scratch(mut r) }
             s.push(header(gpu.OP_RELEASE_MEM, 6))
             s.push(0x504)
@@ -400,9 +404,9 @@ priv fn Maker.leave(mut m: Maker, q: u64) needs { std.Unsafe } {
     m.queues[q].s = s
 }
 
-/// All queues at once: `packets` in the order in which they could be run one after the other.
-@overflow(wrap) priv fn make_streams(seed: u64, queues: u32, packets: u32, waits: bool) -> Maker needs { Os, std.Unsafe } {
-    let m = Maker { r: Random.new(seed), room: CT_STREAMS, queues: [], submits: [], semaphores: 0, waits: waits }
+/// `bare`: for a side without a rasterizer. All queues at once: `packets` in the order in which they could be run one after the other.
+@overflow(wrap) priv fn make_streams(seed: u64, queues: u32, packets: u32, waits: bool, bare: bool) -> Maker needs { Os, std.Unsafe } {
+    let m = Maker { r: Random.new(seed), room: CT_STREAMS, queues: [], submits: [], semaphores: 0, waits: waits, bare: bare }
     let r = Random.new(seed ^ 0x1234_5678)
     let used: Vec<u32> = [0]
     while used.len().to_u32() < queues {
@@ -445,7 +449,7 @@ priv fn Maker.leave(mut m: Maker, q: u64) needs { std.Unsafe } {
             10 => {
                 // A rewind that is let on by a queue before it.
                 let other = m.r.below(queues).to_u64()
-                if waits && q != 0 && other != q {
+                if waits && q != 0 && other != q && !(m.bare && other == 0) {
                     let s = m.queues[q].s
                     let o = m.queues[other].s
                     write_packet(mut o, s.at + s.words.to_u64() * 4 + 4, 1, 0x8000_0000, mut m.r)
@@ -491,6 +495,10 @@ priv fn run_streams(d: Doors, m: Maker, before: u64, mode: u64, workers: u64, ch
     let _ = guest.Kernel.copy(CT, before, CT_BYTES)
     let _ = door(d.open, workers, mode, CT_CLOCKS, 0)
     let _ = door(d.set, 1, checking, 0, 0)
+    // Every fourth with some of the optimizations switched off.
+    let off: u64 = 0
+    if m.room & 192 == 128 { for i in 0u64..7 { if (m.room >> (8 + i)) & 1 != 0 { off |= [0x2000u64, 0x4_0000, 1 << 38, 1 << 39, 1 << 41, 1 << 42, 1 << 58][i] } } }
+    let _ = door(d.set, 4, off, 0, 0)
     // Submitting to a ring is for the queue with its number, as the driver maps them.
     for q in 0u64..56 { let _ = door(d.ring, CT, CT_READS + q * 4, 0x1_0000, 0x10 + q) }
     let _ = door(d.hold, 0, 0, 0, 0)
@@ -514,6 +522,7 @@ priv fn run_streams(d: Doors, m: Maker, before: u64, mode: u64, workers: u64, ch
     let _ = guest.Kernel.fill(memory + CT_CLOCKS - CT, 0, 0x1000)
     // With a second thread that writes fences, the last of two writes to one word is not always the same.
     if mode & 3 == 2 { let _ = guest.Kernel.fill(memory + CT_SCRATCH - CT, 0, 0x4000) }
+    let _ = door(d.set, 4, 0, 0, 0)
     let _ = door(d.close, 0, 0, 0, 0)
     Left { done: done, notes: notes, numbers: numbers, regs: regs, memory: memory }
 }
@@ -556,7 +565,7 @@ priv fn commands_garbage(mut t: Test, ours: Doors, theirs: Doors, before: u64, r
         let in_place = round % 2 == 1
         let how: u64 = 1 | 16 | if in_place { 32 } else { 0 }
         let _ = guest.Kernel.fill(CT, 0, 0x40_0000)
-        let m = Maker { r: Random.new(1000 + round), room: CT_STREAMS, queues: [], submits: [], semaphores: 0, waits: false }
+        let m = Maker { r: Random.new(1000 + round), room: CT_STREAMS, queues: [], submits: [], semaphores: 0, waits: false, bare: false }
         let at = m.space(0x4_0000)
         m.queues.push(Queue { id: 0, s: Stream { at: at, words: 0 }, start: at, up: [], value: 0, constants: 0, constant_words: 0 })
         for _ in 0u32..1 + r.below(4) {
@@ -645,7 +654,7 @@ priv fn commands_many(mut t: Test, d: Doors, side: str) needs { Os, std.Unsafe }
 
 /// Buffers of `draws` draws, as the game's are, in `parts` submissions.
 priv fn game_like(draws: u32, parts: u32) -> Maker needs { std.Unsafe } {
-    let m = Maker { r: Random.new(7), room: CT_STREAMS, queues: [], submits: [], semaphores: 0, waits: false }
+    let m = Maker { r: Random.new(7), room: CT_STREAMS, queues: [], submits: [], semaphores: 0, waits: false, bare: false }
     for _ in 0..parts {
         let s = Stream { at: m.space((draws / parts).to_u64() * 600), words: 0 }
         like_the_game(mut s, mut m.r, draws / parts)
@@ -709,7 +718,7 @@ priv fn commands_times(ours: Doors, theirs: Doors) needs { Os, std.Unsafe } {
 priv fn commands_prepared(mut t: Test, ours: Doors, theirs: Doors, before: u64, regs: u64, memory: u64) needs { Os, std.Unsafe } {
     for round in 0u64..12 {
         let _ = guest.Kernel.fill(CT, 0, CT_BYTES)
-        let m = if round < 8 { make_streams(5000 + round, 1, 3000, false) } else { game_like(1000, 1 + (round - 8).to_u32() * 12) }
+        let m = if round < 8 { make_streams(5000 + round, 1, 3000, false, false) } else { game_like(1000, 1 + (round - 8).to_u32() * 12) }
         commands_ready(before)
         let workers = 1 + round % 4
         let a = run_streams(ours, m, before, 1, workers, 1, regs, memory)
@@ -755,9 +764,10 @@ pub fn commands(mut t: Test) needs { Os, std.Unsafe } {
         for round in 0u64..240 {
             let _ = guest.Kernel.fill(CT, 0, CT_BYTES)
             let queues = [1u32, 2, 4, 9][round % 4]
-            let m = make_streams(round * 77 + 1, queues, 200 + (round % 10).to_u32() * 150, true)
+            let bare = round % 11 == 5
+            let m = make_streams(round * 77 + 1, queues, 200 + (round % 10).to_u32() * 150, true, bare)
             commands_ready(before)
-            let mode = round % RUN_MODES
+            let mode = if bare { 4 } else { round % RUN_MODES }
             if only == "loud" { guest.say("round $round: ${m.submits.len()} submissions") }
             // Markers, and what the registers are at every draw.
             let more = if round % 5 == 0 { 8u64 } else { 0 } + if mode != 2 { 16 } else { 0 }
