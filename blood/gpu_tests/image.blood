@@ -1,0 +1,548 @@
+/// The images' values, samplers, views, barriers and tiling: random descriptors and images through both sides, each
+/// with a Vulkan device of its own. The Blood side goes through its glue, so bbhost.dll must have the harness
+/// (ref/image.cpp) too:
+///
+///     bash host/quick.sh gpuref && BB_GPU_OBJECTS=out/quick-ref/gpu_tests_ref_image_cpp.o bash host/quick.sh
+///
+/// (and `bash host/quick.sh` again before that DLL goes to anyone). BB_IMAGE_TEST_VALIDATION=1 turns the validation
+/// layer on, BB_IMAGE_FAIL_EVERY=3 and BB_IMAGES_PREFER_HOST=1 the ways for GPUs with little memory.
+namespace gpu_tests
+
+struct ImageSide { from: u64, name: str }
+
+priv fn ImageSide.at(s: ImageSide, name: str) -> u64 needs { Os, std.Unsafe } {
+    let n = std.bytes.of_str("image_t_$name")
+    n.push(0)
+    let at = Ref.proc(s.from, n)
+    if at == 0 { guest.halt("no image_t_$name in the ${s.name} DLL: see gpu_tests/image.blood") }
+    at
+}
+
+/// The same call on both sides, with what each has.
+struct ImageCall { blood: u64, original: u64 }
+priv fn image_call(ours: ImageSide, theirs: ImageSide, name: str) -> ImageCall needs { Os, std.Unsafe } { ImageCall { blood: ours.at(name), original: theirs.at(name) } }
+
+struct ImageCalls {
+    info: ImageCall, view: ImageCall, update: ImageCall, compare: ImageCall, sampler: ImageCall, make: ImageCall, retry: ImageCall
+    free: ImageCall, state: ImageCall, find: ImageCall, barriers: ImageCall, detile: ImageCall, tile: ImageCall, time: ImageCall
+    said: ImageCall, refuse: ImageCall
+}
+
+/// The harness' logs since the last time: what the device was asked for, and the state.
+priv fn image_same_log(mut t: Test, c: ImageCalls, what: str) needs { Os, std.Unsafe } {
+    let a = guest.text(Ref.call(c.said.blood, 0, 0, 0, 0, 0))
+    let b = guest.text(Ref.call(c.said.original, 0, 0, 0, 0, 0))
+    t.checks += 1
+    if a == b { return }
+    t.bad += 1
+    if t.bad > 20 { return }
+    let la = a.split("\n")
+    let lb = b.split("\n")
+    guest.say("  $what: ${la.len()} and ${lb.len()} lines")
+    for i in 0..std.num.min(la.len(), lb.len()) {
+        if la[i] != lb[i] {
+            guest.say("    Blood ${la[i]}\n    C++   ${lb[i]}")
+            return
+        }
+    }
+}
+
+priv fn image_clear(at: u64, bytes: u64) needs { std.Unsafe } { for i in 0..bytes / 8 { guest.w64(at + i * 8, 0) } }
+
+priv fn image_same_words(mut t: Test, what: str, a: u64, b: u64, bytes: u64) needs { Os, std.Unsafe } {
+    let at = first_difference(a, b, bytes / 8)
+    if at < bytes / 8 {
+        t.same("$what, byte ${at * 8}", guest.r64(a + at * 8), guest.r64(b + at * 8))
+    } else {
+        t.checks += 1
+    }
+}
+
+const IMAGE_DATA: [u8; 18] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19]
+const IMAGE_NUMBERS: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 9, 10]
+const IMAGE_SELECT: [u8; 6] = [0, 1, 4, 5, 6, 7]
+/// One tile mode in rows and the 1D ones, which alone go with compressed formats.
+const IMAGE_PLAIN_TILES: [u8; 5] = [8, 5, 9, 13, 19]
+
+/// What a T# is made of; the others are random.
+struct Sharp { data: u32, number: u32, tile: u32, kind: u32, width: u32, height: u32, depth: u32, pitch: u32, last: u32, base: u32, first: u32, end: u32, pow2: bool, alt: bool }
+
+@overflow(wrap) priv fn sharp_put(at: u64, s: Sharp, mut r: Random) needs { std.Unsafe } {
+    let sel: u64 = 0
+    for i in 0u64..4 { sel |= IMAGE_SELECT[r.below(6).to_u64()].to_u64() << (32 + i * 3) }
+    let address = (r.next().to_u64() << 5 ^ r.next().to_u64()) & 0x3f_ffff_ffff
+    let lod = if r.below(3) == 0 { r.below(0x500).to_u64() } else { 0 }
+    guest.w64(at, address | lod << 40 | s.data.to_u64() << 52 | s.number.to_u64() << 58)
+    guest.w64(at + 8, s.width.to_u64() | s.height.to_u64() << 14 | sel | s.base.to_u64() << 44 | s.last.to_u64() << 48 | s.tile.to_u64() << 52 |
+        (if s.pow2 { 1u64 << 57 } else { 0 }) | s.kind.to_u64() << 60)
+    guest.w64(at + 16, s.depth.to_u64() | s.pitch.to_u64() << 13 | s.first.to_u64() << 32 | s.end.to_u64() << 45)
+    guest.w64(at + 24, if s.alt { 1u64 << 24 } else { 0 })
+}
+
+priv fn sharp_any(mut r: Random) -> Sharp {
+    let block = r.below(4) == 0
+    let kind = 8 + r.below(8)
+    let width = r.below([16384u32, 1024, 64][r.below(3).to_u64()])
+    Sharp {
+        data: if block { 35 + r.below(7) } else { IMAGE_DATA[r.below(18).to_u64()].to_u32() }
+        number: IMAGE_NUMBERS[r.below(10).to_u64()].to_u32()
+        tile: if block { IMAGE_PLAIN_TILES[r.below(5).to_u64()].to_u32() } else { r.below(27) }
+        kind: kind
+        width: width, height: r.below([16384u32, 1024, 64][r.below(3).to_u64()]), depth: r.below([8192u32, 64, 8][r.below(3).to_u64()])
+        pitch: std.num.min(16383u32, width + r.below(64))
+        last: if kind >= 14 { r.below(4) } else { r.below(16) }
+        base: r.below(16), first: r.below(40), end: r.below(40)
+        pow2: r.below(4) == 0, alt: r.below(3) == 0
+    }
+}
+
+/// The T#'s use by a shader; reading depth goes only with what can be a depth buffer.
+priv fn use_any(s: Sharp, mut r: Random) -> u32 {
+    let depth = s.data == 4 && (s.number == 7 || s.number == 0 || s.number == 4) || s.data == 2 && s.number == 0
+    (r.next() & 6) | (if depth && r.below(2) == 0 { 1 } else { 0 })
+}
+
+@overflow(wrap) priv fn image_values(mut t: Test, c: ImageCalls, mut r: Random) needs { Os, std.Unsafe } {
+    let a = room(4096)
+    let b = room(4096)
+    let from = room(4096)
+    for i in 0u32..200_000 {
+        image_clear(a, 512)
+        image_clear(b, 512)
+        let kind = i % 8
+        let x: u64 = 0
+        let y: u64 = 0
+        let hint = if r.below(2) == 0 { 0 } else { (r.next() & 0x1fff_1fff) | 1 }
+        let which: u64 = if kind < 5 { 3 } else if kind == 7 { if i % 80 == 7 { 0 } else { 1 } } else { (kind - 4).to_u64() }
+        match which {
+            0 => {
+                guest.w32(from + 8, [0x8000_0000u32, 0x8000_2200, 0x8806_0000, 0x8800_0000, 0x8874_0000][r.below(5).to_u64()])
+                guest.w32(from + 12, r.below(3))
+                guest.w32(from + 20, 1 + r.below(8000))
+                guest.w32(from + 24, 1 + r.below(8000))
+                x = r.next().to_u64() << 8
+            },
+            1 => {
+                for k in 0u64..16 { guest.w32(from + k * 4, r.next()) }
+                guest.w32(from + 16, (r.next() & ~0x7cu32) | IMAGE_DATA[r.below(18).to_u64()].to_u32() << 2)
+                guest.w32(from + 20, (r.next() & ~31u32) | (if r.below(10) == 0 { 31 } else { r.below(27) }))
+                x = hint.to_u64()
+            },
+            2 => {
+                for k in 0u64..8 { guest.w32(from + k * 4, r.next()) }
+                guest.w32(from, (r.next() & ~3u32) | (if r.below(2) == 0 { 1 } else { 3 }))
+                x = r.next().to_u64() << 8
+                y = hint.to_u64() << 32 | r.below(0x2_0000).to_u64()
+            },
+            _ => {
+                let s = sharp_any(mut r)
+                x = use_any(s, mut r).to_u64()
+                sharp_put(from, s, mut r)
+            },
+        }
+        let _ = Ref.call(c.info.blood, which, a, from, x, y)
+        let _ = Ref.call(c.info.original, which, b, from, x, y)
+        image_same_words(mut t, "ImageInfo $i of kind $which", a, b, gpu.INFO_BYTES)
+        if which == 3 {
+            // As on a PS4 Pro.
+            guest.w8(a + gpu.INFO_ALT_TILE, 1)
+            guest.w8(b + gpu.INFO_ALT_TILE, 1)
+            let _ = Ref.call(c.update.blood, a, 0, 0, 0, 0)
+            let _ = Ref.call(c.update.original, b, 0, 0, 0, 0)
+            image_same_words(mut t, "ImageInfo $i for the Pro", a, b, gpu.INFO_BYTES)
+        }
+        if which == 0 { continue }
+        if which == 2 { x = r.next().to_u64(); y = r.below(2).to_u64() }
+        image_clear(a, 64)
+        image_clear(b, 64)
+        let _ = Ref.call(c.view.blood, which, a, from, x, y)
+        let _ = Ref.call(c.view.original, which, b, from, x, y)
+        image_same_words(mut t, "ImageViewInfo $i of kind $which", a, b, gpu.VIEW_BYTES)
+    }
+    // Every pair of formats.
+    let formats: Vec<u64> = [1000340000, 1000340001, 1000156007, 1000156008, 1000156017, 1000156018]
+    for f in 0u64..147 { formats.push(f) }
+    for f in formats { for g in formats { t.same("formats $f and $g", Ref.call(c.compare.blood, 3, f, g, 0, 0) & 1, Ref.call(c.compare.original, 3, f, g, 0, 0) & 1) } }
+}
+
+/// Images that are mips and slices of others, or nearly.
+@overflow(wrap) priv fn image_parts(mut t: Test, c: ImageCalls, mut r: Random) needs { Os, std.Unsafe } {
+    let whole = room(4096)
+    let part = room(4096)
+    let from = room(4096)
+    let mips: u64 = 0
+    let slices: u64 = 0
+    for i in 0u32..100_000 {
+        let s = sharp_any(mut r)
+        s.width = r.below(1024)
+        s.height = r.below(1024)
+        s.depth = r.below(12)
+        s.pitch = s.width | 7
+        sharp_put(from, s, mut r)
+        image_clear(whole, 512)
+        let _ = Ref.call(c.info.original, 3, whole, from, 0, 0)
+        for k in 0u64..47 { guest.w64(part + k * 8, guest.r64(whole + k * 8)) }
+        let levels = guest.r32(whole + gpu.INFO_RESOURCES_LEVELS)
+        let layers = guest.r32(whole + gpu.INFO_RESOURCES_LAYERS)
+        let mip = r.below(levels)
+        let slice = r.below(layers)
+        let lay = whole + gpu.INFO_MIPS_LAYOUT + mip.to_u64() * 16
+        let bytes = guest.r32(lay) / layers
+        guest.w32(part + gpu.INFO_RESOURCES_LEVELS, 1)
+        guest.w32(part + gpu.INFO_RESOURCES_LAYERS, if s.kind == 10 && r.below(2) == 0 { std.num.max((s.depth + 1) >> mip, 1u32) } else { 1 })
+        guest.w32(part + gpu.INFO_SIZE_WIDTH, std.num.max((s.width + 1) >> mip, 1u32))
+        guest.w32(part + gpu.INFO_SIZE_HEIGHT, std.num.max((s.height + 1) >> mip, 1u32))
+        guest.w32(part + gpu.INFO_PITCH, guest.r32(lay + 4))
+        guest.w32(part + gpu.INFO_GUEST_SIZE, bytes)
+        guest.w64(part + gpu.INFO_GUEST_ADDRESS, guest.r64(whole + gpu.INFO_GUEST_ADDRESS) + guest.r32(lay + 12).to_u64() + (slice * bytes).to_u64())
+        if s.kind == 10 && r.below(2) == 0 { guest.w64(part + gpu.INFO_TYPE, 9) }
+        match r.below(12) {
+            0 => guest.w32(part + gpu.INFO_SIZE_WIDTH, r.below(64)),
+            1 => guest.w32(part + gpu.INFO_PIXEL_FORMAT, 1 + r.below(146)),
+            2 => guest.w64(part + gpu.INFO_GUEST_ADDRESS, guest.r64(part + gpu.INFO_GUEST_ADDRESS) + 256),
+            3 => guest.w32(part + gpu.INFO_RESOURCES_LEVELS, 2),
+            4 => guest.w32(part + gpu.INFO_PITCH, guest.r32(lay + 4) + 8),
+            _ => {},
+        }
+        if bytes == 0 { continue }
+        t.same("compatible $i", Ref.call(c.compare.blood, 0, part, whole, 0, 0) & 1, Ref.call(c.compare.original, 0, part, whole, 0, 0) & 1)
+        let m = Ref.call(c.compare.original, 1, part, whole, 0, 0) & 0xffff_ffff
+        t.same("mip $i", Ref.call(c.compare.blood, 1, part, whole, 0, 0) & 0xffff_ffff, m)
+        if m != 0xffff_ffff { mips += 1 }
+        let z = Ref.call(c.compare.original, 2, part, whole, mip.to_u64(), 0) & 0xffff_ffff
+        t.same("slice $i", Ref.call(c.compare.blood, 2, part, whole, mip.to_u64(), 0) & 0xffff_ffff, z)
+        if z != 0xffff_ffff { slices += 1 }
+    }
+    guest.say("  of 100000 parts $mips were mips and $slices slices")
+}
+
+@overflow(wrap) priv fn image_samplers(mut t: Test, c: ImageCalls, mut r: Random) needs { Os, std.Unsafe } {
+    let from = room(4096)
+    let borders = room(0x1_0000)
+    for i in 0u64..0x4000 { guest.wf32(borders + i * 4, r.below(1000).to_f32() / 1000.0) }
+    for i in 0u32..2000 {
+        let low = r.below(0x1000).to_u64()
+        let high = low + r.below(0x1000 - low.to_u32()).to_u64()
+        guest.w64(from, (r.next() & ~0xe00u32).to_u64() | r.below(5).to_u64() << 9 | low << 32 | high << 44)
+        guest.w64(from + 8, (r.next() & 0xf3ff_ffff).to_u64() | r.below(3).to_u64() << 26 | (r.next() & 0xc000_0fff).to_u64() << 32)
+        let bias = [0u64, 0x3f00_0000, 0xbf80_0000][r.below(3).to_u64()]
+        let _ = Ref.call(c.sampler.blood, from, borders, (i % 2).to_u64(), bias, 0)
+        let _ = Ref.call(c.sampler.original, from, borders, (i % 2).to_u64(), bias, 0)
+        image_same_log(mut t, c, "sampler $i")
+    }
+}
+
+/// A T# the device can surely have as an image.
+priv fn sharp_real(mut r: Random, data: u32, number: u32) -> Sharp {
+    let s = sharp_any(mut r)
+    let block = data >= 35
+    s.data = data
+    s.number = number
+    s.tile = if block { IMAGE_PLAIN_TILES[r.below(5).to_u64()].to_u32() } else { r.below(27) }
+    s.kind = [9u32, 9, 13, 10, 11, 14][r.below(if block { 3 } else { 6 }).to_u64()]
+    if s.kind == 14 && s.tile == 8 { s.kind = 9 }
+    s.width = 15 + r.below(300)
+    s.height = if s.kind == 11 { s.width } else { 15 + r.below(300) }
+    s.pitch = s.width | 31
+    s.depth = r.below(4)
+    s.last = r.below(4)
+    if s.kind == 14 { s.last = 1 + r.below(2); s.depth = 0 }
+    if s.kind == 9 { s.depth = 0 }
+    s.base = 0
+    s.first = 0
+    s.end = r.below(8)
+    s.pow2 = false
+    s
+}
+
+const IMAGE_REAL: [[u8; 2]; 14] = [[1, 0], [2, 7], [3, 0], [4, 7], [5, 7], [10, 0], [10, 9], [10, 4], [11, 7], [12, 7], [14, 7], [35, 0], [37, 9], [41, 0]]
+const IMAGE_LAYOUTS: [u8; 5] = [1, 5, 6, 7, 0]
+
+@overflow(wrap) priv fn image_objects(mut t: Test, c: ImageCalls, mut r: Random) needs { Os, std.Unsafe } {
+    let info = room(4096)
+    let view = room(4096)
+    let from = room(4096)
+    let range = room(4096)
+    let retries: u64 = 0
+    for i in 0u32..160 {
+        let pair = IMAGE_REAL[r.below(14).to_u64()]
+        let s = sharp_real(mut r, pair[0].to_u32(), pair[1].to_u32())
+        let depth = s.data == 4 && s.kind != 10 && r.below(2) == 0
+        image_clear(info, 512)
+        if i % 10 == 9 {
+            // A depth buffer, with stencil or without.
+            guest.w32(from, 3 | r.below(3) << 2 | 4u32 << 20)
+            guest.w32(from + 4, r.below(2))
+            for k in 2u64..6 { guest.w32(from + k * 4, 0x10_0000 + k.to_u32() * 0x1000) }
+            guest.w32(from + 24, 31 | 31u32 << 11)
+            guest.w32(from + 28, 1023)
+            let _ = Ref.call(c.info.original, 2, info, from, 0, 1 + r.below(3).to_u64())
+            s = sharp_real(mut r, if r.below(2) == 0 { 1 } else { 4 }, if r.below(2) == 0 { 4 } else { 7 })
+            s.kind = 9
+            s.last = 0
+            // Stencil only where there is one.
+            if guest.r32(from + 4) == 0 { s.data = 4 }
+        } else {
+            sharp_put(from, s, mut r)
+            let _ = Ref.call(c.info.original, 3, info, from, if depth { 1 } else { 0 }, 0)
+        }
+        let refuse: u64 = if i % 16 == 3 { 1 } else if i % 16 == 11 { 2 } else { 0 }
+        let _ = Ref.call(c.refuse.blood, refuse, 0, 0, 0, 0)
+        let _ = Ref.call(c.refuse.original, refuse, 0, 0, 0, 0)
+        let a = Ref.call(c.make.blood, info, 0, 0, 0, 0)
+        let b = Ref.call(c.make.original, info, 0, 0, 0, 0)
+        for x in [0u64, 1] {
+            let _ = Ref.call(c.state.blood, a, 0, 0, 0, 0)
+            let _ = Ref.call(c.state.original, b, 0, 0, 0, 0)
+            image_same_log(mut t, c, "image $i")
+            if guest.r8(b + gpu.IMAGE_ALLOCATION_FAILED) == 0 { break }
+            retries += 1
+            t.same("trying again", Ref.call(c.retry.blood, a, 0, 0, 0, 0) & 0xff, Ref.call(c.retry.original, b, 0, 0, 0, 0) & 0xff)
+            let _ = x
+        }
+        let levels = guest.r32(info + gpu.INFO_RESOURCES_LEVELS)
+        let layers = guest.r32(info + gpu.INFO_RESOURCES_LAYERS)
+        if refuse != 2 {
+            for k in 0u32..24 {
+                // Some again, some new.
+                if k < 12 || r.below(3) == 0 {
+                    let v = s
+                    v.base = r.below(levels)
+                    v.first = if s.kind == 13 { r.below(layers) } else { 0 }
+                    v.alt = false
+                    sharp_put(from, v, mut r)
+                    let used = r.next() & 2 | (if depth { 1 } else { 0 }) | (if s.data < 35 && !depth && i % 10 != 9 && s.kind != 14 && refuse == 0 { r.next() & 4 } else { 0 })
+                    image_clear(view, 64)
+                    let _ = Ref.call(c.view.original, 3, view, from, used.to_u64(), 0)
+                }
+                let _ = Ref.call(c.find.blood, a, view, 0, 0, 0)
+                let _ = Ref.call(c.find.original, b, view, 0, 0, 0)
+                image_same_log(mut t, c, "view $k of image $i")
+            }
+        }
+        for k in 0u32..200 {
+            let layout = IMAGE_LAYOUTS[r.below(5).to_u64()].to_u64()
+            let access = [0x20u64, 0x40, 0x1000, 0x800, 0x8000, 0x1_0000, 0x60][r.below(7).to_u64()]
+            let stage = [0x800u64, 0x1000, 0x1_0000, 0x1_0000_0000][r.below(4).to_u64()]
+            let part = r.below(3) == 0
+            if part {
+                let level = r.below(levels)
+                let layer = r.below(layers)
+                guest.w32(range, level)
+                guest.w32(range + 4, layer)
+                guest.w32(range + 8, 1 + r.below(levels - level))
+                guest.w32(range + 12, 1 + r.below(layers - layer))
+            }
+            let _ = Ref.call(c.barriers.blood, a, layout, access, stage, if part { range } else { 0 })
+            let _ = Ref.call(c.barriers.original, b, layout, access, stage, if part { range } else { 0 })
+            let _ = Ref.call(c.state.blood, a, 0, 0, 0, 0)
+            let _ = Ref.call(c.state.original, b, 0, 0, 0, 0)
+            image_same_log(mut t, c, "barriers $k of image $i")
+        }
+        let _ = Ref.call(c.free.blood, a, 0, 0, 0, 0)
+        let _ = Ref.call(c.free.original, b, 0, 0, 0, 0)
+    }
+    let _ = Ref.call(c.refuse.blood, 0, 0, 0, 0, 0)
+    let _ = Ref.call(c.refuse.original, 0, 0, 0, 0, 0)
+    // One that no GPU has the memory for.
+    let s = Sharp { data: 14, number: 7, tile: 14, kind: 13, width: 16383, height: 16383, depth: 63, pitch: 16383, last: 0, base: 0, first: 0, end: 0, pow2: false, alt: false }
+    sharp_put(from, s, mut r)
+    image_clear(info, 512)
+    let _ = Ref.call(c.info.original, 3, info, from, 0, 0)
+    let a = Ref.call(c.make.blood, info, 0, 0, 0, 0)
+    let b = Ref.call(c.make.original, info, 0, 0, 0, 0)
+    let _ = Ref.call(c.state.blood, a, 0, 0, 0, 0)
+    let _ = Ref.call(c.state.original, b, 0, 0, 0, 0)
+    image_same_log(mut t, c, "an image without memory")
+    t.same("no memory", guest.r8(a + gpu.IMAGE_ALLOCATION_FAILED).to_u64(), 1)
+    guest.say("  $retries images found no memory once")
+}
+
+/// A format for each size of a texel: data, number.
+const IMAGE_TEXELS: [[u8; 2]; 9] = [[1, 4], [2, 4], [4, 4], [11, 4], [13, 4], [14, 4], [35, 0], [37, 0], [41, 0]]
+
+const IMAGE_MOST: u64 = 0x40_0000
+
+/// The tiler puts the small mips' texels and the rows' padding at places that others go to as well, all at once: what
+/// stays there is any of them, with the original too. Makes such texels that differ at `a` and `b` the same, and only
+/// those. Which they are the detiler tells: tiles with each texel's number in it, and a number that comes twice.
+@overflow(wrap) priv fn image_drop_shared(c: ImageCalls, info: u64, bytes: u64, a: u64, b: u64) -> u64 needs { Os, std.Unsafe } {
+    let size = guest.r32(info + gpu.INFO_NUM_BITS).to_u64() / 8
+    let texels = bytes / size
+    let numbers = room(bytes + 4096)
+    let rows = room(bytes + 4096)
+    let from = room(texels * 4 + 4096)
+    let count = room(texels + 4096)
+    let part = std.num.min(size, 4u64)
+    let passes = std.num.max(3 / part, 1u64) + (if part == 2 { 1u64 } else { 0u64 })
+    for pass in 0..passes {
+        for k in 0..texels {
+            for i in 0..part { guest.w8(numbers + k * size + i, ((k >> ((pass * part + i) * 8)) & 255).to_u8()) }
+        }
+        let _ = Ref.call(c.detile.original, info, numbers, rows, 0, 0)
+        for k in 0..texels {
+            let had = guest.r32(from + k * 4)
+            for i in 0..part {
+                let shift = ((pass * part + i) * 8).to_u32()
+                if shift < 32 { had |= guest.r8(rows + k * size + i).to_u32() << shift }
+            }
+            guest.w32(from + k * 4, had)
+        }
+    }
+    for k in 0..texels / 64 * 64 {
+        let at = guest.r32(from + k * 4).to_u64()
+        if at < texels && guest.r8(count + at) < 2 { guest.w8(count + at, guest.r8(count + at) + 1) }
+    }
+    let dropped: u64 = 0
+    for k in 0..texels {
+        let same = true
+        for i in 0..size { if guest.r8(a + k * size + i) != guest.r8(b + k * size + i) { same = false } }
+        if !same && guest.r8(count + k) == 2 {
+            for i in 0..size { guest.w8(b + k * size + i, guest.r8(a + k * size + i)) }
+            dropped += 1
+        }
+    }
+    dropped
+}
+
+@overflow(wrap) priv fn image_tiling(mut t: Test, c: ImageCalls, mut r: Random) needs { Os, std.Unsafe } {
+    let info = room(4096)
+    let from = room(4096)
+    let tiled = room(IMAGE_MOST)
+    let a = room(IMAGE_MOST)
+    let b = room(IMAGE_MOST)
+    let rows = room(IMAGE_MOST)
+    for i in 0..IMAGE_MOST / 8 { guest.w64(tiled + i * 8, r.next().to_u64() << 32 | r.next().to_u64()) }
+    let images: u64 = 0
+    let total: u64 = 0
+    let back: u64 = 0
+    let compared: u64 = 0
+    let shared: u64 = 0
+    let races: u64 = 0
+    for round in 0u32..4 {
+        for tile in 0u32..27 {
+            for f in 0u64..9 {
+                let block = f >= 6
+                if tile == 8 || block && !(tile == 5 || tile == 9 || tile == 13 || tile == 19) { continue }
+                let s = sharp_real(mut r, IMAGE_TEXELS[f][0].to_u32(), IMAGE_TEXELS[f][1].to_u32())
+                s.tile = tile
+                s.alt = r.below(2) == 0
+                if s.kind == 14 { s.last = 1 + r.below(3) }
+                sharp_put(from, s, mut r)
+                image_clear(info, 512)
+                let _ = Ref.call(c.info.original, 3, info, from, 0, 0)
+                let bytes = guest.r32(info + gpu.INFO_GUEST_SIZE).to_u64()
+                if bytes > IMAGE_MOST - 4096 { continue }
+                let how = (round % 2).to_u64()
+                let what = "tile mode $tile, ${guest.r32(info + gpu.INFO_NUM_BITS)} bits, type ${s.kind}, ${s.width + 1}x${s.height + 1}"
+                let _ = Ref.call(c.detile.blood, info, tiled, a, how, 0)
+                let _ = Ref.call(c.detile.original, info, tiled, b, how, 0)
+                image_same_words(mut t, "detiled, $what", a, b, bytes / 8 * 8)
+                images += 1
+                total += bytes
+                // 96 bits are no image on most GPUs, and samples cannot be copied out of one.
+                if f == 4 || s.kind == 14 { continue }
+                for k in 0..bytes / 8 { guest.w64(rows + k * 8, guest.r64(a + k * 8)) }
+                let ours = Ref.call(c.make.blood, info, 0, 0, 0, 0)
+                let theirs = Ref.call(c.make.original, info, 0, 0, 0, 0)
+                if guest.r8(ours + gpu.IMAGE_ALLOCATION_FAILED) != 0 { let _ = Ref.call(c.retry.blood, ours, 0, 0, 0, 0) }
+                if guest.r8(theirs + gpu.IMAGE_ALLOCATION_FAILED) != 0 { let _ = Ref.call(c.retry.original, theirs, 0, 0, 0, 0) }
+                let offset = r.below(4).to_u64() * 256
+                let _ = Ref.call(c.tile.blood, ours, rows, a, offset, 0)
+                let _ = Ref.call(c.tile.original, theirs, rows, b, offset, 0)
+                let differ: u64 = 0
+                for k in 0..bytes / 8 { if guest.r64(a + k * 8) != guest.r64(b + k * 8) { differ += 1 } }
+                if differ != 0 {
+                    let same = image_drop_shared(c, info, bytes, a, b)
+                    shared += same
+                    if same != 0 { races += 1 }
+                }
+                image_same_words(mut t, "tiled, $what", a, b, bytes / 8 * 8)
+                for k in 0..bytes / 8 { if guest.r64(a + k * 8) == guest.r64(tiled + k * 8) { back += 1 } }
+                compared += bytes / 8
+                image_same_log(mut t, c, "tiled, $what")
+                let _ = Ref.call(c.free.blood, ours, 0, 0, 0, 0)
+                let _ = Ref.call(c.free.original, theirs, 0, 0, 0, 0)
+            }
+        }
+    }
+    guest.say("  $images tiled images, ${total >> 20} MiB; ${back * 100 / compared}% of the words came back from rows to tiles as they were (the rest is padding)")
+    guest.say("  in $races of them $shared texels differed that several texels of the rows go to: which one is last is up to the GPU")
+}
+
+priv fn image_times(mut t: Test, c: ImageCalls, mut r: Random) needs { Os, std.Unsafe } {
+    let sharp = room(4096)
+    let cb = room(4096)
+    let db = room(4096)
+    let out = room(4096)
+    let info = room(4096)
+    let view = room(4096)
+    sharp_put(sharp, Sharp { data: 37, number: 0, tile: 13, kind: 9, width: 1023, height: 1023, depth: 0, pitch: 1023, last: 10, base: 0, first: 0, end: 0, pow2: true, alt: false }, mut r)
+    guest.w32(cb, 0x1000)
+    guest.w32(cb + 4, 239)
+    guest.w32(cb + 8, 32639)
+    guest.w32(cb + 16, 10u32 << 2)
+    guest.w32(cb + 20, 14)
+    guest.w32(db, 3 | 2u32 << 20)
+    guest.w32(db + 24, 239 | 135u32 << 11)
+    guest.w32(db + 28, 32639)
+    let _ = Ref.call(c.info.original, 3, info, sharp, 0, 0)
+    let _ = Ref.call(c.view.original, 3, view, sharp, 0, 0)
+    let a = Ref.call(c.make.blood, info, 0, 0, 0, 0)
+    let b = Ref.call(c.make.original, info, 0, 0, 0, 0)
+    let names = ["ImageInfo of a T# with 11 mips", "ImageViewInfo of a T#", "ImageInfo of a colour buffer", "ImageViewInfo of a colour buffer", "UpdateSize, 11 mips",
+        "FindView, the last again", "GetBarriers, none needed", "GetBarriers, one", "IsCompatible", "MipOf", "ImageInfo of a depth buffer"]
+    let which: [u64; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    for i in which {
+        let from = match i { 2 | 3 => cb, 5 => view, 8 | 9 => info, 10 => db, _ => sharp }
+        let ours: u64 = 0
+        let theirs: u64 = 0
+        if i == 4 { for k in 0u64..47 { guest.w64(out + k * 8, guest.r64(info + k * 8)) } }
+        for _ in 0u32..10 {
+            ours += Ref.call(c.time.blood, i, if i >= 5 && i <= 7 { a } else { out }, from, info, 100_000)
+            theirs += Ref.call(c.time.original, i, if i >= 5 && i <= 7 { b } else { out }, from, info, 100_000)
+        }
+        guest.say("  ${names[i]}: Blood ${tenths(ours, 1_000_000)} ns, C++ ${tenths(theirs, 1_000_000)} ns")
+    }
+    let _ = Ref.call(c.free.blood, a, 0, 0, 0, 0)
+    let _ = Ref.call(c.free.original, b, 0, 0, 0, 0)
+    t.checks += 1
+}
+
+pub fn image(mut t: Test) needs { Os, std.Unsafe } {
+    let ours = ImageSide { from: Ref.load(bridge.wide("bbhost.dll")), name: "tests' bbhost" }
+    let theirs = ImageSide { from: t.reference, name: "original's" }
+    let validation: u64 = if guest.env("BB_IMAGE_TEST_VALIDATION") is .Some(_) { 1 } else { 0 }
+    let open = image_call(ours, theirs, "open")
+    let _ = Ref.call(open.original, validation, 0, 0, 0, 0)
+    let device = Ref.call(open.blood, validation, 0, 0, 0, 0)
+    gpu.device_ready(guest.r64(device), guest.r64(device + 8), guest.r64(device + 16), guest.r64(device + 24), guest.r64(device + 32))
+    // Blood's calls to the device go through the recorders too.
+    guest.w64(vk.TABLE + vk.AT_CREATE_SAMPLER * 8, guest.r64(device + 40))
+    guest.w64(vk.TABLE + vk.AT_CREATE_IMAGE_VIEW * 8, guest.r64(device + 48))
+    guest.w64(vk.TABLE + vk.AT_SET_DEBUG_UTILS_OBJECT_NAME_EXT * 8, guest.r64(device + 56))
+    guest.w64(vk.TABLE + vk.AT_GET_PHYSICAL_DEVICE_IMAGE_FORMAT_PROPERTIES2 * 8, guest.r64(device + 64))
+    let ready = image_call(ours, theirs, "ready")
+    let _ = Ref.call(ready.blood, 0, 0, 0, 0, 0)
+    let _ = Ref.call(ready.original, 0, 0, 0, 0, 0)
+    let c = ImageCalls {
+        info: image_call(ours, theirs, "info"), view: image_call(ours, theirs, "view"), update: image_call(ours, theirs, "update")
+        compare: image_call(ours, theirs, "compare"), sampler: image_call(ours, theirs, "sampler"), make: image_call(ours, theirs, "make")
+        retry: image_call(ours, theirs, "retry"), free: image_call(ours, theirs, "free"), state: image_call(ours, theirs, "state")
+        find: image_call(ours, theirs, "find"), barriers: image_call(ours, theirs, "barriers"), detile: image_call(ours, theirs, "detile")
+        tile: image_call(ours, theirs, "tile"), time: image_call(ours, theirs, "time"), said: image_call(ours, theirs, "said")
+        refuse: image_call(ours, theirs, "refuse")
+    }
+    let _ = Ref.call(c.said.blood, 0, 0, 0, 0, 0)
+    let _ = Ref.call(c.said.original, 0, 0, 0, 0, 0)
+    let r = Random.new(0x1a6e)
+    image_values(mut t, c, mut r)
+    image_parts(mut t, c, mut r)
+    image_samplers(mut t, c, mut r)
+    image_objects(mut t, c, mut r)
+    image_tiling(mut t, c, mut r)
+    image_times(mut t, c, mut r)
+    let close = image_call(ours, theirs, "close")
+    let _ = Ref.call(close.blood, 0, 0, 0, 0, 0)
+    let _ = Ref.call(close.original, 0, 0, 0, 0, 0)
+}

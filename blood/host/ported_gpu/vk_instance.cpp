@@ -49,7 +49,6 @@ Instance::Instance(const Frontend::WindowSystemInfo &window, s32 index, bool val
     gpu_device_list(this);
     if (validation) debug_callback = CreateDebugCallback(*instance);
     gpu_device_open(this, u32(window.type), index);
-    device = vk::UniqueDevice{device.release()}; // Blood wrote the handle alone: give it its deleter
 }
 Instance::~Instance() {
     ImGui::Core::Shutdown(GetDevice());
@@ -113,9 +112,10 @@ void *bb_device_loader() {
     return (void *)VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr;
 }
 void bb_device_cpp_instance(VkInstance instance) { VULKAN_HPP_DEFAULT_DISPATCHER.init(vk::Instance(instance)); }
-// The device is new: C++'s functions for it, low latency, and DLSS.
-void bb_device_cpp_device(Instance *self, VkInstance instance, VkPhysicalDevice physical, VkDevice device) {
+// The device is new: C++'s functions for it, its owner (the object's member), low latency, and DLSS.
+void bb_device_cpp_device(Instance *self, vk::UniqueDevice *owner, VkInstance instance, VkPhysicalDevice physical, VkDevice device) {
     VULKAN_HPP_DEFAULT_DISPATCHER.init(vk::Device(device));
+    *owner = vk::UniqueDevice{vk::Device(device), {nullptr, VULKAN_HPP_DEFAULT_DISPATCHER}};
     LowLatency::Init(*self);
     if (Dlss *dlss = Dlss::Get()) dlss->Initialize(instance, physical, device);
 }

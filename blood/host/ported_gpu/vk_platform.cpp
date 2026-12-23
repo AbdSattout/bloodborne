@@ -7,7 +7,7 @@ BLOOD(VkInstance, gpu_platform_instance, (u32 window, u32 validation, u32 crash_
 BLOOD(VkSurfaceKHR, gpu_platform_surface, (VkInstance instance, u32 window, void *hwnd))
 BLOOD(VkDebugUtilsMessengerEXT, gpu_platform_messenger, (VkInstance instance))
 vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window, bool validation, bool crash_diagnostic) {
-    return vk::UniqueInstance{vk::Instance(gpu_platform_instance(u32(window), validation, crash_diagnostic))};
+    return vk::UniqueInstance{vk::Instance(gpu_platform_instance(u32(window), validation, crash_diagnostic)), {nullptr, VULKAN_HPP_DEFAULT_DISPATCHER}};
 }
 vk::SurfaceKHR CreateSurface(vk::Instance instance, const Frontend::WindowSDL &window) {
     const auto &info = window.GetWindowInfo();

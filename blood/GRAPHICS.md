@@ -18,6 +18,8 @@ same time; only their last step, dropping the C++ objects, has an order.
 | `gpu/device.blood` | the game's own device and allocator for Blood: `gpu.device()`, `gpu.allocator()`, `vk.cmd_...` |
 | `gpu/tiling.blood`, `gpu/regs.blood` | whole files moved: `amdgpu/tiling.cpp`, `amdgpu/regs.cpp` |
 | `gpu/pm4.blood` | one function of a 1,849-line file moved: the packet reader in `amdgpu/liverpool.cpp` |
+| `gpu/files.blood`, `gpu/cache_storage.blood` | whole files moved: `video_core/cache_storage.cpp`, `common/`: `io_file`, `path_util`, `string_util`, `thread`, `error` (of C++'s `IOFile` only the reading and writing in its header stays, for shader dumps) |
+| `gpu/settings.blood`, `gpu/pc_menu.blood` | whole files moved: `shim/bbport_settings.cpp`, `shim/bbport_pc_menu.cpp`; C++ reads the settings in Blood's memory. `bbport_toggles.h` and `bbport_pc_fsr.h` are only headers and stay while C++ includes them |
 | `gpu_tests/` | Blood and C++ on the same input in one process, compared and timed |
 | `tools/cut.py`, `tools/layout.py` | leave functions out of a C++ file; where the fields of a C++ class are |
 
@@ -52,7 +54,7 @@ offsets, private fields too, come from the compiler: write the classes into `gpu
 `python tools/layout.py gpu/layouts/x.txt` for `gpu/layout_x.blood`. A class belongs in one list; look before adding.
 
 - Functions in headers are compiled into every C++ file that uses them and go on working. Blood writes its own version.
-- `std::vector` is begin, end, end of room, and can be read and written in place, but only C++ may make it grow.
+- `std::vector` is begin, end, end of room, and can be read and written in place. `gpu/vector.blood` makes it grow.
   Other containers (`unordered_map`, `robin_map`, `deque`, `small_vector`, `std::function`) are not touched from Blood:
   if only the moved code uses one, Blood keeps its own and leaves C++'s empty; otherwise a small C++ function in the glue
   does the lookup.
