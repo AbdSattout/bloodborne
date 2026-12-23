@@ -1,0 +1,90 @@
+/// When a finished frame is shown while low latency paces the game, and what is kept of a command buffer after
+/// garbage. From shim/bbport_present_pacing.h (which explains the numbers) and shim/bbport_flip_tail.h. C++'s own
+/// callers, vk_low_latency.cpp and liverpool.cpp, still have the headers' versions compiled in.
+namespace gpu
+
+// `BbPresentPacing::Pacer`. All times are milliseconds, as f64.
+const PACER_SAMPLES: u64 = 0
+const PACER_NEXT: u64 = 960
+const PACER_COUNT: u64 = 968
+const PACER_LEAD: u64 = 976
+const PACER_LAST_SHOWN: u64 = 984
+const PACER_SHOWN: u64 = 992
+/// Zero to begin with.
+pub const PACER_BYTES: u64 = 1000
+const PACER_WINDOW: u64 = 120
+const PACER_PERCENTILE: u64 = 98
+/// Above the percentile, and how far the lead stays below the period.
+const PACER_MARGIN: f64 = 0.15
+const PACER_HEADROOM: f64 = 0.5
+
+@inline priv fn pacer_r(at: u64) -> f64 needs { std.Unsafe } { std.f64.from_bits(guest.r64(at)) }
+@inline priv fn pacer_w(at: u64, v: f64) needs { std.Unsafe } { guest.w64(at, std.f64.to_bits(v)) }
+/// `std::max` and `std::min`: the first unless the second is greater or less.
+@inline priv fn pacer_max(a: f64, b: f64) -> f64 { if a < b { b } else { a } }
+@inline priv fn pacer_min(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+
+/// A frame started at `start` is done at `now`: the time to show it no earlier than.
+pub fn pacer_show(p: u64, start: f64, now: f64, period: f64) -> f64 needs { std.Unsafe } {
+    let show = start + pacer_lead(p, now - start, period)
+    if guest.r8(p + PACER_SHOWN) != 0 && period > PACER_HEADROOM {
+        // Not sooner than nearly a period after the one before, but no hitch holds the frames after it.
+        let spaced = pacer_r(p + PACER_LAST_SHOWN) + period - period / 32.0
+        let latest = start + period - PACER_HEADROOM
+        show = pacer_max(show, pacer_min(spaced, latest))
+    }
+    pacer_w(p + PACER_LAST_SHOWN, pacer_max(show, now))
+    guest.w8(p + PACER_SHOWN, 1)
+    show
+}
+
+/// After the wait: a thread that woke late moves the spacing on.
+pub fn pacer_shown(p: u64, now: f64) needs { std.Unsafe } {
+    pacer_w(p + PACER_LAST_SHOWN, pacer_max(pacer_r(p + PACER_LAST_SHOWN), now))
+}
+
+/// The lead for a frame that took `done`: the slow end of the last frames. It rises at once and falls slowly.
+pub fn pacer_lead(p: u64, done: f64, period: f64) -> f64 needs { std.Unsafe } {
+    if period <= PACER_HEADROOM { return 0.0 }
+    // The memory may be C++'s: the position is not trusted.
+    let next = guest.r64(p + PACER_NEXT) % PACER_WINDOW
+    pacer_w(p + PACER_SAMPLES + next * 8, pacer_max(0.0, done))
+    guest.w64(p + PACER_NEXT, (next + 1) % PACER_WINDOW)
+    let count = std.num.min(std.num.min(guest.r64(p + PACER_COUNT), PACER_WINDOW - 1) + 1, PACER_WINDOW)
+    guest.w64(p + PACER_COUNT, count)
+
+    // The percentile is one of the three greatest: they are kept in order while going through all.
+    let above = count - count * PACER_PERCENTILE / 100
+    let a = -1.0f64
+    let b = -1.0f64
+    let c = -1.0f64
+    for i in 0..count {
+        let v = pacer_r(p + PACER_SAMPLES + i * 8)
+        if v > a { c = b; b = a; a = v } else if v > b { c = b; b = v } else if v > c { c = v }
+    }
+    let slow = if above == 1 { a } else if above == 2 { b } else { c }
+    let most = period - PACER_HEADROOM
+    let target = slow + PACER_MARGIN
+    if target < 0.0 { target = 0.0 } else if most < target { target = most }
+
+    let lead = pacer_r(p + PACER_LEAD)
+    lead = if target > lead { target } else { pacer_max(target, lead - period / 400.0) }
+    pacer_w(p + PACER_LEAD, lead)
+    lead
+}
+
+// The end of a command buffer that ends with a flip: what gnm's flip request made of its last 64 words.
+const FLIP_TAIL: u64 = 64
+const PATCHED_FLIP: u32 = 0x6875_0776
+
+/// Where to go on in the command buffer of `count` words at `words` after garbage at `at`: the flip at its end, or 0
+/// for nothing. Without it a flip that video out waits for would never come.
+@overflow(wrap) pub fn keep_after_garbage(words: u64, count: u64, at: u64) -> u64 needs { std.Unsafe } {
+    if count < FLIP_TAIL { return 0 }
+    let tail = words + (count - FLIP_TAIL) * 4
+    if at < words || at >= tail { return 0 }
+    let lock = guest.r32(tail)
+    let nop = guest.r32(tail + 20)
+    if pm4_type(lock) != 3 || pm4_opcode(lock) != 0x37 || pm4_type(nop) != 3 || pm4_opcode(nop) != OP_NOP { return 0 }
+    if guest.r32(tail + 24) == PATCHED_FLIP { tail } else { 0 }
+}
