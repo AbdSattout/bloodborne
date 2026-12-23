@@ -1,0 +1,105 @@
+/// The programs this one starts, and the environment it hands on to them.
+namespace prep
+
+/// The variables this program reads and sets: BB_… and a few of the graphics driver's.
+pub struct Env { all: Map<str, str> = Map.new<str, str>() }
+
+pub fn read_env() -> Env needs { std.sys.Env } { let e = Env {}; for (k, v) in std.sys.Env.vars() { if k.starts_with("BB_") || k.starts_with("VK_") { e.all.insert(k.clone(), v.clone()) } }; e }
+/// Empty when it is not set.
+pub fn Env.of(e: Env, key: str) -> str { e.all.lookup_str(key) ?? "" }
+pub fn Env.has(e: Env, key: str) -> bool { e.all.lookup_str(key).is_some() }
+pub fn Env.set(mut e: Env, key: str, value: str) needs { win.Os } { e.all.insert(key.clone(), value.clone()); win.set_env(key, value) }
+pub fn Env.unset(mut e: Env, key: str) needs { System } { e.all.remove(key.clone()); let _ = System.unset_variable(win.wide(key).view_of(), 0) }
+pub fn Env.start_as(mut e: Env, key: str, value: str) needs { win.Os } { if !e.has(key) { e.set(key, value) } }
+
+/// An argument as programs take their command line apart.
+pub fn quoted_argument(s: str) -> str {
+    if s != "" && !s.contains(" ") && !s.contains("\t") && !s.contains("\"") { return s.clone() }
+    let out = "\""
+    let slashes: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' { slashes += 1 } else { if b == '"' { for _ in 0..slashes + 1 { out.push("\\") } }; slashes = 0 }
+        out.push(s[i..i + 1])
+    }
+    for _ in 0..slashes { out.push("\\") }
+    out.push("\"")
+    out
+}
+
+pub fn command_line(all: Vec<str>) -> str { let out = ""; for i in 0..all.len() { if i > 0 { out.push(" ") }; out.push(quoted_argument(all[i])) }; out }
+
+/// Starts a program with nothing to read; its output goes to `to`, or where this one's goes; its errors always there. Without a console here
+/// it gets none of its own either. Returns its handle.
+priv fn launch(line: str, dir: str, to: u64) -> u64 needs { win.Os, System, std.Unsafe } fails { Trouble } {
+    // SECURITY_ATTRIBUTES with inheritance on; STARTUPINFOW with its three handles; PROCESS_INFORMATION.
+    let (sec, startup, info) = (win.Api.calloc(1, 24), win.Api.calloc(1, 104), win.Api.calloc(1, 24))
+    win.wr32(sec, 0, 24)
+    win.wr32(sec, 16, 1)
+    let nothing = System.open(win.wide("NUL").view_of(), 0xc000_0000, 3, sec, 3, 0x80, 0)
+    let handles = [nothing, to, 0]
+    for i in 1..3u64 {
+        if handles[i] == 0 { handles[i] = System.standard(if i == 1 { -11 } else { -12 }) }
+        if handles[i] == 0 || handles[i] == std.u64.MAX { handles[i] = nothing }
+        let _ = System.inherit(handles[i], 1, 1)
+    }
+    win.wr32(startup, 0, 104)
+    win.wr32(startup, 60, 0x100)
+    for i in 0..3u64 { win.wr64(startup, 80 + i * 8, handles[i]) }
+    let text = win.wide(line)
+    let ok = System.create(0, mut text.view_of_mut(), 0, 0, 1, if System.console() == 0 { 0x800_0000 } else { 0 }, 0, win.wide(dir).view_of(), startup, info)
+    let code = System.last_error()
+    let process = win.rd64(info, 0)
+    if ok != 0 { let _ = System.close(win.rd64(info, 8)) }
+    let _ = System.close(nothing)
+    for p in [sec, startup, info] { win.Api.mem_free(p) }
+    if ok == 0 { fail refused(.Other(code.to_i32()), line) }
+    process
+}
+
+/// Runs a program to its end and returns its exit code.
+pub fn play(line: str, dir: str) -> u32 needs { win.Os, System, std.Unsafe } fails { Trouble } {
+    let process = launch(line, dir, 0)?
+    let _ = win.Api.wait(process, 0xffff_ffff)
+    let code: u32 = 1
+    let _ = win.Api.exit_code(process, mut code)
+    let _ = System.close(process)
+    code
+}
+
+/// What a small program prints, when it ends well within twenty seconds.
+pub fn answer(line: str, dir: str) -> str needs { win.Os, System, std.Unsafe } {
+    let (from, to) = (0u64, 0u64)
+    if System.pipe(mut from, mut to, 0, 65536) == 0 { return "" }
+    let process = launch(line, dir, to) catch { Trouble { .. } => 0 }
+    let _ = System.close(to)
+    let out = ""
+    if process != 0 {
+        let code: u32 = 1
+        if win.Api.wait(process, 20000) == 0 { let _ = win.Api.exit_code(process, mut code) } else { let _ = System.stop(process, 1) }
+        let d = Vec.filled(4096, 0u8)
+        let got: u32 = 0
+        if code == 0 && System.read(from, mut d.view_of_mut(), 4096, mut got, 0) != 0 { out = std.text.from_utf8_lossy(d[0..got.to_u64()]).trim() }
+        let _ = System.close(process)
+    }
+    let _ = System.close(from)
+    out
+}
+
+/// Waits up to half a minute for a program to end: the game that asked for this start.
+pub fn wait_for(id: u32) needs { win.Os, System } { let h = System.open_process(0x10_0000, 0, id); if h != 0 { let _ = win.Api.wait(h, 30000); let _ = System.close(h) } }
+
+/// The processor's cores, not its threads.
+pub fn cores() -> u64 needs { System } {
+    let n: u32 = 65536
+    let d = Vec.filled(n.to_u64(), 0u8)
+    if System.cores(mut d.view_of_mut(), mut n) == 0 { return 8 }
+    let count: u64 = 0
+    for i in 0..n.to_u64() / 32 { if std.bytes.load_u32_le(d.view_of(), i * 32 + 8) == 0 { count += 1 } }
+    count
+}
+
+test "arguments with spaces and quotes" {
+    assert command_line(["a.exe", "C:\\a b\\", "x\"y", "", "z"]) == "a.exe \"C:\\a b\\\\\" \"x\\\"y\" \"\" z"
+    provide { std.Unsafe } { provide { win.Api, win.Call, System } { assert cores() > 0; assert answer("cmd.exe /c echo hello", "C:\\") == "hello" } }
+}
