@@ -1,0 +1,548 @@
+/// zlib streams as the original's Python makes them: zlib-ng 2.2.4 at level 9, byte for byte. The
+/// game accepts any stream; the same bytes let the two preparations be compared file by file.
+/// Follows zlib-ng's deflate_slow, longest_match_slow and trees (zlib licence, Gailly and Adler).
+namespace prep
+
+const WINDOW: u64 = 32768
+const WMASK: u64 = 32767
+const HASH_SIZE: u64 = 65536
+const HASH_MASK: u32 = 32767
+const MIN_LOOKAHEAD: u64 = 262
+const MAX_DIST: u64 = 32506
+const MAX_CHAIN: u64 = 4096
+const GOOD_MATCH: u64 = 32
+const LONGEST: u64 = 258
+/// Symbols in a block.
+const BLOCK: u64 = 16383
+
+const EXTRA_L: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const EXTRA_D: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+const EXTRA_B: [u8; 19] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7]
+const BL_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+const HEAP_SIZE: u64 = 573
+
+/// A Huffman tree while it is built: frequencies, then lengths and codes.
+struct Tree { freq: Vec<u32>, len: Vec<u16>, code: Vec<u16>, max_code: i64 = -1 }
+
+priv fn Tree.new(n: u64) -> Tree { Tree { freq: Vec.filled(n, 0u32), len: Vec.filled(n, 0u16), code: Vec.filled(n, 0u16) } }
+
+/// What does not change: the code of each match length and distance, and the fixed trees.
+struct Tables { length_code: Vec<u8>, base_length: Vec<u32>, dist_code: Vec<u8>, base_dist: Vec<u32>, fixed_l: Tree, fixed_d: Tree }
+
+priv fn Tables.new() -> Tables {
+    let t = Tables { length_code: Vec.filled(256, 0u8), base_length: [], dist_code: Vec.filled(512, 0u8), base_dist: [], fixed_l: Tree.new(288), fixed_d: Tree.new(30) }
+    let at: u64 = 0
+    for code in 0..28u64 {
+        t.base_length.push(at.to_u32())
+        for _ in 0..(1u64 << EXTRA_L[code].to_u64()) { t.length_code[at] = code.to_u8(); at += 1 }
+    }
+    // Length 258 has a code of its own.
+    t.base_length.push(0)
+    t.length_code[255] = 28
+    at = 0
+    for code in 0..16u64 {
+        t.base_dist.push(at.to_u32())
+        for _ in 0..(1u64 << EXTRA_D[code].to_u64()) { t.dist_code[at] = code.to_u8(); at += 1 }
+    }
+    at = at >> 7
+    for code in 16..30u64 {
+        t.base_dist.push((at << 7).to_u32())
+        for _ in 0..(1u64 << (EXTRA_D[code].to_u64() - 7)) { t.dist_code[256 + at] = code.to_u8(); at += 1 }
+    }
+    let count = Vec.filled(16, 0u32)
+    for n in 0..288u64 {
+        let l: u16 = if n < 144 { 8 } else if n < 256 { 9 } else if n < 280 { 7 } else { 8 }
+        t.fixed_l.len[n] = l
+        count[l.to_u64()] += 1
+    }
+    give_codes(mut t.fixed_l, 287, count)
+    for n in 0..30u64 { t.fixed_d.len[n] = 5; t.fixed_d.code[n] = reverse(n.to_u32(), 5) }
+    t
+}
+
+priv fn Tables.dist(t: Tables, d: u64) -> u64 { if d < 256 { t.dist_code[d].to_u64() } else { t.dist_code[256 + (d >> 7)].to_u64() } }
+
+priv fn reverse(code: u32, len: u64) -> u16 {
+    let c = code
+    let r: u32 = 0
+    for _ in 0..len { r = (r << 1) | (c & 1); c = c >> 1 }
+    r.to_u16()
+}
+
+/// Codes from lengths, shorter ones first.
+priv fn give_codes(mut t: Tree, max_code: i64, count: Vec<u32>) {
+    let next = Vec.filled(16, 0u32)
+    let code: u32 = 0
+    for bits in 1..16u64 { code = ((code + count[bits - 1]) << 1) & 0xffff; next[bits] = code }
+    let n: u64 = 0
+    while n.to_i64() <= max_code {
+        let len = t.len[n].to_u64()
+        if len != 0 { t.code[n] = reverse(next[len], len); next[len] += 1 }
+        n += 1
+    }
+}
+
+struct Deflate {
+    out: Vec<u8>
+    bits: u64 = 0
+    held: u64 = 0
+    window: Vec<u8>
+    head: Vec<u16>
+    prev: Vec<u16>
+    fed: u64 = 0
+    start: u64 = 0
+    lookahead: u64 = 0
+    /// Where the current block began; negative once that left the window.
+    block: i64 = 0
+    match_start: u64 = 0
+    prev_length: u64 = 0
+    dists: Vec<u16>
+    lits: Vec<u8>
+    lt: Tree
+    dt: Tree
+    bt: Tree
+    heap: Vec<u32>
+    heap_len: u64 = 0
+    heap_max: u64 = 0
+    depth: Vec<u8>
+    opt: u64 = 0
+    fixed: u64 = 0
+}
+
+/// `data` as a zlib stream.
+pub fn compress(data: [u8]) -> Vec<u8> {
+    let tables = Tables.new()
+    let s = Deflate {
+        out: Vec.with_capacity<u8>(data.len() / 2 + 64), window: Vec.filled(2 * WINDOW + 300, 0u8), head: Vec.filled(HASH_SIZE, 0u16), prev: Vec.filled(WINDOW, 0u16)
+        dists: Vec.with_capacity<u16>(BLOCK + 1), lits: Vec.with_capacity<u8>(BLOCK + 1), lt: Tree.new(HEAP_SIZE), dt: Tree.new(61), bt: Tree.new(39)
+        heap: Vec.filled(HEAP_SIZE, 0u32), depth: Vec.filled(HEAP_SIZE, 0u8)
+    }
+    s.lt.freq[256] = 1
+    s.out.push(0x78)
+    s.out.push(0xda)
+    s.run(data, tables)
+    s.out.push_u32_be(adler32(data))
+    std.mem.take(mut s.out)
+}
+
+pub fn adler32(data: [u8]) -> u32 {
+    let a: u32 = 1
+    let b: u32 = 0
+    let at: u64 = 0
+    while at < data.len() {
+        // As many bytes as fit before the sums must be reduced.
+        let end = std.num.min(at + 5552, data.len())
+        for x in data[at..end] { a += x.to_u32(); b += a }
+        a = a % 65521
+        b = b % 65521
+        at = end
+    }
+    (b << 16) | a
+}
+
+@inline priv fn hash3(w: [u8], at: u64) -> u64 {
+    (((w[at].to_u32() << 10) ^ (w[at + 1].to_u32() << 5) ^ w[at + 2].to_u32()) & HASH_MASK).to_u64()
+}
+
+/// Puts the string at `at` into its chain, and returns the one that was first there.
+@inline priv fn Deflate.insert(mut s: Deflate, at: u64) -> u64 {
+    let h = hash3(s.window.view_of(), at)
+    let head = s.head[h]
+    if head.to_u64() != at { s.prev[at & WMASK] = head; s.head[h] = at.to_u16() }
+    head.to_u64()
+}
+
+priv fn Deflate.fill(mut s: Deflate, data: [u8]) {
+    loop {
+        let more = 2 * WINDOW - s.lookahead - s.start
+        if s.start >= WINDOW + MAX_DIST {
+            s.window.copy_within(0, WINDOW, WINDOW)
+            if s.match_start >= WINDOW { s.match_start -= WINDOW } else { s.match_start = 0; s.prev_length = 0 }
+            s.start -= WINDOW
+            s.block -= WINDOW.to_i64()
+            for x in mut s.head { x = if x >= 32768 { x - 32768 } else { 0 } }
+            for x in mut s.prev { x = if x >= 32768 { x - 32768 } else { 0 } }
+            more += WINDOW
+        }
+        let n = std.num.min(more, data.len() - s.fed)
+        if n == 0 { return }
+        s.window.copy_from_slice(s.start + s.lookahead, data, s.fed, n)
+        s.fed += n
+        s.lookahead += n
+        if s.lookahead >= MIN_LOOKAHEAD || s.fed == data.len() { return }
+    }
+}
+
+priv fn Deflate.run(mut s: Deflate, data: [u8], t: Tables) {
+    let available = false
+    loop {
+        if s.lookahead < MIN_LOOKAHEAD { s.fill(data); if s.lookahead == 0 { break } }
+        let head: u64 = 0
+        if s.lookahead >= 4 { head = s.insert(s.start) }
+        let prev_match = s.match_start
+        let found: u64 = 2
+        if head != 0 && head < s.start && s.start - head <= MAX_DIST && s.prev_length < LONGEST { found = s.longest(head) }
+        if s.prev_length >= 3 && found <= s.prev_length {
+            // The match at the place before is the better one.
+            let last = s.start + s.lookahead - 3
+            let full = s.tally(t, (s.start - 1 - prev_match).to_u16(), (s.prev_length - 3).to_u8())
+            s.prev_length -= 1
+            s.lookahead -= s.prev_length
+            let forward = s.prev_length - 1
+            if last > s.start { for i in 1..=std.num.min(forward, last - s.start) { let _ = s.insert(s.start + i) } }
+            s.prev_length = 0
+            available = false
+            s.start += forward + 1
+            if full { s.flush(t, false) }
+        } else {
+            if available && s.tally(t, 0, s.window[s.start - 1]) { s.flush(t, false) }
+            available = true
+            s.prev_length = found
+            s.start += 1
+            s.lookahead -= 1
+        }
+    }
+    if available { let _ = s.tally(t, 0, s.window[s.start - 1]) }
+    s.flush(t, true)
+}
+
+/// Bytes from the match's end that decide whether another candidate can be longer.
+@inline priv fn check_offset(best: u64) -> u64 { if best >= 8 { best - 7 } else if best >= 4 { best - 3 } else { best - 1 } }
+
+@inline priv fn same(w: [u8], at: u64, scan: u64, offset: u64, best: u64) -> bool {
+    if best >= 8 { std.bytes.load_u64_le(w, at + offset) == std.bytes.load_u64_le(w, scan + offset) && std.bytes.load_u64_le(w, at) == std.bytes.load_u64_le(w, scan) }
+    else if best >= 4 { std.bytes.load_u32_le(w, at + offset) == std.bytes.load_u32_le(w, scan + offset) && std.bytes.load_u32_le(w, at) == std.bytes.load_u32_le(w, scan) }
+    else { w[at + offset] == w[scan + offset] && w[at + offset + 1] == w[scan + offset + 1] && w[at] == w[scan] && w[at + 1] == w[scan + 1] }
+}
+
+/// How many bytes from `a` and `b` are the same, 258 at most; the first two are.
+@inline priv fn common(w: [u8], a: u64, b: u64) -> u64 {
+    let n: u64 = 2
+    while n < LONGEST {
+        let x = std.bytes.load_u64_le(w, a + n) ^ std.bytes.load_u64_le(w, b + n)
+        if x != 0 { return n + x.trailing_zeros() / 8 }
+        n += 8
+    }
+    LONGEST
+}
+
+/// The longest match for the string at `start`, from the candidate `first` on. With a match already
+/// known, it follows the rarest chain any of its strings has.
+priv fn Deflate.longest(mut s: Deflate, first: u64) -> u64 {
+    let start = s.start
+    let w = s.window.view_of()
+    let prev = s.prev.view_of()
+    let best = if s.prev_length > 0 { s.prev_length } else { 2 }
+    let offset = check_offset(best)
+    let chain = if best >= GOOD_MATCH { MAX_CHAIN / 4 } else { MAX_CHAIN }
+    let base = if start > MAX_DIST { start - MAX_DIST } else { 0 }
+    let limit = base
+    let shift: u64 = 0
+    let cur = first
+    if best >= 3 {
+        for i in 3..=best {
+            let pos = s.head[hash3(w, start + i - 2)].to_u64()
+            if pos < cur { shift = i - 2; cur = pos }
+        }
+        limit = base + shift
+        if cur <= limit { return std.num.min(best, s.lookahead) }
+    }
+    loop {
+        if cur >= start { break }
+        while !same(w, cur - shift, start, offset, best) {
+            chain -= 1
+            if chain == 0 { return best }
+            cur = prev[cur & WMASK].to_u64()
+            if cur <= limit { return best }
+        }
+        let len = common(w, start, cur - shift)
+        if len > best {
+            let found = cur - shift
+            s.match_start = found
+            if len > s.lookahead { return s.lookahead }
+            best = len
+            if best >= LONGEST { return best }
+            offset = check_offset(best)
+            if len > 3 && found + len < start {
+                cur = found
+                shift = 0
+                let next = cur
+                for i in 0..=len - 3 {
+                    let pos = prev[(cur + i) & WMASK].to_u64()
+                    if pos < next {
+                        if pos <= base + i { return std.num.min(best, s.lookahead) }
+                        next = pos
+                        shift = i
+                    }
+                }
+                cur = next
+                let pos = s.head[hash3(w, start + len - 4)].to_u64()
+                if pos < cur {
+                    shift = len - 4
+                    if pos <= base + shift { return std.num.min(best, s.lookahead) }
+                    cur = pos
+                }
+                limit = base + shift
+                continue
+            }
+        }
+        chain -= 1
+        if chain == 0 { return best }
+        cur = prev[cur & WMASK].to_u64()
+        if cur <= limit { return best }
+    }
+    best
+}
+
+/// Notes a literal (`dist` 0) or a match. True when the block is full.
+@inline priv fn Deflate.tally(mut s: Deflate, t: Tables, dist: u16, lit: u8) -> bool {
+    s.dists.push(dist)
+    s.lits.push(lit)
+    if dist == 0 { s.lt.freq[lit.to_u64()] += 1 } else {
+        s.lt.freq[t.length_code[lit.to_u64()].to_u64() + 257] += 1
+        s.dt.freq[t.dist(dist.to_u64() - 1)] += 1
+    }
+    s.dists.len() == BLOCK
+}
+
+// ---- Huffman trees
+
+@inline priv fn smaller(t: Tree, depth: [u8], n: u64, m: u64) -> bool { t.freq[n] < t.freq[m] || (t.freq[n] == t.freq[m] && depth[n] <= depth[m]) }
+
+priv fn sift(t: Tree, depth: [u8], mut heap: [u32], heap_len: u64, from: u64) {
+    let k = from
+    let v = heap[k]
+    let j = k << 1
+    while j <= heap_len {
+        if j < heap_len && smaller(t, depth, heap[j + 1].to_u64(), heap[j].to_u64()) { j += 1 }
+        if smaller(t, depth, v.to_u64(), heap[j].to_u64()) { break }
+        heap[k] = heap[j]
+        k = j
+        j = j << 1
+    }
+    heap[k] = v
+}
+
+/// Builds the tree over the first `elems` symbols: lengths, codes, and what the block costs with it.
+priv fn Deflate.build(mut s: Deflate, mut t: Tree, elems: u64, extra: [u8], extra_from: u64, max_len: u64, fixed: Option<Tree>) {
+    s.heap_len = 0
+    s.heap_max = HEAP_SIZE
+    let max_code: i64 = -1
+    // The parent of each node, until its length is known.
+    let dad = Vec.filled(HEAP_SIZE, 0u32)
+    for n in 0..elems {
+        if t.freq[n] != 0 { s.heap_len += 1; s.heap[s.heap_len] = n.to_u32(); max_code = n.to_i64(); s.depth[n] = 0 } else { t.len[n] = 0 }
+    }
+    let less: u64 = 0
+    let less_fixed: u64 = 0
+    while s.heap_len < 2 {
+        s.heap_len += 1
+        let node: u64 = if max_code < 2 { max_code += 1; max_code.to_u64() } else { 0 }
+        s.heap[s.heap_len] = node.to_u32()
+        t.freq[node] = 1
+        s.depth[node] = 0
+        less += 1
+        if fixed is .Some(f) { less_fixed += f.len[node].to_u64() }
+    }
+    t.max_code = max_code
+    let n = s.heap_len / 2
+    while n >= 1 { sift(t, s.depth.view_of(), mut s.heap.view_of_mut(), s.heap_len, n); n -= 1 }
+    let node = elems
+    loop {
+        let a = s.heap[1].to_u64()
+        s.heap[1] = s.heap[s.heap_len]
+        s.heap_len -= 1
+        sift(t, s.depth.view_of(), mut s.heap.view_of_mut(), s.heap_len, 1)
+        let b = s.heap[1].to_u64()
+        s.heap_max -= 1
+        s.heap[s.heap_max] = a.to_u32()
+        s.heap_max -= 1
+        s.heap[s.heap_max] = b.to_u32()
+        t.freq[node] = t.freq[a] + t.freq[b]
+        s.depth[node] = std.num.max(s.depth[a], s.depth[b]) + 1
+        dad[a] = node.to_u32()
+        dad[b] = node.to_u32()
+        s.heap[1] = node.to_u32()
+        node += 1
+        sift(t, s.depth.view_of(), mut s.heap.view_of_mut(), s.heap_len, 1)
+        if s.heap_len < 2 { break }
+    }
+    s.heap_max -= 1
+    s.heap[s.heap_max] = s.heap[1]
+    // Lengths.
+    let count = Vec.filled(17, 0u32)
+    t.len[s.heap[s.heap_max].to_u64()] = 0
+    let over: i64 = 0
+    let opt = s.opt
+    for h in s.heap_max + 1..HEAP_SIZE {
+        let n = s.heap[h].to_u64()
+        let bits = t.len[dad[n].to_u64()].to_u64() + 1
+        if bits > max_len { bits = max_len; over += 1 }
+        t.len[n] = bits.to_u16()
+        if n.to_i64() > max_code { continue }
+        count[bits] += 1
+        let x = if n >= extra_from { extra[n - extra_from].to_u64() } else { 0 }
+        opt += t.freq[n].to_u64() * (bits + x)
+        if fixed is .Some(f) { s.fixed += t.freq[n].to_u64() * (f.len[n].to_u64() + x) }
+    }
+    if over > 0 {
+        loop {
+            let bits = max_len - 1
+            while count[bits] == 0 { bits -= 1 }
+            count[bits] -= 1
+            count[bits + 1] += 2
+            count[max_len] -= 1
+            over -= 2
+            if over <= 0 { break }
+        }
+        let h = HEAP_SIZE
+        let bits = max_len
+        while bits != 0 {
+            let left = count[bits]
+            while left != 0 {
+                h -= 1
+                let m = s.heap[h].to_u64()
+                if m.to_i64() > max_code { continue }
+                if t.len[m].to_u64() != bits {
+                    opt = opt + bits * t.freq[m].to_u64() - t.len[m].to_u64() * t.freq[m].to_u64()
+                    t.len[m] = bits.to_u16()
+                }
+                left -= 1
+            }
+            bits -= 1
+        }
+    }
+    s.opt = opt - less
+    s.fixed -= less_fixed
+    give_codes(mut t, max_code, count)
+}
+
+/// Walks a tree's lengths as runs: `each(symbol, extra bits, their width)`.
+priv fn runs(t: Tree, each: |u64, u64, u64| -> ()) {
+    let prev: i64 = -1
+    let next = t.len[0].to_i64()
+    let count: u64 = 0
+    let (most, least) = if next == 0 { (138u64, 3u64) } else { (7u64, 4u64) }
+    let end = t.max_code.to_u64()
+    for n in 0..=end {
+        let cur = next
+        next = if n == end { 0xffff } else { t.len[n + 1].to_i64() }
+        count += 1
+        if count < most && cur == next { continue }
+        if count < least { for _ in 0..count { each(cur.to_u64(), 0, 0) } }
+        else if cur != 0 {
+            if cur != prev { each(cur.to_u64(), 0, 0); count -= 1 }
+            each(16, count - 3, 2)
+        }
+        else if count <= 10 { each(17, count - 3, 3) }
+        else { each(18, count - 11, 7) }
+        count = 0
+        prev = cur
+        if next == 0 { most = 138; least = 3 } else if cur == next { most = 6; least = 3 } else { most = 7; least = 4 }
+    }
+}
+
+// ---- output
+
+@inline priv fn Deflate.put(mut s: Deflate, value: u64, len: u64) {
+    s.bits = s.bits | (value << s.held)
+    s.held += len
+    if s.held >= 64 {
+        s.out.push_u64_le(s.bits)
+        s.held -= 64
+        s.bits = if s.held == 0 { 0 } else { value >> (len - s.held) }
+    }
+}
+
+priv fn Deflate.align(mut s: Deflate) {
+    let left = s.held
+    while left > 0 { s.out.push((s.bits & 0xff).to_u8()); s.bits = s.bits >> 8; left = if left > 8 { left - 8 } else { 0 } }
+    s.bits = 0
+    s.held = 0
+}
+
+priv fn Deflate.flush(mut s: Deflate, t: Tables, last: bool) {
+    let stored = (s.start.to_i64() - s.block).to_u64()
+    let final_bit: u64 = if last { 1 } else { 0 }
+    let count = s.dists.len()
+    let opt: u64 = 0
+    let fixed: u64 = 0
+    let bl: u64 = 0
+    if count > 0 {
+        let (lt, dt, bt) = (std.mem.replace(mut s.lt, Tree.new(0)), std.mem.replace(mut s.dt, Tree.new(0)), std.mem.replace(mut s.bt, Tree.new(0)))
+        s.build(mut lt, 286, EXTRA_L, 257, 15, Option.Some(t.fixed_l.clone()))
+        s.build(mut dt, 30, EXTRA_D, 0, 15, Option.Some(t.fixed_d.clone()))
+        runs(lt) { symbol, _, _ => bt.freq[symbol] += 1 }
+        runs(dt) { symbol, _, _ => bt.freq[symbol] += 1 }
+        s.build(mut bt, 19, EXTRA_B, 0, 7, .None)
+        s.lt = move lt
+        s.dt = move dt
+        s.bt = move bt
+        bl = 18
+        while bl >= 3 && s.bt.len[BL_ORDER[bl].to_u64()] == 0 { bl -= 1 }
+        s.opt += 3 * (bl + 1) + 14
+        opt = (s.opt + 10) >> 3
+        fixed = (s.fixed + 10) >> 3
+        if fixed <= opt { opt = fixed }
+    }
+    if stored + 4 <= opt && s.block >= 0 {
+        s.put(final_bit, 3)
+        s.align()
+        s.out.push_u16_le(stored.to_u16())
+        s.out.push_u16_le(stored.to_u16() ^ 0xffff)
+        let from = s.block.to_u64()
+        s.out.push_bytes(s.window.view_of()[from..from + stored])
+    } else if fixed == opt {
+        s.put(2 + final_bit, 3)
+        s.symbols(t, t.fixed_l, t.fixed_d)
+    } else {
+        s.put(4 + final_bit, 3)
+        s.put(s.lt.max_code.to_u64() - 256, 5)
+        s.put(s.dt.max_code.to_u64(), 5)
+        s.put(bl - 3, 4)
+        for i in 0..=bl { s.put(s.bt.len[BL_ORDER[i].to_u64()].to_u64(), 3) }
+        let (lt, dt, bt) = (std.mem.replace(mut s.lt, Tree.new(0)), std.mem.replace(mut s.dt, Tree.new(0)), std.mem.replace(mut s.bt, Tree.new(0)))
+        for tree in [0u64, 1] {
+            runs(if tree == 0 { lt } else { dt }) { symbol, extra, width =>
+                s.put(bt.code[symbol].to_u64() | (extra << bt.len[symbol].to_u64()), bt.len[symbol].to_u64() + width)
+            }
+        }
+        s.symbols(t, lt, dt)
+        s.lt = move lt
+        s.dt = move dt
+        s.bt = move bt
+    }
+    // The next block starts with nothing counted.
+    for x in mut s.lt.freq { x = 0 }
+    for x in mut s.dt.freq { x = 0 }
+    for x in mut s.bt.freq { x = 0 }
+    s.lt.freq[256] = 1
+    s.opt = 0
+    s.fixed = 0
+    s.dists.clear()
+    s.lits.clear()
+    s.block = s.start.to_i64()
+    if last { s.align() }
+}
+
+priv fn Deflate.symbols(mut s: Deflate, t: Tables, lt: Tree, dt: Tree) {
+    for i in 0..s.dists.len() {
+        let lit = s.lits[i].to_u64()
+        let dist = s.dists[i].to_u64()
+        if dist == 0 { s.put(lt.code[lit].to_u64(), lt.len[lit].to_u64()); continue }
+        let code = t.length_code[lit].to_u64()
+        let c = code + 257
+        let bits = lt.code[c].to_u64()
+        let n = lt.len[c].to_u64()
+        let extra = EXTRA_L[code].to_u64()
+        if extra != 0 { bits = bits | ((lit - t.base_length[code].to_u64()) << n); n += extra }
+        let d = dist - 1
+        let dc = t.dist(d)
+        bits = bits | (dt.code[dc].to_u64() << n)
+        n += dt.len[dc].to_u64()
+        extra = EXTRA_D[dc].to_u64()
+        if extra != 0 { bits = bits | ((d - t.base_dist[dc].to_u64()) << n); n += extra }
+        s.put(bits, n)
+    }
+    s.put(lt.code[256].to_u64(), lt.len[256].to_u64())
+}

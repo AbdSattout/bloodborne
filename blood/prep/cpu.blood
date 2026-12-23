@@ -1,0 +1,226 @@
+/// Processors without BMI1, LZCNT or MOVBE (Intel's third generation and older): the game's uses of them are
+/// replaced by jumps to code that does the same without. Where and with what is the plan
+/// (tools/legacy-cpu-plan.json), made for the 1.09 code; its bytes are checked before any is changed.
+namespace prep
+
+/// The loaded image of the 1.09 executable, whatever tool dumped it.
+pub const CLEAN_IMAGE: str = "071df19c8880086d97182dbc057bc8cb37badaca57d9112683836b24a0444c0a"
+const LIBC_FILE: str = "4378b47f46f1d856824a6f971db1a0c3f41833b77f49d2fba9538f667a139166"
+
+/// The plan names each file by the hash of the dump it was made from. Another dump of the same code (a plain ELF,
+/// another region's) counts as that one when its image in memory is the same.
+priv fn Module.known_as(m: Module) -> str {
+    if m.file == "eboot.bin" && m.image_sha256 == CLEAN_IMAGE { return "d65f0b4f01d59166aed16f8604196d8b7dd805abbf0758b356e8f1354c9429f9" }
+    known_library(m.file, m.image_sha256, m.sha256)
+}
+
+priv fn known_library(file: str, image: str, own: str) -> str {
+    if file == "libc.prx" && image == "6ad54a1be85bdaaa7db7e3e9de4e659967aa983d808b4beee27fcdc9bf8459e5" { return LIBC_FILE.clone() }
+    if file == "libSceFios2.prx" && image == "f8502e888b67112c873ee6e7b4700179b56c58efe4a6cc43c743fd22e9c9bedd" { return "3b8eb4d5a5c5a7b381d8d0610077e6cd404c29695a686274802f6b2737f6bf22" }
+    own.clone()
+}
+
+/// Whether to translate: as the settings say ("0", "1"), else when the processor needs it.
+pub fn translates(wanted: str) -> bool needs { System, Machine, std.Unsafe } { if wanted == "" { lacks_instructions() } else { wanted == "1" } }
+
+/// Asks the processor. When that is not possible the answer is yes: the replacements work on any.
+priv fn lacks_instructions() -> bool needs { System, Machine, std.Unsafe } {
+    // push rbx; mov eax, ecx; mov ecx, edx; cpuid; the four registers to [r8]; pop rbx; ret
+    let code = hex("53 89c8 89d1 0fa2 418900 41895804 41894808 4189500c 5b c3")
+    let at = System.alloc(0, 4096, 0x3000, 0x40)
+    if at == 0 { return true }
+    for i in 0..code.len() { std.ffi.MutPtr.from_raw<u8>(at + i).write(code[i]) }
+    let out = at + 2048
+    Machine.cpuid(at, 0, 0, out)
+    let top = std.ffi.Ptr.from_raw<u32>(out).read()
+    Machine.cpuid(at, 0x80000000, 0, out)
+    let extended = std.ffi.Ptr.from_raw<u32>(out).read()
+    let bmi1 = false
+    if top >= 7 { Machine.cpuid(at, 7, 0, out); bmi1 = (std.ffi.Ptr.from_raw<u32>(out + 4).read() >> 3) & 1 != 0 }
+    Machine.cpuid(at, 1, 0, out)
+    let movbe = (std.ffi.Ptr.from_raw<u32>(out + 8).read() >> 22) & 1 != 0
+    let lzcnt = false
+    if extended >= 0x80000001 { Machine.cpuid(at, 0x80000001, 0, out); lzcnt = (std.ffi.Ptr.from_raw<u32>(out + 8).read() >> 5) & 1 != 0 }
+    let _ = System.release(at, 0, 0x8000)
+    !(bmi1 && movbe && lzcnt)
+}
+
+/// Replaces the C library's strlen, which uses BMI1, by a plain one. Returns what the report says of it.
+pub fn plain_strlen(mut m: Module) -> Json fails { Trouble } {
+    if m.known_as() != LIBC_FILE { fail Trouble { why: "Legacy CPU profile expects the inspected libc dump; its SHA256 changed." } }
+    let name = nid("strlen")
+    let found: Vec<(u64, u64)> = []
+    for s in m.link.symbols { if s.section != 0 && s.kind == 2 && s.name.split("#")[0] == name { found.push((s.value, s.size)) } }
+    if found.len() != 1 { fail Trouble { why: "Legacy CPU profile could not uniquely identify strlen." } }
+    let (at, size) = found[0]
+    for i in 0..m.program.parts.len() {
+        let x = m.program.parts[i]
+        if x.kind != LOAD || x.flags & 1 == 0 || at < x.address || at + size > x.address + x.filesz { continue }
+        let from = x.offset + at - x.address
+        let old = part(m.program.elf.view_of(), from, size)?.to_vec()
+        if at != 0x2f970 || size != 224 || hex_of(old[24..29]) != "c4e2f8f2c6" { break }
+        let new = hex("31c0 803c0700 7405 48ffc0 ebf5 c3")
+        while new.len() < size { new.push(0x90) }
+        m.program.elf.copy_from_slice(from, new.view_of(), 0, size)
+        return .Object([("function", .Text("strlen")), ("address", Json.hex(at)), ("original_sha256", .Text(sha256(old.view_of()))), ("replacement", .Text("baseline x86-64, no BMI1"))])
+    }
+    fail Trouble { why: "Legacy CPU strlen signature does not match the inspected implementation." }
+}
+
+/// The report on a processor that needs nothing.
+pub fn no_translation() -> Vec<(str, Json)> { report_of(Tally {}, false) }
+
+priv struct Tally {
+    hashes: Vec<(str, str)> = [], plan: str = "", version: u64 = 0, sites: u64 = 0, counts: Vec<(str, u64)> = [], room: u64 = 0, spans: Vec<Json> = [], evidence: Vec<Json> = []
+    unhandled: u64 = 0, reasons: Vec<(str, u64)> = [], unhandled_kinds: Vec<(str, u64)> = [], risky: u64 = 0, coverage: Vec<(str, Json)> = [], libc: Vec<Json> = []
+}
+
+priv fn count(mut all: Vec<(str, u64)>, key: str) { for i in 0..all.len() { if all[i].0 == key { all[i].1 += 1; return } }; all.push((key.clone(), 1)) }
+priv fn counted(all: Vec<(str, u64)>) -> Json { let out: Vec<(str, Json)> = []; for c in all { put_field(mut out, c.0, Json.of(c.1)) }; .Object(out) }
+
+priv fn report_of(t: Tally, on: bool) -> Vec<(str, Json)> {
+    let r: Vec<(str, Json)> = []
+    let spans = t.spans.len() > 0
+    let hashes: Vec<(str, Json)> = []
+    for h in t.hashes { put_field(mut hashes, h.0, .Text(h.1.clone())) }
+    put_field(mut r, "schema_version", Json.of(1))
+    put_field(mut r, "enabled", .Bool(on))
+    put_field(mut r, "source_hashes", .Object(hashes))
+    put_field(mut r, "plan_sha256", if on { Json.Text(t.plan.clone()) } else { Json.Null })
+    put_field(mut r, "patched_sites", Json.of(t.sites))
+    put_field(mut r, "counts_by_instruction", counted(t.counts))
+    put_field(mut r, "trampoline_bytes", Json.of(t.room))
+    put_field(mut r, "unhandled_count", Json.of(t.unhandled))
+    put_field(mut r, "unhandled_by_reason", counted(t.reasons))
+    put_field(mut r, "unhandled_by_instruction", counted(t.unhandled_kinds))
+    put_field(mut r, "libc", .List(t.libc.clone()))
+    put_field(mut r, "complete_coverage", .Bool(false))
+    put_field(mut r, "experimental", .Bool(on))
+    put_field(mut r, "semantic_risk_sites", Json.of(t.risky))
+    put_field(mut r, "plan_version", if on { Json.of(t.version) } else { Json.Null })
+    put_field(mut r, "span_patches", Json.of(t.spans.len()))
+    put_field(mut r, "span_sites", .List(t.spans.clone()))
+    put_field(mut r, "spans_experimental", .Bool(spans))
+    put_field(mut r, "span_entry_safety", .Text(if spans { "known_entries_checked_global_indirect_unproven" } else { "not_applicable" }))
+    put_field(mut r, "span_entry_evidence", .List(t.evidence.clone()))
+    put_field(mut r, "span_execution_allowed", .Bool(spans))
+    if on {
+        put_field(mut r, "coverage", .Object(t.coverage.clone()))
+        put_field(mut r, "partial_execution_allowed", .Bool(true))
+    }
+    r
+}
+
+/// The first number of a sorted list that is `n` or more.
+pub fn first_from(sorted: Vec<u64>, n: u64) -> Option<u64> {
+    let (a, b) = (0u64, sorted.len())
+    while a < b { let m = (a + b) / 2; if sorted[m] < n { a = m + 1 } else { b = m } }
+    if a < sorted.len() { .Some(sorted[a]) } else { .None }
+}
+
+/// A jump at one address to another.
+pub fn jump(from: u64, to: u64) -> Vec<u8> { let c = Code { at: from }; c.jmp(to); std.mem.take(mut c.data) }
+
+priv fn plan_trouble(where_: str, why: str) -> Trouble { Trouble { why: "Legacy CPU $where_: $why" } }
+
+/// Replaces the instructions in a linked image, with their new code after its end. Returns the report.
+pub fn translate(mut l: Linked, plan_text: [u8], eboot: Module, libc: Vec<Json>, mut notes: Vec<str>) -> Vec<(str, Json)> fails { Trouble } {
+    let plan = try { read_json(plan_text)? } catch { Trouble { why } => fail Trouble { why: "Legacy CPU plan could not be loaded: $why" } }
+    let t = Tally { plan: sha256(plan_text), version: plan.whole("version")?, libc: libc.clone() }
+    if t.version == 0 || t.version > 4 { fail Trouble { why: "Legacy CPU plan version must be 1, 2, 3 or 4." } }
+    // Where each file is: its base and size.
+    let places: Vec<(str, u64, u64)> = []
+    for m in l.modules { places.push((m.file.clone(), m.base, m.size)); t.hashes.push((m.file.clone(), known_library(m.file, m.image_sha256, m.sha256))) }
+    places.push(("eboot.bin", 0, l.modules[0].base))
+    t.hashes.push(("eboot.bin", eboot.known_as()))
+    let wanted: Json = if plan.field("modules") is .Some(m) { m.to_owned() } else { Json.Null }
+    for h in t.hashes { if wanted.text(h.0) != h.1 { fail plan_trouble(h.0, "source SHA256 does not match the plan.") } }
+
+    let targets: Vec<u64> = []
+    // Every address the game is known to go to or read from: none may lie inside instructions moved together.
+    let entries: Vec<u64> = []
+    for r in l.relocations { targets.push(r.0); if r.1 == 0 { entries.push(r.2.wrapping_add(r.3).cast_unsigned()) } }
+    for s in eboot.link.symbols { if s.section != 0 { entries.push(s.value) } }
+    targets.sort()
+    entries.sort()
+
+    let arena = (l.image.len() + 65535) / 65536 * 65536
+    let added: Vec<u8> = []
+    let changes: Vec<(u64, u64, Vec<u8>)> = []
+    for site in plan.list("sites") {
+        let file = site.text("module")
+        let (base, size) = (0u64, 0u64)
+        for p in places { if p.0 == file { base = p.1; size = p.2 } }
+        let address = site.whole("address")?
+        let where_ = "$file+${hex_number(address)}"
+        let old = hex(site.text("bytes"))
+        let body = hex(site.text("body"))
+        let start = base + address
+        let end = start + old.len()
+        if old.len() < 5 || address + old.len() > size || !l.runs(start, old.len()) { fail plan_trouble(where_, "site is outside its executable module segment.") }
+        if !std.bytes.eq(l.image[start..end], old.view_of()) { fail plan_trouble(where_, "original instruction bytes do not match.") }
+        if first_from(targets, std.num.max(start, 7) - 7) is .Some(n) { if n < end { fail plan_trouble(where_, "site overlaps a relocation.") } }
+        let kind = site.text("kind")
+        let together = kind == "count_span" || kind == "short_span"
+        if together { if first_from(entries, start + 1) is .Some(n) { if n < end { fail plan_trouble(where_, "a span has a known interior entry.") } } }
+        if kind == "count_span" {
+            body.push_bytes(old[4..])
+            if site.field("span") is .Some(s) { if s.field("entry_evidence") is .Some(e) {
+                let seen: Vec<(str, Json)> = []
+                for k in ["reference", "sha256", "method", "global_indirect_proof"] { if e.field(k) is .Some(v) { put_field(mut seen, k, v.to_owned()) } }
+                let one = Json.Object(seen)
+                let known = false
+                for x in t.evidence { if x.write(true) == one.write(true) { known = true } }
+                if !known { t.evidence.push(move one) }
+            } }
+        }
+        while added.len() % 16 != 0 { added.push(0) }
+        let at = arena + added.len()
+        for f in site.list("rip_fixups") {
+            let (offset, next, target) = (f.whole("offset")?, f.whole("next_offset")?, f.whole("target")?)
+            if offset + 4 > next || next > body.len() || target >= size || !l.maps(base + target, 1) { fail plan_trouble(where_, "RIP fixup is out of bounds.") }
+            body.put_u32_le(offset, (base + target).to_u32().wrapping_sub((at + next).to_u32()))
+        }
+        body.push_bytes(jump(at + body.len(), end).view_of())
+        let go = jump(start, at)
+        while go.len() < old.len() { go.push(0x90) }
+        if together {
+            t.spans.push(.Object([
+                ("module", .Text(file.clone())), ("address", Json.of(address)), ("image_start", Json.of(start)), ("image_end", Json.of(end)), ("replacement_bytes", .Text(hex_of(go.view_of()))),
+                ("trampoline_start", Json.of(at)), ("trampoline_size", Json.of(body.len())), ("trampoline_sha256", .Text(sha256(body.view_of()))),
+            ]))
+        }
+        added.push_bytes(body.view_of())
+        changes.push((start, end, move go))
+        count(mut t.counts, first_of(site.text("instruction")))
+    }
+    changes.sort_by { a, b => a.0.cmp(b.0) }
+    for i in 0..changes.len() { if i > 0 && changes[i - 1].1 > changes[i].0 { fail plan_trouble("plan", "instruction sites overlap or are duplicated.") } }
+    for u in plan.list("unhandled") {
+        t.unhandled += 1
+        let kind = first_of(u.text("instruction"))
+        if kind == "lzcnt" || kind == "tzcnt" { t.risky += 1 }
+        count(mut t.reasons, u.text("reason"))
+        count(mut t.unhandled_kinds, kind)
+    }
+    t.sites = changes.len()
+    t.room = added.len()
+    if plan.field("coverage") is .Some(c) { match c { .Object { all } => t.coverage = all.clone(), _ => {} } }
+    if changes.len() > 0 {
+        for c in changes { l.image.copy_from_slice(c.0, c.2.view_of(), 0, c.1 - c.0) }
+        while added.len() % 4096 != 0 { added.push(0) }
+        l.segments.push((arena, added.len(), 5))
+        lengthen(mut l.image, arena)
+        l.image.push_bytes(added.view_of())
+        if l.image.len() > LIMIT { fail plan_trouble("plan", "translated image exceeds the probe limit.") }
+    }
+    notes.push("CPU compatibility: translated ${t.sites} instruction sites; ${t.unhandled} remain unhandled; trampolines=${t.room} bytes")
+    if t.spans.len() > 0 { notes.push("CPU compatibility: ${t.spans.len()} short instructions translated with their neighbors moved along (no jump into them was found; jump tables are not globally proven).") }
+    if t.risky > 0 { notes.push("CPU compatibility EXPERIMENTAL: ${t.risky} count instructions can still have incorrect semantics; this is not a complete compatibility profile.") }
+    report_of(t, true)
+}
+
+/// Zeros up to a length.
+pub fn lengthen(mut v: Vec<u8>, to: u64) { v.resize_u8(to, 0) }
+
+priv fn first_of(s: str) -> str { s.split(" ")[0].clone() }

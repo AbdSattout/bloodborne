@@ -1,0 +1,429 @@
+/// The game's menus with room for this port's entries: a sixth row in the title and System menus, and the PC
+/// Settings page in the settings screen.
+namespace prep
+
+priv fn broken(why: str) -> Trouble { Trouble { why: why.clone() } }
+
+/// Something on a timeline's first frame.
+priv struct Placed { name: str, depth: u64, code: u64, body: u64, len: u64, character: Option<u64>, matrix: Matrix }
+
+priv fn first_frame(d: [u8], span: (u64, u64)) -> Vec<Placed> fails { Trouble } {
+    let out: Vec<Placed> = []
+    for t in tags(d, span.0, span.1)? {
+        if t.code == SHOW_FRAME { break }
+        if !places(t.code) { continue }
+        let p = read_place(d, t.body, t.code)?
+        if p.matrix is .Some(m) { out.push(Placed { name: p.name.clone(), depth: depth_of(d, t.body, t.code)?, code: t.code, body: t.body, len: t.len, character: p.character, matrix: read_matrix(d, m.0)?.0 }) }
+    }
+    out
+}
+
+priv fn named_one(all: Vec<Placed>, name: str) -> Option<Placed> {
+    let found: Option<Placed> = .None
+    for p in all { if p.name == name { found = .Some(p.clone()) } }
+    found
+}
+
+priv fn need(all: Vec<Placed>, name: str) -> Placed fails { Trouble } { if named_one(all, name) is .Some(p) { p } else { fail Trouble { why: "the menu has no $name" } } }
+
+priv fn at_depth(all: Vec<Placed>, depth: u64) -> Option<Placed> {
+    let found: Option<Placed> = .None
+    for p in all { if p.depth == depth { found = .Some(p.clone()) } }
+    found
+}
+
+priv fn sprite_of(all: Map<u64, (u64, u64)>, character: Option<u64>) -> (u64, u64) fails { Trouble } {
+    if character is .Some(c) { if all.get_view(c) is .Some(span) { return (span.0, span.1) } }
+    fail broken("the menu's parts are not where the game has them")
+}
+
+/// Moves what sits at a depth in every frame.
+priv fn shift_depth(d: [u8], span: (u64, u64), depth: u64, dy: f64, mut e: Edits) fails { Trouble } {
+    for t in tags(d, span.0, span.1)? {
+        if !places(t.code) || depth_of(d, t.body, t.code)? != depth { continue }
+        if read_place(d, t.body, t.code)?.matrix is .Some(m) { e.matrices.insert(t.body, read_matrix(d, m.0)?.0.moved(dy)) }
+    }
+}
+
+priv fn row_count(rows: Vec<Placed>) -> u64 {
+    let n: u64 = 0
+    while named_one(rows, "Item_${n}_0").is_some() { n += 1 }
+    n
+}
+
+/// A next row below the last, with the last one's animation, at a free depth. Returns the rows' distance in twips.
+priv fn add_row(d: [u8], span: (u64, u64), rows: Vec<Placed>, mut e: Edits) -> i64 fails { Trouble } {
+    let count = row_count(rows)
+    if count < 2 { fail broken("unexpected list") }
+    let last = need(rows, "Item_${count - 1}_0")?
+    let old = terminated("Item_${count - 1}_0")
+    let new = terminated("Item_${count}_0")
+    let step = last.matrix.y - need(rows, "Item_${count - 2}_0")?.matrix.y
+    let all = tags(d, span.0, span.1)?
+    let used: Vec<u64> = []
+    for t in all { if places(t.code) { used.push(depth_of(d, t.body, t.code)?) } }
+    let free = last.depth + 1
+    while used.contains(free) { free += 1 }
+    let first = lower_copy(d, last.code, last.body, last.len, free, step, old.view_of(), new.view_of())?
+    if !has(first.view_of(), new.view_of()) { fail broken("unexpected list row") }
+    add_to(mut e.first, span.0, first.view_of())
+    for t in all {
+        if t.body <= last.body { continue }
+        if places(t.code) && depth_of(d, t.body, t.code)? == last.depth {
+            add_to(mut e.after, t.body, lower_copy(d, t.code, t.body, t.len, free, step, old.view_of(), new.view_of())?.view_of())
+        } else if t.code == REMOVE && u16_at(d, t.body)? == last.depth {
+            let tag: Vec<u8> = []
+            put_tag(mut tag, REMOVE, [free.to_u8(), (free >> 8).to_u8()])
+            add_to(mut e.after, t.body, tag.view_of())
+        }
+    }
+    step
+}
+
+priv fn lower_copy(d: [u8], code: u64, body: u64, len: u64, depth: u64, step: i64, old: [u8], new: [u8]) -> Vec<u8> fails { Trouble } {
+    let record = part(d, body, len)?.to_vec()
+    record[depth_offset(code)] = depth.to_u8()
+    record[depth_offset(code) + 1] = (depth >> 8).to_u8()
+    if read_place(d, body, code)?.matrix is .Some(m) {
+        let moved = record[0..m.0 - body].to_vec()
+        moved.push_bytes(write_matrix(Matrix { y: read_matrix(d, m.0)?.0.y + step, ..read_matrix(d, m.0)?.0 }).view_of())
+        moved.push_bytes(record[m.1 - body..])
+        record = move moved
+    }
+    let out: Vec<u8> = []
+    put_tag(mut out, code, replaced(record.view_of(), old, new).view_of())
+    out
+}
+
+/// A title menu's movie with a sixth row; none when it has one.
+pub fn taller_title(d: [u8]) -> Option<Vec<u8>> fails { Trouble } {
+    let all = sprites(d)?
+    let root = first_frame(d, (stage_start(d)?, d.len()))?
+    let top = first_frame(d, sprite_of(all, need(root, "Top")?.character)?)?
+    let span = sprite_of(all, need(top, "CommandList")?.character)?
+    let rows = first_frame(d, span)?
+    if named_one(rows, "Item_5_0").is_some() { return .None }
+    let e = Edits {}
+    let _ = add_row(d, span, rows, mut e)?
+    .Some(rebuild(d, e)?)
+}
+
+/// The System menu's movie with one more row, none once it has `wanted`: what sits below the rows goes one row
+/// lower, the panel half a row higher so it stays centred, its background grows. The panel moves as it opens,
+/// so this goes for every frame.
+pub fn taller_list(d: [u8], wanted: u64) -> Option<Vec<u8>> fails { Trouble } {
+    let all = sprites(d)?
+    let stage = (stage_start(d)?, d.len())
+    let panel = need(first_frame(d, stage)?, "Top")?
+    let span = sprite_of(all, panel.character)?
+    let rows = first_frame(d, span)?
+    if row_count(rows) >= wanted { return .None }
+    // Depths: the dimmed screen is at 1, the frame at 3; in the frame the background is at 1, its lower edge
+    // at 17 and the lower line at 27.
+    let frame_at = at_depth(rows, 3) ?? return_broken()?
+    let frame_span = sprite_of(all, frame_at.character)?
+    let frame = first_frame(d, frame_span)?
+    let background = at_depth(frame, 1) ?? return_broken()?
+    if at_depth(rows, 1).is_none() || at_depth(frame, 17).is_none() || at_depth(frame, 27).is_none() { fail broken("unexpected list panel") }
+    let help = need(rows, "StatusBar")?
+    let e = Edits {}
+    let step = add_row(d, span, rows, mut e)?.to_f64()
+    shift_depth(d, stage, panel.depth, -step / 2.0, mut e)?
+    shift_depth(d, span, 1, step / 2.0, mut e)?
+    shift_depth(d, span, help.depth, step, mut e)?
+    shift_depth(d, frame_span, 17, step, mut e)?
+    shift_depth(d, frame_span, 27, step, mut e)?
+    // The background grows downward: its upper edge stays.
+    let (top, bottom) = height_of(d, all, background.character ?? return_no_character()?)?
+    let m = background.matrix
+    let (sx, sy) = m.scale ?? (65536, 65536)
+    let tall = (bottom - top).to_f64()
+    let grow = (tall + step * 65536.0 / sy.to_f64()) / tall
+    e.matrices.insert(background.body, Matrix { scale: .Some((sx, round_even(sy.to_f64() * grow))), y: round_even(m.y.to_f64() + (top * sy).to_f64() / 65536.0 * (1.0 - grow)), ..m })
+    .Some(rebuild(d, e)?)
+}
+
+priv fn return_broken() -> Placed fails { Trouble } { fail broken("unexpected list panel") }
+priv fn return_no_character() -> u64 fails { Trouble } { fail broken("unexpected list frame") }
+
+/// A shape's upper and lower edge in twips; for a sprite, of the shapes on its first frame.
+priv fn height_of(d: [u8], all: Map<u64, (u64, u64)>, character: u64) -> (i64, i64) fails { Trouble } {
+    if all.get_view(character) is .Some(span) {
+        let edges: Option<(i64, i64)> = .None
+        for t in tags(d, span.0, span.1)? {
+            if t.code == SHOW_FRAME { break }
+            if !places(t.code) { continue }
+            let p = read_place(d, t.body, t.code)?
+            if p.character is .Some(child) {
+                if all.contains(child) { continue }
+                let dy: i64 = 0
+                if p.matrix is .Some(m) { dy = read_matrix(d, m.0)?.0.y }
+                let (a, b) = height_of(d, all, child)?
+                edges = .Some(if edges is .Some(x) { (std.num.min(x.0, a + dy), std.num.max(x.1, b + dy)) } else { (a + dy, b + dy) })
+            }
+        }
+        if edges is .Some(x) { return x }
+        fail Trouble { why: "sprite $character has no shapes" }
+    }
+    if shape_edges(d, stage_start(d)?, d.len(), character)? is .Some(x) { return x }
+    fail Trouble { why: "shape $character not found" }
+}
+
+priv fn shape_edges(d: [u8], start: u64, end: u64, shape: u64) -> Option<(i64, i64)> fails { Trouble } {
+    for t in tags(d, start, end)? {
+        if is_shape(t.code) && u16_at(d, t.body)? == shape { let b = shape_box(d, t.body)?; return .Some((b.2, b.3)) }
+        if t.code == DEFINE_SPRITE { if shape_edges(d, t.body + 4, t.body + t.len, shape)? is .Some(x) { return .Some(x) } }
+    }
+    .None
+}
+
+// ---- The PC Settings page
+//
+// A copy of the Controls page with value rows only: its button row taken out, rows added below the last, the
+// frame and the help bar where the button row was, and a title for each of the System menu's three lines, of
+// which the port shows one. The movie's root places the page under its name, as the game's own.
+
+const CONTROLS: u64 = 138
+const FRAME: u64 = 135
+const TITLE: u64 = 137
+const ROWS: u64 = 9
+/// Twips between the Controls page's rows.
+const ROW_STEP: i64 = 1143
+const BUTTON_ROW_DEPTH: u64 = 110
+const LAST_ROW_DEPTH: u64 = 101
+const STATUS_DEPTH: u64 = 53
+const TITLE_DEPTH: u64 = 117
+const FRAME_BACKGROUND: u64 = 41
+/// The dropdown list's frame: its background is at depth 1.
+const DROPDOWN_BACK: u64 = 80
+/// Of the band between the two lines, where the Controls page has its button row, what is left out.
+const BUTTON_BAND: i64 = 10104 - 6836 - 1143
+const TITLES: [i64; 3] = [119001, 119002, 119003]
+
+priv struct Item { code: u64, body: Vec<u8> }
+
+priv fn items(d: [u8], start: u64, end: u64) -> Vec<Item> fails { Trouble } {
+    let out: Vec<Item> = []
+    for t in tags(d, start, end)? { out.push(Item { code: t.code, body: part(d, t.body, t.len)?.to_vec() }) }
+    out
+}
+
+priv fn put_items(mut out: Vec<u8>, all: Vec<Item>) { for i in all { put_tag(mut out, i.code, i.body.view_of()) } }
+
+priv fn Item.depth(i: Item) -> Option<u64> fails { Trouble } { if places(i.code) { .Some(depth_of(i.body.view_of(), 0, i.code)?) } else { .None } }
+priv fn Item.removes(i: Item) -> Option<u64> fails { Trouble } { if i.code == REMOVE { .Some(u16_at(i.body.view_of(), 0)?) } else { .None } }
+priv fn Item.place(i: Item) -> Place fails { Trouble } { read_place(i.body.view_of(), 0, i.code)? }
+
+priv fn put_u16(mut v: Vec<u8>, at: u64, n: u64) { v[at] = n.to_u8(); v[at + 1] = (n >> 8).to_u8() }
+
+priv fn Item.set_depth(mut i: Item, depth: u64) { put_u16(mut i.body, depth_offset(i.code), depth) }
+priv fn Item.set_character(mut i: Item, character: u64) fails { Trouble } { let p = i.place()?; if p.character.is_some() { put_u16(mut i.body, p.character_at, character) } }
+
+priv fn Item.set_matrix(mut i: Item, m: Matrix) fails { Trouble } {
+    if i.place()?.matrix is .Some(span) {
+        let out = i.body[0..span.0].to_vec()
+        out.push_bytes(write_matrix(m).view_of())
+        out.push_bytes(i.body[span.1..])
+        i.body = move out
+    }
+}
+
+priv fn Item.matrix(i: Item) -> Option<Matrix> fails { Trouble } { if i.place()?.matrix is .Some(span) { .Some(read_matrix(i.body.view_of(), span.0)?.0) } else { .None } }
+priv fn Item.move_down(mut i: Item, dy: f64) fails { Trouble } { if dy != 0.0 { if i.matrix()? is .Some(m) { i.set_matrix(m.moved(dy))? } } }
+
+/// Gives a placement without a name one.
+priv fn Item.set_name(mut i: Item, name: str) fails { Trouble } {
+    if i.body[0] & 0x20 != 0 { fail broken("the placement has a name already") }
+    let at = i.place()?.name_at
+    let out = i.body[0..at].to_vec()
+    out[0] = out[0] | 0x20
+    out.push_str(name)
+    out.push(0)
+    out.push_bytes(i.body[at..])
+    i.body = move out
+}
+
+priv fn shift(mut all: Vec<Item>, depth: u64, dy: i64) fails { Trouble } { for i in 0..all.len() { if all[i].depth()? == .Some(depth) { all[i].move_down(dy.to_f64())? } } }
+
+priv fn sprite_items(d: [u8], all: Map<u64, (u64, u64)>, character: u64) -> Vec<Item> fails { Trouble } { let s = sprite_of(all, .Some(character))?; items(d, s.0, s.1)? }
+
+priv fn define_sprite(character: u64, frames: u64, all: Vec<Item>) -> Item {
+    let body: Vec<u8> = []
+    body.push_u16_le(character.to_u16())
+    body.push_u16_le(frames.to_u16())
+    put_items(mut body, all)
+    Item { code: DEFINE_SPRITE, body: move body }
+}
+
+priv fn terminated(s: str) -> Vec<u8> { let v: Vec<u8> = []; v.push_str(s); v.push(0); v }
+
+priv fn deepest(all: Vec<Item>) -> u64 fails { Trouble } { let n: u64 = 0; for i in all { if i.depth()? is .Some(x) { n = std.num.max(n, x) } }; n }
+
+priv fn page_sprites(d: [u8], all: Map<u64, (u64, u64)>, first: u64) -> Vec<Item> fails { Trouble } {
+    let extra = (ROWS - 6).to_i64() * ROW_STEP
+    let grown = extra - BUTTON_BAND
+    let (frame_character, page_character) = (first + 3, first + 4)
+    let out: Vec<Item> = []
+    for n in 0..3u64 {
+        let title = sprite_items(d, all, TITLE)?
+        for i in 0..title.len() { if places(title[i].code) { title[i].body = replaced(title[i].body.view_of(), b"StaticText_113020\0", terminated("StaticText_${TITLES[n]}").view_of()) } }
+        out.push(define_sprite(first + n, 1, title))
+    }
+    let frame = sprite_items(d, all, FRAME)?
+    // The side ornament and the line below the rows; the lower line and the ornament at the bottom.
+    for depth in [14u64, 25] { shift(mut frame, depth, extra)? }
+    for depth in [33u64, 49] { shift(mut frame, depth, grown)? }
+    for i in 0..frame.len() {
+        if frame[i].depth()? != .Some(FRAME_BACKGROUND) { continue }
+        let (top, bottom) = height_of(d, all, frame[i].place()?.character ?? return_no_character()?)?
+        if frame[i].matrix()? is .Some(m) {
+            // Downward: the upper edge stays.
+            let (sx, sy) = m.scale ?? (65536, 65536)
+            let tall = ((bottom - top) * sy).to_f64() / 65536.0
+            let factor = (tall + grown.to_f64()) / tall
+            frame[i].set_matrix(Matrix { scale: .Some((sx, round_even(sy.to_f64() * factor))), y: round_even(m.y.to_f64() + (top * sy).to_f64() / 65536.0 * (1.0 - factor)), ..m })?
+        }
+    }
+    let frames = u16_at(d, sprite_of(all, .Some(CONTROLS))?.0 - 2)?
+    let page: Vec<Item> = []
+    for i in sprite_items(d, all, CONTROLS)? {
+        if i.depth()? == .Some(BUTTON_ROW_DEPTH) || i.removes()? == .Some(BUTTON_ROW_DEPTH) { continue }
+        let one = i.clone()
+        if places(one.code) && one.place()?.character == .Some(FRAME) { one.set_character(frame_character)? }
+        page.push(move one)
+    }
+    shift(mut page, STATUS_DEPTH, grown)?
+    let used: Vec<u64> = []
+    for i in page { if i.depth()? is .Some(x) { used.push(x) } }
+    let depth = LAST_ROW_DEPTH
+    for row in 6..ROWS {
+        depth += 1
+        while used.contains(depth) { depth += 1 }
+        let next: Vec<Item> = []
+        for i in page {
+            next.push(i.clone())
+            if i.depth()? == .Some(LAST_ROW_DEPTH) {
+                let copy = i.clone()
+                copy.set_depth(depth)
+                copy.move_down((row.to_i64() - 5).to_f64() * ROW_STEP.to_f64())?
+                copy.body = replaced(copy.body.view_of(), b"Item_5_0\0", terminated("Item_${row}_0").view_of())
+                next.push(move copy)
+            } else if i.removes()? == .Some(LAST_ROW_DEPTH) { next.push(Item { code: REMOVE, body: [depth.to_u8(), (depth >> 8).to_u8()] }) }
+        }
+        page = move next
+    }
+    // The titles are where the Controls page has its own, frame by frame as it fades.
+    let above = deepest(page)?
+    let depths: [u64; 3] = [TITLE_DEPTH, above + 1, above + 2]
+    let titled: Vec<Item> = []
+    for i in page {
+        if i.depth()? == .Some(TITLE_DEPTH) {
+            let named = i.place()?.character.is_some()
+            for n in 0..3u64 {
+                let copy = i.clone()
+                copy.set_depth(depths[n])
+                copy.set_character(first + n)?
+                if named { copy.set_name("PcTitle_$n")? }
+                titled.push(move copy)
+            }
+        } else if i.removes()? == .Some(TITLE_DEPTH) { for n in 0..3u64 { titled.push(Item { code: REMOVE, body: [depths[n].to_u8(), (depths[n] >> 8).to_u8()] }) } }
+        else { titled.push(i.clone()) }
+    }
+    // A list opens downward from its row: the upper rows draw over the lower ones.
+    let new_depths = Map.new<u64, u64>()
+    let top = deepest(titled)? + ROWS + 1
+    for i in titled {
+        if i.depth()? is .Some(x) { if row_named(i.place()?.name) is .Some(row) { new_depths.insert(x, top - row) } }
+    }
+    for i in 0..titled.len() {
+        if titled[i].depth()? is .Some(x) { if new_depths.get_view(x) is .Some(n) { titled[i].set_depth(n) } }
+        else if titled[i].removes()? is .Some(x) { if new_depths.get_view(x) is .Some(n) { put_u16(mut titled[i].body, 0, n) } }
+    }
+    out.push(define_sprite(frame_character, 1, frame))
+    out.push(define_sprite(page_character, frames, titled))
+    out
+}
+
+/// The number in Item_<n>_0.
+priv fn row_named(name: str) -> Option<u64> {
+    if !name.starts_with("Item_") || !name.ends_with("_0") || name.len() < 8 { return .None }
+    let n = name[5..name.len() - 2].clone()
+    if is_digits(n) && n.len() < 4 { .Some(std.num.parse_u64(n) ?? 0) } else { .None }
+}
+
+/// Tags that define a character: its id comes first.
+priv fn defines(code: u64) -> bool { match code { 2 | 6 | 7 | 10 | 11 | 14 | 20 | 21 | 22 | 32 | 33 | 34 | 35 | 36 | 37 | 39 | 46 | 48 | 60 | 75 | 83 | 84 | 90 | 91 => true, _ => false } }
+
+/// The settings screen's movie with the PC page; none when it has it.
+pub fn pc_page(d: [u8]) -> Option<Vec<u8>> fails { Trouble } {
+    let all = sprites(d)?
+    let start = stage_start(d)?
+    let root = items(d, start, d.len())?
+    let page_name = terminated(PC_PAGE)
+    let first: u64 = 0
+    let controls: Option<u64> = .None
+    for i in 0..root.len() {
+        let body = root[i].body.view_of()
+        if places(root[i].code) {
+            if has(body, page_name.view_of()) { return .None }
+            if controls.is_none() && has(body, b"ControllSetting\0") { controls = .Some(i) }
+        }
+        if defines(root[i].code) && body.len() >= 2 { first = std.num.max(first, u16_at(body, 0)? + 1) }
+    }
+    let at = controls ?? return_no_page()?
+    let placed = root[at].clone()
+    placed.set_depth(deepest(root)? + 1)
+    placed.set_character(first + 4)?
+    placed.move_down(-((ROWS - 6).to_i64() * ROW_STEP - BUTTON_BAND).to_f64() / 2.0)?
+    placed.body = replaced(placed.body.view_of(), b"ControllSetting\0", page_name.view_of())
+    for i in 0..root.len() {
+        // The page plays as the Controls page does: with its script class.
+        if root[i].code == 76 {
+            let body = root[i].body.clone()
+            let link = script_of(body.view_of(), CONTROLS)?
+            put_u16(mut body, 0, u16_at(body.view_of(), 0)? + 1)
+            body.push_u16_le((first + 4).to_u16())
+            body.push_bytes(link.view_of())
+            root[i].body = move body
+        }
+        // The open list's background, 95% opaque, over rows below it: opaque.
+        if root[i].code == DEFINE_SPRITE && u16_at(root[i].body.view_of(), 0)? == DROPDOWN_BACK {
+            let inner = items(root[i].body.view_of(), 4, root[i].body.len())?
+            for k in 0..inner.len() {
+                if inner[k].code != 26 || inner[k].depth()? != .Some(1) || inner[k].body[0] & 8 == 0 { continue }
+                if inner[k].place()?.matrix is .Some(m) {
+                    // Four factors of 1.0 in the 46 bits the game's take.
+                    let out = inner[k].body[0..m.1].to_vec()
+                    out.push_bytes(hex("690040100400").view_of())
+                    out.push_bytes(part(inner[k].body.view_of(), m.1 + 6, inner[k].body.len() - m.1 - 6)?)
+                    inner[k].body = move out
+                }
+            }
+            let body = root[i].body[0..4].to_vec()
+            put_items(mut body, inner)
+            root[i].body = move body
+        }
+    }
+    let out = d[0..start].to_vec()
+    for i in 0..root.len() {
+        if i == at { put_items(mut out, page_sprites(d, all, first)?) }
+        put_tag(mut out, root[i].code, root[i].body.view_of())
+        if i == at { put_tag(mut out, placed.code, placed.body.view_of()) }
+    }
+    out.put_u32_le(4, out.len().to_u32())
+    .Some(out)
+}
+
+priv fn return_no_page() -> u64 fails { Trouble } { fail broken("the settings screen has no Controls page") }
+
+/// The script class a character is linked to, with its closing NUL.
+priv fn script_of(d: [u8], character: u64) -> Vec<u8> fails { Trouble } {
+    let at: u64 = 2
+    let found: Option<Vec<u8>> = .None
+    for _ in 0..u16_at(d, 0)? {
+        let end = zero_at(d, at + 2)?
+        if u16_at(d, at)? == character { found = .Some(d[at + 2..end + 1].to_vec()) }
+        at = end + 1
+    }
+    if found is .Some(s) { s } else { fail broken("the settings screen's scripts are not the game's") }
+}
