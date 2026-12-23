@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # The C++ side of the shader tests. Compiles only what differs from the graphics library that
 # host/build.sh built, here or in $BB_BUILT (another checkout's blood folder), in an MSYS2 CLANG64 shell.
+# It needs hooks in gpu/, which are not in the tree so that gpu/ stays the original's: first, from the checkout,
+#   git apply blood/shader/ref/capture.patch
 #   build.sh objects   what the game's capture needs; prints the objects for BB_GPU_OBJECTS of host/quick.sh
 #   build.sh replay    out/bin/bb-shader-ref.exe: the C++ recompiler on golden files (shader/ref/replay.cpp)
 set -euo pipefail

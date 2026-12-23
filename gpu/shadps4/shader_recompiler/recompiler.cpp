@@ -14,8 +14,6 @@
 
 namespace Shader {
 
-void (*stage_hook)(const StageView& view) = nullptr;
-
 IR::BlockList GenerateBlocks(const IR::AbstractSyntaxList& syntax_list) {
     size_t num_syntax_blocks{};
     for (const auto& [_, type] : syntax_list) {
@@ -88,28 +86,16 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     Gcn::CFG cfg{gcn_block_pool, program.ins_list};
     EmitControlFlowGraph(program, pools, cfg, runtime_info, profile);
 
-    const Optimization::ResourceDiscoveryList* resource_list{};
-    const auto done = [&](Stage stage) {
-        if (stage_hook) [[unlikely]] {
-            stage_hook({stage, program, runtime_info, cfg, resource_list});
-        }
-    };
-    done(Stage::Translate);
-
     // On NVIDIA GPUs HW interpolation of clip distance values seems broken, and we need to emulate
     // it with expensive discard in PS.
     Shader::InjectClipDistanceAttributes(program, runtime_info);
-    done(Stage::ClipDistance);
 
     // Run optimization passes on unstructured graph
     if (!profile.support_float64) {
         Shader::Optimization::LowerFp64ToFp32(program);
-        done(Stage::Fp64);
     }
     Shader::Optimization::SsaRewritePass(program);
-    done(Stage::Ssa);
     Shader::Optimization::ConstantPropagationPass(program.post_order_blocks);
-    done(Stage::ConstProp);
     if (info.sw_stage == SwStage::TessellationControl) {
         Shader::Optimization::TessellationPreprocess(program, runtime_info);
         Shader::Optimization::HullShaderTransform(program, runtime_info);
@@ -117,35 +103,20 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
         Shader::Optimization::TessellationPreprocess(program, runtime_info);
         Shader::Optimization::DomainShaderTransform(program, runtime_info);
     }
-    done(Stage::Tessellation);
     Shader::Optimization::RingAccessElimination(program, runtime_info);
-    done(Stage::Ring);
     Shader::Optimization::ReadLaneEliminationPass(program);
-    done(Stage::ReadLane);
     Shader::IR::DumpProgram(program, info, "pre-res-discover.");
     auto resources = Shader::Optimization::ResourceDiscoverPass(program, profile);
-    resource_list = &resources;
-    done(Stage::Discover);
     Shader::Optimization::FlattenExtendedUserdataPass(program);
-    done(Stage::Flatten);
     Shader::IR::DumpProgram(program, info, "pre-res-patch.");
     Shader::Optimization::ResourcePatchingPass(program.info, resources, profile);
-    resource_list = nullptr;
-    done(Stage::Patch);
     Shader::Optimization::LowerBufferFormatToRaw(program);
-    done(Stage::BufferFormat);
     Shader::Optimization::SharedMemorySimplifyPass(program, profile);
-    done(Stage::SharedSimplify);
     Shader::Optimization::SharedMemoryToStoragePass(program, runtime_info, profile);
-    done(Stage::SharedStorage);
     Shader::Optimization::LowerUserClipPlanes(program, runtime_info);
-    done(Stage::ClipPlanes);
     Shader::Optimization::PhiSimplificationPass(program);
-    done(Stage::PhiSimplify);
     Shader::Optimization::InverseBallotEliminationPass(program);
-    done(Stage::InverseBallot);
     Shader::Optimization::LowerHardwareIntrinsics(program);
-    done(Stage::Intrinsics);
     Shader::IR::DumpProgram(program, info, "pre-lower-phi.");
 
     // Prepare for structurization by clearing flow graph and lowering phis
@@ -155,35 +126,24 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
         ir_block->ssa_state.Reset();
     }
     Shader::Optimization::LowerPhisToRegsPass(program);
-    done(Stage::LowerPhis);
 
     // Structurize control flow graph and create program.
     program.syntax_list = Shader::Gcn::BuildASL(pools, cfg, info);
     program.blocks = GenerateBlocks(program.syntax_list);
     program.post_order_blocks = Shader::IR::PostOrder(program.syntax_list.front().data.block);
-    done(Stage::Structure);
 
     // Run optimization passes on structured graph
     Shader::Optimization::SsaRepairPass(program);
-    done(Stage::SsaRepair);
     Shader::Optimization::SsaRewritePass(program);
-    done(Stage::SsaAgain);
     Shader::Optimization::SharedMemoryBarrierPass(program, runtime_info, profile);
-    done(Stage::SharedBarrier);
     Shader::Optimization::DeadCodeEliminationPass(program);
-    done(Stage::DeadCode);
     Shader::Optimization::LowerWave64BallotPass(program, runtime_info, profile);
-    done(Stage::Wave64);
     Shader::Optimization::ConstantPropagationPass(program.post_order_blocks);
-    done(Stage::ConstPropAgain);
     Shader::Optimization::DeadCodeEliminationPass(program);
-    done(Stage::DeadCodeAgain);
     if (info.sw_stage == SwStage::Fragment && profile.needs_integer_interpolation_fix) {
         Shader::Optimization::InterpolatedIntegerPass(program);
-        done(Stage::InterpInteger);
     }
     Shader::Optimization::CollectShaderInfoPass(program, profile);
-    done(Stage::Collect);
     Shader::IR::DumpProgram(program, info);
 
     return program;
