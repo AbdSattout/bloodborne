@@ -35,16 +35,14 @@ Nothing differs anywhere: what is not there says so.
   RuntimeInfo, besides `decode`, `cfg`, `lengths`, `resources`, `resources.9` and `spirv`.
 
 Files are named sections of 32-bit words. The structures are written field by field in the order of
-`gpu/shim/bb_shader_words.h`, which `shader/gen_record.blood` reads and writes; the program's form is described in
+`host/ported_gpu/bb_shader_words.h`, which `shader/gen_record.blood` reads and writes; the program's form is described in
 `shader/image.blood`.
 
-More shaders: `BB_SHADER_CAPTURE=<folder>` (off by default) makes the game write each shader it translates. The
-pipeline cache must be empty, since cached shaders are not translated. The hooks (`gpu/shim/bb_shader_*` and a few
-lines elsewhere) are not in the tree: `git apply blood/shader/ref/capture.patch` first. The build has to have
-`shader/ref/build.sh objects` in `BB_GPU_OBJECTS` for `host/quick.sh`. Then make the stages:
+More shaders: `BB_SHADER_CAPTURE=<folder>` (off by default) makes the game write each shader it translates, with what the
+C++ made of it. The pipeline cache must be empty, since cached shaders are not translated. Then make the stages:
 
     # in the MSYS2 shell (.local/toolchain/sh.sh "..."), from the checkout
-    BB_BUILT=S:/dev/blood-borne/blood bash blood/shader/ref/build.sh replay
+    BB_BUILT=S:/dev/blood-borne/blood bash blood/shader/ref/build.sh
     blood/out/bin/bb-shader-ref.exe <golden>/shaders --stages <golden>/stages [--only TEXT] [--dump]
 
 `--dump` prints the C++'s program after each stage. Two shaders (`2da7fe60_0`, `42f2a521_0`) come out in another order
@@ -152,30 +150,31 @@ Ported but never compared: hull shaders that write control points, isolines, tri
 `emit_spirv_{atomic,shared_memory,quad_rect,discard_frag}.cpp`, `DefineFunctions`: 1,400 lines. About 700 lines.
 Test: `--stage spirv`, `--stage aux`. No golden shader makes kinds 1 and 3 of the auxiliary ones.
 
-**8. The connection.** New: `shader/entry.blood`, `gpu/shim/bb_shader_blood.{h,cpp}`, `host/ported/` as needed; it alone
-changes `vk_pipeline_cache.cpp`, `runtime/all.blood` and the loader's table. Below. Can start now, since shaders with
-something missing go to the C++. About 400 lines. Test: the game, by `game.sh`.
+**8. The connection.** `entry.blood`, `host/ported_gpu/{bb_shader_blood,vk_pipeline_cache,emit_spirv_quad_rect,
+emit_spirv_discard_frag}.cpp`. Below. Test: the game, by `game.sh`, with an empty pipeline cache.
 
 1 to 7 do not wait for each other. The order in which they help the chain most: 2, 1, 3, 4, 5.
 
 ## The connection
 
-`PipelineCache::CompileModule` is the only place that translates. In place of `TranslateProgram` and `EmitSPIRV`:
+`PipelineCache::CompileModule` is the only place that translates, on the GPU's thread. `host/ported_gpu/vk_pipeline_cache.cpp`
+cuts it out of the original and gives its shaders to `BbShader::Translate` (`bb_shader_blood.cpp`):
 
-1. C++ writes the inputs with the capture's code (`Capture` in `bb_shader_capture.cpp` has them all as sections, without
-   `memory` and `flat`) and calls `bb_shader_translate(unit, words, count, &out, &out_count)`, a Blood `@c_fn` that the
-   loader puts in place as for `host/port.h`. Blood has no globals: C++ keeps the `unit` that `bb_shader_open` gave it, for the
-   GPU thread, the only one that translates. Its result stays valid until the next call.
-2. Blood runs `Unit.load`, sets `memory.live`, then `Unit.translate_all`, and answers with sections `out.info`,
-   `out.runtime`, `out.binding`, `out.walker`, `out.spirv`; or `missing` with the text.
+1. C++ writes the inputs as sections, as in the golden files without `memory` and `flat`, and calls `bb_shader_translate`
+   (`shader/entry.blood`). Blood has no globals: C++ keeps the number of the `Unit` that `bb_shader_open` gave it.
+2. Blood runs `Unit.load`, sets `memory.live`, then `Unit.translate_all`, and keeps an answer of sections `out.info`,
+   `out.runtime`, `out.binding`, `out.walker`, `out.spirv`, or `missing` with the text. `bb_shader_answer` copies it out.
 3. C++ reads them back with the same `Fields`, registers the walker with `RegisterWalkerCode` (the pipeline cache does so
    for cached shaders) and calls `RefreshFlatBuf`. `StageSpecialization` and the cache go on as they are.
 
-`BB_SHADER_BLOOD` chooses: `0` the C++; `1` Blood, and the C++ for what is missing, with one log line that names the
-piece; `2` both: the C++'s result is used, a difference in SPIR-V, Info, runtime, binding or walker is logged with the
-shader's hash, and its golden file is written if `BB_SHADER_CAPTURE` is set. Differences by hash order (the two shaders
-above) are expected. The auxiliary shaders in `vk_graphics_pipeline.cpp` follow the same way. `1` becomes the default
-when `2` has been quiet for a play through; the C++ goes when `missing` has been, too.
+The pipelines' own small shaders take the same way, from `emit_spirv_{quad_rect,discard_frag}.cpp` with their one public
+function cut out.
 
-A changed file under `shader_recompiler/` or `vk_pipeline_*.cpp` changes `BB_SHADER_BUILD`, and every player's
-pipeline cache is built anew once. Better in one release than in several.
+`BB_SHADER_BLOOD` chooses: `0` the C++; `1` Blood, and the C++ for what is missing, with one log line for each missing
+piece; `2` both: the C++'s result is used, and a difference in SPIR-V, Info, runtime, binding or walker is logged with the
+shader's hash ("differs in Blood"). `BB_SHADER_CAPTURE` makes `1` a `2`, so that golden files are always the C++'s.
+A line "Shaders: ... by Blood in ... ms, ... by C++ in ... ms" says what the translations took. The C++ goes when `missing`
+has been quiet for a play through.
+
+`gpu/` is as in the original port, so `BB_SHADER_BUILD` is what it was in 0.1.4 (`7cf37e566be767f8`), and players keep
+their pipeline caches: the same bytes come out of both. When Blood's shaders change on purpose, the cache has to be told.

@@ -123,7 +123,8 @@ struct Answer {
     /// The piece Blood has not; empty when the shader is done.
     std::string Missing() const {
         const auto text = Get("missing");
-        return {reinterpret_cast<const char*>(text.data()), text.size() * 4};
+        std::string what{reinterpret_cast<const char*>(text.data()), text.size() * 4};
+        return what.erase(what.find_last_not_of(' ') + 1);
     }
 };
 
