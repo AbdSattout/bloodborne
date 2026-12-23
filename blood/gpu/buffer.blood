@@ -1,0 +1,338 @@
+/// Vulkan buffers with their memory, and rings of them that are written once and used again when the GPU is done. The
+/// whole of buffer_cache/buffer.cpp.
+///
+/// For other pieces: `b` is the address of a `VideoCore::Buffer` (BUFFER_BYTES), `s` of a `VideoCore::StreamBuffer`
+/// (STREAM_BYTES), which is a Buffer too; C++'s or one's own memory. Kinds of memory: gpu.DEVICE_LOCAL, HOST_UNCACHED
+/// (CPU to GPU), HOST_CACHED (GPU to CPU), STREAM (the GPU's memory written by the CPU), SPARSE (none yet).
+///
+///     gpu.buffer_new(b, guest_address, bytes, gpu.HOST_CACHED, "")   // "" names it by address and size
+///     gpu.buffer_handle(b); gpu.buffer_address(b); gpu.buffer_mapped(b)    // for commands, for shaders, for the CPU or 0
+///     gpu.buffer_flush(b, offset, bytes)        // after the CPU wrote; buffer_invalidate before it reads
+///     gpu.buffer_free(b)                        // the GPU must be done with it
+///
+///     gpu.stream_new(s, scheduler, gpu.STREAM, bytes)
+///     let at = gpu.stream_map(s, bytes, 16, true)     // an offset, or gpu.NO_ROOM: larger than the ring, or `false`
+///     if at != gpu.NO_ROOM { ...; gpu.stream_commit(s) }     // write at buffer_mapped(s) + at, then this
+///     gpu.stream_reserve(s, bytes, 16, false)         // both in one, for what the GPU writes
+///     gpu.stream_free(s)
+///
+/// Buffers: any thread, one at a time for each. A stream belongs to its scheduler's thread. `scheduler` is C++'s
+/// `Vulkan::Scheduler`. Mapping allocates only while the ring is young, and waits only when the GPU is a whole ring behind.
+namespace gpu
+
+pub const DEVICE_LOCAL: u32 = 0
+pub const HOST_UNCACHED: u32 = 1
+pub const HOST_CACHED: u32 = 2
+pub const STREAM: u32 = 3
+pub const SPARSE: u32 = 4
+
+pub const NO_ROOM: u64 = std.u64.MAX
+
+/// Every use there is: a buffer of the guest's memory is all of it at some time.
+const BUFFER_USAGE: u32 = vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT | vk.BUFFER_USAGE_INDEX_BUFFER_BIT
+    | vk.BUFFER_USAGE_VERTEX_BUFFER_BIT | vk.BUFFER_USAGE_INDIRECT_BUFFER_BIT | vk.BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+    | vk.BUFFER_USAGE_TRANSFER_DST_BIT | vk.BUFFER_USAGE_STORAGE_BUFFER_BIT
+
+const WATCHES: u64 = 0x100
+
+@inline pub fn buffer_handle(b: u64) -> u64 needs { std.Unsafe } { guest.r64(b + BUFFER_BUFFER_BUFFER) }
+/// Its address for shaders.
+@inline pub fn buffer_address(b: u64) -> u64 needs { std.Unsafe } { guest.r64(b + BUFFER_BUFFER_BDA_ADDR) }
+/// Its memory for the CPU, 0 when that cannot see it.
+@inline pub fn buffer_mapped(b: u64) -> u64 needs { std.Unsafe } { guest.r64(b + BUFFER_MAPPED_DATA) }
+@inline pub fn buffer_size(b: u64) -> u64 needs { std.Unsafe } { guest.r64(b + BUFFER_SIZE_BYTES) }
+/// The guest's address it stands for.
+@inline pub fn buffer_guest(b: u64) -> u64 needs { std.Unsafe } { guest.r64(b + BUFFER_CPU_ADDR) }
+@inline @overflow(wrap) pub fn buffer_has(b: u64, address: u64, bytes: u64) -> bool needs { std.Unsafe } {
+    address >= buffer_guest(b) && address + bytes <= buffer_guest(b) + buffer_size(b)
+}
+
+pub fn buffer_new(b: u64, guest_address: u64, bytes: u64, kind: u32, name: str) needs { GroundSys } {
+    if name.len() != 0 { buffer_make(b, guest_address, bytes, kind, name, name); return }
+    buffer_make(b, guest_address, bytes, kind, "Buffer 0x${std.text.fmt_hex_u64(guest_address, 1)}:0x${std.text.fmt_hex_u64(bytes, 1)}", "Buffer")
+}
+
+/// `purpose` is its name in the memory allocator's statistics.
+priv fn buffer_make(b: u64, guest_address: u64, bytes: u64, kind: u32, name: str, purpose: str) needs { GroundSys } {
+    let _ = guest.Kernel.fill(b, 0, BUFFER_BYTES)
+    guest.w64(b + BUFFER_CPU_ADDR, guest_address)
+    guest.w64(b + BUFFER_SIZE_BYTES, bytes)
+    guest.w8(b + BUFFER_MEM_TYPE, kind.to_u8())
+    guest.w64(b + BUFFER_BUFFER_DEVICE, device())
+    guest.w64(b + BUFFER_BUFFER_ALLOCATOR, allocator())
+    let s = ground_scratch(512 + purpose.len())
+    let buffer: [u64; 1] = [0u64]
+    if kind == SPARSE {
+        let info = s.put(vk.BufferCreateInfo { flags: vk.BUFFER_CREATE_SPARSE_BINDING_BIT | vk.BUFFER_CREATE_SPARSE_RESIDENCY_BIT, size: bytes, usage: BUFFER_USAGE })
+        let at = s.room(8)
+        vk.check(vk.create_buffer(device(), info, 0, at), "create sparse buffer")
+        buffer[0] = guest.r64(at)
+    } else {
+        let info = s.put(vk.BufferCreateInfo { size: bytes, usage: BUFFER_USAGE })
+        let how = buffer_memory(kind)
+        let result = s.put(vk.VmaAllocationInfo {})
+        let allocation: [u64; 1] = [0u64]
+        let made = vk.Vma.create_buffer(allocator(), info, s.put(how), mut buffer, mut allocation, result)
+        if made == vk.ERROR_OUT_OF_DEVICE_MEMORY {
+            // The video memory is full: past the budget, in system memory if need be.
+            Ground.ground_over_budget(guest.r64(GROUND_OVER_BUDGET), b"buffer\0")
+            how.flags &= ~vk.VMA_WITHIN_BUDGET
+            made = vk.Vma.create_buffer(allocator(), info, s.put(how), mut buffer, mut allocation, result)
+        }
+        vk.check(made, "allocating a buffer of $bytes bytes")
+        guest.w64(b + BUFFER_BUFFER_ALLOCATION, allocation[0])
+        let text = s.room(purpose.len() + 1)
+        guest.put_bytes(text, std.bytes.of_str(purpose))
+        vk.Vma.set_name(allocator(), allocation[0], text)
+        let mapped = vk.get<vk.VmaAllocationInfo>(result).p_mapped_data
+        if mapped != 0 {
+            guest.w64(b + BUFFER_MAPPED_DATA, mapped)
+            guest.w64(b + BUFFER_MAPPED_DATA + 8, bytes)
+        }
+        let flags: u32 = 0
+        vk.Vma.memory_properties(allocator(), allocation[0], mut flags)
+        guest.w8(b + BUFFER_IS_COHERENT, if flags & vk.MEMORY_PROPERTY_HOST_COHERENT_BIT != 0 { 1 } else { 0 })
+    }
+    guest.w64(b + BUFFER_BUFFER_BUFFER, buffer[0])
+    let address = vk.get_buffer_device_address(device(), s.put(vk.BufferDeviceAddressInfo { buffer: buffer[0] }))
+    if address == 0 { guest.halt("Failed to get buffer device address") }
+    guest.w64(b + BUFFER_BUFFER_BDA_ADDR, address)
+    ground_done(mut s)
+    name_object(vk.OBJECT_TYPE_BUFFER, buffer[0], name)
+}
+
+/// Memory of its own for each, because all have an address for shaders.
+priv fn buffer_memory(kind: u32) -> vk.VmaAllocationCreateInfo {
+    let written = vk.VMA_MAPPED | vk.VMA_HOST_SEQUENTIAL_WRITE
+    vk.VmaAllocationCreateInfo {
+        flags: vk.VMA_WITHIN_BUDGET | vk.VMA_DEDICATED_MEMORY | match kind {
+            HOST_UNCACHED | STREAM => written,
+            HOST_CACHED => vk.VMA_MAPPED | vk.VMA_HOST_RANDOM,
+            _ => 0,
+        },
+        usage: match kind { DEVICE_LOCAL | STREAM => vk.VMA_AUTO_PREFER_DEVICE, HOST_UNCACHED | HOST_CACHED => vk.VMA_AUTO_PREFER_HOST, _ => 0 },
+        preferred_flags: if kind == DEVICE_LOCAL { 0 } else { vk.MEMORY_PROPERTY_HOST_COHERENT_BIT },
+    }
+}
+
+pub fn buffer_free(b: u64) needs { GroundSys } { unique_buffer_free(b + BUFFER_BUFFER) }
+
+/// C++'s `UniqueBuffer`, the part of a Buffer that owns something. Nothing happens when that was given away.
+priv fn unique_buffer_free(u: u64) needs { GroundSys } {
+    let buffer = u + BUFFER_BUFFER_BUFFER - BUFFER_BUFFER
+    let allocation = u + BUFFER_BUFFER_ALLOCATION - BUFFER_BUFFER
+    if guest.r64(allocation) != 0 {
+        vk.Vma.destroy_buffer(guest.r64(u + BUFFER_BUFFER_ALLOCATOR - BUFFER_BUFFER), guest.r64(buffer), guest.r64(allocation))
+    } else if guest.r64(buffer) != 0 {
+        vk.destroy_buffer(guest.r64(u), guest.r64(buffer), 0)
+    }
+    guest.w64(buffer, 0)
+    guest.w64(allocation, 0)
+    guest.w64(u + BUFFER_BUFFER_BDA_ADDR - BUFFER_BUFFER, 0)
+}
+
+/// Whether the CPU's writes and the GPU's see each other only when told.
+@inline priv fn buffer_is_incoherent(b: u64) -> bool needs { std.Unsafe } { guest.r64(b + BUFFER_MAPPED_DATA + 8) != 0 && guest.r8(b + BUFFER_IS_COHERENT) == 0 }
+
+@inline pub fn buffer_flush(b: u64, offset: u64, bytes: u64) needs { GroundSys } {
+    if buffer_is_incoherent(b) { let _ = vk.Vma.flush(guest.r64(b + BUFFER_BUFFER_ALLOCATOR), guest.r64(b + BUFFER_BUFFER_ALLOCATION), offset, bytes) }
+}
+@inline pub fn buffer_invalidate(b: u64, offset: u64, bytes: u64) needs { GroundSys } {
+    if buffer_is_incoherent(b) { let _ = vk.Vma.invalidate(guest.r64(b + BUFFER_BUFFER_ALLOCATOR), guest.r64(b + BUFFER_BUFFER_ALLOCATION), offset, bytes) }
+}
+
+// Streams. A watch says up to where the ring was written by a tick; `current` are this round's and `previous` those of
+// the round before, whose ticks must be over before their part is written again.
+
+pub fn stream_new(s: u64, scheduler: u64, kind: u32, bytes: u64) needs { GroundSys } {
+    buffer_new(s, 0, bytes, kind, "")
+    stream_open(s, scheduler)
+}
+
+/// What a stream has beside its buffer.
+priv fn stream_open(s: u64, scheduler: u64) needs { GroundSys } {
+    let _ = guest.Kernel.fill(s + BUFFER_BYTES, 0, STREAM_BYTES - BUFFER_BYTES)
+    guest.w64(s + STREAM_SCHEDULER, scheduler)
+    guest.w64(s + STREAM_NON_COHERENT_ATOM_SIZE, ground_properties().limits.non_coherent_atom_size)
+    stream_watches(s + STREAM_CURRENT_WATCHES)
+    stream_watches(s + STREAM_PREVIOUS_WATCHES)
+    let kind = match guest.r8(s + STREAM_MEM_TYPE).to_u32() {
+        DEVICE_LOCAL => "DeviceLocal", HOST_UNCACHED => "HostUncached", HOST_CACHED => "HostCached", STREAM => "Stream", SPARSE => "Sparse", _ => "Invalid"
+    }
+    name_object(vk.OBJECT_TYPE_BUFFER, buffer_handle(s), "StreamBuffer($kind):0x${std.text.fmt_hex_u64(buffer_size(s), 1)}")
+}
+
+priv fn ground_properties() -> vk.PhysicalDeviceProperties needs { GroundSys } {
+    let c = ground_scratch(1024)
+    let at = c.room(std.mem.size_of<vk.PhysicalDeviceProperties>())
+    vk.get_physical_device_properties(physical_device(), at)
+    let p = vk.get<vk.PhysicalDeviceProperties>(at)
+    ground_done(mut c)
+    p
+}
+
+pub fn stream_free(s: u64) needs { GroundSys } {
+    buffer_free(s)
+    vector_free(s + STREAM_CURRENT_WATCHES)
+    vector_free(s + STREAM_PREVIOUS_WATCHES)
+}
+
+/// The tick of the last commit, 0 if there was none.
+@inline pub fn stream_last_tick(s: u64) -> u64 needs { std.Unsafe } { guest.r64(s + STREAM_LAST_TICK) }
+
+@inline(always) @overflow(wrap) priv fn round_up(v: u64, step: u64) -> u64 {
+    // Nearly always a power of two, and then no division.
+    if step & (step - 1) == 0 { return (v + step - 1) & ~(step - 1) }
+    let over = v % step
+    if over == 0 { v } else { v - over + step }
+}
+priv fn common_multiple(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    a / x * b
+}
+
+/// Room for `bytes` at a multiple of `alignment` (0: anywhere). Returns the offset, NO_ROOM when it is larger than the
+/// ring, or when the GPU still reads there and `may_wait` is false.
+@overflow(wrap) pub fn stream_map(s: u64, bytes: u64, alignment: u64, may_wait: bool) -> u64 needs { GroundSys } {
+    let size = bytes
+    let step = alignment
+    if buffer_is_incoherent(s) {
+        let atom = guest.r64(s + STREAM_NON_COHERENT_ATOM_SIZE)
+        size = round_up(size, atom)
+        step = if step > 0 { common_multiple(step, atom) } else { atom }
+    }
+    let end = buffer_size(s)
+    if size > end { return NO_ROOM }
+    let at = guest.r64(s + STREAM_OFFSET)
+    if step > 0 {
+        at = round_up(at, step)
+        guest.w64(s + STREAM_OFFSET, at)
+    }
+    if at + size > end {
+        stream_next_round(s)
+        at = 0
+    }
+    // Only a second round can meet the GPU.
+    if guest.r8(s + STREAM_INVALIDATION_MARK + 8) != 0 && at + size > guest.r64(s + STREAM_WAIT_BOUND) && !stream_wait(s, at + size, may_wait) { return NO_ROOM }
+    guest.w64(s + STREAM_MAPPED_SIZE, size)
+    at
+}
+
+priv fn stream_next_round(s: u64) needs { std.Unsafe } {
+    guest.w64(s + STREAM_INVALIDATION_MARK, guest.r64(s + STREAM_CURRENT_WATCH_CURSOR))
+    guest.w8(s + STREAM_INVALIDATION_MARK + 8, 1)
+    guest.w64(s + STREAM_CURRENT_WATCH_CURSOR, 0)
+    guest.w64(s + STREAM_OFFSET, 0)
+    for i in 0u64..3 {
+        let kept = guest.r64(s + STREAM_PREVIOUS_WATCHES + i * 8)
+        guest.w64(s + STREAM_PREVIOUS_WATCHES + i * 8, guest.r64(s + STREAM_CURRENT_WATCHES + i * 8))
+        guest.w64(s + STREAM_CURRENT_WATCHES + i * 8, kept)
+    }
+    guest.w64(s + STREAM_WAIT_CURSOR, 0)
+    guest.w64(s + STREAM_WAIT_BOUND, 0)
+}
+
+/// Until the GPU is done with the last round up to `until`.
+@overflow(wrap) priv fn stream_wait(s: u64, until: u64, may_wait: bool) -> bool needs { GroundSys } {
+    let scheduler = guest.r64(s + STREAM_SCHEDULER)
+    let i = guest.r64(s + STREAM_WAIT_CURSOR)
+    while until > guest.r64(s + STREAM_WAIT_BOUND) && i < guest.r64(s + STREAM_INVALIDATION_MARK) {
+        let watch = vector_begin(s + STREAM_PREVIOUS_WATCHES) + i * WATCH_BYTES
+        let tick = guest.r64(watch + WATCH_TICK)
+        if !ground_is_free(scheduler, tick) {
+            if !may_wait { return false }
+            ground_wait(scheduler, tick)
+        }
+        guest.w64(s + STREAM_WAIT_BOUND, guest.r64(watch + WATCH_UPPER_BOUND))
+        i += 1
+        guest.w64(s + STREAM_WAIT_CURSOR, i)
+    }
+    true
+}
+
+/// The mapped bytes are written: from the current tick on the GPU may read them.
+pub fn stream_commit(s: u64) needs { GroundSys } {
+    if buffer_is_incoherent(s) {
+        let at = guest.r64(s + STREAM_OFFSET)
+        let bytes = guest.r64(s + STREAM_MAPPED_SIZE)
+        if guest.r8(s + STREAM_MEM_TYPE).to_u32() == HOST_CACHED { buffer_invalidate(s, at, bytes) } else { buffer_flush(s, at, bytes) }
+    }
+    stream_advance(s)
+}
+
+pub fn stream_reserve(s: u64, bytes: u64, alignment: u64, may_wait: bool) -> u64 needs { GroundSys } {
+    let at = stream_map(s, bytes, alignment, may_wait)
+    if at != NO_ROOM { stream_advance(s) }
+    at
+}
+
+@inline @overflow(wrap) priv fn stream_advance(s: u64) needs { GroundSys } {
+    let end = guest.r64(s + STREAM_OFFSET) + guest.r64(s + STREAM_MAPPED_SIZE)
+    guest.w64(s + STREAM_OFFSET, end)
+    let tick = ground_tick(guest.r64(s + STREAM_SCHEDULER))
+    guest.w64(s + STREAM_LAST_TICK, tick)
+    let n = guest.r64(s + STREAM_CURRENT_WATCH_CURSOR)
+    let next = vector_begin(s + STREAM_CURRENT_WATCHES) + n * WATCH_BYTES
+    // One watch for each tick.
+    if n != 0 && guest.r64(next - WATCH_BYTES + WATCH_TICK) == tick { guest.w64(next - WATCH_BYTES + WATCH_UPPER_BOUND, end); return }
+    if (n + 1) * WATCH_BYTES >= vector_bytes(s + STREAM_CURRENT_WATCHES) {
+        stream_watches(s + STREAM_CURRENT_WATCHES)
+        next = vector_begin(s + STREAM_CURRENT_WATCHES) + n * WATCH_BYTES
+    }
+    guest.w64(next + WATCH_TICK, tick)
+    guest.w64(next + WATCH_UPPER_BOUND, end)
+    guest.w64(s + STREAM_CURRENT_WATCH_CURSOR, n + 1)
+}
+
+@cold priv fn stream_watches(v: u64) needs { guest.Sys } { let _ = guest.Kernel.fill(vector_push(v, WATCHES * WATCH_BYTES), 0, WATCHES * WATCH_BYTES) }
+
+priv fn ground_text(at: u64, n: u64) -> str needs { guest.Sys } { if n == 0 { "" } else { std.text.from_utf8_lossy(guest.bytes(at, n)) } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_buffer_new")
+pub fn buffer_new_c(b: u64, guest_address: u64, bytes: u64, kind: u32, name: u64, name_bytes: u64) {
+    provide { std.Unsafe } { provide { vk.Os, Ground } { buffer_new(b, guest_address, bytes, kind, ground_text(name, name_bytes)) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_unique_buffer_free")
+pub fn unique_buffer_free_c(u: u64) { provide { std.Unsafe } { provide { vk.Os, Ground } { unique_buffer_free(u) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_buffer_flush")
+pub fn buffer_flush_c(b: u64, offset: u64, bytes: u64) { provide { std.Unsafe } { provide { vk.Os, Ground } { buffer_flush(b, offset, bytes) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_buffer_invalidate")
+pub fn buffer_invalidate_c(b: u64, offset: u64, bytes: u64) { provide { std.Unsafe } { provide { vk.Os, Ground } { buffer_invalidate(b, offset, bytes) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_stream_open")
+pub fn stream_open_c(s: u64, scheduler: u64) { provide { std.Unsafe } { provide { vk.Os, Ground } { stream_open(s, scheduler) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_stream_map")
+pub fn stream_map_c(s: u64, bytes: u64, alignment: u64, may_wait: u32) -> u64 {
+    provide { std.Unsafe } { provide { vk.Os, Ground } { stream_map(s, bytes, alignment, may_wait != 0) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_stream_commit")
+pub fn stream_commit_c(s: u64) { provide { std.Unsafe } { provide { vk.Os, Ground } { stream_commit(s) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_stream_reserve")
+pub fn stream_reserve_c(s: u64, bytes: u64, alignment: u64, may_wait: u32) -> u64 {
+    provide { std.Unsafe } { provide { vk.Os, Ground } { stream_reserve(s, bytes, alignment, may_wait != 0) } }
+}
+
+@target(os: "windows")
+pub shareable extern service BufferOwn {
+    @c_symbol("bb_gpu_buffer_new") fn new() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_unique_buffer_free") fn free() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_buffer_flush") fn flush() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_buffer_invalidate") fn invalidate() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_stream_open") fn stream_open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_stream_map") fn stream_map() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_stream_commit") fn stream_commit() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_stream_reserve") fn stream_reserve() -> std.ffi.CFn<u64>;
+}
