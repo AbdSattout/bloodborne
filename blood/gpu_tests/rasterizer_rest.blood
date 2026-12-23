@@ -1,0 +1,144 @@
+/// The rest of the rasterizer (rast_state, rast_pipe, rast_memory, rast_clears, indirect_guard): the same random calls
+/// for C++'s functions and Blood's (ref/rasterizer_rest.cpp), whose answers, state and commands must be the same.
+///
+/// Draw packets, copies and clears of images need the whole renderer: the game tests those (BB_PIPE_VERIFY=1 compares
+/// the registers a packet brings). With BB_FRAME_STATS=1 the lines about empty draws are compared as well.
+namespace gpu_tests
+
+struct RestSide { object: u64, r: u64, scheduler: u64 }
+
+priv fn rest_side(t: Test, blood: bool, instance: u64) -> RestSide needs { Os, std.Unsafe } {
+    let _ = Ref.call(t.original("ref_mock_reset"), 2, 0, 0, 0, 0) // the same handles on both sides
+    let s = Ref.call(sched_door(t, blood, "new"), instance, 1, 0, 0, 0)
+    let r = room(gpu.RAS_BYTES)
+    guest.w64(r + gpu.RAS_INSTANCE, instance)
+    guest.w64(r + gpu.RAS_SCHEDULER, s)
+    guest.w32(r + gpu.RAS_DB_DESC, 0xffff_ffff)
+    RestSide { object: Ref.call(t.original("ref_rest_new"), if blood { 1 } else { 0 }, r, room(gpu.CP_BYTES), 0, 0), r: r, scheduler: s }
+}
+
+/// Runs one of the scripts of ref/ on both sides, and compares what they wrote and what was printed.
+priv fn rest_both(mut t: Test, sides: [RestSide; 2], what: u64, name: str, seed: u64, steps: u64, room: u64) -> u64 needs { Os, std.Unsafe, std.sys.Fs } {
+    let d = device_doors(t)
+    let texts: [str; 2] = ["", ""]
+    let said: [str; 2] = ["", ""]
+    for side in 0u64..2 {
+        let _ = Ref.call(t.original("ref_mock_reset"), 2, 0, 0, 0, 0)
+        let _ = sched_made(t, room, 64 << 20)
+        let _ = Ref.call(d.capture, guest.cstr("rasterizer.txt"), 0, 0, 0, 0)
+        let _ = Ref.call(t.original("ref_rest_run"), sides[side].object, what, seed, steps, 0)
+        gpu.device_flush()
+        let _ = Ref.call(d.capture, 0, 0, 0, 0, 0)
+        texts[side] = sched_made(t, room, 64 << 20)
+        said[side] = device_read("rasterizer.txt")
+    }
+    device_same_text(mut t, "$name $seed", texts[0], texts[1])
+    device_same_text(mut t, "$name $seed says", said[0], said[1])
+    // How often the answer was yes, so that the scripts reach what they are for.
+    for line in texts[1].lines() { if line.starts_with("clears ") || line.starts_with("skipped ") || line.starts_with("draws ") && what == 1 { guest.say("  $name: $line") } }
+    texts[1].lines().len() + said[1].lines().len()
+}
+
+/// The game's memory that the GPU knows, against boost's intervals.
+@overflow(wrap) priv fn rest_mapped(mut t: Test, original: u64) needs { Os, std.Unsafe } {
+    let f = t.original("ref_rest_mapped")
+    let r = Random.new(12)
+    for step in 0u64..60_000 {
+        let at = r.below(200).to_u64() << 14
+        let n = if r.below(15) == 0 { 0 } else { (1 + r.below(if r.below(4) == 0 { 60 } else { 6 })).to_u64() << 14 }
+        match r.below(4) {
+            0 | 1 => { gpu.rast_map(at, n); let _ = Ref.call(f, original, 1, at, n, 0) }
+            2 => { gpu.rest_forget(at, n); let _ = Ref.call(f, original, 2, at, n, 0) }
+            _ => {}
+        }
+        for _ in 0u32..4 {
+            let q = (r.below(200).to_u64() << 14) + r.below(3).to_u64() - 1
+            let m = (r.below(8).to_u64() << 14) + r.below(3).to_u64()
+            t.same("step $step: known $q $m", if gpu.rast_is_mapped(q, m) { 1 } else { 0 }, Ref.call(f, original, 0, q, m, 0) & 1)
+        }
+    }
+    for q in [0u64, std.u64.MAX, std.u64.MAX - 1] { for m in [0u64, 1, 2, std.u64.MAX] {
+        t.same("known $q $m", if gpu.rast_is_mapped(q, m) { 1 } else { 0 }, Ref.call(f, original, 0, q, m, 0) & 1)
+    } }
+    // All of it goes.
+    gpu.rest_forget(0, 1 << 40)
+    let _ = Ref.call(f, original, 2, 0, 1 << 40, 0)
+    for i in 0u64..200 { t.same("nothing is known", if gpu.rast_is_mapped(i << 14, 1) { 1 } else { 0 }, Ref.call(f, original, 0, i << 14, 1, 0) & 1) }
+}
+
+priv fn rest_guard(mut t: Test, blood: u64, original: u64, seed: u64, steps: u64, room: u64) needs { Os, std.Unsafe, std.sys.Fs } {
+    let d = device_doors(t)
+    let texts: [str; 2] = ["", ""]
+    for side in 0u64..2 {
+        let _ = sched_made(t, room, 64 << 20)
+        let _ = Ref.call(d.capture, guest.cstr("rasterizer.txt"), 0, 0, 0, 0)
+        let _ = Ref.call(t.original("ref_guard_run"), 1 - side, if side == 0 { blood } else { original }, seed, steps, 0)
+        gpu.device_flush()
+        let _ = Ref.call(d.capture, 0, 0, 0, 0, 0)
+        texts[side] = "${sched_made(t, room, 64 << 20)}${device_read("rasterizer.txt")}"
+    }
+    device_same_text(mut t, "guard $seed", texts[0], texts[1])
+    if seed == 1 { t.same("the guard skipped some", if texts[1].contains("skipped shader") && texts[1].contains("on 1 ") { 1 } else { 0 }, 1) }
+}
+
+pub fn rasterizer_rest(mut t: Test) needs { Os, std.Unsafe, std.sys.Fs } {
+    sched_give(t)
+    let give = t.original("ref_rest_give")
+    for p in gpu.ports() { let _ = Ref.call(give, guest.cstr(p.name), p.at, 0, 0, 0) }
+    let _ = Ref.call(give, guest.cstr("profiler"), gpu.rest_profiler(), 0, 0, 0)
+    let d = device_doors(t)
+    let room = room(64 << 20)
+    d.set("BB_BUFFER_STATS=1")
+    d.set("BB_VK_MARKERS=1")
+    d.set("BB_EARLY_SUBMIT=force")
+    d.set("BB_GPU_PROFILE=1")
+
+    // The check of indirect dispatches on the real driver.
+    let real = device_pair(mut t, d, 0, 1, 0xffff_ffff, false, false, room)
+    for i in 0u64..9 {
+        d.set("BB_INDIRECT_GROUP_LIMIT=${["", "words", "0", "5000", "99999999999", " +77", "-1", "-0", "12x"][i]}")
+        rest_guard(mut t, real.0, real.1, i + 1, if i == 0 { 20_000 } else { 200 }, room)
+    }
+    d.set("BB_INDIRECT_GROUP_LIMIT=")
+
+    let both = device_pair(mut t, d, 1, 1, 0xffff_ffff, false, false, room)
+    let sides: [RestSide; 2] = [rest_side(t, true, both.0), rest_side(t, false, both.1)]
+    // Commands are recorded with the labels' functions of the test.
+    let label = t.original("ref_rest_label")
+    for i in 0u64..3 { guest.w64(vk.TABLE + [vk.AT_CMD_BEGIN_DEBUG_UTILS_LABEL_EXT, vk.AT_CMD_INSERT_DEBUG_UTILS_LABEL_EXT, vk.AT_CMD_END_DEBUG_UTILS_LABEL_EXT][i] * 8, Ref.call(label, i, 0, 0, 0, 0)) }
+    let lines: u64 = 0
+    for seed in 1u64..41 { lines += rest_both(mut t, sides, 0, "state", seed, 1000, room) }
+    guest.say("  40000 draws' states: $lines lines compared")
+    lines = rest_both(mut t, sides, 1, "draws or passes", 1, 100_000, room)
+    lines += rest_both(mut t, sides, 2, "pending writes", 2, 100_000, room)
+    lines += rest_both(mut t, sides, 3, "tasks", 3, 20_000, room)
+    lines += rest_both(mut t, sides, 5, "dispatches", 4, 50_000, room)
+    lines += rest_both(mut t, sides, 6, "empty draws", 5, 50_000, room)
+    lines += rest_both(mut t, sides, 7, "markers", 6, 3000, room)
+    lines += rest_both(mut t, sides, 8, "submissions", 7, 20_000, room)
+    for text in ["1", "0", "", "2"] {
+        d.set("BB_DRAW_PIPE=$text")
+        lines += rest_both(mut t, sides, 10, "pipe wanted", 1, 1, room)
+    }
+    guest.say("  the other scripts: $lines lines compared")
+    rest_mapped(mut t, sides[1].object)
+
+    // The profiler keeps its scheduler for good.
+    for side in 0u64..2 {
+        let _ = Ref.call(t.original("ref_mock_reset"), 2, 0, 0, 0, 0)
+        let _ = Ref.call(sched_door(t, side == 0, "profile"), if side == 0 { both.0 } else { both.1 }, sides[side].scheduler, 0, 0, 0)
+    }
+    let _ = rest_both(mut t, sides, 9, "names of passes", 8, 3000, room)
+
+    let names = ["the state of a draw, nothing new", "the state of a draw, two new", "a wait for nothing", "note a write", "is a write pending", "is it a draw", "is memory known", "on stage A"]
+    for i in 0..names.len() {
+        let n: u64 = if i < 2 { 1_000_000 } else { 5_000_000 }
+        let best: [u64; 2] = [std.u64.MAX, std.u64.MAX]
+        for _ in 0u32..7 { for side in 0u64..2 {
+            let _ = Ref.call(t.original("ref_mock_reset"), 0, 1, 0, 0, 0)
+            best[side] = std.num.min(best[side], Ref.call(t.original("ref_rest_time"), sides[side].object, i, n, 0, 0))
+        } }
+        guest.say("  ${names[i]}: Blood ${tenths(best[0], n)} ns, C++ ${tenths(best[1], n)} ns")
+    }
+    let _ = Ref.call(d.mock, 0, 0, 0, 0, 0)
+}
