@@ -1,0 +1,351 @@
+/// The upscaler's methods, each recorded into a command buffer: TAA, FSR 3.1, FSR 4 and DLSS, and the sharpening
+/// after them. The SDKs stay C++ (upscaler_doors.blood).
+namespace gpu
+
+const UP_SAID: u64 = V_UPSCALER + 0x600
+/// Frames of TAA diagnosis that were printed, and BB_TAA_DIAGNOSTICS: 1 to 3, 0 without.
+const UP_TAA_SAID: u64 = UP_SAID + 0
+const UP_TAA_MODE: u64 = UP_SAID + 8
+const UP_DISPATCH_SAID: u64 = UP_SAID + 16
+/// FSR 4's last problem, which the menu may still show, and those before it: 8 C strings in turn.
+const UP_PROBLEM: u64 = UP_SAID + 24
+const UP_PROBLEM_NEXT: u64 = UP_SAID + 32
+const UP_PROBLEMS: u64 = UP_SAID + 40
+
+const PATH_ZERO: u32 = 2
+const PATH_OFF: u32 = 1
+const PATH_FUSED: u32 = 3
+const PATH_DIRECT: u32 = 4
+const PATH_COPY: u32 = 5
+const PATH_NAMES: [str; 6] = ["unknown", "off", "zero strength", "fused to RGBA8 UI", "direct FP16", "separate FP32 copy"]
+
+/// The menu's sharpness, 0 to 2.
+fn up_strength() -> f32 needs { std.Unsafe } {
+    let v = set_f(SETTINGS_SHARPNESS)
+    if v < 0.0 { 0.0 } else if 2.0 < v { 2.0 } else { v }
+}
+/// What the SDKs' own sharpening takes: at most 1. `up_extra_sharpen` adds the rest.
+fn up_sharpness() -> f32 needs { std.Unsafe } { let v = set_f(SETTINGS_SHARPNESS); if 1.0 < v { 1.0 } else { v } }
+/// FSR 4.1 leaves sharpening to us.
+fn up_sharpens(u: u64) -> bool needs { UpSys } {
+    let k = set_i(SETTINGS_UPSCALER)
+    (k == UPSCALER_FSR411 || k == UPSCALER_FSR412) && up_use_fsr4(u)
+}
+/// The jitter as the SDKs are told it; a switch for tests turns it.
+fn up_jitter(u: u64, turned: bool) -> [f32; 2] needs { std.Unsafe } {
+    let sign: f32 = if turned { -1.0 } else { 1.0 }
+    [sign * guest.rf32(u + TU_JITTER), sign * guest.rf32(u + TU_JITTER + 4)]
+}
+const UP_TURN_JITTER: u64 = 0x400_0000
+
+@inline fn up_output(u: u64) -> UpImage needs { std.Unsafe } {
+    UpImage { image: guest.r64(u + TU_OUTPUT_IMAGE_IMAGE), view: up_held(u, TU_OUTPUT_VIEW), width: guest.r32(u + TU_OUT_WIDTH), height: guest.r32(u + TU_OUT_HEIGHT), format: UP_HDR }
+}
+
+// ---- TAA
+
+fn up_taa(u: u64, cmd: u64, color: u64, depth: u64) needs { UpSys } {
+    let s = up_scratch()
+    // The scene, and the history written in the last frame.
+    let written = vk.ACCESS_2_MEMORY_WRITE_BIT | vk.ACCESS_2_SHADER_STORAGE_WRITE_BIT
+    let used = vk.ACCESS_2_SHADER_SAMPLED_READ_BIT | vk.ACCESS_2_SHADER_STORAGE_WRITE_BIT
+    up_memory_barrier(cmd, mut s, UP_ALL, written, UP_COMPUTE, used)
+    // The two histories change places in every frame.
+    let reset = up_is(u, TU_RESET)
+    let old = if reset { vk.IMAGE_LAYOUT_UNDEFINED } else { vk.IMAGE_LAYOUT_GENERAL }
+    let before = vk.ACCESS_2_MEMORY_READ_BIT | written
+    let history = u + TU_TAA_HISTORY + UNIQUE_IMAGE_IMAGE
+    up_barriers(cmd, mut s, [up_change(guest.r64(history), old, UP_ALL, before, UP_COMPUTE, used), up_change(guest.r64(history + UNIQUE_IMAGE_BYTES), old, UP_ALL, before, UP_COMPUTE, used)])
+    let next = guest.r32(u + TU_TAA_NEXT)
+    let new = up_held(u, TU_TAA_HISTORY_VIEWS + next.to_u64() * 32)
+    let last = up_held(u, TU_TAA_HISTORY_VIEWS + (1 - next).to_u64() * 32)
+    let layout = up_held(u, TU_TAA_PIPELINE_LAYOUT)
+    up_bind(cmd, mut s, up_held(u, TU_TAA_PIPELINE), layout, [color, depth, up_held(u, TU_MOTION_VIEW), last, up_held(u, TU_OUTPUT_VIEW), new, up_held(u, TU_OPAQUE_VIEW)],
+        4, UP_COMBINED, UP_STORAGE, up_held(u, TU_TAA_SAMPLER))
+    // Techniques to compare in one run, all off by default: measured in the game, none made the picture steadier.
+    let mode = guest.r32(UP_TAA_MODE)
+    let flags = mode
+    for i in 0u32..5 { if up_off(0x8_0000_0000_0000u64 << i.to_u64()) { flags |= 256u32 << i } }
+    if mode != 0 && guest.r32(UP_TAA_SAID) < 16 {
+        guest.w32(UP_TAA_SAID, guest.r32(UP_TAA_SAID) + 1)
+        guest.say("TAA diagnostic: reset=${guest.r8(u + TU_RESET)} jitter=${up_six(guest.rf32(u + TU_JITTER))},${up_six(guest.rf32(u + TU_JITTER + 4))} mode=$flags")
+    }
+    s.reset()
+    let push = s.room(64)
+    guest.w64(push, guest.r64(u + TU_JITTER))
+    guest.w32(push + 8, if reset { 1 } else { 0 })
+    guest.w32(push + 12, flags)
+    let _ = up_call(UP_TAA_DEPTH, up_camera(u), push + 16)
+    up_push(cmd, layout, 64, push)
+    let w = guest.r32(u + TU_OUT_WIDTH)
+    let h = guest.r32(u + TU_OUT_HEIGHT)
+    up_dispatch(cmd, w, h)
+    let strength = up_strength()
+    if set_b(SETTINGS_SHARPEN) && strength > 0.0 && mode == 0 {
+        up_memory_barrier(cmd, mut s, UP_COMPUTE, vk.ACCESS_2_SHADER_STORAGE_WRITE_BIT, UP_COMPUTE, vk.ACCESS_2_SHADER_STORAGE_READ_BIT | vk.ACCESS_2_SHADER_STORAGE_WRITE_BIT)
+        up_sharpen(u, cmd, mut s, TU_TAA_SHARPEN_PIPELINE, new, up_held(u, TU_OUTPUT_VIEW), strength, w, h)
+    }
+    guest.w32(u + TU_TAA_NEXT, 1 - next)
+    up_done(mut s)
+}
+fn up_six(v: f32) -> str { std.text.fmt_f64_fixed_ties_even(v.to_f64(), 6) }
+
+// ---- sharpening
+
+/// One pass of a sharpening pipeline from a view to another.
+fn up_sharpen(u: u64, cmd: u64, mut s: vk.Scratch, pipeline: u64, from: u64, to: u64, strength: f32, w: u32, h: u32) needs { UpSys } {
+    let layout = up_held(u, TU_TAA_SHARPEN_PIPELINE_LAYOUT)
+    up_bind(cmd, mut s, up_held(u, pipeline), layout, [from, to], 2, UP_STORAGE, UP_STORAGE)
+    s.reset()
+    up_push(cmd, layout, 4, s.put(strength))
+    up_dispatch(cmd, w, h)
+}
+
+fn up_say_path(u: u64, path: u32, w: u32, h: u32) needs { guest.Sys } {
+    if guest.r32(u + TU_REPORTED_SHARPEN_PATH) == path && guest.r32(u + TU_REPORTED_SHARPEN_WIDTH) == w && guest.r32(u + TU_REPORTED_SHARPEN_HEIGHT) == h { return }
+    guest.say("Upscaler: host RCAS ${PATH_NAMES[path.to_u64()]}, ${w}x$h")
+    guest.w32(u + TU_REPORTED_SHARPEN_PATH, path)
+    guest.w32(u + TU_REPORTED_SHARPEN_WIDTH, w)
+    guest.w32(u + TU_REPORTED_SHARPEN_HEIGHT, h)
+}
+
+/// The view that compute shaders write the UI image through: it may be sRGB itself.
+fn up_ui_storage(u: u64, mut s: vk.Scratch) -> u64 needs { UpSys } {
+    if up_held(u, TU_UI_STORAGE_VIEW) == 0 { up_make_view(u, mut s, TU_UI_STORAGE_VIEW, guest.r64(u + TU_UI_IMAGE_IMAGE), UP_LDR) }
+    up_held(u, TU_UI_STORAGE_VIEW)
+}
+
+/// FSR 4.1's sharpening into an image of its own, which `produced` is then. False when it is not wanted.
+fn up_direct_sharpen(u: u64, cmd: u64, mut s: vk.Scratch, mut produced: UpImage) -> bool needs { UpSys } {
+    let strength = up_strength()
+    let w = produced.width
+    let h = produced.height
+    if !up_sharpens(u) || !set_b(SETTINGS_SHARPEN) || strength <= 0.0 || produced.format != UP_HDR || produced.view == 0 || w == 0 || h == 0 { return false }
+    if guest.r32(u + TU_DIRECT_SHARPEN_WIDTH) != w || guest.r32(u + TU_DIRECT_SHARPEN_HEIGHT) != h {
+        up_wait_submitted(u)
+        up_make_pair(u, mut s, TU_DIRECT_SHARPEN_IMAGE, TU_DIRECT_SHARPEN_VIEW, UP_HDR, w, h, vk.IMAGE_USAGE_STORAGE_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_TRANSFER_SRC_BIT)
+        guest.w32(u + TU_DIRECT_SHARPEN_WIDTH, w)
+        guest.w32(u + TU_DIRECT_SHARPEN_HEIGHT, h)
+    }
+    let general = vk.IMAGE_LAYOUT_GENERAL
+    let to = guest.r64(u + TU_DIRECT_SHARPEN_IMAGE_IMAGE)
+    let view = up_held(u, TU_DIRECT_SHARPEN_VIEW)
+    up_barriers(cmd, mut s, [up_change(produced.image, general, UP_ALL, UP_ANY, UP_COMPUTE, vk.ACCESS_2_SHADER_STORAGE_READ_BIT),
+        up_change(to, vk.IMAGE_LAYOUT_UNDEFINED, UP_ALL, UP_ANY, UP_COMPUTE, vk.ACCESS_2_SHADER_STORAGE_WRITE_BIT)])
+    up_sharpen(u, cmd, mut s, TU_TAA_SHARPEN_DIRECT_PIPELINE, produced.view, view, strength, w, h)
+    up_barrier(cmd, mut s, to, general, UP_COMPUTE, vk.ACCESS_2_SHADER_STORAGE_WRITE_BIT, UP_ALL, UP_ANY)
+    produced = UpImage { image: to, view, width: w, height: h, format: UP_HDR }
+    up_say_path(u, PATH_DIRECT, w, h)
+    true
+}
+
+/// FSR 4.1's sharpening straight into the UI image, rounded as `up_direct_sharpen` and a copy would. False when that
+/// cannot be.
+fn up_fused_sharpen(u: u64, cmd: u64, mut s: vk.Scratch, p: UpImage) -> bool needs { UpSys } {
+    let strength = up_strength()
+    let ui = guest.r64(u + TU_UI_IMAGE_IMAGE)
+    let w = guest.r32(u + TU_UI_WIDTH)
+    let h = guest.r32(u + TU_UI_HEIGHT)
+    if !up_sharpens(u) || !set_b(SETTINGS_SHARPEN) || strength <= 0.0 || p.format != UP_HDR || p.image == 0 || p.view == 0
+        || guest.r32(u + TU_UI_FORMAT) != UP_LDR || ui == 0 || p.width != w || p.height != h || w == 0 || h == 0 || p.image == ui { return false }
+    let to = up_ui_storage(u, mut s)
+    let general = vk.IMAGE_LAYOUT_GENERAL
+    up_barriers(cmd, mut s, [up_change(p.image, general, UP_ALL, UP_ANY, UP_COMPUTE, vk.ACCESS_2_SHADER_STORAGE_READ_BIT),
+        up_change(ui, general, UP_ALL, UP_ANY, UP_COMPUTE, vk.ACCESS_2_SHADER_STORAGE_WRITE_BIT)])
+    up_sharpen(u, cmd, mut s, TU_TAA_SHARPEN_FUSED_PIPELINE, p.view, to, strength, w, h)
+    up_barrier(cmd, mut s, ui, general, UP_COMPUTE, vk.ACCESS_2_SHADER_STORAGE_WRITE_BIT, UP_COLOR_OUT, UP_COLOR)
+    up_say_path(u, PATH_FUSED, w, h)
+    true
+}
+
+/// What the menu asks for over 1, and all of it for FSR 4.1 where the two above could not: one more pass over the
+/// target, from a copy of it. `ldr`: the target is the UI image; otherwise `view` is its view.
+fn up_extra_sharpen(u: u64, cmd: u64, mut s: vk.Scratch, target: u64, ldr: bool, w: u32, h: u32, view: u64) needs { UpSys } {
+    let host = up_sharpens(u)
+    let extra = up_strength() - (if host { 0.0f32 } else { 1.0f32 })
+    if !set_b(SETTINGS_SHARPEN) || extra <= 0.0 {
+        if host { up_say_path(u, if set_b(SETTINGS_SHARPEN) { PATH_ZERO } else { PATH_OFF }, w, h) }
+        return
+    }
+    if guest.r32(u + TU_EXTRA_SHARPEN_WIDTH) != w || guest.r32(u + TU_EXTRA_SHARPEN_HEIGHT) != h {
+        up_wait_submitted(u)
+        up_make_pair(u, mut s, TU_EXTRA_SHARPEN_IMAGE, TU_EXTRA_SHARPEN_VIEW, vk.FORMAT_R32G32B32A32_SFLOAT, w, h, vk.IMAGE_USAGE_STORAGE_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT)
+        guest.w32(u + TU_EXTRA_SHARPEN_WIDTH, w)
+        guest.w32(u + TU_EXTRA_SHARPEN_HEIGHT, h)
+    }
+    let to = if ldr { up_ui_storage(u, mut s) } else { view }
+    let from = guest.r64(u + TU_EXTRA_SHARPEN_IMAGE_IMAGE)
+    let general = vk.IMAGE_LAYOUT_GENERAL
+    let blit = vk.PIPELINE_STAGE_2_BLIT_BIT
+    up_barrier(cmd, mut s, target, general, UP_ALL, UP_ANY, blit, vk.ACCESS_2_TRANSFER_READ_BIT)
+    up_barrier(cmd, mut s, from, vk.IMAGE_LAYOUT_UNDEFINED, UP_ALL, UP_ANY, blit, vk.ACCESS_2_TRANSFER_WRITE_BIT)
+    let all = UpArea { side: 0, w, h }
+    up_blit(cmd, mut s, target, general, all, from, general, all, vk.FILTER_NEAREST)
+    up_barrier(cmd, mut s, from, general, blit, vk.ACCESS_2_TRANSFER_WRITE_BIT, UP_COMPUTE, vk.ACCESS_2_SHADER_STORAGE_READ_BIT)
+    up_barrier(cmd, mut s, target, general, blit, vk.ACCESS_2_TRANSFER_READ_BIT, UP_COMPUTE, vk.ACCESS_2_SHADER_STORAGE_WRITE_BIT)
+    up_sharpen(u, cmd, mut s, if ldr { TU_TAA_SHARPEN_LDR_PIPELINE } else { TU_TAA_SHARPEN_PIPELINE }, up_held(u, TU_EXTRA_SHARPEN_VIEW), to, extra, w, h)
+    up_barrier(cmd, mut s, target, general, UP_COMPUTE, vk.ACCESS_2_SHADER_STORAGE_WRITE_BIT, UP_ALL, UP_ANY)
+    if host { up_say_path(u, PATH_COPY, w, h) }
+}
+
+// ---- FSR 4
+
+/// FSR 4 is chosen, this GPU can run it and it has not failed.
+fn up_use_fsr4(u: u64) -> bool needs { UpSys } {
+    let k = set_i(SETTINGS_UPSCALER)
+    if !is_fsr4(k) || up_is(u, TU_FSR4_FAILED) { return false }
+    // Two ways to run 4.1.2, Vulkan's and DirectX's.
+    if k == UPSCALER_FSR412 { return guest.r16(SETTINGS + SETTINGS_FSR41_BACKEND_SUPPORTED + 2) != 0 }
+    up_yes(if k == UPSCALER_FSR411 { UP_FSR411 } else { UP_INT8 }, guest.r64(u + TU_INSTANCE))
+}
+
+/// `cmd` may be another command buffer after it. `out`: what it made, which may be an image of its own.
+fn up_fsr4(u: u64, mut cmd: u64, color: UpImage, depth: UpImage, w: u32, h: u32, ms: f32, hdr: bool, mut out: UpImage) -> bool needs { UpSys } {
+    let asked = set_i(SETTINGS_UPSCALER)
+    let fsr4 = guest.r64(u + TU_FSR4)
+    let s = up_scratch()
+    let frame = s.put(UpFsr4Frame {
+        commands: cmd, color, depth,
+        motion: UpImage { image: guest.r64(u + TU_MOTION_IMAGE_IMAGE), view: up_held(u, TU_MOTION_VIEW), width: w, height: h },
+        output: up_output(u), render_width: w, render_height: h, preset: guest.ri32(u + TU_APPLIED_PRESET),
+        jitter: up_jitter(u, up_off(UP_TURN_JITTER) != set_b(SETTINGS_FSR4_INVERT_JITTER)),
+        frame_ms: ms, near: up_near(u), far: 3000.0, vertical_fov: up_vertical_fov(u), sharpness: up_sharpness(),
+        sharpen: guest.r8(SETTINGS + SETTINGS_SHARPEN), reset: guest.r8(u + TU_RESET), auto_exposure: guest.r8(SETTINGS + SETTINGS_FSR4_AUTO_EXPOSURE), hdr: if hdr { 1 } else { 0 },
+    })
+    let ok = up_yes(UP_FSR4_RECORD, fsr4, frame)
+    let f = vk.get<UpFsr4Frame>(frame)
+    up_done(mut s)
+    cmd = f.commands
+    if ok { out = f.output }
+    let problem = up_call(UP_FSR4_PROBLEM, fsr4)
+    if problem == 0 {
+        put_text(SETTINGS_FSR4_PROBLEM, 0)
+    } else if guest.r64(UP_PROBLEM) == 0 || guest.Kernel.strcmp(guest.r64(UP_PROBLEM), problem) != 0 {
+        let next = guest.r64(UP_PROBLEM_NEXT)
+        let slot = UP_PROBLEMS + next * 8
+        let old = guest.r64(slot)
+        let kept = guest.cstr(guest.text(problem))
+        guest.w64(slot, kept)
+        guest.w64(UP_PROBLEM, kept)
+        put_text(SETTINGS_FSR4_PROBLEM, kept)
+        guest.w64(UP_PROBLEM_NEXT, (next + 1) % 8)
+        guest.Kernel.free(old)
+    }
+    if !ok && up_yes(UP_FSR4_FATAL, fsr4) {
+        guest.say("Upscaler: falling back to FSR 3.1 for this session; selected ${UPSCALERS[set_clamp(asked, 0, 6).to_u64()]} retained")
+        upscaler_failure(asked)
+        // The next frame makes FSR 3's context.
+        up_set(u, TU_FSR4_FAILED, true)
+        up_set(u, TU_RESET, true)
+    }
+    ok
+}
+fn up_release_fsr4(u: u64, cmd: u64) needs { UpSys } {
+    if guest.r64(u + TU_FSR4) != 0 { let _ = up_call(UP_FSR4_RELEASE, guest.r64(u + TU_FSR4), cmd) }
+}
+
+// ---- DLSS
+
+fn up_use_dlss(u: u64) -> bool needs { UpSys } {
+    if set_i(SETTINGS_UPSCALER) != UPSCALER_DLSS || up_is(u, TU_DLSS_FAILED) { return false }
+    let dlss = up_call(UP_DLSS_GET, 0)
+    dlss != 0 && up_yes(UP_DLSS_AVAILABLE, dlss)
+}
+fn up_dlss_image(i: UpImage) -> UpDlssImage { UpDlssImage { image: i.image, view: i.view, format: i.format, aspect: i.aspect, width: i.width, height: i.height } }
+fn up_dlss_feature(w: u32, h: u32, ow: u32, oh: u32, hdr: bool) -> UpDlssFeature needs { UpSys } {
+    UpDlssFeature { width: w, height: h, out_width: ow, out_height: oh, quality: UpscalerOs.of_real(up_door(UP_DLSS_QUALITY), ow.to_f32() / w.to_f32()), hdr: if hdr { 1 } else { 0 } }
+}
+fn up_dlss(u: u64, cmd: u64, color: UpImage, depth: UpImage, w: u32, h: u32, ms: f32, hdr: bool) -> bool needs { UpSys } {
+    let dlss = up_call(UP_DLSS_GET, 0)
+    let output = up_output(u)
+    let s = up_scratch()
+    let wanted = s.put(up_dlss_feature(w, h, output.width, output.height, hdr))
+    let ok = true
+    if !up_yes(UP_DLSS_HAS, dlss, wanted) {
+        // What is submitted may still use the one before; `cmd` stays open.
+        up_wait_submitted(u)
+        let _ = up_call(UP_DLSS_RELEASE, dlss)
+        ok = up_yes(UP_DLSS_CREATE, dlss, cmd, wanted)
+        up_set(u, TU_RESET, true)
+    }
+    if ok {
+        let motion = UpDlssImage { image: guest.r64(u + TU_MOTION_IMAGE_IMAGE), view: up_held(u, TU_MOTION_VIEW), format: UP_MOTION, aspect: 1, width: w, height: h }
+        ok = up_yes(UP_DLSS_EVALUATE, dlss, cmd, s.put(UpDlssFrame {
+            color: up_dlss_image(color), depth: up_dlss_image(depth), motion, output: up_dlss_image(output),
+            jitter: up_jitter(u, up_off(UP_TURN_JITTER)), reset: guest.r8(u + TU_RESET), frame_ms: ms,
+            sharpness: if set_b(SETTINGS_SHARPEN) { up_sharpness() } else { 0.0 },
+        }))
+        // OptiScaler's bridge may go on in another command buffer, where the state set before is unknown.
+        let _ = up_call(UP_INVALIDATE_STATE, guest.r64(u + TU_SCHEDULER))
+    }
+    up_done(mut s)
+    if !ok {
+        guest.say("Upscaler: DLSS failed; falling back to FSR 3.1")
+        put_i(SETTINGS_UPSCALER, UPSCALER_FSR3)
+        up_set(u, TU_DLSS_FAILED, true)
+        up_set(u, TU_RESET, true)
+    }
+    ok
+}
+
+// ---- FSR 3.1
+
+fn up_say_issues(what: str, issues: u64) needs { UpSys } {
+    let line = "Upscaler: $what invalid:"
+    for bit in 0u64..64 {
+        if issues & (1u64 << bit) != 0 { line = "$line ${guest.text(up_call(UP_FSR3_ISSUE_NAME, 1u64 << bit))}" }
+    }
+    guest.say(line)
+}
+
+/// The scene as the upscalers read it, with the usage its images were made for.
+@derive(Copy)
+struct UpInput { color: UpImage, color_usage: u32, depth: UpImage, depth_usage: u32 }
+/// The issues it finds in what it is given, and whether it was recorded.
+fn up_fsr3(u: u64, cmd: u64, i: UpInput, w: u32, h: u32, output: UpFsr3Image, reactive: bool, ms: f32, flags: u32) -> (u64, bool) needs { UpSys } {
+    let own = vk.IMAGE_USAGE_STORAGE_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
+    let frame = guest.r64(u + TU_FRAME_ID)
+    guest.w64(u + TU_FRAME_ID, frame + 1)
+    let s = up_scratch()
+    let info = s.put(UpFsr3Dispatch {
+        commands: cmd,
+        color: up_fsr3_image(i.color.image, i.color.format, i.color.width, i.color.height, i.color_usage, i.color.aspect, UP_FSR3_READ),
+        depth: up_fsr3_image(i.depth.image, i.depth.format, i.depth.width, i.depth.height, i.depth_usage, i.depth.aspect, UP_FSR3_READ),
+        motion: up_fsr3_image(guest.r64(u + TU_MOTION_IMAGE_IMAGE), UP_MOTION, w, h, own, 1, UP_FSR3_READ),
+        reactive: if reactive { up_fsr3_image(guest.r64(u + TU_REACTIVE_IMAGE_IMAGE), vk.FORMAT_R8_UNORM, w, h, own, 1, UP_FSR3_READ) } else { UpFsr3Image {} },
+        output, jitter: up_jitter(u, up_off(UP_TURN_JITTER)), render: [w, h], out: output.size, frame_ms: ms, near: up_near(u), vertical_fov: up_vertical_fov(u),
+        sharpness: up_sharpness(), sharpen: if set_b(SETTINGS_SHARPEN) { 1 } else { 0 }, reset: if up_is(u, TU_RESET) { 1 } else { 0 }, frame,
+    })
+    let context = s.put(UpFsr3Context { flags, render: [w, h], output: output.size })
+    let issues = up_call(UP_FSR3_CHECK_DISPATCH, context, info)
+    let ok = issues == 0 && !up_yes(UP_FSR3_RECORD, guest.r64(u + TU_CONTEXT), info)
+    up_done(mut s)
+    (issues, ok)
+}
+fn up_drop_fsr3(u: u64) needs { UpSys } {
+    if guest.r64(u + TU_CONTEXT) != 0 { let _ = up_call(UP_FSR3_DESTROY, guest.r64(u + TU_CONTEXT)) }
+    guest.w64(u + TU_CONTEXT, 0)
+}
+fn up_make_fsr3(u: u64, w: u32, h: u32, ow: u32, oh: u32, flags: u32) -> bool needs { UpSys } {
+    let s = up_scratch()
+    let context = s.put(UpFsr3Context { flags, render: [w, h], output: [ow, oh] })
+    let issues = up_call(UP_FSR3_CHECK_CONTEXT, context)
+    let ok = false
+    if issues != 0 {
+        up_say_issues("create info", issues)
+    } else {
+        let facts = s.room(40)
+        let _ = up_call(UP_FACTS, guest.r64(u + TU_INSTANCE), facts)
+        let on = s.put(UpFsr3Device {
+            instance: instance(), physical: physical_device(), device: device(), get_device_proc_addr: guest.r64(facts), queue: guest.r64(facts + 8),
+            queue_family: guest.r32(facts + 16), float16: guest.r32(facts + 24), subgroup_size_control: guest.r32(facts + 32),
+        })
+        ok = !up_yes(UP_FSR3_CREATE, on, context, u + TU_CONTEXT)
+        if !ok {
+            guest.say("Upscaler: FSR 3 context creation failed")
+            guest.w64(u + TU_CONTEXT, 0)
+        }
+    }
+    up_done(mut s)
+    ok
+}

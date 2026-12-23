@@ -1,0 +1,336 @@
+/// One frame through the chosen upscaler. `up_run`: the scene's light before the game's post-processing, at the
+/// game's size. `up_run_scaled`: its finished picture before the UI, to the output's size.
+namespace gpu
+
+/// Since the last frame, in ms.
+fn up_frame_ms(u: u64) -> f32 needs { UpSys } {
+    let now = std.perf.now_ns()
+    let ms = (now - guest.r64(u + TU_LAST_FRAME)).to_f32() / 1000000.0
+    guest.w64(u + TU_LAST_FRAME, now)
+    if ms <= 0.0 || ms > 200.0 { 16.6 } else { ms }
+}
+
+/// Makes what a frame from `w` x `h` to `ow` x `oh` needs, when it is not there yet. `hdr`: the scene's light, not
+/// the finished picture.
+fn up_ensure(u: u64, w: u32, h: u32, ow: u32, oh: u32, hdr: bool) -> bool needs { UpSys } {
+    // FSR 4 and DLSS have contexts of their own.
+    let other = up_use_fsr4(u) || up_use_dlss(u)
+    let taa = set_i(SETTINGS_UPSCALER) == UPSCALER_TAA
+    if taa && (w != ow || h != oh) {
+        guest.say("TAA: remove BB_RENDER_RES to use native-resolution TAA")
+        return false
+    }
+    if up_is(u, TU_RESOURCES_READY) && w == guest.r32(u + TU_WIDTH) && h == guest.r32(u + TU_HEIGHT) && ow == guest.r32(u + TU_OUT_WIDTH) && oh == guest.r32(u + TU_OUT_HEIGHT)
+        && hdr == up_is(u, TU_CONTEXT_HDR) && other == up_is(u, TU_RESOURCES_FSR4) && taa == up_is(u, TU_RESOURCES_TAA) { return true }
+    // The GPU may still use the images. The first time there are none: no wait then, behind the loading's uploads.
+    if up_is(u, TU_RESOURCES_MADE) { up_finish(u) }
+    up_set(u, TU_RESOURCES_MADE, true)
+    up_set(u, TU_RESOURCES_READY, false)
+    up_drop_fsr3(u)
+    guest.w32(u + TU_WIDTH, w)
+    guest.w32(u + TU_HEIGHT, h)
+    guest.w32(u + TU_OUT_WIDTH, ow)
+    guest.w32(u + TU_OUT_HEIGHT, oh)
+    up_set(u, TU_CONTEXT_HDR, hdr)
+    if !other && !taa && !up_make_fsr3(u, w, h, ow, oh, if hdr { UP_FSR3_HDR | UP_FSR3_AUTO_EXPOSURE } else { 0 }) { return false }
+
+    let s = up_scratch()
+    let own = vk.IMAGE_USAGE_STORAGE_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
+    let from = vk.IMAGE_USAGE_TRANSFER_SRC_BIT
+    let to = vk.IMAGE_USAGE_TRANSFER_DST_BIT
+    up_make_pair(u, mut s, TU_MOTION_IMAGE, TU_MOTION_VIEW, UP_MOTION, w, h, own | from)
+    up_make_pair(u, mut s, TU_OUTPUT_IMAGE, TU_OUTPUT_VIEW, UP_HDR, ow, oh, own | from | to)
+    up_make_pair(u, mut s, TU_OPAQUE_IMAGE, TU_OPAQUE_VIEW, UP_HDR, w, h, vk.IMAGE_USAGE_STORAGE_BIT | from | to)
+    up_make_pair(u, mut s, TU_REACTIVE_IMAGE, TU_REACTIVE_VIEW, vk.FORMAT_R8_UNORM, w, h, own)
+    for i in 0u64..2 {
+        let image = TU_TAA_HISTORY + i * UNIQUE_IMAGE_BYTES
+        let view = TU_TAA_HISTORY_VIEWS + i * 32
+        up_drop_view(u, view)
+        up_drop_image(u + image)
+        if taa { up_make_pair(u, mut s, image, view, vk.FORMAT_R32G32B32A32_SFLOAT, ow, oh, own | from) }
+    }
+    up_done(mut s)
+    guest.w32(u + TU_TAA_NEXT, 0)
+    up_make_pipelines(u)
+    up_set(u, TU_OPAQUE_VALID, false)
+    up_set(u, TU_RESET, true)
+    up_set(u, TU_RESOURCES_READY, true)
+    up_set(u, TU_RESOURCES_FSR4, other)
+    up_set(u, TU_RESOURCES_TAA, taa)
+    let what = if hdr { "HDR scene color" } else { "tonemapped frame" }
+    if taa {
+        guest.say("TAA: context ${w}x$h -> ${ow}x$oh ($what), no FSR model")
+    } else if other {
+        guest.say("Upscaler: FSR 4 inputs ${w}x$h -> ${ow}x$oh")
+    } else {
+        // Bytes of the structure, all memory, memory that could be shared.
+        let usage = guest.Kernel.calloc(1, 24)
+        guest.w32(usage, 24)
+        let _ = up_call(UP_FSR3_MEMORY, guest.r64(u + TU_CONTEXT), usage)
+        guest.say("Upscaler: FSR 3 context ${w}x$h -> ${ow}x$oh ($what), ${up_one(guest.r64(usage + 8).to_f64() / 1e6)} MB")
+        guest.Kernel.free(usage)
+    }
+    true
+}
+fn up_one(v: f64) -> str { std.text.fmt_f64_fixed_ties_even(v, 1) }
+
+/// The scene's light: the result replaces its color, and the game's own post-processing goes on with it.
+fn up_run(u: u64) needs { UpSys } {
+    let taa = set_i(SETTINGS_UPSCALER) == UPSCALER_TAA
+    if taa { up_mark(0xf5a0_0000, "upscaler Run (TAA)", true) } else { up_mark(0xf5a0_0000, "upscaler Run (FSR)", true) }
+    let color_id = guest.r32(u + TU_SCENE_COLOR)
+    let depth_id = up_depth(u)
+    let color = up_image(u, color_id)
+    let depth = up_image(u, depth_id)
+    let ow = up_width(color)
+    let oh = up_height(color)
+    let reduced = up_reduced_scene(u, color) && up_eligible(u, depth)
+    let w = if reduced { up_scene_width(u) } else { ow }
+    let h = if reduced { up_scene_height(u) } else { oh }
+    let color_format = up_format(color)
+    let depth_format = up_format(depth)
+    let color_usage = up_usage(color)
+    if color_format != UP_HDR || up_width(depth) != ow || up_height(depth) != oh || color_usage & vk.IMAGE_USAGE_STORAGE_BIT == 0 { return }
+    if !up_ensure(u, w, h, ow, oh, true) {
+        up_set(u, TU_FAILED, true)
+        return
+    }
+    let depth_view = up_cached_view(u, depth, depth_format, vk.IMAGE_ASPECT_DEPTH_BIT)
+    let color_view = up_cached_view(u, color, UP_HDR, vk.IMAGE_ASPECT_COLOR_BIT)
+    let general = vk.IMAGE_LAYOUT_GENERAL
+    up_end_rendering(u)
+    up_transit(u, depth, general, UP_COMPUTE, vk.ACCESS_2_SHADER_READ_BIT)
+    up_transit(u, color, general, UP_COMPUTE, vk.ACCESS_2_SHADER_READ_BIT)
+    up_flush_barriers(u)
+    let i = UpInput {
+        color: UpImage { image: up_handle(color), view: color_view, width: w, height: h, format: color_format }, color_usage,
+        depth: UpImage { image: up_handle(depth), view: depth_view, width: w, height: h, format: depth_format, aspect: vk.IMAGE_ASPECT_DEPTH_BIT }, depth_usage: up_usage(depth),
+    }
+    if reduced { up_read_scene(u, mut i, color_id, depth_id) }
+    let cmd = up_commands(u)
+    let produced = up_output(u)
+    let motion = guest.r64(u + TU_MOTION_IMAGE_IMAGE)
+    let s = up_scratch()
+    // What was in them is not needed.
+    up_barrier(cmd, mut s, motion, vk.IMAGE_LAYOUT_UNDEFINED, UP_ALL, 0, UP_COMPUTE, vk.ACCESS_2_SHADER_WRITE_BIT)
+    up_barrier(cmd, mut s, produced.image, vk.IMAGE_LAYOUT_UNDEFINED, UP_ALL, 0, UP_ALL, UP_SHADER)
+    up_record_motion(u, cmd, i.depth.view, up_held(u, TU_MOTION_VIEW), w, h)
+    up_barrier(cmd, mut s, motion, general, UP_COMPUTE, vk.ACCESS_2_SHADER_WRITE_BIT, UP_ALL, vk.ACCESS_2_SHADER_READ_BIT)
+    let reactive = up_is(u, TU_MASK_READY) || up_reactive(u, i.color.view)
+    let ms = up_frame_ms(u)
+    let done = false
+    if taa {
+        up_taa(u, cmd, i.color.view, i.depth.view)
+        done = true
+    } else if up_use_fsr4(u) {
+        done = up_fsr4(u, mut cmd, i.color, i.depth, w, h, ms, true, mut produced)
+    } else if up_use_dlss(u) {
+        done = up_dlss(u, cmd, i.color, i.depth, w, h, ms, true)
+    } else {
+        let output = up_fsr3_image(produced.image, UP_HDR, ow, oh, vk.IMAGE_USAGE_STORAGE_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_TRANSFER_SRC_BIT, 1, UP_FSR3_WRITE)
+        let (issues, ok) = up_fsr3(u, cmd, i, w, h, output, reactive, ms, UP_FSR3_HDR | UP_FSR3_AUTO_EXPOSURE)
+        if issues != 0 {
+            if guest.r64(UP_DISPATCH_SAID) == 0 {
+                guest.w64(UP_DISPATCH_SAID, 1)
+                up_say_issues("dispatch", issues)
+            }
+        } else if !ok {
+            guest.say("Upscaler: FSR 3 dispatch failed")
+        }
+        if !ok { up_set(u, TU_FAILED, true) }
+        done = ok
+    }
+    if done {
+        let dump = up_dump_frame()
+        if dump >= 0 {
+            up_dump(u, cmd, dump, [
+                UpDump { image: i.color.image, w, h, pixel: 8, name: "input", format: "rgba16f" },
+                UpDump { image: motion, w, h, pixel: 4, name: "motion", format: "rg16f" },
+                UpDump { image: produced.image, w: ow, h: oh, pixel: 8, name: "output", format: "rgba16f" },
+            ])
+            up_dump(u, cmd, dump, [UpDump { image: i.depth.image, w, h, pixel: 4, name: "depth", format: "f32", aspect: vk.IMAGE_ASPECT_DEPTH_BIT }])
+            guest.say("Dump: scene-color upscaler frame $dump (reset ${guest.r8(u + TU_RESET)})")
+        }
+        up_set(u, TU_RESET, false)
+        up_set(u, TU_DISPATCHED_LAST_FRAME, true)
+        if set_i(SETTINGS_UPSCALER) != UPSCALER_TAA { up_extra_sharpen(u, cmd, mut s, produced.image, false, ow, oh, produced.view) }
+        // The result replaces the scene's red, green and blue; its alpha is something else that the game needs.
+        up_barrier(cmd, mut s, produced.image, general, UP_ALL, UP_SHADER, UP_COMPUTE, vk.ACCESS_2_SHADER_READ_BIT)
+        up_transit(u, color, general, UP_COMPUTE, UP_SHADER)
+        up_flush_barriers(u)
+        let objects = up_object_view(u, w, h)
+        let motion_view = up_held(u, TU_MOTION_VIEW)
+        // For tests: the reactive mask in red over a darker picture, or the motion.
+        let view = set_i(SETTINGS_DEBUG_VIEW)
+        let mode: u32 = if reactive && (view == 1 || up_off(0x1000_0000)) { 1 } else if view == 2 { 2 } else { 0 }
+        let layout = up_held(u, TU_MERGE_PIPELINE_LAYOUT)
+        up_bind(cmd, mut s, up_held(u, TU_MERGE_PIPELINE), layout, [produced.view, color_view, up_held(u, TU_REACTIVE_VIEW), motion_view, if objects != 0 { objects } else { motion_view }],
+            3, UP_STORAGE, UP_SAMPLED)
+        s.reset()
+        up_push(cmd, layout, 4, s.put(mode))
+        up_dispatch(cmd, ow, oh)
+        up_release_fsr4(u, cmd)
+    }
+    up_done(mut s)
+}
+/// Takes the scene's own targets instead of the game's images.
+fn up_read_scene(u: u64, mut i: UpInput, color_id: u32, depth_id: u32) needs { UpSys } {
+    let c = up_read(u, color_id, i.color.format)
+    let d = up_read(u, depth_id, i.depth.format)
+    i.color.image = c.image
+    i.color.view = c.view
+    i.depth.image = d.image
+    i.depth.view = d.view
+}
+
+/// The finished picture without UI, into the UI image of the output's size; the game draws its UI there then.
+fn up_run_scaled(u: u64) needs { UpSys } {
+    let taa = set_i(SETTINGS_UPSCALER) == UPSCALER_TAA
+    if taa { up_mark(0xf5a0_0000, "upscaler RunScaled (TAA)", true) } else { up_mark(0xf5a0_0000, "upscaler RunScaled (FSR)", true) }
+    let color_id = guest.r32(u + TU_LDR_TARGET)
+    let depth_id = up_depth(u)
+    let color = up_image(u, color_id)
+    let depth = up_image(u, depth_id)
+    // The scene fills the upper left of its images: the game rounds their size up.
+    let iw = up_width(color)
+    let ih = up_height(color)
+    let (w, h) = up_scene_size(u, iw, ih)
+    let ow = guest.r32(u + TU_TARGET_WIDTH)
+    let oh = guest.r32(u + TU_TARGET_HEIGHT)
+    if up_width(depth) != iw || up_height(depth) != ih || w > ow || h > oh { return }
+    if !up_ensure(u, w, h, ow, oh, false) {
+        up_set(u, TU_FAILED, true)
+        return
+    }
+    let color_format = up_format(color)
+    let depth_format = up_format(depth)
+    up_ensure_ui(u, ow, oh, color_format, depth_format)
+    up_prepare_ui_depth(u, depth_id)
+    let session = up_is(u, TU_SCALED_SESSION)
+    let from_w = if session { iw } else { w }
+    let from_h = if session { ih } else { h }
+    let i = UpInput {
+        color: UpImage { image: up_handle(color), width: from_w, height: from_h, format: color_format }, color_usage: up_usage(color),
+        depth: UpImage { image: up_handle(depth), width: from_w, height: from_h, format: depth_format, aspect: vk.IMAGE_ASPECT_DEPTH_BIT }, depth_usage: up_usage(depth),
+    }
+    let general = vk.IMAGE_LAYOUT_GENERAL
+    if !session {
+        up_read_scene(u, mut i, color_id, depth_id)
+    } else {
+        i.depth.view = up_cached_view(u, depth, depth_format, vk.IMAGE_ASPECT_DEPTH_BIT)
+        i.color.view = up_cached_view(u, color, color_format, vk.IMAGE_ASPECT_COLOR_BIT)
+        up_transit(u, depth, general, UP_COMPUTE, vk.ACCESS_2_SHADER_READ_BIT)
+        up_transit(u, color, general, UP_COMPUTE, vk.ACCESS_2_SHADER_READ_BIT)
+        up_flush_barriers(u)
+    }
+    up_end_rendering(u)
+    let cmd = up_commands(u)
+    let produced = up_output(u)
+    let ui = guest.r64(u + TU_UI_IMAGE_IMAGE)
+    let motion = guest.r64(u + TU_MOTION_IMAGE_IMAGE)
+    let s = up_scratch()
+    // The last frame's display pass read it.
+    up_barrier(cmd, mut s, ui, vk.IMAGE_LAYOUT_UNDEFINED, UP_ALL, 0, UP_ALL, UP_SHADER)
+    up_barrier(cmd, mut s, motion, vk.IMAGE_LAYOUT_UNDEFINED, UP_ALL, 0, UP_COMPUTE, vk.ACCESS_2_SHADER_WRITE_BIT)
+    up_record_motion(u, cmd, i.depth.view, up_held(u, TU_MOTION_VIEW), w, h)
+    up_barrier(cmd, mut s, motion, general, UP_COMPUTE, vk.ACCESS_2_SHADER_WRITE_BIT, UP_ALL, vk.ACCESS_2_SHADER_READ_BIT)
+    let ms = up_frame_ms(u)
+    let ok = true
+    if up_use_fsr4(u) || up_use_dlss(u) || taa {
+        up_barrier(cmd, mut s, produced.image, vk.IMAGE_LAYOUT_UNDEFINED, UP_ALL, 0, UP_ALL, UP_SHADER)
+        if taa {
+            up_taa(u, cmd, i.color.view, i.depth.view)
+        } else if up_use_dlss(u) {
+            ok = up_dlss(u, cmd, i.color, i.depth, w, h, ms, false)
+        } else {
+            ok = up_fsr4(u, mut cmd, i.color, i.depth, w, h, ms, false, mut produced)
+        }
+        if ok {
+            let fused = up_fused_sharpen(u, cmd, mut s, produced)
+            if !fused {
+                if set_i(SETTINGS_UPSCALER) != UPSCALER_TAA && !up_direct_sharpen(u, cmd, mut s, mut produced) {
+                    up_extra_sharpen(u, cmd, mut s, produced.image, false, ow, oh, produced.view)
+                }
+                let blit = vk.PIPELINE_STAGE_2_BLIT_BIT
+                up_barrier(cmd, mut s, produced.image, general, UP_ALL, UP_SHADER, blit, vk.ACCESS_2_TRANSFER_READ_BIT)
+                up_barrier(cmd, mut s, ui, general, UP_ALL, UP_SHADER, blit, vk.ACCESS_2_TRANSFER_WRITE_BIT)
+                let all = UpArea { side: 0, w: ow, h: oh }
+                up_blit(cmd, mut s, produced.image, general, all, ui, general, all, vk.FILTER_NEAREST)
+                up_barrier(cmd, mut s, ui, general, blit, vk.ACCESS_2_TRANSFER_WRITE_BIT, UP_COLOR_OUT, UP_COLOR)
+            }
+            up_set(u, TU_RESET, false)
+            up_set(u, TU_DISPATCHED_LAST_FRAME, true)
+            up_dump_scaled(u, cmd, i, produced, fused, w, h)
+            up_show_motion(u, cmd, w, h)
+        }
+        up_release_fsr4(u, cmd)
+    } else {
+        // FSR 3.1 writes the UI image itself.
+        let output = up_fsr3_image(ui, UP_LDR, ow, oh, vk.IMAGE_USAGE_STORAGE_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 1, UP_FSR3_WRITE)
+        let (issues, good) = up_fsr3(u, cmd, i, w, h, output, up_is(u, TU_MASK_READY) && up_reactive_on(u), ms, 0)
+        ok = good
+        if ok {
+            up_set(u, TU_RESET, false)
+            up_set(u, TU_DISPATCHED_LAST_FRAME, true)
+            up_extra_sharpen(u, cmd, mut s, ui, true, ow, oh, 0)
+        } else {
+            if issues != 0 { up_say_issues("scaled dispatch", issues) } else { guest.say("Upscaler: FSR 3 scaled dispatch failed") }
+            up_set(u, TU_FAILED, true)
+        }
+        up_barrier(cmd, mut s, ui, general, UP_ALL, UP_SHADER, UP_COLOR_OUT, UP_COLOR)
+        if ok { up_show_motion(u, cmd, w, h) }
+    }
+    up_done(mut s)
+    // The UI does not jitter.
+    up_set(u, TU_DONE_THIS_FRAME, true)
+    if ok {
+        up_set(u, TU_UI_PHASE, true)
+        guest.w32(u + TU_UI_COLOR, color_id)
+        guest.w32(u + TU_UI_DEPTH, up_depth(u))
+    }
+}
+
+fn up_dump_scaled(u: u64, cmd: u64, i: UpInput, produced: UpImage, fused: bool, w: u32, h: u32) needs { UpSys } {
+    let dump = up_dump_frame()
+    if dump < 0 { return }
+    let ow = guest.r32(u + TU_TARGET_WIDTH)
+    let oh = guest.r32(u + TU_TARGET_HEIGHT)
+    up_dump(u, cmd, dump, [
+        UpDump { image: i.color.image, w: i.color.width, h: i.color.height, pixel: 4, name: "input", format: "rgba" },
+        UpDump { image: guest.r64(u + TU_MOTION_IMAGE_IMAGE), w, h, pixel: 4, name: "motion", format: "rg16f" },
+        UpDump { image: produced.image, w: ow, h: oh, pixel: 8, name: "output", format: "rgba16f" },
+    ])
+    if fused {
+        up_dump(u, cmd, dump, [UpDump { image: guest.r64(u + TU_UI_IMAGE_IMAGE), w: ow, h: oh, pixel: 4, name: "output_sdr", format: "rgba" }])
+        guest.say("Dump: output=provider FP16; output_sdr=post-RCAS RGBA8 UI, before HUD")
+    }
+    up_dump(u, cmd, dump, [UpDump { image: i.depth.image, w: i.depth.width, h: i.depth.height, pixel: 4, name: "depth", format: "f32", aspect: vk.IMAGE_ASPECT_DEPTH_BIT }])
+    if set_i(SETTINGS_UPSCALER) == UPSCALER_TAA && guest.r32(UP_TAA_MODE) != 0 {
+        let history = guest.r64(u + TU_TAA_HISTORY + guest.r32(u + TU_TAA_NEXT).to_u64() * UNIQUE_IMAGE_BYTES + UNIQUE_IMAGE_IMAGE)
+        up_dump(u, cmd, dump, [
+            UpDump { image: history, w: ow, h: oh, pixel: 16, name: "previous_history", format: "rgba32f" },
+            UpDump { image: guest.r64(u + TU_OPAQUE_IMAGE_IMAGE), w: ow, h: oh, pixel: 8, name: "history_sample", format: "rgba16f" },
+        ])
+    }
+    // Only when it has the size of what the upscaler reads.
+    let objects = up_call(UP_OBJECT_IMAGE, up_camera(u), w.to_u64(), h.to_u64())
+    if objects != 0 { up_dump(u, cmd, dump, [UpDump { image: objects, w, h, pixel: 16, name: "objects", format: "rgba32f" }]) }
+}
+
+/// The menu's view of the motion, over the UI image.
+fn up_show_motion(u: u64, cmd: u64, w: u32, h: u32) needs { UpSys } {
+    if set_i(SETTINGS_DEBUG_VIEW) != 2 || guest.r32(u + TU_UI_FORMAT) != UP_LDR { return }
+    let s = up_scratch()
+    if up_held(u, TU_MOTION_DEBUG_PIPELINE) == 0 {
+        up_make_layout(u, mut s, TU_MOTION_DEBUG_DESC_LAYOUT, TU_MOTION_DEBUG_PIPELINE_LAYOUT, 3, 1, UP_STORAGE, UP_SAMPLED, 0)
+        up_make_pipeline(u, mut s, TU_MOTION_DEBUG_PIPELINE, UP_SHADER_MOTION_DEBUG, TU_MOTION_DEBUG_PIPELINE_LAYOUT)
+    }
+    let ui = up_ui_storage(u, mut s)
+    let objects = up_object_view(u, w, h)
+    let motion = up_held(u, TU_MOTION_VIEW)
+    up_memory_barrier(cmd, mut s, UP_ALL, UP_ANY, UP_COMPUTE, UP_ANY)
+    up_bind(cmd, mut s, up_held(u, TU_MOTION_DEBUG_PIPELINE), up_held(u, TU_MOTION_DEBUG_PIPELINE_LAYOUT), [ui, motion, if objects != 0 { objects } else { motion }], 1, UP_STORAGE, UP_SAMPLED)
+    up_dispatch(cmd, guest.r32(u + TU_UI_WIDTH), guest.r32(u + TU_UI_HEIGHT))
+    up_memory_barrier(cmd, mut s, UP_COMPUTE, vk.ACCESS_2_SHADER_WRITE_BIT, UP_ALL, UP_ANY)
+    up_done(mut s)
+}

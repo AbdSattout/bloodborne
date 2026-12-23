@@ -1,0 +1,124 @@
+/// Pictures for checking the upscaler offline. BB_DUMP_TRIGGER=FILE: when that file is there, the upscaler's images of
+/// the next BB_DUMP_FRAMES (8) frames go to BB_DUMP_DIR (out/dump) as fNNN_NAME_WxH_FORMAT.raw.
+/// BB_PRESENT_DUMP_TRIGGER=FILE does the same with the next BB_PRESENT_DUMP_COUNT (1) frames as they are shown.
+namespace gpu
+
+const UP_DUMP: u64 = V_UPSCALER + 0x500
+/// C strings; 0 without.
+const DUMP_TRIGGER: u64 = UP_DUMP + 0
+const DUMP_DIR: u64 = UP_DUMP + 8
+const DUMP_FRAMES: u64 = UP_DUMP + 16
+const DUMP_LEFT: u64 = UP_DUMP + 24
+/// Goes on over triggers, so that a later dump does not overwrite an earlier one.
+const DUMP_NEXT: u64 = UP_DUMP + 32
+const DUMP_POLLS: u64 = UP_DUMP + 40
+const SHOWN_TRIGGER: u64 = UP_DUMP + 48
+const SHOWN_COUNT: u64 = UP_DUMP + 56
+const SHOWN_LEFT: u64 = UP_DUMP + 64
+const SHOWN_NEXT: u64 = UP_DUMP + 72
+
+/// The number of a variable of the environment as `atoi` reads it, at least 1.
+fn up_env_count(name: str, otherwise: u64) -> u64 needs { UpSys } {
+    let text = guest.env(name)
+    match text {
+        .None => otherwise,
+        .Some(t) => {
+            let at = guest.cstr(t)
+            let v = UpscalerOs.integer(at, 0, 10)
+            guest.Kernel.free(at)
+            std.num.max(v, 1).to_u64()
+        }
+    }
+}
+fn up_env_text(name: str) -> u64 needs { guest.Sys } {
+    match guest.env(name) { .None => 0u64, .Some(t) => guest.cstr(t) }
+}
+
+fn up_dump_open() needs { UpSys } {
+    guest.w64(DUMP_TRIGGER, up_env_text("BB_DUMP_TRIGGER"))
+    let dir = guest.env("BB_DUMP_DIR") ?? ""
+    guest.w64(DUMP_DIR, guest.cstr(if dir == "" { "out/dump" } else { dir }))
+    guest.w64(DUMP_FRAMES, up_env_count("BB_DUMP_FRAMES", 8))
+    guest.w64(SHOWN_TRIGGER, up_env_text("BB_PRESENT_DUMP_TRIGGER"))
+    guest.w64(SHOWN_COUNT, up_env_count("BB_PRESENT_DUMP_COUNT", 1))
+}
+
+/// The number of this frame's dump, or -1.
+fn up_dump_frame() -> i32 needs { UpSys } {
+    let trigger = guest.r64(DUMP_TRIGGER)
+    if trigger == 0 { return -1 }
+    if guest.r64(DUMP_LEFT) == 0 {
+        let polls = guest.r64(DUMP_POLLS) + 1
+        guest.w64(DUMP_POLLS, polls)
+        if polls % 30 != 0 || UpscalerOs.remove(trigger) != 0 { return -1 }
+        guest.w64(DUMP_LEFT, guest.r64(DUMP_FRAMES))
+    }
+    guest.w64(DUMP_LEFT, guest.r64(DUMP_LEFT) - 1)
+    let index = guest.r64(DUMP_NEXT)
+    guest.w64(DUMP_NEXT, index + 1)
+    index.to_i32()
+}
+/// The same for the frame that is shown.
+fn up_dump_shown() -> i32 needs { UpSys } {
+    let trigger = guest.r64(SHOWN_TRIGGER)
+    if trigger != 0 && guest.r64(SHOWN_LEFT) == 0 && UpscalerOs.remove(trigger) == 0 { guest.w64(SHOWN_LEFT, guest.r64(SHOWN_COUNT)) }
+    if guest.r64(SHOWN_LEFT) == 0 { return -1 }
+    guest.w64(SHOWN_LEFT, guest.r64(SHOWN_LEFT) - 1)
+    let index = guest.r64(SHOWN_NEXT)
+    guest.w64(SHOWN_NEXT, index + 1)
+    index.to_i32()
+}
+
+/// An image in the general layout.
+struct UpDump { image: u64, w: u32, h: u32, pixel: u32, name: str, format: str, aspect: u32 = 1 }
+
+/// Copies the images after what is recorded so far, and writes them to files when the GPU is done.
+fn up_dump(u: u64, cmd: u64, frame: i32, images: [UpDump]) needs { UpSys } {
+    let s = up_scratch()
+    up_memory_barrier(cmd, mut s, UP_ALL, vk.ACCESS_2_MEMORY_WRITE_BIT, UP_TRANSFER, vk.ACCESS_2_TRANSFER_READ_BIT)
+    let dir = guest.text(guest.r64(DUMP_DIR))
+    for m in images {
+        let bytes = m.w.to_u64() * m.h.to_u64() * m.pixel.to_u64()
+        s.reset()
+        let info = s.put(vk.BufferCreateInfo { size: bytes, usage: vk.BUFFER_USAGE_TRANSFER_DST_BIT })
+        let how = s.put(vk.VmaAllocationCreateInfo { flags: vk.VMA_MAPPED | vk.VMA_HOST_RANDOM, usage: vk.VMA_AUTO_PREFER_HOST })
+        let got = s.put(vk.VmaAllocationInfo {})
+        let buffer: [u64; 1] = [0u64]
+        let allocation: [u64; 1] = [0u64]
+        if vk.Vma.create_buffer(allocator(), info, how, mut buffer, mut allocation, got) != vk.SUCCESS {
+            guest.say("Dump: no host memory for ${m.name}")
+            continue
+        }
+        let part = s.put(vk.BufferImageCopy { image_subresource: up_layer(m.aspect), image_extent: vk.Extent3D { width: m.w, height: m.h, depth: 1 } })
+        vk.cmd_copy_image_to_buffer(cmd, m.image, vk.IMAGE_LAYOUT_GENERAL, buffer[0], 1, part)
+        let number = "$frame"
+        let words = s.room(UP_WORDS * 8)
+        guest.w64(words, buffer[0])
+        guest.w64(words + 8, allocation[0])
+        guest.w64(words + 16, vk.get<vk.VmaAllocationInfo>(got).p_mapped_data)
+        guest.w64(words + 24, bytes)
+        guest.w64(words + 32, guest.cstr("$dir/f${if frame < 10 { "00" } else if frame < 100 { "0" } else { "" }}${number}_${m.name}_${m.w}x${m.h}_${m.format}.raw"))
+        let _ = up_call(UP_DEFER_PRIORITY, guest.r64(u + TU_SCHEDULER), UpscalerOs.write_dump().raw(), words)
+    }
+    up_memory_barrier(cmd, mut s, UP_TRANSFER, 0, UP_ALL, 0)
+    up_done(mut s)
+    guest.say("Dump: frame $frame -> $dir")
+}
+
+/// On the scheduler's own thread.
+@target(os: "windows")
+@c_fn("bb_gpu_upscaler_write_dump")
+pub fn upscaler_write_dump_c(words: u64) {
+    provide { std.Unsafe } { provide { vk.Os, UpscalerOs } {
+        let allocation = guest.r64(words + 8)
+        let _ = vk.Vma.invalidate(allocator(), allocation, 0, std.u64.MAX)
+        let path = guest.r64(words + 32)
+        let file = UpscalerOs.file_open(path, b"wb\0")
+        if file != 0 {
+            let _ = UpscalerOs.file_write(guest.r64(words + 16), 1, guest.r64(words + 24), file)
+            let _ = UpscalerOs.file_close(file)
+        }
+        guest.Kernel.free(path)
+        vk.Vma.destroy_buffer(allocator(), guest.r64(words), allocation)
+    } }
+}
