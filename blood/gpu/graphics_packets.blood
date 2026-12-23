@@ -114,7 +114,7 @@ const STEP_MOVED: u32 = 3
     if guest.r64(t + CPT_CHECK) != 0 { graphics_check(t, false) }
     if guest.r64(t + CPT_SEQ) == NO_SEQ { return }
     // Prepared draws live until the recording thread is past them.
-    let _ = CpOs.c1(cpx(CPX_RETIRE), guest.r64(cp + CP_RASTERIZER))
+    cp_retire(guest.r64(cp + CP_RASTERIZER))
     prep_end()
     if cpx(CPX_COUNT) != 0 { let _ = guest.add64(cpx(CPX_SUBMISSIONS), 1) }
 }
@@ -228,7 +228,7 @@ priv fn pm4_header(v: u32) -> str { "0x${std.text.fmt_hex_u64(v.to_u64(), 8)}" }
 @inline priv fn graphics_draw(t: u64, f: u64, r: u64, at: u64, what: u64, first: u64) needs { CpSys } {
     if r == 0 { return }
     let prepared = if f == t + CPT_TOP { prep_next() } else { 0 }
-    let _ = CpOs.c5(cpx(CPX_DRAW), r, what, first, prepared, at)
+    cp_draw(r, what, first, prepared, at)
 }
 
 /// Registers of a compute program, which belongs to its queue: SetShReg of `offset` and up.
@@ -278,9 +278,9 @@ priv fn pm4_header(v: u32) -> str { "0x${std.text.fmt_hex_u64(v.to_u64(), 8)}" }
     }
     if guest.r8(cp + CP_GUEST_MARKERS_ENABLED) == 0 { return }
     match what {
-        NOP_MARKER_PUSH => { let _ = CpOs.c5(cpx(CPX_MARKER), r, 0, at + 8, bytes, 0) }
-        NOP_COLOR_MARKER_PUSH => { let _ = CpOs.c5(cpx(CPX_MARKER), r, 1, at + 8, bytes, guest.r32(at + 8 + bytes).to_u64()) }
-        NOP_MARKER_POP => { let _ = CpOs.c5(cpx(CPX_MARKER), r, 2, 0, 0, 0) }
+        NOP_MARKER_PUSH => { cp_marker(r, 0, at + 8, bytes, 0) }
+        NOP_COLOR_MARKER_PUSH => { cp_marker(r, 1, at + 8, bytes, guest.r32(at + 8 + bytes)) }
+        NOP_MARKER_POP => { cp_marker(r, 2, 0, 0, 0) }
         _ => {}
     }
 }
@@ -298,19 +298,19 @@ priv fn pm4_header(v: u32) -> str { "0x${std.text.fmt_hex_u64(v.to_u64(), 8)}" }
         OP_DMA_DATA => {
             // To 0x3022C it does nothing here.
             if guest.r32(at + 16) != 0x3022c && r != 0 && in_order(r, CpOs.dma().raw(), at, 28, OFF_MEMORY_WRITES) && dma_target(at) == DMA_MEMORY {
-                let _ = CpOs.c3(cpx(CPX_PENDING_WRITE), r, dma_to(at), dma_bytes(at))
+                cp_pending_write(r, dma_to(at), dma_bytes(at))
             }
         }
         OP_WAIT_REG_MEM => return graphics_wait(cp, f, r, at),
         OP_DISPATCH_DIRECT => {
             let program = queue_program(cp, guest.r32(cp + CP_CURR_QID).to_u64())
             dispatch_size(program, at)
-            if r != 0 && guest.r32(program + CS_DISPATCH_INITIATOR) & 1 != 0 { let _ = CpOs.c3(cpx(CPX_DISPATCH), r, NO_SEQ, at) }
+            if r != 0 && guest.r32(program + CS_DISPATCH_INITIATOR) & 1 != 0 { cp_dispatch(r, NO_SEQ, at) }
         }
         OP_DISPATCH_INDIRECT => {
             let program = queue_program(cp, guest.r32(cp + CP_CURR_QID).to_u64())
             if r != 0 && guest.r32(program + CS_DISPATCH_INITIATOR) & 1 != 0 {
-                let _ = CpOs.c5(cpx(CPX_DISPATCH_INDIRECT), r, guest.r64(cp + CP_INDIRECT_ARGS_ADDR), guest.r32(at + 4).to_u64(), NO_SEQ, at)
+                cp_dispatch_indirect(r, guest.r64(cp + CP_INDIRECT_ARGS_ADDR), guest.r32(at + 4).to_u64(), NO_SEQ, at)
             }
         }
         OP_DRAW_INDIRECT => draw_indirect(cp, r, at, 0, false, 16, 1, 0),
@@ -401,18 +401,8 @@ priv fn pm4_header(v: u32) -> str { "0x${std.text.fmt_hex_u64(v.to_u64(), 8)}" }
 /// `which` of the five opcodes, for the marker a capture shows.
 priv fn draw_indirect(cp: u64, r: u64, at: u64, which: u64, indexed: bool, stride: u32, most: u32, count: u64) needs { CpSys } {
     if r == 0 { return }
-    // `struct CpIndirect` in command_world.h
-    guest.w64(CPV_ARGS, which)
-    guest.w64(CPV_ARGS + 8, at)
-    guest.w64(CPV_ARGS + 16, if indexed { 1 } else { 0 })
-    guest.w64(CPV_ARGS + 24, guest.r64(cp + CP_INDIRECT_ARGS_ADDR))
-    guest.w64(CPV_ARGS + 32, guest.r32(at + 4).to_u64())
-    guest.w64(CPV_ARGS + 40, stride.to_u64())
-    guest.w64(CPV_ARGS + 48, most.to_u64())
-    guest.w64(CPV_ARGS + 56, count)
-    guest.w64(CPV_ARGS + 64, (guest.r32(at + 8) & 0xffff).to_u64())
-    guest.w64(CPV_ARGS + 72, (guest.r32(at + 12) & 0xffff).to_u64())
-    let _ = CpOs.c2(cpx(CPX_DRAW_INDIRECT), r, CPV_ARGS)
+    let sgprs = (guest.r32(at + 8) & 0xffff).to_u64() | (guest.r32(at + 12) & 0xffff).to_u64() << 32
+    cp_draw_indirect(r, which, at, indexed, guest.r64(cp + CP_INDIRECT_ARGS_ADDR), guest.r32(at + 4).to_u64(), stride, most, count, sgprs)
 }
 
 // ---- waiting ----
@@ -434,7 +424,7 @@ priv fn graphics_ready(cp: u64, at: u64, op: u32) -> bool needs { CpSys } {
             let r = guest.r64(cp + CP_RASTERIZER)
             while !wait_test(cp, at) {
                 // The value may come from a fence the draw recording thread has yet to write: it is to catch up first.
-                if r == 0 || CpOs.c1(cpx(CPX_PIPE_IDLE), r) != 0 { return false }
+                if r == 0 || fence_pipe_idle(r) { return false }
                 cp_drain(r, OP_WAIT_REG_MEM.to_u64(), 1349)
             }
             true

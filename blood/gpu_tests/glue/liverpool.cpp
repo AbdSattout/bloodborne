@@ -25,11 +25,6 @@ BLOOD(void, gpu_submit_compute, (Liverpool * cp, u32 queue, const u32 *acb, u64 
 BLOOD(u64, gpu_pm4_hash, (u64 checksum, const u32 *words, u32 count))
 BLOOD(u64, gpu_pm4_apply, (Regs * regs, const PM4Header *packet, u64 checksum, RegDirty *dirty))
 BLOOD(void, gpu_eop_signal, (const void *eop))
-// The test gives a function of its own.
-#ifndef IRQ_SIGNAL
-BLOOD(void, gpu_irq_signal, (u64 id))
-#define IRQ_SIGNAL(id) (gpu_irq_signal(id), 0)
-#endif
 
 namespace {
 Vulkan::Rasterizer &R(void *r) { return *static_cast<Vulkan::Rasterizer *>(r); }

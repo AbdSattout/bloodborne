@@ -32,10 +32,12 @@ done
 . host/gpu_flags.sh
 gpu=(host/ported_gpu/*.cpp host/ported_net/*.cpp); python tools/cut.py "$tree" out "${gpu[@]}"
 [[ -z $ref ]] || gpu=(); [[ $ref != gpuref ]] || gpu=(gpu_tests/ref/*.cpp); [[ $ref != netref ]] || gpu=(net_tests/ref/*.cpp)
-[[ -z ${BB_GPU_OBJECTS:-} ]] || gpu+=(gpu_tests/glue/*.cpp)
+# (not those that a door into the original includes itself)
+[[ -z ${BB_GPU_OBJECTS:-} ]] || for f in gpu_tests/glue/*.cpp; do grep -q "include \"../glue/$(basename "$f")\"" gpu_tests/ref/*.cpp || gpu+=("$f"); done
 for f in "${gpu[@]}"; do
     o=$obj/$(echo "$f" | tr '/.' '__').o; objects+=("$o")
-    if [[ ! $o -nt $f || ! $o -nt host/ported_gpu/port_gpu.h || $f == net_tests/* && ! $o -nt net_tests/ref/ref.h ]]; then
+    old=; for i in $(grep -hoE '#include "\.\./[^"]+"' "$f" | cut -d'"' -f2); do [[ $o -nt $(dirname "$f")/$i ]] || old=1; done
+    if [[ -n $old || ! $o -nt $f || ! $o -nt host/ported_gpu/port_gpu.h || $f == net_tests/* && ! $o -nt net_tests/ref/ref.h ]]; then
         gpu_flags "$built" "$f" "$o.flags"
         clang++ "@$o.flags" -w -Ihost/ported_gpu -Iout -c "$f" -o "$o" & jobs+=($!)
     fi

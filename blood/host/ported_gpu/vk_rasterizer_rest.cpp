@@ -5,7 +5,6 @@
 #include <source_location>
 #include "bbport_toggles.h"
 #include "common/assert.h"
-#include <xxhash.h>
 #include "core/emulator_settings.h"
 #include "core/libraries/kernel/process.h"
 #include "core/memory.h"
@@ -149,7 +148,6 @@ u32 bb_gpu_rest_description(void *out) noexcept {
     return Libraries::Kernel::sceKernelIsNeoMode() != 0;
 }
 
-u64 bb_gpu_rest_hash(const void *at, u64 bytes) noexcept { return XXH3_64bits(at, bytes); }
 // Whether the profile knows a label; with a text it does from then on.
 u32 bb_gpu_rest_label(GpuProfiler *profiler, u64 key, const char *text, u64 bytes) noexcept {
     if (bytes) profiler->described.emplace(key, std::string(text, bytes));

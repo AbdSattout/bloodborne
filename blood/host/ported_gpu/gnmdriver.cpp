@@ -8,17 +8,18 @@
 
 extern Frontend::WindowSDL *g_window;
 std::unique_ptr<Vulkan::Presenter> presenter;
-std::unique_ptr<AmdGpu::Liverpool> liverpool;
+AmdGpu::Liverpool *liverpool; // made in Blood: gpu/queues.blood
 
 namespace Libraries::GnmDriver {
 BLOOD(void, gpu_gnm_open, (s32 sdk, const void *doors))
+BLOOD(AmdGpu::Liverpool *, gpu_command_processor_new, ())
 
 u32 PS4_SYSV_ABI sceGnmGetGpuCoreClockFrequency() { return 800'000'000; }
 
 void RegisterLib(Core::Loader::SymbolsResolver *) {
     LOG_INFO(Lib_GnmDriver, "Initializing presenter");
-    liverpool = std::make_unique<AmdGpu::Liverpool>();
-    presenter = std::make_unique<Vulkan::Presenter>(*g_window, liverpool.get());
+    liverpool = gpu_command_processor_new();
+    presenter = std::make_unique<Vulkan::Presenter>(*g_window, liverpool);
     s32 sdk = 0;
     if (Kernel::sceKernelGetCompiledSdkVersion(&sdk) != 0) sdk = 0;
     gpu_gnm_open(sdk, nullptr);

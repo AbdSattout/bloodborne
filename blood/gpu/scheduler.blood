@@ -103,11 +103,6 @@ pub shareable extern service SchedCpp {
     fn pending_run(ops: u64) = "bb_sched_pending_run";
     fn priority_take(ops: u64, mut tick: u64) -> u64 = "bb_sched_priority_take";
     fn priority_run(op: u64, wanted: u32) = "bb_sched_priority_run";
-    fn signal(callback: u64) = "bb_sched_signal";
-    fn signal_box(callback: u64, done: u64) -> u64 = "bb_sched_signal_box";
-    fn signal_after(signal: u64) = "bb_sched_signal_after";
-    fn copies_flush() = "bb_sched_copies_flush";
-    fn copies_wait() = "bb_sched_copies_wait";
     fn front_run(callbacks: u64, cmdbuf: u64) = "bb_sched_front_run";
     fn front_clear(lists: u64) = "bb_sched_front_clear";
     fn textures() = "bb_sched_textures";
@@ -119,6 +114,7 @@ pub shareable extern service SchedCpp {
     fn leave(section: u64) = "LeaveCriticalSection";
     @c_symbol("bb_gpu_sched_recorder") fn recorder() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_sched_priority") fn priority() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_sched_signal") fn signal() -> std.ffi.CFn<u64>;
     @indirect fn run(fp: u64, command: u64, cmdbuf: u64);
     @indirect fn end(fp: u64, command: u64);
     @indirect fn set(fp: u64, cmdbuf: u64, value: u32);
@@ -126,7 +122,7 @@ pub shareable extern service SchedCpp {
     @indirect fn list(fp: u64, cmdbuf: u64, n: u32, all: u64);
     @indirect fn prefetch(fp: u64, at: u64);
 }
-pub bundle SchedOs = { DeviceOs, SchedCpp }
+pub bundle SchedOs = { AllOs }
 pub bundle SchedSys = { SchedOs, std.Unsafe }
 
 /// Where the switched off optimizations are (BB_TOGGLE_FILE).
@@ -197,7 +193,7 @@ pub fn sched_open(s: u64, threaded: bool) needs { SchedSys } {
     guest.w64(own + SCHED_OWN_PRIORITY, sched_thread(SchedCpp.priority().raw(), s, "shadPS4:GpuSchedPriorityPendingOpsRunner"))
 }
 
-priv fn sched_thread(start: u64, s: u64, name: str) -> u64 needs { SchedSys } {
+pub fn sched_thread(start: u64, s: u64, name: str) -> u64 needs { SchedSys } {
     let t = SchedCpp.thread(0, 0, start, s, 0, 0)
     if t == 0 { guest.halt("cannot start $name: error ${guest.Kernel.last_error()}") }
     let _ = SchedCpp.describe(t, bridge.wide(name))
@@ -215,6 +211,12 @@ pub fn sched_close(s: u64) needs { SchedSys } {
         guest.Kernel.unlock(s + SCHED_RECORDER_MUTEX)
         guest.Kernel.wake_all(s + SCHED_RECORDER_CV)
         sched_join(recorder)
+    }
+    // What still waits for copies counts itself in the object.
+    let done = guest.r64(s + SCHED_DEFERRED_SIGNALS_DONE)
+    while guest.load64(done) < guest.load64(s + SCHED_DEFERRED_SIGNALS_ISSUED) {
+        copy_wait()
+        let _ = guest.Kernel.yield()
     }
     guest.Kernel.lock(s + SCHED_PRIORITY_PENDING_OPS_MUTEX)
     guest.w32(own + SCHED_OWN_STOP_PRIORITY, 1)
@@ -328,7 +330,7 @@ priv fn sched_command_slow(s: u64, kind: u64, bytes: u64) -> u64 needs { SchedSy
         SCHED_CMD_BEGIN => vk.cmd_begin_rendering(cmdbuf, c + 16),
         SCHED_CMD_END => vk.cmd_end_rendering(cmdbuf),
         SCHED_CMD_COPY => sched_copy(guest.r64(c + 16), guest.r64(c + 24), guest.r64(c + 32)),
-        SCHED_CMD_SIGNAL => SchedCpp.signal_after(guest.r64(c + 16)),
+        SCHED_CMD_SIGNAL => { if !copy_after(SchedCpp.signal().raw(), 0, c + 16) { sched_signal(c + 16) } }
         SCHED_CMD_TIMESTAMP => vk.cmd_write_timestamp2(cmdbuf, vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT, guest.r64(c + 16), guest.r32(c + 24)),
         SCHED_CMD_CALL => SchedCpp.run(guest.r64(c + 16), c + 24, cmdbuf),
         _ => guest.halt("not a command of the scheduler"),
@@ -612,25 +614,35 @@ pub fn sched_wait_host_copies(s: u64) needs { SchedSys } {
     guest.w64(s + SCHED_HOST_COPIES_WAITED, issued)
     sched_jobs_passed(s)
     let start = sched_now()
-    SchedCpp.copies_wait()
+    copy_wait()
     sched_waited(SCHED_STAT_THREADS_WAIT, start)
 }
 
-/// Runs `callback` (std::function<void()>, moved from) once the copies issued so far are done, without waiting here.
-pub fn sched_signal_after(s: u64, callback: u64) needs { SchedSys } {
+/// Calls the C function `run` with a copy of the `bytes` at `data`, 32 at most, once the copies issued so far are done,
+/// without waiting here. On another thread, in the order of the calls.
+@overflow(wrap) pub fn sched_signal_after(s: u64, run: u64, data: u64, bytes: u64) needs { SchedSys } {
     if !sched_deferred(s) {
         sched_wait_host_copies(s)
-        SchedCpp.signal(callback)
+        SchedCpp.end(run, data)
         return
     }
-    SchedCpp.copies_flush()
+    copy_flush()
     let _ = guest.add64(s + SCHED_DEFERRED_SIGNALS_ISSUED, 1)
-    let signal = SchedCpp.signal_box(callback, s + SCHED_DEFERRED_SIGNALS_DONE)
-    let c = sched_command(s, SCHED_CMD_SIGNAL, 24)
-    guest.w64(c + 16, signal)
+    let c = sched_command(s, SCHED_CMD_SIGNAL, 16 + COPY_PAYLOAD_BYTES)
+    guest.w64(c + 16, run)
+    guest.w64(c + 24, guest.r64(s + SCHED_DEFERRED_SIGNALS_DONE))
+    let _ = guest.Kernel.copy(c + 32, data, std.num.min(bytes, COPY_PAYLOAD_BYTES - 16))
     sched_made(s, c)
     sched_kick(s, true)
 }
+/// The copies are done: `at` has the function, the counter of those that ran, and the function's data.
+priv fn sched_signal(at: u64) needs { SchedSys } {
+    SchedCpp.end(guest.r64(at), at + 16)
+    let _ = guest.add64(guest.r64(at + 8), 1)
+}
+@target(os: "windows")
+@c_fn("bb_gpu_sched_signal")
+pub fn sched_signal_c(at: u64) { provide { std.Unsafe } { provide { SchedOs } { sched_signal(at) } } }
 
 /// Waits until every callback given to `sched_signal_after` has run: a write the game sees must not overtake them.
 pub fn sched_wait_signals(s: u64) needs { SchedSys } {
@@ -640,7 +652,7 @@ pub fn sched_wait_signals(s: u64) needs { SchedSys } {
     let start = sched_now()
     sched_kick(s, true)
     while guest.load64(done) < issued {
-        SchedCpp.copies_wait()
+        copy_wait()
         let _ = guest.Kernel.yield()
     }
     sched_waited(SCHED_STAT_COPIES_WAIT, start)
@@ -707,7 +719,7 @@ pub fn sched_trace_c(caller: u64) { provide { std.Unsafe } { provide { SchedOs }
 pub fn sched_chunk_c(s: u64) -> u64 { provide { std.Unsafe } { provide { SchedOs } { sched_chunk(s) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_sched_signal_after")
-pub fn sched_signal_after_c(s: u64, callback: u64) { provide { std.Unsafe } { provide { SchedOs } { sched_signal_after(s, callback) } } }
+pub fn sched_signal_after_c(s: u64, run: u64, data: u64, bytes: u64) { provide { std.Unsafe } { provide { SchedOs } { sched_signal_after(s, run, data, bytes) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_sched_wait_signals")
 pub fn sched_wait_signals_c(s: u64) { provide { std.Unsafe } { provide { SchedOs } { sched_wait_signals(s) } } }

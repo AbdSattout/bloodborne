@@ -25,7 +25,7 @@ BLOOD(void, gpu_sched_begin_rendering, (Scheduler * self, const RenderState *sta
 BLOOD(void, gpu_sched_end_rendering, (Scheduler * self))
 BLOOD(void, gpu_sched_trace, (void *caller))
 BLOOD(RecordChunk *, gpu_sched_chunk, (Scheduler * self))
-BLOOD(void, gpu_sched_signal_after, (Scheduler * self, std::function<void()> *signal))
+BLOOD(void, gpu_sched_signal_after, (Scheduler * self, void (*run)(std::function<void()> **), std::function<void()> **kept, u64 bytes))
 BLOOD(void, gpu_sched_wait_signals, (Scheduler * self))
 BLOOD(void, gpu_sched_host_copy, (Scheduler * self, const BbCopy::Item *item))
 BLOOD(void, gpu_sched_wait_host_copies, (Scheduler * self))
@@ -55,7 +55,13 @@ void Scheduler::EndRendering() {
 }
 void Scheduler::TraceDirectRecording(void *caller) { gpu_sched_trace(caller); }
 std::unique_ptr<RecordChunk> Scheduler::AcquireChunk() { return std::unique_ptr<RecordChunk>{gpu_sched_chunk(this)}; }
-void Scheduler::SignalAfterHostCopies(std::function<void()> signal) { gpu_sched_signal_after(this, &signal); }
+void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
+    auto *kept = new std::function<void()>{std::move(signal)};
+    gpu_sched_signal_after(this, [](std::function<void()> **kept) {
+        (**kept)();
+        delete *kept;
+    }, &kept, sizeof(kept));
+}
 void Scheduler::WaitDeferredSignals() { gpu_sched_wait_signals(this); }
 void Scheduler::RecordHostCopy(const BbCopy::Item &item) { gpu_sched_host_copy(this, &item); }
 void Scheduler::WaitHostCopies() { gpu_sched_wait_host_copies(this); }
@@ -107,10 +113,6 @@ struct PendingOp { // Scheduler::PendingOp
     Common::UniqueFunction<void> callback;
     u64 gpu_tick;
 };
-struct Signal {
-    std::function<void()> run;
-    std::shared_ptr<std::atomic<u64>> done;
-};
 } // namespace
 extern "C" {
 u32 bb_sched_cpus() { return BbThreads::Available(); }
@@ -151,19 +153,6 @@ void bb_sched_priority_run(PendingOp *op, u32 wanted) {
     if (wanted) op->callback();
     delete op;
 }
-void bb_sched_signal(const std::function<void()> *signal) { (*signal)(); }
-Signal *bb_sched_signal_box(std::function<void()> *signal, const std::shared_ptr<std::atomic<u64>> *done) {
-    return new Signal{std::move(*signal), *done};
-}
-void bb_sched_signal_after(Signal *signal) {
-    BbCopy::AfterCopies([signal] {
-        signal->run();
-        signal->done->fetch_add(1, std::memory_order_release);
-        delete signal;
-    });
-}
-void bb_sched_copies_flush() { BbCopy::FlushBatch(); }
-void bb_sched_copies_wait() { BbCopy::WaitAsync(); }
 void bb_sched_front_run(const Callbacks *all, VkCommandBuffer cmdbuf) {
     for (const auto &func : *all) func(vk::CommandBuffer{cmdbuf});
 }
