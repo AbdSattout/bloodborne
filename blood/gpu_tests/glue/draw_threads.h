@@ -13,9 +13,15 @@
 #include "bbport_threads.h"
 #include "common/assert.h"
 #include "common/thread.h"
+#include <synchapi.h>
 #define private public
+// libc++ wakes only who sleeps in its own `wait`; Blood sleeps on the address itself.
+#define notify_one() notify_one(), WakeByAddressSingle(&posted)
 #include "video_core/renderer_vulkan/vk_bind_helper.h"
+#undef notify_one
+#define notify_one() notify_one(), WakeByAddressSingle(&wake)
 #include "video_core/renderer_vulkan/vk_draw_pipe.h"
+#undef notify_one
 #undef private
 
 namespace Vulkan {

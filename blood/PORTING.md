@@ -1,27 +1,25 @@
 # Porting a module to Blood
 
-The game's own x86-64 code runs as it is. It calls the PS4's system functions; those are C in `src/`
-and C++ in `gpu/`, built into `bbhost.dll`, and Blood replaces them one module at a time. A module moves
-whole: when it is Blood, its C file is no longer built.
+The game's own x86-64 code runs as it is. It calls the PS4's system functions; those were C in `src/` and C++ in `gpu/`,
+and are all Blood now. `bbhost.dll` has only libraries that others wrote (`host/bbhost.def` lists what Blood calls):
+VMA, LibAtrac9, FSR 3.1 and 4, stb_truetype, miniupnpc and Dear ImGui. ImGui has no C interface, so `host/libs/imgui.cpp`
+is its binding. SDL, FFmpeg and xxHash are DLLs of their own. `src/` and `gpu/` stay as the reference of the tests.
 
-Read first: `runtime/sema.blood` with `host/ported/runtime_sema.c` and `tests/sema.blood` (a complete
-example), `guest/*.blood`, `host/port.h`.
+Read first: `runtime/sema.blood` with `tests/sema.blood` (a complete example), `guest/*.blood`.
 
-## Steps for `src/runtime_x.c`
+## The parts of a module
 
-1. `runtime/x.blood`: the module. Functions the game or C calls are `@c_fn("bb_x_...")`, each opening
-   `provide { std.Unsafe } { provide { guest.Os } { ... } }`. `XOwn` gives their addresses, `x_imports()` lists
-   what the game imports, `x_ports()` what C and C++ still call. A variable the game imports is an
-   `Import` of `kind: .Data`, machine code it may call as it is one of `kind: .Native`.
-2. `host/ported/runtime_x.c`: a `PORT` line for each function other C code calls, and `PORT_RESOLVE`.
-   Its presence takes `src/runtime_x.c` out of the build. Thread-local variables that C still reads
-   stay here.
-3. `runtime/all.blood`: add the module to `Own`, `imports()` and `ports()`. What it must do before
-   anything else runs goes into `open()` in `runtime/runtime.blood`.
-4. `tests/x.blood` and its two lines in `tests/main.blood`: a series of calls whose results must be the
-   same in Blood and in the original's C.
-   What a process can have only once runs each side in a program of its own (`alone` there, `tests/memory.blood`).
-5. Build, test, play (below).
+1. `runtime/x.blood`: the module. Functions the game or Windows calls are `@c_fn("bb_x_...")`, each opening
+   `provide { std.Unsafe } { provide { guest.Os } { ... } }`. `XOwn` gives their addresses, and `x_imports()` lists
+   what the game imports. A variable the game imports is an `Import` of `kind: .Data`, machine code it may call as it is
+   one of `kind: .Native`.
+2. `runtime/all.blood`: the module in `Own` and `imports()`. What it must do before anything else runs goes into `open()`
+   in `runtime/runtime.blood`. Other packages call Blood's functions directly; Blood refuses that for a `@c_fn`, so
+   those that they need are in the service `Calls`, by their C names.
+3. `tests/x.blood` and its two lines in `tests/main.blood`: a series of calls whose results must be the same in Blood and
+   in the original's C. `ports/x.blood` has the names by which the test calls both. What a process can have only once runs
+   each side in a program of its own (`alone` there, `tests/memory.blood`).
+4. Build, test, play (below).
 
 `src/` stays unchanged. Behaviour stays the same, down to error numbers and the log lines that tools
 and people look for. Statistics nobody reads may go.
@@ -37,6 +35,8 @@ and people look for. Statistics nobody reads may go.
 - `errno_at()` is the address of the thread's guest errno (`*runtime_errno()` in C), `report()` is
   `runtime_report`, `guest.symbol(nid)` is `runtime_symbol`.
 - `guest.enter(fn, args)` calls the game's code (System V convention) from Blood.
+- Memory that may be missing is read with `bridge.guarded_copy`, and a shader's walker runs with `bridge.guarded_call`: the
+  fault handler (`loader/fault.blood`) knows their machine code by its address and lets them return "missing".
 - A `Vec` or `str` is freed at the end of its scope; memory that outlives a call is `guest.Kernel.calloc`.
 - Hot paths must not allocate: build strings only when they are printed.
 - Blood traps on integer overflow and on slices out of range: a trap ends the game. Use the wrapping
@@ -50,11 +50,11 @@ and people look for. Statistics nobody reads may go.
 
 ## Commands
 
-From `blood/`, in Git Bash. `MAIN` is `/s/dev/blood-borne`, which has the built C++ libraries and the tools.
+From `blood/`, in Git Bash. `MAIN` is `/s/dev/blood-borne`, which has the built libraries and the tools.
 
     export PATH="/s/dev/tools/blood-llvm/bin:/s/dev/tools/blood-0.0.19/bin:$PATH"
     blood load . && blood check --all-errors
-    # C side in seconds, with the graphics libraries of the main checkout:
+    # bbhost.dll in seconds, with the libraries of the main checkout:
     BB="$(cygpath -m /s/dev/blood-borne/blood)"
     (cd .. && /s/dev/blood-borne/.local/toolchain/sh.sh "BB_BUILT=$BB bash blood/host/quick.sh")
     blood build tests.main -o out/bin/bb-tests.exe --release --lto thin
@@ -68,8 +68,8 @@ From `blood/`, in Git Bash. `MAIN` is `/s/dev/blood-borne`, which has the built 
 `--lto full`: the standard library declares `strlen` as a function of a pointer that only reads, ours takes a number, and
 when both meet in one module the optimizer keeps old lengths across writes.
 
-A new checkout has no submodules and needs none. `quick.sh ref` rebuilds the reference DLL (main
-checkout only).
+A new checkout has no submodules and needs none. `quick.sh ref` builds the reference for `tests/`
+(`gpuref`, `glue`, `netref`: the others'), with the libraries of a checkout where `host/build.sh refs` has run.
 
 ## Rules on this PC
 

@@ -1,0 +1,52 @@
+/// Reading what may be gone: the game's tables of resources can disappear after the shader that reads them was built. A
+/// fault ends the read, on any thread, and the thread goes on after it. (The C++ original: gpu/shim/bbport_guest_memory.h
+/// with a setjmp; here machine code from bridge/thunk.blood.)
+///
+///     if !gpu.guarded_read(to, from, bytes) { … }     // `to` is zeros then
+///     if !gpu.guarded_walk(walker, user, flat) { … }  // the recompiler's code read something that is gone
+namespace gpu
+
+/// The place in the thread information block that says where a fault goes: see `bridge.guarded_copy`.
+const GUARD_SLOT: u64 = V_COUNTERS + 0x2000
+const GUARD_CODE: u64 = V_COUNTERS + 0xf000
+const GUARD_WALK: u64 = GUARD_CODE + 0x100
+
+@target(os: "windows")
+pub shareable extern service Guarded {
+    @indirect fn run(fp: u64, a: u64, b: u64, c: u64) -> u32;
+}
+
+/// Once, before the graphics drivers take the slots of the thread information block.
+priv fn guarded_open() needs { guest.Sys } {
+    let slot = guest.Kernel.tls_new()
+    if slot >= 64 { guest.halt("no TEB TLS slot below 64 (got $slot)") }
+    let at = 0x1480 + slot.to_u64() * 8
+    guest.w64(GUARD_SLOT, at)
+    guest.put_bytes(GUARD_CODE, bridge.guarded_copy(at).bytes)
+    guest.put_bytes(GUARD_WALK, bridge.guarded_call(at).bytes)
+    let old: u32 = 0
+    if guest.Kernel.protect(GUARD_CODE, 0x1000, 0x20, mut old) == 0 { guest.halt("cannot place the code of guarded reads") }
+}
+
+/// Copies from memory of the game. False when it is not there; `to` is zeros then.
+@inline pub fn guarded_read(to: u64, from: u64, bytes: u64) -> bool needs { guest.Sys, Guarded } {
+    if from != 0 && Guarded.run(GUARD_CODE, to, from, bytes) != 0 { return true }
+    let _ = guest.Kernel.fill(to, 0, bytes)
+    false
+}
+/// Runs a shader's walker, the recompiler's code that reads its tables: `user` holds the user data, `flat` gets what is
+/// found. False after a fault.
+pub fn guarded_walk(walker: u64, user: u64, flat: u64) -> bool needs { Guarded } { Guarded.run(GUARD_WALK, walker, user, flat) != 0 }
+
+/// Whether this thread is in one of these.
+@inline priv fn guarded() -> bool needs { std.Unsafe, guest.Atom } { guest.gs(guest.r64(GUARD_SLOT)) != 0 }
+/// For the exception handler: the thread of `context` goes on after its guarded read. False when it is in none.
+priv fn guarded_fault(context: u64) -> bool needs { std.Unsafe, guest.Atom } {
+    let slot = guest.r64(GUARD_SLOT)
+    let at = guest.gs(slot)
+    if at == 0 { return false }
+    guest.set_gs(slot, 0)
+    guest.w64(context + FAULT_RSP, at)
+    guest.w64(context + FAULT_RIP, guest.r64(at))
+    true
+}

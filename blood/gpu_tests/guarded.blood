@@ -1,0 +1,154 @@
+/// Reads of the game's tables that may be gone (gpu/guarded.blood): several threads at once read and walk tables of which
+/// some are missing on purpose, as the workers of the draws do. A fault ends just that read, on just that thread, which
+/// then goes on with all it had. The original has a setjmp there, whose results are known: no C++ is asked.
+namespace gpu_tests
+
+@target(os: "windows")
+pub shareable extern service GuardedTest {
+    fn on_fault(first: u32, handler: std.ffi.CFn<u64>) -> u64 = "AddVectoredExceptionHandler";
+    fn thread(sec: u64, stack: u64, start: std.ffi.CFn<u64>, arg: u64, flags: u32, id: u64) -> u64 = "CreateThread";
+    @c_symbol("bb_gputest_guarded_fault") fn fault() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gputest_guarded_reader") fn reader() -> std.ffi.CFn<u64>;
+}
+
+const GT_THREADS: u64 = 8
+const GT_ROUNDS: u64 = 20000
+/// Two pages: tables, and nothing.
+const GT_PAGE: u64 = 0x1_0000
+// The room that all share: where the pages are, and the walker's code. Then 64 bytes for each thread: its number, its
+// comparisons, those that differ, its faults and the last difference.
+const GT_AT_PAGES: u64 = 0
+const GT_AT_WALKER: u64 = 8
+const GT_AT_THREADS: u64 = 64
+
+@target(os: "windows")
+@c_fn("bb_gputest_guarded_fault")
+pub fn guarded_test_fault_c(info: u64) -> i32 {
+    provide { std.Unsafe } { provide { gpu.PagesOwn, Ref } {
+        // An access violation; `gpu.guarded_fault` finds the thread.
+        if guest.r32(guest.r64(info)) != 0xC000_0005 { return 0 }
+        if Ref.call(gpu.PagesOwn.guarded_fault().raw(), guest.r64(info + 8), 0, 0, 0, 0) & 0xffff_ffff != 0 { -1 } else { 0 }
+    } }
+}
+
+/// A walker as the recompiler writes them, for the PS4's arguments: the word at each of the two addresses in the user data
+/// goes to `flat`. It overwrites registers that a function of Windows has to keep: rbp, rbx, r12, rdi, rsi and xmm6.
+const GT_WALKER: [u8; 46] = [
+    0x55, 0x53, 0x41, 0x54, // push rbp; push rbx; push r12
+    0x31, 0xdb, 0x31, 0xed, 0x4d, 0x31, 0xe4, // xor ebx, ebx; xor ebp, ebp; xor r12, r12
+    0x66, 0x0f, 0xef, 0xf6, // pxor xmm6, xmm6
+    0x48, 0x8b, 0x07, 0x8b, 0x08, 0x89, 0x0e, // rax = [rdi]; [rsi] = dword [rax]
+    0x48, 0x8b, 0x47, 0x08, 0x8b, 0x08, 0x89, 0x4e, 0x04, // rax = [rdi + 8]; [rsi + 4] = dword [rax]
+    0x31, 0xff, 0x31, 0xf6, // xor edi, edi; xor esi, esi
+    0x41, 0x5c, 0x5b, 0x5d, 0xc3, // pop r12; pop rbx; pop rbp; ret
+    0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc
+]
+
+@overflow(wrap) priv fn guarded_word(at: u64) -> u32 { (at.to_u32() * 0x9e37_79b1) ^ 0x5bd1_e995 }
+
+priv fn guarded_same(own: u64, what: u64, a: u64, b: u64) needs { std.Unsafe } {
+    guest.w64(own + 8, guest.r64(own + 8) + 1)
+    if a == b { return }
+    guest.w64(own + 16, guest.r64(own + 16) + 1)
+    guest.w64(own + 32, what)
+    guest.w64(own + 40, a)
+    guest.w64(own + 48, b)
+}
+
+@target(os: "windows")
+@c_fn("bb_gputest_guarded_reader")
+pub fn guarded_reader_c(own: u64) -> u32 {
+    provide { std.Unsafe } { provide { Os } {
+        let n = guest.r64(own)
+        let shared = own - GT_AT_THREADS - n * 64
+        let pages = guest.r64(shared + GT_AT_PAGES)
+        let walker = guest.r64(shared + GT_AT_WALKER)
+        let r = Random.new(0x6172 + n)
+        let mine = room(4096)
+        // Kept in registers over the calls, whole numbers and another: a fault must not take them.
+        let sum: u64 = 0
+        let again: u64 = 0
+        let floats: f64 = 0.0
+        for i in 0..GT_ROUNDS {
+            sum += i * 3
+            again = again ^ (i << (i & 31))
+            floats += 0.5
+            // Whole in the tables, whole in what is missing, or over the edge between them. An address of 0 is missing, too.
+            let bytes = 4 + r.below(16).to_u64() * 4
+            let kind = r.below(4)
+            let from = match kind {
+                0 => pages + r.below(((GT_PAGE - 64) / 4).to_u32()).to_u64() * 4,
+                1 => pages + GT_PAGE + r.below(0x3000).to_u64() * 4,
+                2 => pages + GT_PAGE - 4 * r.below((bytes / 4).to_u32()).to_u64(),
+                _ => 0,
+            }
+            let there = kind == 0
+            let _ = guest.Kernel.fill(mine, 0xee, 80)
+            let done = gpu.guarded_read(mine, from, bytes)
+            guarded_same(own, 1, if done { 1 } else { 0 }, if there { 1 } else { 0 })
+            for w in 0..bytes / 4 { guarded_same(own, 2, guest.r32(mine + w * 4).to_u64(), if there { guarded_word(from + w * 4).to_u64() } else { 0 }) }
+            guarded_same(own, 3, guest.r32(mine + bytes).to_u64(), 0xeeee_eeee)
+            // The first table, the second, both or none of them missing.
+            let user = mine + 1024
+            let flat = mine + 2048
+            let first = pages + r.below(0x3ff0).to_u64() * 4 + (if r.below(3) == 0 { GT_PAGE } else { 0 })
+            let second = pages + r.below(0x3ff0).to_u64() * 4 + (if r.below(3) == 0 { GT_PAGE } else { 0 })
+            let whole = first < pages + GT_PAGE && second < pages + GT_PAGE
+            guest.w64(user, first)
+            guest.w64(user + 8, second)
+            guest.w64(flat, 0)
+            guarded_same(own, 4, if gpu.guarded_walk(walker, user, flat) { 1 } else { 0 }, if whole { 1 } else { 0 })
+            guarded_same(own, 5, guest.r32(flat).to_u64(), if first < pages + GT_PAGE { guarded_word(first).to_u64() } else { 0 })
+            guarded_same(own, 6, guest.r32(flat + 4).to_u64(), if whole { guarded_word(second).to_u64() } else { 0 })
+            if !there && kind != 3 { guest.w64(own + 24, guest.r64(own + 24) + 1) }
+            if !whole { guest.w64(own + 24, guest.r64(own + 24) + 1) }
+        }
+        let want: u64 = 0
+        for i in 0..GT_ROUNDS { want = want ^ (i << (i & 31)) }
+        guarded_same(own, 7, sum, GT_ROUNDS * (GT_ROUNDS - 1) / 2 * 3)
+        guarded_same(own, 8, again, want)
+        guarded_same(own, 9, floats.to_bits(), (GT_ROUNDS.to_f64() / 2.0).to_bits())
+        0
+    } }
+}
+
+pub fn guarded(mut t: Test) needs { Os, std.Unsafe } {
+    let shared = room(0x1000)
+    let pages = guest.Kernel.alloc(0, GT_PAGE * 2, 0x2000, 4)
+    if guest.Kernel.alloc(pages, GT_PAGE, 0x1000, 4) == 0 { guest.halt("no memory for the tables") }
+    for i in 0..GT_PAGE / 4 { guest.w32(pages + i * 4, guarded_word(pages + i * 4)) }
+    let walker = guest.Kernel.alloc(0, 0x1000, 0x3000, 0x40)
+    guest.put_bytes(walker, GT_WALKER[0..46])
+    guest.w64(shared + GT_AT_PAGES, pages)
+    guest.w64(shared + GT_AT_WALKER, walker)
+    let _ = GuardedTest.on_fault(1, GuardedTest.fault())
+    let threads: Vec<u64> = []
+    for i in 0..GT_THREADS {
+        let own = shared + GT_AT_THREADS + i * 64
+        guest.w64(own, i)
+        threads.push(GuardedTest.thread(0, 0, GuardedTest.reader(), own, 0, 0))
+    }
+    let faults: u64 = 0
+    for i in 0..GT_THREADS {
+        let own = shared + GT_AT_THREADS + i * 64
+        t.same("thread $i has ended", guest.Kernel.wait(threads[i], 120_000).to_u64(), 0)
+        let _ = guest.Kernel.close(threads[i])
+        t.checks += guest.r64(own + 8)
+        if guest.r64(own + 16) != 0 {
+            t.bad += guest.r64(own + 16)
+            guest.say("  thread $i: ${guest.r64(own + 16)} differ, the last in check ${guest.r64(own + 32)}: ${guest.r64(own + 40)}, not ${guest.r64(own + 48)}")
+        }
+        faults += guest.r64(own + 24)
+    }
+    guest.say("  $faults faults on $GT_THREADS threads")
+    // What a read and a walk cost when nothing is missing, which is nearly always.
+    let mine = room(4096)
+    guest.w64(mine + 1024, pages)
+    guest.w64(mine + 1032, pages + 64)
+    let began = gpu.clock_ns()
+    for i in 0u64..1_000_000 { let _ = gpu.guarded_read(mine, pages + (i & 1023) * 16, 16) }
+    let read = gpu.clock_ns()
+    for i in 0u64..1_000_000 { let _ = gpu.guarded_walk(walker, mine + 1024, mine + 2048) }
+    let walked = gpu.clock_ns()
+    guest.say("  a read of 16 bytes ${tenths(read - began, 1_000_000)} ns, a walk ${tenths(walked - read, 1_000_000)} ns")
+}

@@ -1,5 +1,5 @@
 // Doors for motion.blood. This object goes into out/ref/bbgpuref.dll with the original's classes, and for the test also
-// into bbhost.dll (BB_GPU_OBJECTS of host/quick.sh), where the same code calls Blood behind the same classes: the
+// into bbglue.dll (host/quick.sh glue), where the same code calls Blood behind the same classes: the
 // scenarios below write down what they see, and both must see the same. It has the tests of tests/ inside too.
 #include <algorithm>
 #include <array>

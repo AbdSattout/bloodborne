@@ -40,6 +40,7 @@
 #include "video_core/texture_cache/image.h"
 #include <vulkan/vulkan_format_traits.hpp>
 #define TEST extern "C" __declspec(dllexport)
+extern "C" u64 *runtime_toggles();
 using namespace VideoCore;
 using Vulkan::Instance;
 using Views = Common::SlotVector<ImageView>;
@@ -461,7 +462,7 @@ TEST u64 runtime_t_round(u32 seed, u64 n, u8 *to) {
     rng = seed * 7919 + 1;
     auto &r = world->runtime;
     auto &s = world->scheduler;
-    runtime_disabled_optimizations = seed % 4 == 1 ? BbToggle::ThreadedRecording : seed % 8 == 2 ? BbToggle::AccessMemo : seed % 8 == 6 ? BbToggle::CoarseReadTracking : 0;
+    *runtime_toggles() = runtime_disabled_optimizations = seed % 4 == 1 ? BbToggle::ThreadedRecording : seed % 8 == 2 ? BbToggle::AccessMemo : seed % 8 == 6 ? BbToggle::CoarseReadTracking : 0;
     static const bool has8 = instance->maintenance_8;
     instance->maintenance_8 = has8 && seed % 3 != 0;
     std::memset(world->down.mapped_data.data(), 0, 4 * Room);
@@ -688,7 +689,7 @@ TEST u64 runtime_t_round(u32 seed, u64 n, u8 *to) {
     world->down.Invalidate(0, 4 * Room);
     std::memcpy(to, world->down.mapped_data.data(), at);
     Drop();
-    runtime_disabled_optimizations = 0;
+    *runtime_toggles() = runtime_disabled_optimizations = 0;
     return at;
 }
 

@@ -49,14 +49,39 @@ priv fn device_chain(all: [u64]) -> u64 needs { std.Unsafe } {
     all[0]
 }
 
-priv fn device_set_text(at: u64, text: str) needs { DeviceSys } { DeviceCpp.set_text(at, std.bytes.of_str(text), text.len()) }
+/// A string of the C++ library (libc++): up to 22 letters lie in its 24 bytes after twice their number, more
+/// elsewhere, after room for them with the lowest bit set, their number and their address. Zeros are an empty one.
+priv fn device_set_text(at: u64, text: str) needs { guest.Sys } {
+    if guest.r8(at) & 1 != 0 { guest.Kernel.free(guest.r64(at + 16)) }
+    let n = text.len()
+    let _ = guest.Kernel.fill(at, 0, 24)
+    let to = at + 1
+    if n > 22 {
+        let room = (n + 16) & 0xffff_ffff_ffff_fff0u64
+        to = guest.Kernel.calloc(1, room)
+        guest.w64(at, room | 1)
+        guest.w64(at + 8, n)
+        guest.w64(at + 16, to)
+    } else { guest.w8(at, (n * 2).to_u8()) }
+    guest.put_bytes(to, std.bytes.of_str(text))
+}
+fn device_get_text(at: u64) -> str needs { guest.Sys } { guest.text(if guest.r8(at) & 1 != 0 { guest.r64(at + 16) } else { at + 1 }) }
+/// Fills an empty std::vector of `n` elements, whose bytes are zeros; gives the first's address.
+priv fn device_new_list(at: u64, n: u64, bytes: u64) -> u64 needs { guest.Sys } {
+    let all = if n == 0 { 0 } else { guest.Kernel.calloc(n, bytes) }
+    guest.w64(at, all)
+    guest.w64(at + 8, all + n * bytes)
+    guest.w64(at + 16, all + n * bytes)
+    all
+}
+priv fn device_set_list(at: u64, all: u64, n: u64) needs { guest.Sys } { let _ = guest.Kernel.copy(device_new_list(at, n, 8), all, n * 8) }
 
 /// The object's list of GPUs, once its instance is there.
 pub fn device_list(object: u64) needs { DeviceSys } {
     let s = device_scratch(0x1_0000)
     let all = device_ask(mut s, ASK_GPUS, guest.r64(object + INST_INSTANCE + 16))
     if all.result != vk.SUCCESS { assert_failed("vk_instance.cpp:54 EnumeratePhysicalDevices", "Failed to enumerate physical devices: ${device_result(all.result)}") }
-    DeviceCpp.set_list(object + INST_PHYSICAL_DEVICES, all.at, all.n)
+    device_set_list(object + INST_PHYSICAL_DEVICES, all.at, all.n)
     device_done(mut s)
 }
 
@@ -169,9 +194,10 @@ pub fn device_open(object: u64, window: u32, index: i32) needs { DeviceSys } {
     let known: Vec<str> = []
     let extensions = device_ask(mut s, ASK_EXTENSIONS, physical)
     if extensions.result != vk.SUCCESS { log_error("Render.Vulkan", "vk_instance.cpp:62 GetSupportedExtensions", "Could not query supported extensions: ${device_result(extensions.result)}") }
+    let texts = device_new_list(object + INST_AVAILABLE_EXTENSIONS, extensions.n, 24)
     for i in 0..extensions.n {
         let name = guest.text(extensions.at + i * 260)
-        DeviceCpp.add_text(object + INST_AVAILABLE_EXTENSIONS, std.bytes.of_str(name), name.len())
+        device_set_text(texts + i * 24, name)
         known.push(name)
     }
     device_read_formats(mut s, object, physical)
@@ -652,7 +678,7 @@ priv fn DeviceOpen.create(mut d: DeviceOpen, window: bool) needs { DeviceSys } {
     guest.w32(facts + FACT_LIMIT, emu_frame_limit())
     guest.w32(facts + FACT_VBLANK_HZ, emu_vblank_hz())
     ll_init(facts)
-    DeviceCpp.cpp_device(object + INST_DEVICE, dev)
+    guest.w64(object + INST_DEVICE + 16, dev)
     vk.with_device(dev)
     dlss_initialize(instance, d.physical, dev)
 
@@ -703,7 +729,7 @@ priv fn device_memory_info(mut s: vk.Scratch, object: u64, physical: u64) needs 
         } else { total += h.size }
     }
     let heaps_at = s.put_all(heaps)
-    DeviceCpp.set_list(object + INST_VALID_HEAPS, heaps_at, heaps.len())
+    device_set_list(object + INST_VALID_HEAPS, heaps_at, heaps.len())
     guest.w64(object + INST_TOTAL_MEMORY_BUDGET, if !integrated { total - std.num.min(total / 8, 1 << 30) } else {
         // The system keeps at least 8 GB where it shares its memory with the GPU.
         let left = total - used - (8 << 30) // below zero, as signed numbers, when there is less
@@ -727,8 +753,8 @@ priv fn device_format_info(mut s: vk.Scratch, object: u64, physical: u64) needs 
             let format = guest.r32(at + 8)
             let flags = guest.r64(at + 16)
             if device_supports(object, format, flags) { continue }
-            let missing = device_name(NAME_FEATURES, flags & (device_format_features(object, format) ^ 0xffff_ffff_ffff_ffff))
-            let end = "is not fully supported (vk_format=${device_name(NAME_FORMAT, format.to_u64())}, missing features=$missing)"
+            let missing = vk.format_feature_names(flags & (device_format_features(object, format) ^ 0xffff_ffff_ffff_ffff))
+            let end = "is not fully supported (vk_format=${vk.format_name(format)}, missing features=$missing)"
             if !depth { log_warning("Render.Vulkan", "vk_instance.cpp:1132 CollectImageFormatInfo", "Surface format data_format=${guest.r32(at)}, number_format=${guest.r32(at + 4)} $end") }
             else { log_warning("Render.Vulkan", "vk_instance.cpp:1142 CollectImageFormatInfo", "Depth format z_format=${guest.r32(at)}, stencil_format=${guest.r32(at + 4)} $end") }
         }

@@ -1,0 +1,200 @@
+/// The router (UPnP): it is asked for our address outside and to send a UDP port's packets to this PC. After shadPS4's
+/// net/net_upnp.cpp (GPL-2.0-or-later, Copyright 2026 shadPS4 Emulator Project). The protocol is miniupnpc's, a C library in
+/// bbhost.dll. Looking for the router and opening the port each have a thread, so nobody waits for the router but who
+/// closes the port.
+namespace net
+
+/// miniupnpc 2.3 (API 21): texts are C strings.
+@target(os: "windows")
+pub shareable extern service Miniupnpc {
+    /// Routers that answer within `ms`, as a list. 0 if there are none.
+    fn discover(ms: i32, interface: u64, socket: u64, port: i32, ipv6: i32, ttl: u8, mut error: i32) -> u64 = "upnpDiscover";
+    fn list_free(list: u64) = "freeUPNPDevlist";
+    /// 1: `urls` and `data` tell of a router that is connected, and has an address of the internet.
+    fn valid(list: u64, urls: u64, data: u64, lan: u64, lan_bytes: i32, wan: u64, wan_bytes: i32) -> i32 = "UPNP_GetValidIGD";
+    fn urls_free(urls: u64) = "FreeUPNPUrls";
+    fn external(url: u64, service: u64, out: u64) -> i32 = "UPNP_GetExternalIPAddress";
+    fn port_add(url: u64, service: u64, outside: u64, inside: u64, client: u64, about: u64, protocol: u64, remote: u64, seconds: u64) -> i32 = "UPNP_AddPortMapping";
+    fn port_delete(url: u64, service: u64, outside: u64, protocol: u64, remote: u64) -> i32 = "UPNP_DeletePortMapping";
+    fn error_text(code: i32) -> u64 = "strupnperror";
+}
+@target(os: "windows")
+pub shareable extern service RouterOwn {
+    fn thread(security: u64, stack: u64, entry: std.ffi.CFn<u64>, argument: u64, flags: u32, id: u64) -> u64 = "CreateThread";
+    fn address(family: i32, text: u64, to: u64) -> i32 = "inet_pton";
+    @c_symbol("bb_net_router_look") fn look() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_router_open") fn open() -> std.ffi.CFn<u64>;
+}
+pub bundle RouterOs = { guest.Os, Miniupnpc, RouterOwn }
+pub bundle RouterSys = { RouterOs, std.Unsafe }
+
+const RT_NO_ROOMS: u64 = V_ROUTER + 0
+const RT_STARTED: u64 = V_ROUTER + 4
+/// The search is over; it is waited for with the lock and the condition. `RT_FOUND`: there is a router.
+const RT_DONE: u64 = V_ROUTER + 8
+const RT_FOUND: u64 = V_ROUTER + 12
+/// As on the wire.
+const RT_ADDRESS: u64 = V_ROUTER + 16
+/// The port that is open; 0 for none.
+const RT_PORT: u64 = V_ROUTER + 20
+const RT_LOCK: u64 = V_ROUTER + 24
+const RT_CONDITION: u64 = V_ROUTER + 32
+/// For opening and closing ports, one after the other, and the thread that opens one.
+const RT_PORT_LOCK: u64 = V_ROUTER + 40
+const RT_PORT_THREAD: u64 = V_ROUTER + 48
+/// Our address at home.
+const RT_LAN: u64 = V_ROUTER + 0x40
+const RT_LAN_BYTES: i32 = 64
+// `struct UPNPUrls`, whose first pointer is `controlURL`, and `struct IGDdatas` with `first.servicetype`.
+const RT_URLS: u64 = V_ROUTER + 0x80
+const RT_DATA: u64 = V_ROUTER + 0x100
+const RT_SERVICE: u64 = RT_DATA + 1284
+// `struct UPNPDev`.
+const UPNP_DEV_URL: u64 = 8
+const UPNP_DEV_ST: u64 = 16
+const UPNP_DEV_USN: u64 = 24
+const UPNP_DEV_BUFFER: u64 = 36
+const UPNP_DEV_BYTES: u64 = 40
+
+const RT_WAIT_MS: u64 = 10_000
+
+priv fn router_log(level: u32, at: str, text: str) needs { guest.Sys } { log(level, "Lib.Net", "net_upnp.cpp:$at", "UPNP: $text") }
+
+/// `rooms` false: the server has none, so no port is asked for.
+pub fn router_rooms(rooms: bool) needs { guest.Sys } { guest.store32(RT_NO_ROOMS, if rooms { 0 } else { 1 }) }
+
+/// Looks for the router, on a thread. Only the first call does.
+pub fn router_start() needs { RouterSys } {
+    if guest.load32(RT_NO_ROOMS) != 0 { router_log(LOG_INFO, "39 Start", "skipped because Matching2 is disabled"); return }
+    if guest.swap32(RT_STARTED, 1) != 0 { return }
+    router_log(LOG_INFO, "46 Start", "starting discovery thread")
+    let _ = guest.Kernel.close(RouterOwn.thread(0, 0, RouterOwn.look(), 0, 0, 0))
+}
+
+/// Our address outside, as on the wire. 0 while it is not known.
+pub fn router_address() -> u32 needs { guest.Sys } { guest.load32(RT_ADDRESS) }
+
+/// BB_UPNP_URL is the address of the router's own description. With it nobody has to be looked for: no multicast, so that a
+/// test can have a router on 127.0.0.1, and a player one that does not answer to a search.
+priv fn router_search(mut error: i32) -> u64 needs { RouterSys } {
+    let url = guest.env("BB_UPNP_URL") ?? ""
+    if url == "" { return Miniupnpc.discover(2000, 0, 0, 0, 0, 2, mut error) }
+    // The library frees it.
+    let d = guest.Kernel.calloc(1, UPNP_DEV_BYTES + url.len() + 1)
+    if d == 0 { return 0 }
+    guest.put_bytes(d + UPNP_DEV_BUFFER, std.bytes.of_str(url))
+    let empty = d + UPNP_DEV_BUFFER + url.len()
+    guest.w64(d + UPNP_DEV_URL, d + UPNP_DEV_BUFFER)
+    guest.w64(d + UPNP_DEV_ST, empty)
+    guest.w64(d + UPNP_DEV_USN, empty)
+    d
+}
+
+priv fn router_look() -> bool needs { RouterSys } {
+    let error: i32 = 0
+    let list = router_search(mut error)
+    if list == 0 { router_log(LOG_INFO, "81 DiscoverThread", "no IGD found (error=$error)"); return false }
+    let outside = guest.Kernel.calloc(1, 80)
+    defer guest.Kernel.free(outside)
+    let r = Miniupnpc.valid(list, RT_URLS, RT_DATA, RT_LAN, RT_LAN_BYTES, outside, 40)
+    Miniupnpc.list_free(list)
+    if r != 1 { router_log(LOG_INFO, "93 DiscoverThread", "no valid IGD (ret=$r)"); return false }
+    let text = outside + 40
+    if Miniupnpc.external(guest.r64(RT_URLS), RT_SERVICE, text) != 0 {
+        router_log(LOG_WARNING, "102 DiscoverThread", "IGD found but failed to get external IP")
+        Miniupnpc.urls_free(RT_URLS)
+        return false
+    }
+    let _ = RouterOwn.address(2, text, RT_ADDRESS)
+    guest.store32(RT_FOUND, 1)
+    router_log(LOG_INFO, "116 DiscoverThread", "IGD found - external IP=${guest.text(text)} lan=${guest.text(RT_LAN)} (port mapping available)")
+    true
+}
+@target(os: "windows")
+@c_fn("bb_net_router_look")
+pub fn router_look_c(_nothing: u64) -> u32 {
+    provide { std.Unsafe } { provide { RouterOs } {
+        let _ = router_look()
+        guest.Kernel.lock(RT_LOCK)
+        guest.store32(RT_DONE, 1)
+        guest.Kernel.unlock(RT_LOCK)
+        guest.Kernel.wake_all(RT_CONDITION)
+        0
+    } }
+}
+
+/// Whether there is a router, once the search has ended or taken too long.
+priv fn router_wait() -> bool needs { RouterSys } {
+    let now: u64 = 0
+    guest.Kernel.system_time(mut now)
+    let end = now + RT_WAIT_MS * 10_000
+    guest.Kernel.lock(RT_LOCK)
+    while guest.r32(RT_DONE) == 0 && now < end {
+        let _ = guest.Kernel.sleep_on(RT_CONDITION, RT_LOCK, ((end - now) / 10_000 + 1).to_u32(), 0)
+        guest.Kernel.system_time(mut now)
+    }
+    guest.Kernel.unlock(RT_LOCK)
+    guest.load32(RT_FOUND) != 0
+}
+
+priv fn router_add(port: u32) needs { RouterSys } {
+    if guest.load32(RT_NO_ROOMS) != 0 || guest.load32(RT_FOUND) == 0 { return }
+    let number = guest.cstr("$port")
+    let about = guest.cstr("shadPS4")
+    let udp = guest.cstr("UDP")
+    let forever = guest.cstr("0")
+    let r = Miniupnpc.port_add(guest.r64(RT_URLS), RT_SERVICE, number, number, RT_LAN, about, udp, 0, forever)
+    for text in [number, about, udp, forever] { guest.Kernel.free(text) }
+    if r == 0 { router_log(LOG_INFO, "136 AddMapping", "mapped UDP port $port") }
+    else {
+        let why = Miniupnpc.error_text(r)
+        router_log(LOG_WARNING, "140 AddMapping", "failed to map port $port (${if why == 0 { "" } else { guest.text(why) }})")
+    }
+}
+priv fn router_remove(port: u32) needs { RouterSys } {
+    if guest.load32(RT_FOUND) == 0 { return }
+    let number = guest.cstr("$port")
+    let udp = guest.cstr("UDP")
+    let _ = Miniupnpc.port_delete(guest.r64(RT_URLS), RT_SERVICE, number, udp, 0)
+    guest.Kernel.free(number)
+    guest.Kernel.free(udp)
+    router_log(LOG_INFO, "177 RemoveMapping", "removed UDP port mapping $port")
+}
+
+/// With `RT_PORT_LOCK`: the thread that opens a port has ended.
+priv fn router_settled() needs { RouterSys } {
+    let thread = guest.r64(RT_PORT_THREAD)
+    if thread == 0 { return }
+    let _ = guest.Kernel.wait(thread, 0xffff_ffff)
+    let _ = guest.Kernel.close(thread)
+    guest.w64(RT_PORT_THREAD, 0)
+}
+
+/// Opens `port` in the place of the one before, when the search has ended, on a thread.
+pub fn router_map(port: u16) needs { RouterSys } {
+    router_start() // does nothing if the sign-in already did it
+    guest.Kernel.lock(RT_PORT_LOCK)
+    defer guest.Kernel.unlock(RT_PORT_LOCK)
+    router_settled()
+    guest.w64(RT_PORT_THREAD, RouterOwn.thread(0, 0, RouterOwn.open(), port.to_u64(), 0, 0))
+}
+@target(os: "windows")
+@c_fn("bb_net_router_open")
+pub fn router_open_c(argument: u64) -> u32 {
+    provide { std.Unsafe } { provide { RouterOs } {
+        let port = argument.to_u32()
+        if !router_wait() { router_log(LOG_INFO, "150 operator()", "no IGD, UDP port $port is not forwarded"); return 0 }
+        let before = guest.swap32(RT_PORT, port)
+        if before != 0 && before != port { router_remove(before) }
+        router_add(port)
+        0
+    } }
+}
+
+/// Closes `port` if it is the one that was opened. Waits for the search, if it still runs.
+pub fn router_unmap(port: u16) needs { RouterSys } {
+    guest.Kernel.lock(RT_PORT_LOCK)
+    defer guest.Kernel.unlock(RT_PORT_LOCK)
+    router_settled()
+    if guest.cas32(RT_PORT, port.to_u32(), 0) == port.to_u32() { router_remove(port.to_u32()) }
+}

@@ -14,14 +14,6 @@ const WAIT_FAULTS: u64 = 3 << 32 | 89
 const WAIT_IMAGE_DOWNLOAD: u64 = 4 << 32 | 195
 const WAIT_RECLAIM: u64 = 4 << 32 | 1687
 
-/// libc++'s std::deque: the list of its blocks, the first element's place, how many.
-const SCHED_DEQUE_BLOCKS: u64 = 8
-const SCHED_DEQUE_START: u64 = 32
-const SCHED_DEQUE_SIZE: u64 = 40
-/// A pending operation: its callback, its tick. A block of the deque has 256 of them.
-const SCHED_PENDING_BYTES: u64 = 16
-const SCHED_PENDING_IN_BLOCK: u64 = 256
-
 const SCHED_TICK: u64 = SCHED_WORK_SEMAPHORE_CURRENT_TICK
 const SCHED_GPU_TICK: u64 = SCHED_WORK_SEMAPHORE_GPU_TICK
 /// The handle in the semaphore's vk::UniqueHandle, after its deleter.
@@ -98,7 +90,7 @@ pub fn sched_wait(s: u64, tick: u64, wher: u64) needs { SchedSys } {
     let key = file << 16 ^ line ^ 1
     let first = key * 0x9e37_79b9_7f4a_7c15 >> 58
     for probe in 0u64..64 {
-        let site = counter(N_WAIT_SITES) + ((first + probe) & 63) * WAIT_SITE_BYTES
+        let site = WAIT_SITE_LIST + ((first + probe) & 63) * WAIT_SITE_BYTES
         let seen = guest.load64(site + WAIT_SITE_KEY)
         if seen == 0 {
             // Claimed with a placeholder first, so that readers never see a key without its names.
@@ -131,32 +123,31 @@ pub fn sched_wait_submitted(s: u64, wher: u64) needs { SchedSys } {
     if tick > 1 { sched_wait(s, tick - 1, wher) }
 }
 
-/// Runs the callbacks (C++: DeferOperation) whose tick the GPU has reached. Every draw comes here.
+/// Runs what waited for a tick that the GPU has reached (C++: DeferOperation). Every draw comes here.
 @inline @overflow(wrap) pub fn sched_pop(s: u64) needs { SchedSys } {
     if guest.load32(s + SCHED_NUM_PENDING_OPS) != 0 { sched_pop_some(s) }
 }
 @overflow(wrap) priv fn sched_pop_some(s: u64) needs { SchedSys } {
-    let ops = s + SCHED_PENDING_OPS
-    SchedCpp.enter(s + SCHED_PENDING_OPS_MUTEX)
-    if guest.r64(ops + SCHED_DEQUE_SIZE) != 0 {
+    let list = sched_own(s) + SCHED_OWN_PENDING
+    SchedFns.enter(s + SCHED_PENDING_OPS_MUTEX)
+    later_outside(s, 0)
+    if guest.r64(list) != 0 {
         // Asking the driver is a system call: once in 32 calls.
         let ask = true
-        if !sched_known(s, sched_first_tick(ops)) {
+        if !sched_known(s, guest.r64(guest.r64(list) + LATER_TICK)) {
             let polls = guest.r32(s + SCHED_PENDING_POLLS) + 1
             guest.w32(s + SCHED_PENDING_POLLS, polls)
             if polls & 31 != 0 && !sched_disabled(SCHED_TOGGLE_POLL_LIMIT) { ask = false }
             else { semaphore_refresh(s + SCHED_WORK_SEMAPHORE) }
         }
-        while ask && guest.r64(ops + SCHED_DEQUE_SIZE) != 0 && sched_known(s, sched_first_tick(ops)) {
-            SchedCpp.pending_run(ops)
+        while ask && guest.r64(list) != 0 && sched_known(s, guest.r64(guest.r64(list) + LATER_TICK)) {
+            let e = later_take(list)
+            SchedFns.later(guest.r64(e + LATER_RUN), e + LATER_WORDS)
+            later_done(list, e)
             let _ = guest.add32(s + SCHED_NUM_PENDING_OPS, 0xffff_ffff)
         }
     }
-    SchedCpp.leave(s + SCHED_PENDING_OPS_MUTEX)
-}
-@inline priv fn sched_first_tick(ops: u64) -> u64 needs { std.Unsafe } {
-    let first = guest.r64(ops + SCHED_DEQUE_START)
-    guest.r64(guest.r64(guest.r64(ops + SCHED_DEQUE_BLOCKS) + first / SCHED_PENDING_IN_BLOCK * 8) + first % SCHED_PENDING_IN_BLOCK * SCHED_PENDING_BYTES + 8)
+    SchedFns.leave(s + SCHED_PENDING_OPS_MUTEX)
 }
 
 /// The next submission waits for this semaphore's value, set by another user of the GPU.
@@ -221,7 +212,7 @@ priv fn sched_front_put(list: u64, f: u64, words: [u64], data: u64, more: u64) n
 priv fn sched_front_run(list: u64, cmdbuf: u64) needs { SchedSys } {
     let at = vector_begin(list)
     while at < vector_end(list) {
-        SchedCpp.run(guest.r64(at), at + 16, cmdbuf)
+        SchedFns.run(guest.r64(at), at + 16, cmdbuf)
         at += 16 + guest.r64(at + 8)
     }
 }
@@ -266,8 +257,7 @@ priv fn sched_front(s: u64) -> u64 needs { SchedSys } {
 
 /// Submits what is recorded with the waits and signals of `info`, a `SubmitInfo`, and opens a new command buffer.
 pub fn sched_submit(s: u64, info: u64) needs { SchedSys } {
-    let lock = counter(N_SUBMIT_MUTEX)
-    guest.Kernel.lock(lock)
+    guest.Kernel.lock(SUBMIT_LOCK)
     let tick = guest.add64(s + SCHED_TICK, 1)
     let own = sched_own(s)
     let rasterizer = guest.r64(own + SCHED_OWN_RASTERIZER)
@@ -275,7 +265,7 @@ pub fn sched_submit(s: u64, info: u64) needs { SchedSys } {
         runtime_flush_barriers(guest.r64(rasterizer + RAS_RUNTIME))
         arena_submit(info)
     }
-    if guest.r64(own + SCHED_OWN_HOOK) != 0 { SchedCpp.hook(guest.r64(own + SCHED_OWN_HOOK), guest.r64(own + SCHED_OWN_HOOK_FOR), info) }
+    if guest.r64(own + SCHED_OWN_HOOK) != 0 { SchedFns.hook(guest.r64(own + SCHED_OWN_HOOK), guest.r64(own + SCHED_OWN_HOOK_FOR), info) }
     sched_end_rendering(s)
     prof_submission(s)
     sched_sync(s)
@@ -312,7 +302,6 @@ pub fn sched_submit(s: u64, info: u64) needs { SchedSys } {
         command_buffer_count: if front != 0 { 2 } else { 1 }, p_command_buffers: if front != 0 { buffers } else { buffers + 8 },
         signal_semaphore_count: signals, p_signal_semaphores: info + SUBMIT_SIGNAL_SEMAS,
     })
-    SchedCpp.textures()
     let result = vk.queue_submit(guest.r64(s + SCHED_EXECUTION_QUEUE), 1, at, guest.r64(info + SUBMIT_FENCE))
     if result == vk.ERROR_DEVICE_LOST {
         device_lost(guest.r64(s + SCHED_INSTANCE), "submit")
@@ -321,7 +310,7 @@ pub fn sched_submit(s: u64, info: u64) needs { SchedSys } {
     semaphore_refresh(s + SCHED_WORK_SEMAPHORE)
     sched_next_buffer(s)
     sched_pop(s)
-    guest.Kernel.unlock(lock)
+    guest.Kernel.unlock(SUBMIT_LOCK)
 }
 
 // Render passes.

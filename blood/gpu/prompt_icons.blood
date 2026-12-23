@@ -1,7 +1,7 @@
 /// Keyboard and mouse, Xbox, Switch and PlayStation button prompts drawn in the style of the game's own key-guide
 /// icons (menu/common.tpf.dcx, KG_*: 32x32 BC7, stored in the PS4's tiled layout). No state but the font's: the
-/// whole of shim/bbport_prompt_icons.cpp; gpu/prompts.blood puts them in the game. stb_truetype stays C, behind the
-/// glue (host/ported_gpu/prompts.cpp). Inputs and labels are bytes, as the C++ strings are.
+/// whole of shim/bbport_prompt_icons.cpp; gpu/prompts.blood puts them in the game. stb_truetype is a C library
+/// in bbhost.dll. Inputs and labels are bytes, as the C++ strings are.
 namespace gpu
 
 /// Pixels per side, as the game's icons.
@@ -56,26 +56,42 @@ pub const HUD_BLOCKS: u32 = 56
 /// The key-guide icon whose button each sprite shows.
 pub const HUD_ICON: [u32; 3] = [ICON_OK, ICON_CANCEL, ICON_L3]
 
-/// stb_truetype with the overlay's DejaVu Sans.
+/// stb_truetype, a C library in bbhost.dll. `font` is its `stbtt_fontinfo`.
 @target(os: "windows")
 pub shareable extern service PromptFont {
-    fn open() -> i32 = "bb_gpu_prompts_font_open";
-    fn scale(pixels: f32) -> f32 = "bb_gpu_prompts_font_scale";
-    fn ascent() -> i32 = "bb_gpu_prompts_font_ascent";
-    fn advance(point: u32) -> i32 = "bb_gpu_prompts_font_advance";
-    fn kern(point: u32, next: u32) -> i32 = "bb_gpu_prompts_font_kern";
-    /// Width, height and offsets go to `box`; 0 for an empty picture.
-    fn bitmap(scale: f32, shift: f32, point: u32, @ptr mut box: [i32]) -> u64 = "bb_gpu_prompts_font_bitmap";
-    fn free(bitmap: u64) = "bb_gpu_prompts_font_free";
+    /// The overlay's DejaVu Sans, whose file is in bbhost.dll.
+    fn file() -> u64 = "bb_gpu_ui_font_data";
+    fn begins(file: u64, index: i32) -> i32 = "stbtt_GetFontOffsetForIndex";
+    fn open(font: u64, file: u64, begins: i32) -> i32 = "stbtt_InitFont";
+    fn scale(font: u64, pixels: f32) -> f32 = "stbtt_ScaleForPixelHeight";
+    fn heights(font: u64, mut ascent: i32, mut descent: i32, mut gap: i32) = "stbtt_GetFontVMetrics";
+    fn widths(font: u64, point: u32, mut advance: i32, mut bearing: i32) = "stbtt_GetCodepointHMetrics";
+    fn kern(font: u64, point: u32, next: u32) -> i32 = "stbtt_GetCodepointKernAdvance";
+    /// 0 for an empty picture.
+    fn bitmap(font: u64, across: f32, down: f32, shift_x: f32, shift_y: f32, point: u32, mut width: i32, mut height: i32, mut x: i32, mut y: i32) -> u64 = "stbtt_GetCodepointBitmapSubpixel";
+    fn free(bitmap: u64, user: u64) = "stbtt_FreeBitmap";
 }
+/// `stbtt_fontinfo`, 160 bytes.
+const PROMPTS_STB: u64 = V_PROMPTS + 0x1000
 
 /// 0 not opened yet, 1 ready, 2 failed.
 const PROMPTS_FONT: u64 = V_PROMPTS + 32
 
 /// Opens the font the labels are drawn with. Call it once before drawing; without it they stay empty.
 pub fn prompts_font() -> bool needs { PromptFont, std.Unsafe } {
-    if guest.r32(PROMPTS_FONT) == 0 { guest.w32(PROMPTS_FONT, if PromptFont.open() != 0 { 1 } else { 2 }) }
+    if guest.r32(PROMPTS_FONT) == 0 { guest.w32(PROMPTS_FONT, if prompts_font_open() { 1 } else { 2 }) }
     guest.r32(PROMPTS_FONT) == 1
+}
+
+priv fn prompts_font_open() -> bool needs { PromptFont } {
+    let file = PromptFont.file()
+    PromptFont.open(PROMPTS_STB, file, PromptFont.begins(file, 0)) != 0
+}
+priv fn prompt_advance(point: u32) -> f32 needs { PromptFont } {
+    let advance: i32 = 0
+    let bearing: i32 = 0
+    PromptFont.widths(PROMPTS_STB, point, mut advance, mut bearing)
+    advance.to_f32()
 }
 
 @derive(Copy) struct PromptColor { r: f32, g: f32, b: f32 }
@@ -174,8 +190,8 @@ priv fn prompt_points(text: [u8]) -> Vec<u32> {
 priv fn prompt_width(points: [u32], scale: f32) -> f32 needs { PromptFont } {
     let w: f32 = 0.0
     for i in 0..points.len() {
-        w += PromptFont.advance(points[i]).to_f32() * scale
-        if i + 1 < points.len() { w += PromptFont.kern(points[i], points[i + 1]).to_f32() * scale }
+        w += prompt_advance(points[i]) * scale
+        if i + 1 < points.len() { w += PromptFont.kern(PROMPTS_STB, points[i], points[i + 1]).to_f32() * scale }
     }
     w
 }
@@ -186,28 +202,35 @@ priv fn prompt_text(mut c: [f32], text: [u8], cx: f32, cy: f32, room: f32, most:
     if guest.r32(PROMPTS_FONT) != 1 || text.len() == 0 { return }
     let points = prompt_points(text)
     let px = most
-    while px > least && prompt_width(points, PromptFont.scale(px)) > room { px -= 0.5 }
-    let scale = PromptFont.scale(px)
+    while px > least && prompt_width(points, PromptFont.scale(PROMPTS_STB, px)) > room { px -= 0.5 }
+    let scale = PromptFont.scale(PROMPTS_STB, px)
+    let ascent: i32 = 0
+    let descent: i32 = 0
+    let gap: i32 = 0
+    PromptFont.heights(PROMPTS_STB, mut ascent, mut descent, mut gap)
     // Centre the capital letters: their height is about 0.73 of the ascent in DejaVu Sans.
-    let baseline = std.f32.round(cy + PromptFont.ascent().to_f32() * scale * 0.73 / 2.0).to_i32()
+    let baseline = std.f32.round(cy + ascent.to_f32() * scale * 0.73 / 2.0).to_i32()
     // Twice, half a pixel apart: as heavy as the game's bold glyphs.
     for bold in [-0.25f32, 0.25] {
         let x = cx - prompt_width(points, scale) / 2.0 + bold
         for i in 0..points.len() {
             let whole = std.f32.floor(x)
-            let box: Vec<i32> = [0, 0, 0, 0]
-            let bitmap = PromptFont.bitmap(scale, x - whole, points[i], mut box)
+            let w: i32 = 0
+            let h: i32 = 0
+            let left: i32 = 0
+            let top: i32 = 0
+            let bitmap = PromptFont.bitmap(PROMPTS_STB, scale, scale, x - whole, 0.0, points[i], mut w, mut h, mut left, mut top)
             if bitmap != 0 {
-                for by in 0..box[1] {
-                    for bx in 0..box[0] {
-                        let v = guest.r8(bitmap + (by * box[0] + bx).to_u64())
-                        prompt_blend(mut c, whole.to_i32() + box[2] + bx, baseline + box[3] + by, color, v.to_f32() / 255.0)
+                for by in 0..h {
+                    for bx in 0..w {
+                        let v = guest.r8(bitmap + (by * w + bx).to_u64())
+                        prompt_blend(mut c, whole.to_i32() + left + bx, baseline + top + by, color, v.to_f32() / 255.0)
                     }
                 }
-                PromptFont.free(bitmap)
+                PromptFont.free(bitmap, 0)
             }
-            x += PromptFont.advance(points[i]).to_f32() * scale
-            if i + 1 < points.len() { x += PromptFont.kern(points[i], points[i + 1]).to_f32() * scale }
+            x += prompt_advance(points[i]) * scale
+            if i + 1 < points.len() { x += PromptFont.kern(PROMPTS_STB, points[i], points[i + 1]).to_f32() * scale }
         }
     }
 }

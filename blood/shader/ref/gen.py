@@ -196,7 +196,7 @@ def record(name, spec, doc, eq=False):
         else: s += f"    {put(ty, f'r.{n}')}\n"
     return s + "}\n"
 num_attrs = dict(enum(f("ir/attribute.h"), "Attribute"))["Max"]
-s = HEAD + "/// What goes in and out of a translation, in the order of host/ported_gpu/bb_shader_words.h.\nnamespace shader\n"
+s = HEAD + "/// What goes in and out of a translation, in the order of shader/ref/bb_shader_words.h.\nnamespace shader\n"
 s += record("Profile", """max_viewport_width max_viewport_height max_shared_memory_size supported_spirv subgroup_size sparse_page_shift
  support_int8? support_int16? support_int64? support_float16? support_float64? supports_denorm_behavior_independence?
  supports_rounding_mode_independence? support_fp16_denorm_preserve? support_fp16_denorm_flush? support_fp16_round_to_zero?

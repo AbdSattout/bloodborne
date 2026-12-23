@@ -10,8 +10,8 @@ rule=$(awk '/^build .*shader_recompiler\/recompiler.cpp.obj:/{on=1} on && / DEFI
 # This checkout's own sources; the submodules and generated headers of the built one.
 flags=$(echo "$rule" | tr '\n' ' ' | sed 's/\\"/\x22/g; s/"\([^"]*\)"/\1/g' | sed "s#$tree/gpu/shim#$here/gpu/shim#g; s#$tree/gpu/shadps4#$here/gpu/shadps4#g; s#$tree/gpu/mingw#$here/gpu/mingw#g" | sed 's/-DBB_FONT_PATH=[^ ]*//')
 compile() { # source, object, more flags
-    if [[ ! $2 -nt $1 || -n $(find host/ported_gpu/bb_shader_*.h ../gpu/shadps4/shader_recompiler shader/ref -newer "$2" \( -name '*.h' -o -name '*.inc' \) | head -1) ]]; then
-        clang++ $flags -I$obj -Ihost/ported_gpu -Ishader/ref ${3:-} -c "$1" -o "$2"
+    if [[ ! $2 -nt $1 || -n $(find ../gpu/shadps4/shader_recompiler shader/ref -newer "$2" \( -name '*.h' -o -name '*.inc' \) | head -1) ]]; then
+        clang++ $flags -I$obj -Ishader/ref ${3:-} -c "$1" -o "$2"
     fi
 }
 python tools/cut.py .. $obj shader/ref/replay_recompiler.cpp

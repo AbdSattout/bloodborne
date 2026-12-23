@@ -1,4 +1,4 @@
-// CUT shadps4/video_core/renderer_vulkan/vk_frame_generation.cpp: (that line only asks for this file's compiler flags)
+// FLAGS OF shadps4/video_core/renderer_vulkan/vk_frame_generation.cpp
 // The original frame generation, whose calls of FSR 3.1's library are written down first (frame_gen.h).
 #include <algorithm>
 #include <array>

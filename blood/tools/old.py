@@ -3,7 +3,7 @@
 # headers in ../gpu never change, so they are not followed.
 import os, re, sys
 
-FOLDERS = ["host/ported_gpu", "host", "out", "../src", "gpu_tests/ref", "gpu_tests/glue", "net_tests/ref", "guest"]
+FOLDERS = ["../src", "gpu_tests/glue", "gpu_tests/ref", "shader/ref", "net_tests/ref", "out", "guest"]
 known = {}
 
 

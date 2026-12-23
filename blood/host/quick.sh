@@ -1,78 +1,80 @@
 #!/usr/bin/env bash
-# Rebuilds out/bin/bbhost.dll in seconds: compiles only the C of the runtime and links it with the graphics
-# libraries that host/build.sh has built, in this checkout or in $BB_BUILT (another checkout's blood
-# folder). With `ref` it builds out/ref/bbref.dll instead: the unchanged C, for tests/. With `gpuref`
-# out/ref/bbgpuref.dll: the unchanged graphics, for gpu_tests/; with `netref` out/ref/bbnetref.dll: the unchanged online
-# side, for net_tests/. Runs in an MSYS2 CLANG64 shell.
-# $BB_GPU_OBJECTS: objects that take the place of the same ones in the graphics library
-# (shader/ref/build.sh makes them), or the tests' doors of the pieces whose classes the tests use as C++ does; with
-# those comes gpu_tests/glue: what only they still call of these classes.
+# Builds one of these DLLs in seconds, with the libraries that host/build.sh has built, in this checkout or in $BB_BUILT
+# (another checkout's blood folder). Runs in an MSYS2 CLANG64 shell.
+#
+#   quick.sh           out/bin/bbhost.dll: the libraries that Blood calls (bbhost.def)
+#
+# The others are the original for the tests, and need `build.sh refs`:
+#
+#   quick.sh ref       out/ref/bbref.dll: the unchanged runtime, for tests/
+#   quick.sh gpuref    out/ref/bbgpuref.dll: the unchanged graphics, for gpu_tests/
+#   quick.sh netref    out/ref/bbnetref.dll: the unchanged online side, for net_tests/
+#   quick.sh glue      out/ref/bbglue.dll: the graphics' classes with their functions in Blood (gpu_tests/glue), for the
+#                      pieces that drive both sides with the same C++: image, motion, runtime, rasterizer
 set -euo pipefail
 cd "$(dirname "$0")/.."
-built=$(cygpath -m "${BB_BUILT:-$PWD}"); tree=$built/..; obj=out/quick; ref=${1:-}; [[ -z $ref ]] || obj=out/quick-ref
+built=$(cygpath -m "${BB_BUILT:-$PWD}"); tree=$built/..; what=${1:-}; obj=out/quick; [[ -z $what ]] || obj=out/quick-ref
 mkdir -p "$obj" out/bin out/ref guest/lib
-flags=(-O2 -g -DNDEBUG -DMINIZ_STATIC_DEFINE -DNOMINMAX -DPROTOBUF_USE_DLLS -DVK_USE_PLATFORM_WIN32_KHR -DWIN32_LEAN_AND_MEAN
-    -Ihost -I.. -I../src -I"$tree" -I"$tree/gpu/third_party/magic_enum/include" -I"$tree/gpu/third_party/magic_enum/include/magic_enum"
-    -I/clang64/include/vma -I"$tree/gpu/third_party/miniz" -I"$built/out/host/gpu/third_party/miniz"
+ours=() doors=()
+case $what in
+    '') ours=(host/libs/*) ;;
+    ref) ;;
+    gpuref) doors=(gpu_tests/ref/*.cpp) ;;
+    netref) doors=(net_tests/ref/*.cpp) ;;
+    glue) ours=(gpu_tests/glue/*.c ../src/compat_win.c); doors=(gpu_tests/glue/*.cpp gpu_tests/ref/{image,motion,runtime,rasterizer}.cpp) ;;
+    *) echo "No '$what': ref, gpuref, netref, glue or nothing" >&2; exit 1 ;;
+esac
+case $what in ref|gpuref|netref)
+    ours=(gpu_tests/glue/ports.c ../src/compat_win.c ../src/runtime*.c ../src/{local_chalice,lc_desc,lc_platform,offline_slot}.cpp) ;;
+esac
+flags=(-O2 -g -DNDEBUG -DMINIZ_STATIC_DEFINE -DNOMINMAX -DVK_USE_PLATFORM_WIN32_KHR -DWIN32_LEAN_AND_MEAN -DIMGUI_IMPL_VULKAN_NO_PROTOTYPES
+    "-DBB_FONT_PATH=\"$tree/gpu/third_party/fonts/DejaVuSans.ttf\"" -I/clang64/include/vma -I"$tree/gpu/third_party/imgui" -I"$tree/gpu/third_party/imgui/backends"
+    -I.. -I../src -I"$tree" -I"$tree/gpu/third_party/magic_enum/include" -I"$tree/gpu/third_party/magic_enum/include/magic_enum"
+    -I"$tree/gpu/third_party/miniz" -I"$built/out/host/gpu/third_party/miniz"
     -I"$tree/gpu/third_party/sirit/include" -I"$tree/gpu/third_party/sirit/externals/SPIRV-Headers/include")
-files=(host/host.c ../src/compat_win.c)
-for f in ../src/runtime*.c; do [[ -z $ref && -f host/ported/$(basename "$f") ]] || files+=("$f"); done
-# The four files of the chalice module are one: ported/local_chalice.c takes them all out.
-[[ -z $ref && -f host/ported/local_chalice.c ]] || files+=(../src/local_chalice.cpp ../src/lc_desc.cpp ../src/lc_platform.cpp ../src/offline_slot.cpp)
-for f in host/ported/*.c; do [[ -z $ref && -f $f ]] && files+=("$f"); done
-objects=(); jobs=(); old="|$(python tools/old.py "$obj" "${files[@]}" | tr -d '\r' | tr '\n' '|')"
-room() { while (($(jobs -rp | wc -l) >= 6)); do sleep .1; done; }
-for f in "${files[@]}"; do
+# gpu_flags FILE OUT: writes the compiler flags for C++ that uses the original's classes: those that the full build used
+# for the file that it names with "// FLAGS OF", or the library's common ones.
+gpu_flags() {
+    local of library=bbgpu common=video_core/amdgpu/tiling.cpp
+    [[ $1 != net_tests/* ]] || { library=bbnet; common=shadnet/server_probe.cpp; }
+    of=$(sed -nE 's#^// FLAGS OF ([^ ]+)$#\1#p' "$1" | tr -d '\r')
+    awk -v of="/${of:-$common}.obj:" -v library="$library" 'index($0, "build gpu/CMakeFiles/" library ".dir/") == 1 && index($0, of){on=1}
+        on && /^  (DEFINES|FLAGS|INCLUDES) =/{sub(/^  [A-Z]+ = */,""); print} on && /^$/{exit}' "$built/out/host/build.ninja" |
+        sed -E 's/\$:/:/g; s#\\([^"])#/\1#g' | tr '\n' ' ' > "$2"
+}
+objects=(); jobs=(); old="|$(python tools/old.py "$obj" "${ours[@]}" "${doors[@]}" | tr -d '\r' | tr '\n' '|')"
+for f in "${ours[@]}" "${doors[@]}"; do
     o=$obj/$(echo "$f" | tr '/.' '__').o; objects+=("$o")
-    if [[ $old == *"|$f|"* ]]; then
-        room
-        case $f in *.cpp) clang++ "${flags[@]}" -c "$f" -o "$o" & ;; *) clang -std=gnu11 "${flags[@]}" -c "$f" -o "$o" & ;; esac
-        jobs+=($!)
+    [[ $old == *"|$f|"* ]] || continue
+    while (($(jobs -rp | wc -l) >= 6)); do sleep .1; done
+    if [[ $f == *_tests/*.cpp ]]; then
+        gpu_flags "$f" "$o.flags"
+        clang++ "@$o.flags" -w -Igpu_tests/glue -Igpu_tests/ref -Ishader/ref -Iout -c "$f" -o "$o" &
+    elif [[ $f == *.cpp ]]; then clang++ -std=c++23 "${flags[@]}" -c "$f" -o "$o" &
+    else clang -std=gnu11 "${flags[@]}" -c "$f" -o "$o" &
     fi
-done
-# The graphics and online side: glue of the pieces that are Blood and the router, or the tests' doors into the original.
-. host/gpu_flags.sh
-gpu=(host/ported_gpu/*.cpp host/ported_net/*.cpp); python tools/cut.py "$tree" out "${gpu[@]}"
-[[ -z $ref ]] || gpu=(); [[ $ref != gpuref ]] || gpu=(gpu_tests/ref/*.cpp); [[ $ref != netref ]] || gpu=(net_tests/ref/*.cpp)
-# (not those that a door into the original includes itself)
-[[ -n $ref || -z ${BB_GPU_OBJECTS:-} ]] || for f in gpu_tests/glue/*.cpp; do grep -q "include \"../glue/$(basename "$f")\"" gpu_tests/ref/*.cpp || gpu+=("$f"); done
-[[ ${#gpu[@]} == 0 ]] || old="|$(python tools/old.py "$obj" "${gpu[@]}" | tr -d '\r' | tr '\n' '|')"
-for f in "${gpu[@]}"; do
-    o=$obj/$(echo "$f" | tr '/.' '__').o; objects+=("$o")
-    if [[ $old == *"|$f|"* ]]; then
-        gpu_flags "$built" "$f" "$o.flags"
-        room
-        clang++ "@$o.flags" -w -Ihost/ported_gpu -Igpu_tests/glue -Iout -c "$f" -o "$o" & jobs+=($!)
-    fi
+    jobs+=($!)
 done
 for j in "${jobs[@]:-}"; do [[ -z $j ]] || wait "$j"; done
 # The libraries of the full build's link (host/build.sh writes them down).
 libs=$built/out/host/libs.txt
-if [[ -n $ref ]] && ! grep -q libbbnet.a "$libs"; then
-    # The references have the original's online side too.
-    libs=$built/out/host/libs-refs.txt; [[ -f $libs ]] || { echo "Build the references' libraries first: bash host/build.sh refs, in $built" >&2; exit 1; }
+[[ -z $what || ! -f $built/out/host/libs-refs.txt ]] || libs=$built/out/host/libs-refs.txt
+[[ -z $what ]] || grep -q libbbnet.a "$libs" || { echo "Build the references' libraries first: bash host/build.sh refs, in $built" >&2; exit 1; }
+libs=$(sed -E "s#^([^-/:]+(/[^:]*)?\.(a|obj))\$#$built/out/host/\1#" "$libs" | tr -d '\r')
+if [[ $what == ref ]]; then
+    # What the tests call: all that the headers of the runtime declare.
+    { printf 'LIBRARY bbref.dll\nEXPORTS\n'; printf '    %s\n' bbgpu_register_kernel bbgpu_resolve lc_install lc_prepare lc_set_host runtime_thread_tcb_offset
+        grep -ohE '\bruntime_[a-z0-9_]+ ?\(' ../src/runtime.h ../gpu/shim/bbgpu.cpp | tr -d ' (' | sort -u | sed 's/^/    /'; } > "$obj/bbref.def"
+    objects+=("$obj/bbref.def")
 fi
-libs=$(sed -E "s#^gpu/#$built/out/host/gpu/#" "$libs")
-if [[ $ref == gpuref ]]; then
-    clang++ -O2 -g -shared -mwindows -o out/ref/bbgpuref.dll "${objects[@]}" $libs
-    echo "Built out/ref/bbgpuref.dll"; exit
+if [[ -n $what ]]; then
+    dll=out/ref/bb$what.dll
+    clang++ -O2 -g -shared -mwindows -o "$dll" "${objects[@]}" $libs
+    echo "Built $dll"; exit
 fi
-if [[ $ref == netref ]]; then
-    clang++ -O2 -g -shared -mwindows -o out/ref/bbnetref.dll "${objects[@]}" $libs
-    echo "Built out/ref/bbnetref.dll"; exit
-fi
-if [[ -n $ref ]]; then
-    # Everything the headers of C and C++ declare, so that tests can call it, without what only host/ported has.
-    { grep -vwFf <(grep -hoE '\b(host|bb)_[a-z0-9_]+' host/ported/*.c host/ported_gpu/*.cpp host/ported_net/*.cpp | sort -u) host/bbhost.def; printf '    %s\n' bbgpu_register_kernel bbgpu_resolve lc_install lc_set_host runtime_thread_tcb_offset; grep -ohE '\bruntime_[a-z0-9_]+ ?\(' ../src/runtime.h ../gpu/shim/bbgpu.cpp | tr -d ' (' | sort -u | grep -vxFf <(awk '{print $1}' host/bbhost.def) | sed 's/^/    /'; } |
-        sed 's/^LIBRARY.*/LIBRARY bbref.dll/' > "$obj/bbref.def"
-    clang++ -O2 -g -shared -mwindows "$obj/bbref.def" -o out/ref/bbref.dll "${objects[@]}" $libs
-    echo "Built out/ref/bbref.dll"; exit
-fi
-clang++ -O2 -g -shared -mwindows host/bbhost.def -o "$obj/bbhost.dll" "${objects[@]}" ${BB_GPU_OBJECTS:-} $libs
+clang++ -O2 -g -shared -mwindows host/bbhost.def -o "$obj/bbhost.dll" "${objects[@]}" $libs
 llvm-strip --strip-debug -o out/bin/bbhost.dll "$obj/bbhost.dll"
-llvm-dlltool -m i386:x86-64 -d host/bbhost.def -l guest/lib/bbhost.lib
-cp -u /clang64/lib/libSDL3.dll.a guest/lib/SDL3.lib
-for l in avformat avcodec avutil swscale swresample; do cp -u /clang64/lib/lib$l.dll.a guest/lib/$l.lib; done
+. host/import_libs.sh
 # The other DLLs, from the checkout that has them.
 [[ $built == "$(cygpath -m "$PWD")" ]] || for f in "$built"/out/bin/*.dll; do n=out/bin/$(basename "$f"); [[ -e $n ]] || ln "$f" "$n"; done
 mkdir -p out/bin/LocalChalice; cp ../data/local_chalice/catalog.bin out/bin/LocalChalice/

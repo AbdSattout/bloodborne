@@ -3,7 +3,9 @@
 #pragma once
 #include <memory>
 #include <string>
-#include "upscaler_sdks.h"
+#include "video_core/renderer_vulkan/vk_common.h" // first: it sets how the SDKs' headers get vulkan.h
+#include "bbport_toggles.h"
+#include "ffx_vk_portable.h"
 #include "bbport_settings.h"
 #include "video_core/renderer_vulkan/ui_composition.h"
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
@@ -19,6 +21,12 @@
 
 namespace Vulkan {
 namespace UpscalerDoors {
+// Blood's own structures for the SDK's.
+static_assert(sizeof(Fsr4Upscaler::Image) == 32 && sizeof(Fsr4Upscaler::Frame) == 184);
+static_assert(offsetof(Fsr4Upscaler::Image, format) == 24 && offsetof(Fsr4Upscaler::Frame, jitter) == 148);
+static_assert(offsetof(Fsr4Upscaler::Frame, sharpness) == 172 && offsetof(Fsr4Upscaler::Frame, hdr) == 179);
+static_assert(sizeof(FfxVkPortableDeviceInfo) == 104 && sizeof(FfxVkPortableUpscaleCreateInfo) == 24);
+static_assert(sizeof(FfxVkPortableImage) == 48 && sizeof(FfxVkPortableUpscaleDispatchInfo) == 432);
 static_assert(sizeof(SceneTargets::Target) == 24 && offsetof(SceneTargets::Target, layout) == 16);
 static_assert(sizeof(TemporalUpscaler::Target) == 24 && sizeof(TemporalUpscaler::Display) == 24);
 static_assert(sizeof(vk::UniqueImageView) == 32 && sizeof(vk::UniquePipeline) == 32 && sizeof(vk::UniqueSampler) == 32);
@@ -127,27 +135,27 @@ inline void Fsr4Release(Fsr4Upscaler *f, VkCommandBuffer cmdbuf) { f->ReleaseOut
 inline const char *Fsr4Problem(const Fsr4Upscaler *f) { return f->Problem(); }
 inline u32 Fsr4Fatal(const Fsr4Upscaler *f) { return f->Fatal(); }
 inline const u64 *All() {
-    static u64 doors[75];
-    Sdks(doors);
+    static u64 doors[47];
+    doors[0] = u64(&runtime_disabled_optimizations);
     doors[7] = u64(&DeferPriority);
-    doors[33] = u64(&Mark);
+    doors[28] = u64(&Mark);
     // Blood's own but with BB_TEST_FSR4=c++.
     static const bool original = [] { const char *v = std::getenv("BB_TEST_FSR4"); return v && !std::strcmp(v, "c++"); }();
-    u64 *fsr4 = doors + 34;
+    u64 *fsr4 = doors + 29;
     for (u64 door : {u64(&Fsr4New), u64(&Fsr4Free), u64(&Fsr4Record), u64(&Fsr4Release), u64(&Fsr4Problem), u64(&Fsr4Fatal)}) *fsr4++ = original ? door : 0;
     u64 *at = doors + 1;
     for (u64 door : {u64(&Commands), u64(&EndRendering), u64(&Finish), u64(&WaitSubmitted), u64(&Record), u64(&Defer)}) *at++ = door;
     at = doors + 8;
     for (u64 door : {u64(&InvalidateState), u64(&Transit), u64(&FlushBarriers), u64(&GetImage), u64(&ImageCreate), u64(&ImageDestroy)}) *at++ = door;
-    at = doors + 19;
+    at = doors + 14;
     for (u64 door : {u64(&Near), u64(&Far), u64(&VerticalFov), u64(&TaaDepth), u64(&RecordMotion), u64(&ObjectView), u64(&ObjectImage), u64(&Camera),
              u64(&SetSize), u64(&EligibleScene), u64(&Read), u64(&IsDisplay), u64(&CanvasWidth), u64(&StageScale)}) *at++ = door;
-    at = doors + 40;
+    at = doors + 35;
     for (u64 door : {u64(&DlssGet), u64(&DlssAvailable), u64(&DlssProblem), u64(&DlssQuality), u64(&DlssHas), u64(&DlssCreate), u64(&DlssEvaluate),
              u64(&DlssRelease), u64(&GenWanted), u64(&GenBegin), u64(&GenEnd), u64(&GenHudless)}) *at++ = door;
     // Blood's own but with BB_TEST_DLSS=c++. The frame generator in upscaler.cpp's world is C++'s.
     static const bool original_dlss = [] { const char *v = std::getenv("BB_TEST_DLSS"); return v && !std::strcmp(v, "c++"); }();
-    if (!original_dlss) std::fill_n(doors + 40, 8, 0);
+    if (!original_dlss) std::fill_n(doors + 35, 8, 0);
     return doors;
 }
 } // namespace UpscalerDoors

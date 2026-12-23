@@ -1,6 +1,6 @@
 /// The Vulkan device for everyone: handles, memory and format queries, what to say when it is lost (the C++
-/// original: vk_instance.cpp; opening it is in device_open.blood). The object keeps C++'s layout and members, so
-/// that the getters in vk_instance.h go on working.
+/// original: vk_instance.cpp; opening it is in device_open.blood). The object has the layout of C++'s, whose getters
+/// gpu_tests calls: also its strings and lists (`device_set_text`).
 namespace gpu
 
 const INSTANCE: u64 = V_DEVICE + 0
@@ -43,18 +43,15 @@ pub fn device_ready(get: u64, instance: u64, physical: u64, device: u64, allocat
     guest.Kernel.free(p)
 }
 
-/// What the device asks of C++ libraries (host/ported_gpu/vk_instance.cpp).
+/// The C runtime's environment and output, and finding Vulkan.
 @target(os: "windows")
-pub shareable extern service DeviceCpp {
-    fn set_text(at: u64, @ptr text: [u8], n: u64) = "bb_device_set_text";
-    fn add_text(at: u64, @ptr text: [u8], n: u64) = "bb_device_add_text";
-    fn set_list(at: u64, all: u64, n: u64) = "bb_device_set_list";
-    fn print(@ptr text: [u8], n: u64, flush: u32) = "bb_device_print";
-    fn env(@ptr name: [u8]) -> u64 = "bb_device_env";
-    fn name(kind: u32, value: u64, @ptr mut out: [u8], size: u32) -> u32 = "bb_device_name";
-    fn loader() -> u64 = "bb_device_loader";
-    fn cpp_instance(instance: u64) = "bb_device_cpp_instance";
-    fn cpp_device(owner: u64, device: u64) = "bb_device_cpp_device";
+pub shareable extern service DeviceC {
+    fn env(@ptr name: [u8]) -> u64 = "getenv";
+    fn stream(which: u32) -> u64 = "__acrt_iob_func";
+    fn write(@ptr text: [u8], bytes: u64, n: u64, stream: u64) -> u64 = "fwrite";
+    fn flush(stream: u64) -> i32 = "fflush";
+    fn load(@ptr path: [u16]) -> u64 = "LoadLibraryW";
+    fn proc(module: u64, @ptr name: [u8]) -> u64 = "GetProcAddress";
 }
 pub bundle DeviceOs = { AllOs }
 pub bundle DeviceSys = { DeviceOs, std.Unsafe }
@@ -62,27 +59,13 @@ pub bundle DeviceSys = { DeviceOs, std.Unsafe }
 /// Whether a variable of the environment is there and begins so.
 priv fn device_env_starts(name: str, with: str) -> bool needs { guest.Sys } { (guest.env(name) ?? "").starts_with(with) }
 
-const NAME_RESULT: u32 = 0
-const NAME_FORMAT: u32 = 1
-const NAME_FEATURES: u32 = 2
-const NAME_FAULT: u32 = 3
-const NAME_STAGE: u32 = 4
+/// vulkan.hpp's name, as the log lines of the original have it.
+priv fn device_result(result: i32) -> str { vk.result_text(result) }
 
-/// vulkan.hpp's to_string, as the log lines of the original have it.
-priv fn device_name(kind: u32, value: u64) -> str needs { DeviceSys } {
-    let b: [u8; 4096] = [0u8; 4096]
-    let n = DeviceCpp.name(kind, value, mut b[0..4096], 4096)
-    std.text.from_utf8_lossy(b[0..n.to_u64()])
-}
-@overflow(wrap)
-priv fn device_result(result: i32) -> str needs { DeviceSys } {
-    device_name(NAME_RESULT, if result < 0 { 0 - (0 - result.to_i64()).to_u64() } else { result.to_u64() })
-}
-
-/// The original's printf.
-priv fn device_print(line: str) needs { DeviceSys } { DeviceCpp.print(std.bytes.of_str(line), line.len(), 0) }
+/// The original's printf: C's output keeps its order with that of the libraries.
+priv fn device_print(line: str) needs { DeviceSys } { let _ = DeviceC.write(std.bytes.of_str(line), 1, line.len(), DeviceC.stream(1)) }
 /// Writes out what waits in the C runtime.
-pub fn device_flush() needs { DeviceSys } { DeviceCpp.print(b"", 0, 1) }
+pub fn device_flush() needs { DeviceSys } { let _ = DeviceC.flush(DeviceC.stream(1)) }
 
 /// Memory for the structures of a few calls. End it with `device_done`.
 priv fn device_scratch(bytes: u64) -> vk.Scratch needs { guest.Sys } { vk.Scratch.new(bytes) }
@@ -145,7 +128,7 @@ priv fn format_place_more(list: u64, format: u32) -> u64 needs { std.Unsafe } {
 pub fn device_format_features(object: u64, format: u32) -> u64 needs { DeviceSys } {
     let at = format_place(object, format)
     let v = if at == 0 { 0 } else { guest.r64(at) }
-    if v == 0 { assert_failed("vk_instance.cpp:1196 GetFormatFeatureFlags", "Properties of format ${device_name(NAME_FORMAT, format.to_u64())} have not been queried.") }
+    if v == 0 { assert_failed("vk_instance.cpp:1196 GetFormatFeatureFlags", "Properties of format ${vk.format_name(format)} have not been queried.") }
     v & 0x7fff_ffff_ffff_ffff
 }
 
@@ -210,7 +193,7 @@ pub fn device_lost(object: u64, wher: str) needs { DeviceSys } {
     device_print("GPU: fault: ${guest.text(info + 16)}\n")
     for i in 0..most_addresses {
         let a = vk.get<vk.DeviceFaultAddressInfoKHR>(addresses + i * 24)
-        device_print("GPU: fault address ${device_name(NAME_FAULT, a.address_type.to_u64())} ${device_hex(a.reported_address)} (+/- ${device_hex(a.address_precision)})\n")
+        device_print("GPU: fault address ${vk.fault_address_name(a.address_type)} ${device_hex(a.reported_address)} (+/- ${device_hex(a.address_precision)})\n")
     }
     for i in 0..most_vendors {
         let v = vendors + i * 272
@@ -304,22 +287,4 @@ pub shareable extern service DeviceOwn {
     @c_symbol("bb_gpu_platform_surface") fn platform_surface() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_platform_messenger") fn platform_messenger() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_platform_message") fn platform_message() -> std.ffi.CFn<u64>;
-}
-
-pub fn device_ports() -> Vec<guest.Port> needs { DeviceOwn } {
-    [
-        guest.Port { name: "gpu_device_list", at: DeviceOwn.list().raw() }
-        guest.Port { name: "gpu_device_open", at: DeviceOwn.open().raw() }
-        guest.Port { name: "gpu_device_close", at: DeviceOwn.close().raw() }
-        guest.Port { name: "gpu_device_lost", at: DeviceOwn.lost().raw() }
-        guest.Port { name: "gpu_device_memory", at: DeviceOwn.memory().raw() }
-        guest.Port { name: "gpu_device_supports", at: DeviceOwn.supports().raw() }
-        guest.Port { name: "gpu_device_format", at: DeviceOwn.format().raw() }
-        guest.Port { name: "gpu_device_over_budget", at: DeviceOwn.over_budget().raw() }
-        guest.Port { name: "gpu_device_driver_version", at: DeviceOwn.driver_version().raw() }
-        guest.Port { name: "gpu_device_shader", at: DeviceOwn.shader().raw() }
-        guest.Port { name: "gpu_platform_instance", at: DeviceOwn.platform_instance().raw() }
-        guest.Port { name: "gpu_platform_surface", at: DeviceOwn.platform_surface().raw() }
-        guest.Port { name: "gpu_platform_messenger", at: DeviceOwn.platform_messenger().raw() }
-    ]
 }

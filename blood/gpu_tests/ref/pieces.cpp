@@ -5,6 +5,9 @@
 #include "video_core/amdgpu/tiling.h"
 #define REF extern "C" __declspec(dllexport)
 using namespace AmdGpu;
+/// Of the DLL whose functions are Blood's it is Blood's (glue/runtime.c).
+extern "C" u64 runtime_disabled_optimizations;
+extern "C" u64 *runtime_toggles() { return &runtime_disabled_optimizations; }
 
 REF void ref_regs_defaults(Regs *regs) { regs->SetDefaults(); }
 REF u64 ref_pm4_apply(Regs *regs, const u32 *packet, u64 checksum, RegDirty *dirty) {

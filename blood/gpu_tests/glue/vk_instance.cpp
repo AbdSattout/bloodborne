@@ -32,6 +32,11 @@ Instance::Instance(const Frontend::WindowSystemInfo &window, s32 index, bool val
     gpu_device_list(this);
     if (validation) debug_callback = CreateDebugCallback(*instance);
     gpu_device_open(this, u32(window.type), index);
+    // C++'s functions for the device, and who ends it.
+    const vk::Device made = device.release();
+    if (!made) return;
+    VULKAN_HPP_DEFAULT_DISPATCHER.init(made);
+    device = vk::UniqueDevice{made, {nullptr, VULKAN_HPP_DEFAULT_DISPATCHER}};
 }
 Instance::~Instance() {
     ImGui::Core::Shutdown(GetDevice());
