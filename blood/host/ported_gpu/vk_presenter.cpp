@@ -94,8 +94,9 @@ Presenter::Presenter(Frontend::WindowSDL &window_, AmdGpu::Liverpool *liverpool_
     world.set_queue = [](void *scheduler, VkQueue queue) noexcept { On(scheduler).SetExecutionQueue(queue); };
     world.queue = [](void *scheduler) noexcept -> VkQueue { return On(scheduler).ExecutionQueue(); };
     world.later = [](void *scheduler, u64 at_once, void (*function)(const u64 *), const u64 *words) noexcept {
-        const auto run = [function, copy = std::array{words[0], words[1], words[2], words[3]}] { function(copy.data()); };
-        at_once ? On(scheduler).DeferPriorityOperation(run) : On(scheduler).DeferOperation(run);
+        // Moved in: a UniqueFunction made of a variable only keeps a reference to it.
+        auto run = [function, copy = std::array{words[0], words[1], words[2], words[3]}] { function(copy.data()); };
+        at_once ? On(scheduler).DeferPriorityOperation(std::move(run)) : On(scheduler).DeferOperation(std::move(run));
     };
 
     world.display = [](u64 address, u64 *out) noexcept -> u64 {

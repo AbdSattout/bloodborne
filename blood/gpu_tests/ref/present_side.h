@@ -218,7 +218,7 @@ struct Scheduler {
     u32 number;
     u64 tick = 1, begun = 0;
     vk::Queue on = VkQueue(0x960);
-    std::deque<std::function<void()>> later[2];
+    std::deque<Common::UniqueFunction<void>> later[2];
     explicit Scheduler(const Instance &, bool threaded = false) : number{++count} { NOTE("scheduler %u, %d", number, threaded); }
     ~Scheduler() { Run(0); Run(1); NOTE("no scheduler %u", number); --count; }
     struct Work {
@@ -252,8 +252,9 @@ struct Scheduler {
     void Finish() { NOTE("scheduler %u finishes", number); Next(); Run(1); Run(0); }
     void SetExecutionQueue(vk::Queue q) { if (on != q) NOTE("scheduler %u on %llx", number, u64(VkQueue(q))); on = q; }
     vk::Queue ExecutionQueue() const { return on; }
-    void DeferOperation(auto f) { later[0].push_back(std::move(f)); }
-    void DeferPriorityOperation(auto f) { later[1].push_back(std::move(f)); }
+    // As the real one takes it: made of a variable, it keeps a reference to that.
+    void DeferOperation(Common::UniqueFunction<void> &&f) { later[0].push_back(std::move(f)); }
+    void DeferPriorityOperation(Common::UniqueFunction<void> &&f) { later[1].push_back(std::move(f)); }
 };
 
 struct Runtime {
