@@ -1,0 +1,317 @@
+/// Which parts of which buffers and images were read or written since the last barrier, so that the next command knows
+/// whether it needs one. 32 red-black trees for what was read and 32 for what was written, chosen by the resource's
+/// number; from DXVK. The whole of vk_barrier_tracker.cpp.
+///
+/// For other pieces: `t` is the address of a `Vulkan::BarrierTracker` (TRACKER_BYTES), C++'s or one's own. A range is a
+/// resource (any number of its own) and its first and last byte, both included.
+///
+///     gpu.tracker_new(t)
+///     if gpu.tracker_find(t, resource, first, last, gpu.TRACK_WRITE) { ...; gpu.tracker_clear(t) }   // a barrier is due
+///     gpu.tracker_insert(t, resource, first, last, gpu.TRACK_READ)
+///     gpu.tracker_free(t)
+///
+/// One thread at a time.
+namespace gpu
+
+pub const TRACK_READ: u32 = 1
+pub const TRACK_WRITE: u32 = 2
+const TRACKER_TREES: u32 = 32
+
+// A node's header: bit 0 red, then 21 bits each for the left child, the right child and the parent.
+const TRACKER_RED: u64 = 1
+const TRACKER_LEFT: u64 = 1
+const TRACKER_RIGHT: u64 = 22
+const TRACKER_PARENT: u64 = 43
+const TRACKER_NODE_INDEX: u64 = 0x1f_ffff
+const TRACKER_NODE_RESOURCE: u64 = TRACKER_NODE_ADDRESS_RANGE_RESOURCE
+const TRACKER_NODE_START: u64 = TRACKER_NODE_ADDRESS_RANGE_RANGE_START
+const TRACKER_NODE_END: u64 = TRACKER_NODE_ADDRESS_RANGE_RANGE_END
+
+/// The address of a node. Good until the next `tracker_allocate`.
+@inline @overflow(wrap) priv fn tracker_node(t: u64, i: u32) -> u64 needs { std.Unsafe } { guest.r64(t + TRACKER_NODES) + i.to_u64() * TRACKER_NODE_BYTES }
+/// A link of the node at `n`: TRACKER_LEFT, TRACKER_RIGHT or TRACKER_PARENT. 0 is none.
+@inline @overflow(wrap) priv fn tracker_link(n: u64, which: u64) -> u32 needs { std.Unsafe } { ((guest.r64(n) >> which) & TRACKER_NODE_INDEX).to_u32() }
+@inline @overflow(wrap) priv fn tracker_set_link(n: u64, which: u64, to: u32) needs { std.Unsafe } {
+    guest.w64(n, (guest.r64(n) & ~(TRACKER_NODE_INDEX << which)) | to.to_u64() << which)
+}
+@inline priv fn tracker_red(n: u64) -> bool needs { std.Unsafe } { guest.r64(n) & TRACKER_RED != 0 }
+@inline priv fn tracker_set_red(n: u64, red: bool) needs { std.Unsafe } { guest.w64(n, (guest.r64(n) & ~TRACKER_RED) | (if red { TRACKER_RED } else { 0 })) }
+@inline priv fn tracker_set_range(n: u64, resource: u64, start: u64, end: u64) needs { std.Unsafe } {
+    guest.w64(n + TRACKER_NODE_RESOURCE, resource)
+    guest.w64(n + TRACKER_NODE_START, start)
+    guest.w64(n + TRACKER_NODE_END, end)
+}
+@inline priv fn tracker_overlaps(n: u64, resource: u64, start: u64, end: u64) -> bool needs { std.Unsafe } {
+    guest.r64(n + TRACKER_NODE_RESOURCE) == resource && guest.r64(n + TRACKER_NODE_END) >= start && guest.r64(n + TRACKER_NODE_START) <= end
+}
+/// The child of the node at `n` on whose side a range lies that does not overlap it.
+@inline priv fn tracker_side(n: u64, resource: u64, start: u64) -> u64 needs { std.Unsafe } {
+    // Without a branch: no processor could guess it.
+    let r = guest.r64(n + TRACKER_NODE_RESOURCE)
+    let after = if r < resource { TRACKER_RIGHT } else { TRACKER_LEFT }
+    let same = if guest.r64(n + TRACKER_NODE_START) < start { TRACKER_RIGHT } else { TRACKER_LEFT }
+    if r == resource { same } else { after }
+}
+
+@inline @overflow(wrap) priv fn tracker_root(resource: u64, access: u32) -> u32 {
+    let hash = resource * 93887
+    hash ^= hash >> 16
+    1 + (hash % TRACKER_TREES.to_u64()).to_u32() + (if access == TRACK_WRITE { TRACKER_TREES } else { 0 })
+}
+@inline @overflow(wrap) priv fn tracker_bit(root: u32) -> u64 { 1u64 << (root - 1).to_u64() }
+
+@overflow(wrap) pub fn tracker_new(t: u64) needs { guest.Sys } {
+    let _ = guest.Kernel.fill(t, 0, TRACKER_BYTES)
+    // Node 0 is none, then the trees' roots.
+    let bytes = (1 + 2 * TRACKER_TREES.to_u64()) * TRACKER_NODE_BYTES
+    let _ = guest.Kernel.fill(vector_push(t + TRACKER_NODES, bytes), 0, bytes)
+}
+
+pub fn tracker_free(t: u64) needs { guest.Sys } {
+    vector_free(t + TRACKER_NODES)
+    vector_free(t + TRACKER_FREE)
+}
+
+/// Whether any of the range was accessed this way.
+pub fn tracker_find(t: u64, resource: u64, start: u64, end: u64, access: u32) -> bool needs { std.Unsafe } {
+    tracker_find_node(t, resource, start, end, tracker_root(resource, access)) != 0
+}
+
+@inline pub fn tracker_is_empty(t: u64) -> bool needs { std.Unsafe } { guest.r64(t + TRACKER_ROOT_MASK_VALID) == 0 }
+
+@overflow(wrap) pub fn tracker_insert(t: u64, resource: u64, start: u64, end: u64, access: u32) needs { guest.Sys } {
+    let root = tracker_root(resource, access)
+    let found = tracker_insert_node(t, resource, start, end, root)
+    if found == 0 { return }
+    let n = tracker_node(t, found)
+    let n_start = guest.r64(n + TRACKER_NODE_START)
+    let n_end = guest.r64(n + TRACKER_NODE_END)
+    if n_start <= start && n_end >= end { return }
+    // Is it the only node the range touches? Then that one grows.
+    let others = start < n_start && tracker_find_node(t, resource, start, n_start - 1, root) != 0
+    if end > n_end && !others { others = tracker_find_node(t, resource, n_end + 1, end, root) != 0 }
+    if !others {
+        guest.w64(n + TRACKER_NODE_START, std.num.min(n_start, start))
+        guest.w64(n + TRACKER_NODE_END, std.num.max(n_end, end))
+        return
+    }
+    // Several: one node instead of them all.
+    let first = start
+    let last = end
+    while found != 0 {
+        let n = tracker_node(t, found)
+        first = std.num.min(first, guest.r64(n + TRACKER_NODE_START))
+        last = std.num.max(last, guest.r64(n + TRACKER_NODE_END))
+        tracker_remove_node(t, found, root)
+        found = tracker_find_node(t, resource, start, end, root)
+    }
+    let _ = tracker_insert_node(t, resource, first, last, root)
+}
+
+@overflow(wrap) pub fn tracker_clear(t: u64) needs { guest.Sys } {
+    guest.w64(t + TRACKER_ROOT_MASK_VALID, 0)
+    let left = guest.r64(t + TRACKER_ROOT_MASK_SUBTREE)
+    while left != 0 {
+        // A tree goes to the free nodes as a whole: whoever takes its top frees what hangs below.
+        let root = tracker_node(t, std.u64.trailing_zeros(left).to_u32() + 1)
+        if guest.r64(root) != 0 {
+            tracker_give_back(t, tracker_link(root, TRACKER_LEFT))
+            tracker_give_back(t, tracker_link(root, TRACKER_RIGHT))
+            guest.w64(root, 0)
+        }
+        left &= left - 1
+    }
+    guest.w64(t + TRACKER_ROOT_MASK_SUBTREE, 0)
+}
+
+/// Moves the vector of nodes when it is full.
+@overflow(wrap) priv fn tracker_allocate(t: u64) -> u32 needs { guest.Sys } {
+    let end = vector_end(t + TRACKER_FREE)
+    if end != vector_begin(t + TRACKER_FREE) {
+        let i = guest.r32(end - 4)
+        guest.w64(t + TRACKER_FREE + 8, end - 4)
+        let n = tracker_node(t, i)
+        tracker_give_back(t, tracker_link(n, TRACKER_LEFT))
+        tracker_give_back(t, tracker_link(n, TRACKER_RIGHT))
+        guest.w64(n, 0)
+        return i
+    }
+    let i = (vector_bytes(t + TRACKER_NODES) / TRACKER_NODE_BYTES).to_u32()
+    let n = vector_push(t + TRACKER_NODES, TRACKER_NODE_BYTES)
+    guest.w64(n, 0)
+    tracker_set_range(n, 0, 0, 0)
+    i
+}
+
+@inline priv fn tracker_give_back(t: u64, i: u32) needs { guest.Sys } { if i != 0 { guest.w32(vector_push(t + TRACKER_FREE, 4), i) } }
+
+@inline @overflow(wrap) priv fn tracker_find_node(t: u64, resource: u64, start: u64, end: u64, root: u32) -> u32 needs { std.Unsafe } {
+    if guest.r64(t + TRACKER_ROOT_MASK_VALID) & tracker_bit(root) == 0 { return 0 }
+    let i = root
+    while i != 0 {
+        let n = tracker_node(t, i)
+        if tracker_overlaps(n, resource, start, end) { return i }
+        i = tracker_link(n, tracker_side(n, resource, start))
+    }
+    0
+}
+
+/// Returns the node that is in the way, or 0 when the range is in the tree.
+@overflow(wrap) priv fn tracker_insert_node(t: u64, resource: u64, start: u64, end: u64, root: u32) -> u32 needs { guest.Sys } {
+    let bit = tracker_bit(root)
+    let valid = guest.r64(t + TRACKER_ROOT_MASK_VALID)
+    if valid & bit == 0 {
+        guest.w64(t + TRACKER_ROOT_MASK_VALID, valid | bit)
+        let n = tracker_node(t, root)
+        guest.w64(n, 0)
+        tracker_set_range(n, resource, start, end)
+        return 0
+    }
+    let parent = root
+    let side = TRACKER_LEFT
+    loop {
+        let p = tracker_node(t, parent)
+        if tracker_overlaps(p, resource, start, end) { return parent }
+        side = tracker_side(p, resource, start)
+        let child = tracker_link(p, side)
+        if child == 0 { break }
+        parent = child
+    }
+    let i = tracker_allocate(t)
+    tracker_set_link(tracker_node(t, parent), side, i)
+    let n = tracker_node(t, i)
+    tracker_set_red(n, true)
+    tracker_set_link(n, TRACKER_PARENT, parent)
+    tracker_set_range(n, resource, start, end)
+    // A red root means that nodes were removed and the tree is no longer balanced.
+    if parent != root && !tracker_red(tracker_node(t, root)) { tracker_balance(t, i, root) }
+    guest.w64(t + TRACKER_ROOT_MASK_SUBTREE, guest.r64(t + TRACKER_ROOT_MASK_SUBTREE) | bit)
+    0
+}
+
+@overflow(wrap) priv fn tracker_remove_node(t: u64, i: u32, root: u32) needs { guest.Sys } {
+    let n = tracker_node(t, i)
+    let l = tracker_link(n, TRACKER_LEFT)
+    let r = tracker_link(n, TRACKER_RIGHT)
+    if l != 0 && r != 0 {
+        // The smallest node on the right takes its place and is removed instead.
+        let least = r
+        loop {
+            let next = tracker_link(tracker_node(t, least), TRACKER_LEFT)
+            if next == 0 { break }
+            least = next
+        }
+        let m = tracker_node(t, least)
+        tracker_set_range(n, guest.r64(m + TRACKER_NODE_RESOURCE), guest.r64(m + TRACKER_NODE_START), guest.r64(m + TRACKER_NODE_END))
+        tracker_remove_node(t, least, root)
+        return
+    }
+    // Removing is very rare, so the tree is not balanced again: a red root says so until the next clear.
+    if !tracker_red(n) && i != root { tracker_set_red(tracker_node(t, root), true) }
+    let child = std.num.max(l, r)
+    if child != 0 {
+        // The child moves here, so that the root needs no care.
+        let c = tracker_node(t, child)
+        let cl = tracker_link(c, TRACKER_LEFT)
+        let cr = tracker_link(c, TRACKER_RIGHT)
+        tracker_set_link(n, TRACKER_LEFT, cl)
+        tracker_set_link(n, TRACKER_RIGHT, cr)
+        if i != root { tracker_set_red(n, tracker_red(c)) }
+        tracker_set_range(n, guest.r64(c + TRACKER_NODE_RESOURCE), guest.r64(c + TRACKER_NODE_START), guest.r64(c + TRACKER_NODE_END))
+        if cl != 0 { tracker_set_link(tracker_node(t, cl), TRACKER_PARENT, i) }
+        if cr != 0 { tracker_set_link(tracker_node(t, cr), TRACKER_PARENT, i) }
+        guest.w64(c, 0)
+        tracker_give_back(t, child)
+    } else if i != root {
+        let p = tracker_node(t, tracker_link(n, TRACKER_PARENT))
+        tracker_set_link(p, if tracker_link(p, TRACKER_RIGHT) == i { TRACKER_RIGHT } else { TRACKER_LEFT }, 0)
+        guest.w64(n, 0)
+        tracker_give_back(t, i)
+    } else {
+        let others = ~tracker_bit(root)
+        guest.w64(t + TRACKER_ROOT_MASK_SUBTREE, guest.r64(t + TRACKER_ROOT_MASK_SUBTREE) & others)
+        guest.w64(t + TRACKER_ROOT_MASK_VALID, guest.r64(t + TRACKER_ROOT_MASK_VALID) & others)
+    }
+}
+
+/// After an insertion. Rotations keep the node they turn around in its place, so the root stays the root.
+priv fn tracker_balance(t: u64, from: u32, root: u32) needs { std.Unsafe } {
+    let i = from
+    while i != root {
+        let n = tracker_node(t, i)
+        let p = tracker_node(t, tracker_link(n, TRACKER_PARENT))
+        if !tracker_red(p) { break }
+        let g = tracker_node(t, tracker_link(p, TRACKER_PARENT))
+        // The side of the grandparent on which the parent is, and the other.
+        let right = tracker_link(g, TRACKER_RIGHT) == tracker_link(n, TRACKER_PARENT)
+        let same = if right { TRACKER_RIGHT } else { TRACKER_LEFT }
+        let other = if right { TRACKER_LEFT } else { TRACKER_RIGHT }
+        let uncle = tracker_link(g, other)
+        let u = tracker_node(t, uncle)
+        if uncle != 0 && tracker_red(u) {
+            tracker_set_red(g, true)
+            tracker_set_red(u, false)
+            tracker_set_red(p, false)
+            i = tracker_link(p, TRACKER_PARENT)
+        } else {
+            if tracker_link(p, other) == i { tracker_rotate(t, tracker_link(n, TRACKER_PARENT), root, other) }
+            tracker_set_red(p, false)
+            tracker_set_red(g, true)
+            tracker_rotate(t, tracker_link(p, TRACKER_PARENT), root, same)
+        }
+    }
+    tracker_set_red(tracker_node(t, root), false)
+}
+
+/// Turns the tree at `i` so that its child on the side `from` comes up: to the left for TRACKER_RIGHT. The two nodes trade
+/// their ranges instead of their places.
+@inline priv fn tracker_rotate(t: u64, i: u32, root: u32, from: u64) needs { std.Unsafe } {
+    let to = if from == TRACKER_RIGHT { TRACKER_LEFT } else { TRACKER_RIGHT }
+    let n = tracker_node(t, i)
+    let stays = tracker_link(n, to)
+    let moves = tracker_link(n, from)
+    let m = tracker_node(t, moves)
+    let near = tracker_link(m, to)
+    let far = tracker_link(m, from)
+    // Node 0 may be written here; nobody reads it.
+    tracker_set_link(tracker_node(t, stays), TRACKER_PARENT, moves)
+    let red = tracker_red(m)
+    tracker_set_red(m, tracker_red(n))
+    tracker_set_link(m, to, stays)
+    tracker_set_link(m, from, near)
+    tracker_set_link(tracker_node(t, far), TRACKER_PARENT, i)
+    tracker_set_red(n, red && i != root)
+    tracker_set_link(n, to, moves)
+    tracker_set_link(n, from, far)
+    for f in 1u64..4 {
+        let kept = guest.r64(n + f * 8)
+        guest.w64(n + f * 8, guest.r64(m + f * 8))
+        guest.w64(m + f * 8, kept)
+    }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_tracker_new")
+pub fn tracker_new_c(t: u64) { provide { std.Unsafe } { provide { guest.Os } { tracker_new(t) } } }
+/// `range`: C++'s `AddressRange`, the resource, the first and the last byte.
+@target(os: "windows")
+@c_fn("bb_gpu_tracker_find")
+pub fn tracker_find_c(t: u64, range: u64, access: u32) -> u32 {
+    provide { std.Unsafe } { if tracker_find(t, guest.r64(range), guest.r64(range + 8), guest.r64(range + 16), access) { 1 } else { 0 } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_tracker_insert")
+pub fn tracker_insert_c(t: u64, range: u64, access: u32) {
+    provide { std.Unsafe } { provide { guest.Os } { tracker_insert(t, guest.r64(range), guest.r64(range + 8), guest.r64(range + 16), access) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_tracker_clear")
+pub fn tracker_clear_c(t: u64) { provide { std.Unsafe } { provide { guest.Os } { tracker_clear(t) } } }
+
+@target(os: "windows")
+pub shareable extern service TrackerOwn {
+    @c_symbol("bb_gpu_tracker_new") fn new() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_tracker_find") fn find() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_tracker_insert") fn insert() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_tracker_clear") fn clear() -> std.ffi.CFn<u64>;
+}
