@@ -1,0 +1,238 @@
+/// `sceNpLookup`, from a player's online id to the account: from np/np_utility/np_utility.cpp. The server answers on the
+/// client's reader thread (`lookup_found`), and the game polls.
+///
+/// One lock guards it all, and no C++ is called with it held: `NpHandler` answers with its own locks held.
+namespace net
+
+const LOOKUP_INVALID: u32 = 0x8055_0704
+const LOOKUP_TOO_MANY: u32 = 0x8055_0706
+const LOOKUP_ABORTED: u32 = 0x8055_0707
+const LOOKUP_MISSING: u32 = 0x8055_070c
+const LOOKUP_INVALID_ID: u32 = 0x8055_070e
+const LOOKUP_USED: u32 = 0x8055_0711
+const LOOKUP_RUNNING: u32 = 1
+
+const LOOKUP_LOCK: u64 = V_UTILITY + 0
+/// The last number of a context, and of a request.
+const LOOKUP_LAST_CONTEXT: u64 = V_UTILITY + 8
+const LOOKUP_LAST_REQUEST: u64 = V_UTILITY + 12
+const LOOKUP_MOST: u64 = 32
+/// 32 contexts: the number, 0 for a free place, and the local user.
+const LOOKUP_CONTEXTS: u64 = V_UTILITY + 0x100
+/// 32 requests on the heap, or 0.
+const LOOKUP_REQUESTS: u64 = V_UTILITY + 0x200
+
+// A request. The table has it, and the question on its way to the server.
+const LK_HOLDERS: u64 = 0
+const LK_ID: u64 = 4
+const LK_CONTEXT: u64 = 8
+const LK_ASKED: u64 = 12
+const LK_STOPPED: u64 = 16
+/// Whether there is a result. The first one stays.
+const LK_DONE: u64 = 20
+const LK_RESULT: u64 = 24
+/// Where the game wants the answer.
+const LK_TO: u64 = 32
+const LK_BYTES: u64 = 40
+
+@target(os: "windows")
+@c_fn("bb_net_lookup_found")
+pub fn lookup_found_c(request: u64, result: u32, name: u64, n: u64) { provide { std.Unsafe } { provide { guest.Os } { lookup_found(request, result, name, n) } } }
+@target(os: "windows")
+@c_fn("bb_net_lookup_context")
+pub fn lookup_context_c(id: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os, ManagerOwn } { lookup_context(id) } } }
+@target(os: "windows")
+@c_fn("bb_net_lookup_context_end")
+pub fn lookup_context_end_c(id: i32) -> u32 { provide { std.Unsafe } { provide { guest.Os } { lookup_context_end(id) } } }
+@target(os: "windows")
+@c_fn("bb_net_lookup_create")
+pub fn lookup_create_c(context: i32, parameter: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { lookup_create(context) } } }
+@target(os: "windows")
+@c_fn("bb_net_lookup_delete")
+pub fn lookup_delete_c(id: i32) -> u32 { provide { std.Unsafe } { provide { guest.Os } { lookup_delete(id) } } }
+@target(os: "windows")
+@c_fn("bb_net_lookup_abort")
+pub fn lookup_abort_c(id: i32) -> u32 { provide { std.Unsafe } { provide { guest.Os } { lookup_abort(id) } } }
+@target(os: "windows")
+@c_fn("bb_net_lookup_id")
+pub fn lookup_id_c(id: i32, online_id: u64, to: u64, option: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os, ManagerOwn } { lookup_id(id, online_id, to, option) } } }
+@target(os: "windows")
+@c_fn("bb_net_lookup_poll")
+pub fn lookup_poll_c(id: i32, result: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { lookup_poll(id, result) } } }
+
+priv fn lookup_log(level: u32, at: str, message: str) needs { guest.Sys } { log(level, "Lib.NpUtility", "np_utility.cpp:$at", message) }
+
+/// The context's place, or 0.
+priv fn lookup_context_at(id: i32) -> u64 needs { guest.Sys } {
+    for i in 0..LOOKUP_MOST { let c = LOOKUP_CONTEXTS + i * 8; if id > 0 && guest.ri32(c) == id { return c } }
+    0
+}
+/// The place of the request in the table, or 0.
+priv fn lookup_place(id: i32) -> u64 needs { guest.Sys } {
+    for i in 0..LOOKUP_MOST {
+        let at = LOOKUP_REQUESTS + i * 8
+        let q = guest.r64(at)
+        if q != 0 && guest.ri32(q + LK_ID) == id { return at }
+    }
+    0
+}
+priv fn lookup_finish(q: u64, result: u32) needs { guest.Sys } {
+    if guest.r32(q + LK_DONE) != 0 { return }
+    guest.w32(q + LK_RESULT, result)
+    guest.w32(q + LK_DONE, 1)
+}
+priv fn lookup_let_go(q: u64) needs { guest.Sys } {
+    let left = guest.r32(q + LK_HOLDERS) - 1
+    guest.w32(q + LK_HOLDERS, left)
+    if left == 0 { guest.Kernel.free(q) }
+}
+
+pub fn lookup_context(id: u64) -> u32 needs { ManagerSys } {
+    if id == 0 { lookup_log(LOG_ERROR, "43 sceNpLookupCreateTitleCtx", "selfNpId is null"); return LOOKUP_MISSING }
+    let user = ManagerOwn.user_of(id + NP_ID_HANDLE)
+    guest.Kernel.lock(LOOKUP_LOCK)
+    defer { guest.Kernel.unlock(LOOKUP_LOCK) }
+    for i in 0..LOOKUP_MOST {
+        let c = LOOKUP_CONTEXTS + i * 8
+        if guest.r32(c) != 0 { continue }
+        let n = guest.r32(LOOKUP_LAST_CONTEXT) + 1
+        guest.w32(LOOKUP_LAST_CONTEXT, n)
+        guest.w32(c, n)
+        guest.wi32(c + 4, user)
+        lookup_log(LOG_INFO, "56 sceNpLookupCreateTitleCtx", "id=$n userId=$user onlineId='${np_text(id + NP_ID_HANDLE, NP_NAME_MOST)}'")
+        return n
+    }
+    lookup_log(LOG_ERROR, "48 sceNpLookupCreateTitleCtx", "too many title contexts ($LOOKUP_MOST)")
+    LOOKUP_TOO_MANY
+}
+
+/// Its requests go with it.
+pub fn lookup_context_end(id: i32) -> u32 needs { guest.Sys } {
+    guest.Kernel.lock(LOOKUP_LOCK)
+    defer { guest.Kernel.unlock(LOOKUP_LOCK) }
+    let c = lookup_context_at(id)
+    if c == 0 { lookup_log(LOG_ERROR, "76 sceNpLookupDeleteTitleCtx", "Invalid titleCtxId $id"); return LOOKUP_INVALID_ID }
+    for i in 0..LOOKUP_MOST {
+        let at = LOOKUP_REQUESTS + i * 8
+        let q = guest.r64(at)
+        if q == 0 || guest.ri32(q + LK_CONTEXT) != id { continue }
+        lookup_finish(q, LOOKUP_ABORTED)
+        guest.w64(at, 0)
+        lookup_let_go(q)
+    }
+    guest.w32(c, 0)
+    lookup_log(LOG_INFO, "88 sceNpLookupDeleteTitleCtx", "id=$id")
+    0
+}
+
+pub fn lookup_create(context: i32) -> u32 needs { guest.Sys } {
+    guest.Kernel.lock(LOOKUP_LOCK)
+    defer { guest.Kernel.unlock(LOOKUP_LOCK) }
+    if lookup_context_at(context) == 0 { lookup_log(LOG_ERROR, "99 CreateLookupRequest", "Invalid titleCtxId $context"); return LOOKUP_INVALID_ID }
+    for i in 0..LOOKUP_MOST {
+        let at = LOOKUP_REQUESTS + i * 8
+        if guest.r64(at) != 0 { continue }
+        let n = guest.r32(LOOKUP_LAST_REQUEST) + 1
+        guest.w32(LOOKUP_LAST_REQUEST, n)
+        let q = guest.Kernel.calloc(1, LK_BYTES)
+        guest.w32(q + LK_HOLDERS, 1)
+        guest.w32(q + LK_ID, n)
+        guest.wi32(q + LK_CONTEXT, context)
+        guest.w64(at, q)
+        lookup_log(LOG_INFO, "112 CreateLookupRequest", "id=$n titleCtxId=$context async=true")
+        return n
+    }
+    lookup_log(LOG_ERROR, "103 CreateLookupRequest", "too many requests ($LOOKUP_MOST)")
+    LOOKUP_TOO_MANY
+}
+
+pub fn lookup_delete(id: i32) -> u32 needs { guest.Sys } {
+    guest.Kernel.lock(LOOKUP_LOCK)
+    defer { guest.Kernel.unlock(LOOKUP_LOCK) }
+    let at = lookup_place(id)
+    if at == 0 { lookup_log(LOG_ERROR, "129 sceNpLookupDeleteRequest", "Invalid reqId $id"); return LOOKUP_INVALID_ID }
+    let q = guest.r64(at)
+    lookup_finish(q, LOOKUP_ABORTED)
+    guest.w64(at, 0)
+    lookup_let_go(q)
+    lookup_log(LOG_INFO, "138 sceNpLookupDeleteRequest", "reqId=$id")
+    0
+}
+
+pub fn lookup_abort(id: i32) -> u32 needs { guest.Sys } {
+    guest.Kernel.lock(LOOKUP_LOCK)
+    defer { guest.Kernel.unlock(LOOKUP_LOCK) }
+    let at = lookup_place(id)
+    if at == 0 { lookup_log(LOG_ERROR, "148 sceNpLookupAbortRequest", "Invalid reqId $id"); return LOOKUP_INVALID_ID }
+    let q = guest.r64(at)
+    guest.w32(q + LK_STOPPED, 1)
+    lookup_finish(q, LOOKUP_ABORTED)
+    lookup_log(LOG_INFO, "158 sceNpLookupAbortRequest", "reqId=$id")
+    0
+}
+
+/// Asks who `online_id` is. The answer, an OrbisNpId, comes to `to` before the poll says that it is there.
+pub fn lookup_id(id: i32, online_id: u64, to: u64, option: u64) -> u32 needs { ManagerSys } {
+    let at = "sceNpLookupNpId"
+    let name = if online_id == 0 { "(null)" } else { np_text(online_id, NP_NAME_MOST) }
+    lookup_log(LOG_INFO, "169 $at", "reqId=$id onlineId='$name' npId=${np_hex(to)} option=${np_hex(option)}")
+    if option != 0 { lookup_log(LOG_ERROR, "171 $at", "option is not supported (option=${np_hex(option)})"); return LOOKUP_INVALID }
+    if online_id == 0 || to == 0 { lookup_log(LOG_ERROR, "175 $at", "onlineId or npId is null"); return LOOKUP_MISSING }
+    // The bytes as they are, for the server.
+    let copy = guest.Kernel.calloc(1, NP_NAME_MOST + 1)
+    defer { guest.Kernel.free(copy) }
+    let _ = guest.Kernel.copy(copy, online_id, np_text_bytes(online_id, NP_NAME_MOST))
+    let user: i32 = -1
+    let q: u64 = 0
+    let refused = lookup_ask(id, to, mut q, mut user)
+    if refused != 0 { return refused }
+    ManagerOwn.resolve(user, copy, q)
+    0
+}
+/// Marks the request as asked, and holds it for the answer.
+priv fn lookup_ask(id: i32, to: u64, mut request: u64, mut user: i32) -> u32 needs { guest.Sys } {
+    let at = "sceNpLookupNpId"
+    guest.Kernel.lock(LOOKUP_LOCK)
+    defer { guest.Kernel.unlock(LOOKUP_LOCK) }
+    let place = lookup_place(id)
+    if place == 0 { lookup_log(LOG_ERROR, "185 $at", "invalid reqId $id"); return LOOKUP_INVALID_ID }
+    let q = guest.r64(place)
+    if guest.r32(q + LK_STOPPED) != 0 { lookup_log(LOG_ERROR, "197 $at", "reqId $id was aborted"); return LOOKUP_ABORTED }
+    if guest.r32(q + LK_ASKED) != 0 { lookup_log(LOG_ERROR, "201 $at", "reqId $id was already used"); return LOOKUP_USED }
+    guest.w32(q + LK_ASKED, 1)
+    guest.w64(q + LK_TO, to)
+    guest.w32(q + LK_HOLDERS, guest.r32(q + LK_HOLDERS) + 1)
+    let c = lookup_context_at(guest.ri32(q + LK_CONTEXT))
+    if c != 0 { user = guest.ri32(c + 4) }
+    request = q
+    0
+}
+
+/// The answer, once for each question: 0 and the name as the server has it, or an error. The original writes the game's
+/// memory also when the request is aborted or gone by then; here nobody does.
+pub fn lookup_found(q: u64, result: u32, name: u64, n: u64) needs { guest.Sys } {
+    guest.Kernel.lock(LOOKUP_LOCK)
+    defer { guest.Kernel.unlock(LOOKUP_LOCK) }
+    if guest.r32(q + LK_DONE) == 0 {
+        if result == 0 {
+            let to = guest.r64(q + LK_TO)
+            let _ = guest.Kernel.fill(to, 0, NP_ID_BYTES)
+            let _ = guest.Kernel.copy(to + NP_ID_HANDLE, name, if n < NP_NAME_MOST { n } else { NP_NAME_MOST })
+        }
+        lookup_finish(q, result)
+    }
+    lookup_let_go(q)
+}
+
+pub fn lookup_poll(id: i32, result: u64) -> u32 needs { guest.Sys } {
+    guest.Kernel.lock(LOOKUP_LOCK)
+    defer { guest.Kernel.unlock(LOOKUP_LOCK) }
+    let at = lookup_place(id)
+    if at == 0 { lookup_log(LOG_ERROR, "230 sceNpLookupPollAsync", "Invalid reqId $id"); return LOOKUP_INVALID_ID }
+    let q = guest.r64(at)
+    if guest.r32(q + LK_DONE) == 0 { return LOOKUP_RUNNING }
+    let v = guest.r32(q + LK_RESULT)
+    if result != 0 { guest.w32(result, v) }
+    lookup_log(LOG_INFO, "243 sceNpLookupPollAsync", "reqId=$id completed (result=${np_hex(v.to_u64())})")
+    0
+}

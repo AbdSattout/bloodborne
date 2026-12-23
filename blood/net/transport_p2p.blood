@@ -1,0 +1,461 @@
+/// The transport of this game: started when somebody needs it, stopped when the online side ends. Signaling's and
+/// matching's packets, the server that passes packets on, and the game's `ioctl` for the players' keys. From
+/// libraries/net/net_p2p.cpp and net_p2p_ioctl.cpp.
+///
+/// BB_P2P_ADDRESS is the address of this PC that the UDP socket gets, every one if it is not set. 127.0.0.1 keeps
+/// everything on this PC, and Windows then does not ask about its firewall.
+namespace net
+
+const P2P_LOCK: u64 = V_TRANSPORT
+const P2P_NOW: u64 = V_TRANSPORT + 8
+/// The server that passes packets on, for a transport that is still to come.
+const P2P_RELAY: u64 = V_TRANSPORT + 16
+/// Not before this time again, after it could not be started.
+const P2P_RETRY: u64 = V_TRANSPORT + 24
+/// What was last said about that: the error above the port.
+const P2P_FAILED: u64 = V_TRANSPORT + 32
+
+/// When the port is taken, one of the next.
+const P2P_PORTS_MORE: u32 = 16
+
+/// What the rest of the online side in C++ knows (host/ported_net/transport.cpp).
+@target(os: "windows")
+pub shareable extern service P2pCpp {
+    /// Its sockets come from this transport now; 0 for none.
+    fn give(transport: u64) = "bb_net_p2p_give";
+    fn port() -> u32 = "bb_net_p2p_port";
+    fn started(port: u32) = "bb_net_p2p_started";
+    fn stopped(port: u32) = "bb_net_p2p_stopped";
+    fn public_address() -> u32 = "bb_net_p2p_public_address";
+    fn error_name(error: i32, @ptr mut to: [u8], room: u32) -> u32 = "bb_net_p2p_error_name";
+}
+pub bundle P2pSys = { P2pCpp, TransportSys }
+
+priv fn p2p_error_name(error: i32) -> str needs { P2pSys } {
+    let b: [u8; 32] = [0u8; 32]
+    let n = P2pCpp.error_name(error, mut b[0..32], 32)
+    std.text.from_utf8_lossy(b[0..n.to_u64()])
+}
+
+/// "a.b.c.d" as in `sockaddr_in`.
+pub fn p2p_ip(text: str) -> Option<u32> {
+    let ip: u32 = 0
+    let parts: u32 = 0
+    let digits: u32 = 0
+    let part: u32 = 0
+    let b = std.bytes.of_str(text)
+    b.push(0x2e)
+    for c in b {
+        if c == 0x2e {
+            if digits == 0 || part > 255 || parts == 4 { return .None }
+            ip |= part << (8 * parts)
+            parts += 1
+            digits = 0
+            part = 0
+        } else {
+            if c < 0x30 || c > 0x39 || digits == 3 { return .None }
+            part = part * 10 + (c - 0x30).to_u32()
+            digits += 1
+        }
+    }
+    if parts == 4 { .Some(ip) } else { .None }
+}
+
+@inline priv fn p2p_player(ip: u32, port: u32) -> u64 { ip.to_u64() | ((((port & 255) << 8) | (port >> 8)).to_u64() << 32) }
+
+/// Under the lock. Its port, 0 when it cannot.
+priv fn p2p_start() -> u32 needs { P2pSys } {
+    let wanted = P2pCpp.port()
+    let setting = guest.env("BB_P2P_ADDRESS") ?? ""
+    let ip: u32 = 0
+    if setting != "" {
+        let .Some(given) = p2p_ip(setting) else {
+            if guest.r64(P2P_FAILED) != 1 { log(LOG_ERROR, "Lib.Net", "net_p2p.cpp:122 StartLocked", "cannot start P2P: BB_P2P_ADDRESS is no IPv4 address: $setting") }
+            guest.w64(P2P_FAILED, 1)
+            return 0
+        }
+        ip = given
+    }
+    let (t, error) = transport_new(p2p_player(ip, wanted))
+    let more: u32 = 1
+    while t == 0 && error == P2P_ADDR_IN_USE && wanted != 0 && more <= P2P_PORTS_MORE && wanted + more <= 0xffff {
+        let (next, why) = transport_new(p2p_player(ip, wanted + more))
+        t = next
+        error = why
+        more += 1
+    }
+    if t == 0 {
+        let failure = (error.to_u64() << 32) | wanted.to_u64()
+        let known = guest.r64(P2P_FAILED) == failure
+        guest.w64(P2P_FAILED, failure)
+        let level = if known { LOG_DEBUG } else { LOG_ERROR }
+        let line: u32 = if known { 125 } else { 122 }
+        if log_on(level) { log(level, "Lib.Net", "net_p2p.cpp:$line StartLocked", "cannot start P2P on UDP port $wanted: ${p2p_error_name(error)}") }
+        return 0
+    }
+    guest.w64(P2P_FAILED, 0)
+    let port = transport_port(t).to_u32()
+    transport_relay(t, guest.r64(P2P_RELAY))
+    guest.w64(P2P_NOW, t)
+    P2pCpp.give(t)
+    if wanted != 0 && port != wanted {
+        log(LOG_WARNING, "Lib.Net", "net_p2p.cpp:138 StartLocked", "UDP port $wanted is in use (another instance?), P2P transport on UDP port $port instead. Set p2p_port to choose one.")
+    } else {
+        log(LOG_INFO, "Lib.Net", "net_p2p.cpp:140 StartLocked", "P2P transport on UDP port $port")
+    }
+    port
+}
+
+/// The transport, started if there is none, to be dropped afterwards; 0 when it cannot be.
+pub fn p2p_running() -> u64 needs { P2pSys } {
+    guest.Kernel.lock(P2P_LOCK)
+    let started: u32 = 0
+    if guest.r64(P2P_NOW) == 0 {
+        let now = transport_now()
+        if now >= guest.ri64(P2P_RETRY) {
+            started = p2p_start()
+            if started == 0 { guest.wi64(P2P_RETRY, now + 2_000_000_000) }
+        }
+    }
+    let t = guest.r64(P2P_NOW)
+    if t != 0 { transport_keep(t) }
+    guest.Kernel.unlock(P2P_LOCK)
+    if started != 0 { P2pCpp.started(started) }
+    t
+}
+/// Starts it if there is none; whether there is one now.
+pub fn p2p_ensure() -> bool needs { P2pSys } {
+    let t = p2p_running()
+    if t != 0 { transport_drop(t) }
+    t != 0
+}
+/// Sockets that are still open keep the old one until they are closed.
+pub fn p2p_stop() needs { P2pSys } {
+    guest.Kernel.lock(P2P_LOCK)
+    let t = guest.r64(P2P_NOW)
+    let port: u32 = 0
+    guest.w64(P2P_NOW, 0)
+    guest.w64(P2P_RETRY, 0)
+    if t != 0 {
+        port = transport_port(t).to_u32()
+        transport_drop(t)
+    }
+    P2pCpp.give(0)
+    guest.Kernel.unlock(P2P_LOCK)
+    if port == 0 { return }
+    log(LOG_INFO, "Lib.Net", "net_p2p.cpp:249 StopP2P", "P2P transport on UDP port $port stopped")
+    P2pCpp.stopped(port)
+}
+
+pub fn p2p_ready() -> bool needs { guest.Sys } {
+    guest.Kernel.lock(P2P_LOCK)
+    let on = guest.r64(P2P_NOW) != 0
+    guest.Kernel.unlock(P2P_LOCK)
+    on
+}
+/// The UDP port, 0 while there is no transport.
+pub fn p2p_port() -> u16 needs { guest.Sys } {
+    guest.Kernel.lock(P2P_LOCK)
+    let t = guest.r64(P2P_NOW)
+    let port = if t == 0 { 0 } else { transport_port(t) }
+    guest.Kernel.unlock(P2P_LOCK)
+    port
+}
+pub fn p2p_port_wanted() -> u16 needs { P2pSys } { P2pCpp.port().to_u16() }
+/// What the others are told.
+pub fn p2p_port_told() -> u16 needs { P2pSys } {
+    let port = p2p_port()
+    if port != 0 { port } else { p2p_port_wanted() }
+}
+/// Our address on the internet as in `sockaddr_in`, 0 if it is not known.
+pub fn p2p_address_told() -> u32 needs { P2pSys } { P2pCpp.public_address() }
+
+/// The server that passes packets on; none if address or port are 0.
+pub fn p2p_relay(server: u64) needs { guest.Sys } {
+    let player = if server.to_u32() == 0 || (server >> 32) == 0 { 0 } else { server }
+    guest.Kernel.lock(P2P_LOCK)
+    guest.w64(P2P_RELAY, player)
+    if guest.r64(P2P_NOW) != 0 { transport_relay(guest.r64(P2P_NOW), player) }
+    guest.Kernel.unlock(P2P_LOCK)
+}
+pub fn p2p_relay_for(ip: u32) needs { P2pSys } {
+    let t = p2p_running()
+    if t == 0 { return }
+    transport_relay_for(t, ip)
+    transport_drop(t)
+}
+
+/// A packet of signaling, of any channel: its first bytes say which.
+pub fn p2p_send(at: u64, n: u32, player: u64) -> bool needs { P2pSys } {
+    let t = p2p_running()
+    if t == 0 { return false }
+    let error = if at == 0 && n != 0 { P2P_INVAL } else { transport_signaling_send(t, at, n.to_u64(), player) }
+    transport_drop(t)
+    error == P2P_OK
+}
+pub fn p2p_take(channel: u64, to: u64, room: u32) -> Option<TransportTaken> needs { P2pSys } {
+    let t = p2p_running()
+    if t == 0 { return .None }
+    let taken = transport_signaling_take(t, channel, to, room.to_u64())
+    transport_drop(t)
+    taken
+}
+
+// ---- the game's keys
+
+// The record: an address of 16 bytes, then what codec.blood calls an entry.
+const P2P_KEYS_ENTRY: u64 = 16
+const P2P_KEYS_PORT: u64 = 32
+const P2P_KEYS_FLAGS: u64 = 34
+const P2P_KEYS_NUMBER: u64 = 35
+/// 127.0.0.1:3658 gets the default key too.
+const P2P_KEYS_LOOPBACK: u64 = 0x4a0e_0100_007f
+
+const P2P_KEYS_NOENT: i32 = 2
+const P2P_KEYS_FAULT: i32 = 14
+
+priv fn p2p_keys_log(level: u32, line: u32, control: u32, message: str) needs { guest.Sys } {
+    log(level, "Lib.Net", "net_p2p_ioctl.cpp:$line P2PKeyIoctl", "P2P ioctl 0x${std.text.fmt_hex_u64(control.to_u64(), 1)}: $message")
+}
+priv fn p2p_keys_peer(record: u64) -> str needs { std.Unsafe } {
+    let port = (guest.r8(record + 8).to_u32() << 8) | guest.r8(record + 9).to_u32()
+    let text = transport_text(p2p_keys_player(record))
+    if port == 0 { text } else { "$text vport $port" }
+}
+@inline priv fn p2p_keys_player(record: u64) -> u64 needs { std.Unsafe } { guest.r32(record + 4).to_u64() | (guest.r16(record + 2).to_u64() << 32) }
+
+/// The game's `sceNetIoctl` on a socket between players. `port` is the UDP port with its bytes as in `sockaddr_in`. 0 or an
+/// error. Keys are never logged.
+pub fn p2p_keys(port: u16, command: u64, record: u64) -> i32 needs { CodecSys } {
+    let control = command.to_u32()
+    let what = control & 0xff
+    if (control & 0xff00) != 0x5000 { return P2P_INVAL }
+    if control == 0x2000_50c8 { p2p_keys_log(LOG_DEBUG, 66, control, "enable (no-op)"); return P2P_OK }
+    if what == 0xd9 {
+        p2p_keys_log(LOG_DEBUG, 70, control, "communication ID cleared")
+        codec_id_clear()
+        return P2P_OK
+    }
+    if record == 0 { return P2P_KEYS_FAULT }
+    let entry = record + P2P_KEYS_ENTRY
+    if control == 0x8024_50c8 || control == 0x8034_50c8 {
+        let number = guest.r8(record + P2P_KEYS_NUMBER)
+        p2p_keys_log(LOG_DEBUG, 79, control, "keys with id $number removed")
+        codec_keys_remove(number)
+        return P2P_OK
+    }
+    if (what == 0xcb || what == 0xcc) && guest.r8(record + 1) != 2 { return P2P_INVAL }
+    match what {
+        0xc9 => {
+            p2p_keys_log(LOG_DEBUG, 91, control, "default key set (id ${guest.r8(record + P2P_KEYS_NUMBER)})")
+            codec_common_set(CODEC_DEFAULT, entry)
+            codec_key_add(P2P_KEYS_LOOPBACK, entry)
+        },
+        0xca => { let _ = codec_common_get(CODEC_DEFAULT, entry) },
+        0xcb => {
+            let number = guest.r8(record + P2P_KEYS_NUMBER)
+            let flags = guest.r8(record + P2P_KEYS_FLAGS)
+            if log_on(LOG_DEBUG) { p2p_keys_log(LOG_DEBUG, 109, control, "key for peer ${p2p_keys_peer(record)} added (id $number, flags 0x${std.text.fmt_hex_u64(flags.to_u64(), 1)})") }
+            // Without a port of its own it is for ours. The game's record stays as it is.
+            let copy = guest.Kernel.malloc(CODEC_ENTRY_BYTES)
+            if copy == 0 { return P2P_NO_BUFS }
+            let _ = guest.Kernel.copy(copy, entry, CODEC_ENTRY_BYTES)
+            if guest.r16(record + P2P_KEYS_PORT) == 0 { guest.w16(copy + P2P_KEYS_PORT - P2P_KEYS_ENTRY, port) }
+            codec_key_add(p2p_keys_player(record), copy)
+            guest.Kernel.free(copy)
+        },
+        0xcc => {
+            let number = guest.r8(record + P2P_KEYS_NUMBER)
+            let released = codec_key_release(p2p_keys_player(record), entry, number)
+            if log_on(LOG_DEBUG) { p2p_keys_log(LOG_DEBUG, 121, control, "key for peer ${p2p_keys_peer(record)} (id $number) ${if released { "released" } else { "not installed" }}") }
+            return if released { P2P_OK } else { P2P_KEYS_NOENT }
+        },
+        0xcd => {
+            p2p_keys_log(LOG_DEBUG, 125, control, "wildcard key set")
+            codec_common_set(CODEC_WILDCARD, entry)
+        },
+        0xce => { let _ = codec_common_get(CODEC_WILDCARD, entry) },
+        0xcf | 0xd0 => guest.w16(record, port),
+        0xd8 => {
+            p2p_keys_log(LOG_DEBUG, 136, control, "communication ID set")
+            codec_id_set(record)
+        },
+        _ => {
+            p2p_keys_log(LOG_WARNING, 140, control, "unknown command")
+            return P2P_INVAL
+        },
+    }
+    P2P_OK
+}
+
+// ---- for the C++ that still calls it
+
+@target(os: "windows")
+pub shareable extern service TransportOwn {
+    @c_symbol("bb_net_transport_hold") fn hold() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_transport_socket") fn socket() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_transport_ready") fn ready() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_transport_ask") fn ask() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_transport_do") fn act() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_transport_send") fn send() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_transport_take") fn take() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_transport_accept") fn accept() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_transport_peer") fn peer() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_p2p_ask") fn p2p_ask() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_p2p_relay") fn p2p_relay() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_p2p_send") fn p2p_send() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_p2p_take") fn p2p_take() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_p2p_keys") fn p2p_keys() -> std.ffi.CFn<u64>;
+}
+pub fn transport_ports() -> Vec<guest.Port> needs { TransportOwn } {
+    [
+        guest.Port { name: "net_transport_hold", at: TransportOwn.hold().raw() },
+        guest.Port { name: "net_transport_socket", at: TransportOwn.socket().raw() },
+        guest.Port { name: "net_transport_ready", at: TransportOwn.ready().raw() },
+        guest.Port { name: "net_transport_ask", at: TransportOwn.ask().raw() },
+        guest.Port { name: "net_transport_do", at: TransportOwn.act().raw() },
+        guest.Port { name: "net_transport_send", at: TransportOwn.send().raw() },
+        guest.Port { name: "net_transport_take", at: TransportOwn.take().raw() },
+        guest.Port { name: "net_transport_accept", at: TransportOwn.accept().raw() },
+        guest.Port { name: "net_transport_peer", at: TransportOwn.peer().raw() },
+        guest.Port { name: "net_p2p_ask", at: TransportOwn.p2p_ask().raw() },
+        guest.Port { name: "net_p2p_relay", at: TransportOwn.p2p_relay().raw() },
+        guest.Port { name: "net_p2p_send", at: TransportOwn.p2p_send().raw() },
+        guest.Port { name: "net_p2p_take", at: TransportOwn.p2p_take().raw() },
+        guest.Port { name: "net_p2p_keys", at: TransportOwn.p2p_keys().raw() },
+    ]
+}
+
+/// One owner more, or one less.
+@target(os: "windows") @c_fn("bb_net_transport_hold")
+pub fn transport_hold_c(t: u64, more: u32) {
+    provide { std.Unsafe } { provide { guest.Os, Sock, CodecCrypt, StreamCall, TransportSock, TransportCalls } { if more != 0 { transport_keep(t) } else { transport_drop(t) } } }
+}
+/// A new socket of a transport, or with `end` the end of this one.
+@target(os: "windows") @c_fn("bb_net_transport_socket")
+pub fn transport_socket_c(at: u64, stream: u32, end: u32) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, CodecCrypt, StreamCall, TransportSock, TransportCalls } {
+        if end == 0 { return if stream != 0 { transport_stream_new(at) } else { transport_dgram_new(at) } }
+        if stream != 0 { transport_stream_free(at) } else { transport_dgram_free(at) }
+        0
+    } }
+}
+@target(os: "windows") @c_fn("bb_net_transport_ready")
+pub fn transport_ready_c(socket: u64, stream: u32) -> u64 { provide { std.Unsafe } { transport_ready(socket, stream != 0) } }
+/// 0 the port, 1 the protection, 2 what is there, 3 the UDP port, 4 how connecting went.
+@target(os: "windows") @c_fn("bb_net_transport_ask")
+pub fn transport_ask_c(socket: u64, stream: u32, what: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        match what {
+            0 => transport_socket_port(socket, stream != 0).to_u32(),
+            1 => transport_protection(socket, stream != 0),
+            2 => if stream != 0 { transport_stream_events(socket) } else { transport_dgram_events(socket) },
+            3 => transport_port(transport_of(socket, stream != 0)).to_u32(),
+            _ => transport_stream_result(socket).to_u32(),
+        }
+    } }
+}
+/// 0 takes a port, 1 connects, 2 listens, 3 shuts down, 4 protects, 5 closes. The error.
+@target(os: "windows") @c_fn("bb_net_transport_do")
+pub fn transport_do_c(socket: u64, stream: u32, what: u32, player: u64, value: i32) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, CodecCrypt, StreamCall, TransportSock, TransportCalls } {
+        let port = (value & 0xffff).to_u16()
+        match what {
+            0 => return if stream != 0 { transport_stream_bind(socket, port) } else { transport_dgram_bind(socket, port) },
+            1 => return if stream != 0 { transport_stream_connect(socket, player, port) } else { transport_dgram_connect(socket, player, port) },
+            2 => return transport_stream_listen(socket, value),
+            3 => return transport_stream_shutdown(socket, value),
+            4 => transport_protect(socket, stream != 0, (value & 3).to_u32()),
+            _ => if stream != 0 { transport_stream_close(socket) } else { transport_dgram_close(socket) },
+        }
+        P2P_OK
+    } }
+}
+/// `to` is the port, and the protection above it. The number of bytes, and the error above it.
+@target(os: "windows") @c_fn("bb_net_transport_send")
+pub fn transport_send_c(socket: u64, stream: u32, at: u64, n: u64, player: u64, to: u32) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, CodecCrypt, StreamCall, TransportSock, TransportCalls } {
+        let (done, error) = if stream != 0 { transport_stream_send(socket, at, n) } else { transport_dgram_send(socket, at, n, player, (to & 0xffff).to_u16(), to >> 16) }
+        done | (error.to_u64() << 32)
+    } }
+}
+/// Player and port go to `from`, for a datagram.
+@target(os: "windows") @c_fn("bb_net_transport_take")
+pub fn transport_take_c(socket: u64, stream: u32, to: u64, room: u64, peek: u32, from: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, CodecCrypt, StreamCall, TransportSock, TransportCalls } {
+        if stream != 0 {
+            let (n, error) = transport_stream_take(socket, to, room, peek != 0)
+            return n | (error.to_u64() << 32)
+        }
+        let taken = transport_dgram_take(socket, to, room, peek != 0)
+        transport_from_c(from, taken)
+        taken.n | (taken.error.to_u64() << 32)
+    } }
+}
+/// The new socket; or 0, and the error in place of the player.
+@target(os: "windows") @c_fn("bb_net_transport_accept")
+pub fn transport_accept_c(socket: u64, from: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, CodecCrypt, StreamCall, TransportSock, TransportCalls } {
+        let (new, whose) = transport_stream_accept(socket)
+        transport_from_c(from, whose)
+        if new == 0 { guest.w64(from, whose.error.to_u64()) }
+        new
+    } }
+}
+@target(os: "windows") @c_fn("bb_net_transport_peer")
+pub fn transport_peer_c(socket: u64, stream: u32, from: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if stream != 0 {
+            let .Some(peer) = transport_stream_peer(socket) else { return 0 }
+            transport_from_c(from, peer)
+            return 1
+        }
+        let (player, port) = transport_dgram_peer(socket)
+        transport_from_c(from, TransportTaken { player: player, port: port })
+        if port != 0 { 1 } else { 0 }
+    } }
+}
+priv fn transport_from_c(to: u64, t: TransportTaken) needs { std.Unsafe } {
+    guest.w64(to, t.player)
+    guest.w64(to + 8, t.port.to_u64())
+}
+
+/// 0 starts it and says whether it is there, 1 only says so, 2 the port wanted, 3 the port it has, 4 the port to tell, 5 the
+/// address to tell, 6 stops it.
+@target(os: "windows") @c_fn("bb_net_p2p_ask")
+pub fn p2p_ask_c(what: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, CodecCrypt, StreamCall, TransportSock, TransportCalls, P2pCpp } {
+        match what {
+            0 => if p2p_ensure() { 1 } else { 0 },
+            1 => if p2p_ready() { 1 } else { 0 },
+            2 => p2p_port_wanted().to_u32(),
+            3 => p2p_port().to_u32(),
+            4 => p2p_port_told().to_u32(),
+            5 => p2p_address_told(),
+            _ => { p2p_stop(); 0 },
+        }
+    } }
+}
+/// The server that passes packets on, or with `one` an address that needs it.
+@target(os: "windows") @c_fn("bb_net_p2p_relay")
+pub fn p2p_relay_c(player: u64, one: u32) {
+    provide { std.Unsafe } { provide { guest.Os, Sock, CodecCrypt, StreamCall, TransportSock, TransportCalls, P2pCpp } { if one != 0 { p2p_relay_for(player.to_u32()) } else { p2p_relay(player) } } }
+}
+@target(os: "windows") @c_fn("bb_net_p2p_send")
+pub fn p2p_send_c(at: u64, n: u32, player: u64) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, CodecCrypt, StreamCall, TransportSock, TransportCalls, P2pCpp } { if p2p_send(at, n, player) { n.to_i32() } else { -1 } } }
+}
+/// The length, or -1; `address` and `port` may be 0.
+@target(os: "windows") @c_fn("bb_net_p2p_take")
+pub fn p2p_take_c(channel: u32, to: u64, room: u32, address: u64, port: u64) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, CodecCrypt, StreamCall, TransportSock, TransportCalls, P2pCpp } {
+        let .Some(taken) = p2p_take(channel.to_u64(), to, room) else { return -1 }
+        if address != 0 { guest.w32(address, taken.player.to_u32()) }
+        if port != 0 { guest.w16(port, (taken.player >> 32).to_u16()) }
+        taken.n.to_i32()
+    } }
+}
+@target(os: "windows") @c_fn("bb_net_p2p_keys")
+pub fn p2p_keys_c(port: u16, command: u64, record: u64) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os, CodecCrypt, Sock } { p2p_keys(port, command, record) } }
+}

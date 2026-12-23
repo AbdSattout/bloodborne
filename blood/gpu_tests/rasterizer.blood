@@ -1,0 +1,99 @@
+/// The rasterizer's draw path: random draws and dispatches of a made-up game through both sides, each with a whole
+/// rasterizer on a Vulkan device of its own (ref/rasterizer.cpp). Every command and descriptor, the constants that were
+/// copied and the rasterizer's state after each draw must be the same. Then the times of a draw. The Blood side goes
+/// through its glue, so bbhost.dll must have the harness too:
+///
+///     bash host/quick.sh gpuref && BB_GPU_OBJECTS=out/quick-ref/gpu_tests_ref_rasterizer_cpp.o bash host/quick.sh
+///
+/// (and `bash host/quick.sh` again before that DLL goes to anyone). For times that mean something build gpu_tests with
+/// `--lto thin`: without it every read of memory is a call, and a draw takes three times as long. BB_UPSCALER=none leaves the upscaler out,
+/// BB_RASTERIZER_ROUNDS=200 makes it longer, BB_RASTERIZER_FROM=17 starts with that round, BB_RASTERIZER_KIND=0 times
+/// only that kind of draw, BB_RASTERIZER_KEEP=x writes what is compared to x-blood-0.txt and so on. With
+/// BB_TEXTURE_HELPER=1 the rounds through the pipe differ: C++'s helper reads the shader's user data while the next
+/// draw changes it, Blood's has the draw's own.
+namespace gpu_tests
+
+struct RasSide { from: u64, name: str }
+
+priv fn RasSide.call(s: RasSide, name: str, a: u64, b: u64, c: u64) -> u64 needs { Os, std.Unsafe } {
+    let n = std.bytes.of_str("rasterizer_t_$name")
+    n.push(0)
+    let at = Ref.proc(s.from, n)
+    if at == 0 { guest.halt("no rasterizer_t_$name in the ${s.name} DLL: see gpu_tests/rasterizer.blood") }
+    Ref.call(at, a, b, c, 0, 0)
+}
+
+const RAS_AT: u64 = 0x10_4000_0000
+const RAS_BYTES: u64 = 256 << 20
+
+/// The same lines from both; else the first that differs, with those before it.
+priv fn ras_same_log(mut t: Test, ours: str, theirs: str, what: str) needs { Os, std.Unsafe } {
+    t.checks += 1
+    if ours == theirs { return }
+    t.bad += 1
+    if t.bad > 6 { return }
+    let a = ours.split("\n")
+    let b = theirs.split("\n")
+    guest.say("  $what: ${a.len()} and ${b.len()} lines")
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] != b[i] {
+            for k in (if i > 8 { i - 8 } else { 0 })..i { guest.say("          ${a[k]}") }
+            guest.say("    Blood ${a[i]}\n    C++   ${b[i]}")
+            return
+        }
+    }
+}
+
+priv fn ras_number(name: str, normal: u64) -> u64 needs { Os, std.Unsafe } {
+    if guest.env(name) is .Some(v) { std.text.parse_u64(v) ?? normal } else { normal }
+}
+
+pub fn rasterizer_test(mut t: Test) needs { Os, std.Unsafe } {
+    let ours = RasSide { from: Ref.load(bridge.wide("bbhost.dll")), name: "tests' bbhost" }
+    let theirs = RasSide { from: t.reference, name: "original's" }
+    guest.give(runtime.memory_ports())
+    let reserve: u64 = 0
+    let map: u64 = 0
+    for p in runtime.memory_ports() { if p.name == "runtime_memory_reserve" { reserve = p.at } }
+    for i in runtime.memory_imports() { if i.name == "sceKernelMapFlexibleMemory" { map = i.at } }
+    let _ = Ref.call(reserve, 0, 0, 0, 0, 0)
+    let at = room(0x1000)
+    guest.w64(at, RAS_AT)
+    // PROT_READ | PROT_WRITE, MAP_FIXED
+    if Ref.call(map, at, RAS_BYTES, 3, 0x10, 0) & 0xffff_ffff != 0 { guest.halt("cannot map the game's memory") }
+    let _ = theirs.call("open", RAS_AT, RAS_BYTES, 0)
+    let device = ours.call("open", RAS_AT, RAS_BYTES, 0)
+    let _ = Ref.call(gpu.DeviceOwn.ready().raw(), guest.r64(device), guest.r64(device + 8), guest.r64(device + 16), guest.r64(device + 24), guest.r64(device + 32))
+    let _ = theirs.call("ready", 0, 0, 0)
+    let _ = ours.call("ready", 0, 0, 0)
+    let lines: u64 = 0
+    let from = ras_number("BB_RASTERIZER_FROM", 0)
+    for i in from..from + ras_number("BB_RASTERIZER_ROUNDS", 48) {
+        for s in 0u64..2 { let _ = theirs.call("said", s, 0, 0); let _ = ours.call("said", s, 0, 0) }
+        let how = i % 3
+        let _ = theirs.call("round", i, 200, how)
+        let _ = ours.call("round", i, 200, how)
+        for s in 0u64..2 {
+            let a = guest.text(ours.call("said", s, 0, 0))
+            let b = guest.text(theirs.call("said", s, 0, 0))
+            lines += a.split("\n").len()
+            ras_same_log(mut t, a, b, "round $i (${["at once", "waited for", "through the pipe"][how]}), ${if s == 0 { "commands" } else { "state" }}")
+        }
+        if t.bad > 6 { break }
+    }
+    guest.say("  $lines lines compared")
+    if t.bad != 0 { return }
+    let names = ["the same draw again", "a draw with other resources", "the same, prepared by a worker", "with another target every 8 draws", "a dispatch", "a draw handed to the recording thread"]
+    let only = ras_number("BB_RASTERIZER_KIND", ~0u64)
+    for i in 0..names.len() {
+        if only != ~0u64 && only != i { continue }
+        let n: u64 = 256 * ras_number("BB_RASTERIZER_TIMES", 64)
+        let a = ~0u64
+        let b = ~0u64
+        for _ in 0..5 {
+            b = std.num.min(b, theirs.call("time", i, n, 0))
+            a = std.num.min(a, ours.call("time", i, n, 0))
+        }
+        guest.say("  ${names[i]}: Blood ${tenths(a, n)} ns, C++ ${tenths(b, n)} ns")
+    }
+}
