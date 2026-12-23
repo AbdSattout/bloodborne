@@ -1,0 +1,574 @@
+/// What the port draws over the game's picture, with ImGui: the settings menu (overlay_menu.blood), the counter
+/// (overlay_counter.blood), the trophies (overlay_trophies.blood) and, here, the game's text dialog and the warning
+/// about video memory. From shim/bbport_overlay.cpp. The window's thread brings input and texts, the present thread
+/// draws; both use ImGui (overlay_ui.blood) only with OV_LOCK.
+namespace gpu
+
+const OV_LOCK: u64 = V_OVERLAY + 0
+const OV_WARN_LOCK: u64 = V_OVERLAY + 8
+const OV_TROPHY_LOCK: u64 = V_OVERLAY + 16
+const OV_READY: u64 = V_OVERLAY + 24
+pub const OV_OPEN: u64 = V_OVERLAY + 28
+/// Settings changed while the menu is open: saved when it closes.
+const OV_DIRTY: u64 = V_OVERLAY + 32
+/// Which of the pad's buttons that open the menu are down: PAD_...
+const OV_PAD_DOWN: u64 = V_OVERLAY + 36
+/// What opens the menu: SDL's number of the key, or 0, and the pad's buttons, or 0.
+const OV_MENU_KEY: u64 = V_OVERLAY + 40
+const OV_MENU_PAD: u64 = V_OVERLAY + 44
+const OV_LANGUAGE: u64 = V_OVERLAY + 48
+/// The picture's height against 1080 lines, but never below 0.75. 0 before the first frame, when it is 1.
+const OV_SCALE: u64 = V_OVERLAY + 52
+/// The size of the picture.
+const OV_WIDTH: u64 = V_OVERLAY + 56
+const OV_HEIGHT: u64 = V_OVERLAY + 60
+const OV_QUIT_ARMED: u64 = V_OVERLAY + 64
+const OV_TEXT_ACTIVE: u64 = V_OVERLAY + 68
+/// Where the typed line was drawn last: 7 numbers, as C++'s TextArea.
+const OV_TEXT_DRAWN: u64 = V_OVERLAY + 72
+const OV_TEXT_AREA: u64 = V_OVERLAY + 76
+/// The memory in use against the limit; negative for no bar.
+const OV_WARN_FRACTION: u64 = V_OVERLAY + 104
+const OV_WARN_UNTIL: u64 = V_OVERLAY + 112
+// Texts: an address and the length.
+const OV_OPENERS: u64 = V_OVERLAY + 128
+const OV_GPU_NAME: u64 = V_OVERLAY + 144
+const OV_CPU_NAME: u64 = V_OVERLAY + 160
+const OV_PROMPT: u64 = V_OVERLAY + 176
+const OV_TYPED: u64 = V_OVERLAY + 192
+const OV_WARN_HEADLINE: u64 = V_OVERLAY + 208
+const OV_WARN_DETAIL: u64 = V_OVERLAY + 224
+// overlay_trophies.blood has the block from 0x100, overlay_counter.blood that from 0x200.
+/// The structures of one rendering.
+const OV_RENDERING: u64 = V_OVERLAY + 0x1000
+
+/// Windows, SDL and C.
+@target(os: "windows")
+pub shareable extern service OvWin {
+    fn key_named(@ptr name: [u8]) -> u32 = "SDL_GetKeyFromName";
+    fn key_name(key: u32) -> u64 = "SDL_GetKeyName";
+    fn window_of(id: u32) -> u64 = "SDL_GetWindowFromID";
+    fn density(window: u64) -> f32 = "SDL_GetWindowPixelDensity";
+    fn typing(window: u64) -> u8 = "SDL_TextInputActive";
+    fn typing_on(window: u64) -> u8 = "SDL_StartTextInput";
+    fn typing_off(window: u64) -> u8 = "SDL_StopTextInput";
+    fn push_event(event: u64) -> u8 = "SDL_PushEvent";
+
+    fn sound_on(what: u32) -> u32 = "SDL_WasInit";
+    fn sound_error() -> u64 = "SDL_GetError";
+    fn sound_driver() -> u64 = "SDL_GetCurrentAudioDriver";
+    fn sound_open(device: u32, @ptr spec: [u32], callback: u64, user: u64) -> u64 = "SDL_OpenAudioDeviceStream";
+    fn sound_resume(stream: u64) -> u8 = "SDL_ResumeAudioStreamDevice";
+    fn sound_clear(stream: u64) -> u8 = "SDL_ClearAudioStream";
+    fn sound_put(stream: u64, data: u64, bytes: i32) -> u8 = "SDL_PutAudioStreamData";
+    /// 1 while the window is in the background and the player wants silence then.
+    fn muted() -> i32 = "bbgpu_audio_muted";
+    fn sin(x: f32) -> f32 = "sinf";
+    fn exp(x: f32) -> f32 = "expf";
+
+    fn process() -> u64 = "GetCurrentProcess";
+    fn process_id() -> u32 = "GetCurrentProcessId";
+    fn process_times(process: u64, mut created: u64, mut exited: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes";
+    fn system_info(@ptr mut info: [u32]) = "GetSystemInfo";
+    fn memory_status(@ptr mut status: [u64]) -> i32 = "GlobalMemoryStatusEx";
+    fn registry(root: u64, @ptr key: [u16], @ptr value: [u16], flags: u32, kind: u64, @ptr mut data: [u16], mut bytes: u32) -> i32 = "RegGetValueW";
+    fn thread(sec: u64, stack: u64, start: std.ffi.CFn<u64>, arg: u64, flags: u32, id: u64) -> u64 = "CreateThread";
+    fn query_open(source: u64, user: u64, query: u64) -> u32 = "PdhOpenQueryW";
+    fn query_add(query: u64, @ptr path: [u16], user: u64, counter: u64) -> u32 = "PdhAddEnglishCounterW";
+    fn query_collect(query: u64) -> u32 = "PdhCollectQueryData";
+    fn query_values(counter: u64, format: u32, mut bytes: u32, mut count: u32, items: u64) -> u32 = "PdhGetFormattedCounterArrayW";
+}
+pub bundle OvSys = { SettingsSys, OvUi, OvWin }
+
+/// Sizes in the overlay are for 1080 lines, times this.
+priv fn ov_scale() -> f32 needs { std.Unsafe } { let s = guest.rf32(OV_SCALE); if s == 0.0 { 1.0 } else { s } }
+
+/// Keeps a copy of a text at `slot`, in place of the one before.
+priv fn ov_keep(slot: u64, at: u64, n: u64) needs { guest.Sys } {
+    let copy = guest.Kernel.calloc(n + 1, 1)
+    let bytes = if copy == 0 { 0 } else { n }
+    if bytes != 0 { let _ = guest.Kernel.copy(copy, at, bytes) }
+    guest.Kernel.free(guest.r64(slot))
+    guest.w64(slot, copy)
+    guest.w64(slot + 8, bytes)
+}
+priv fn ov_keep_bytes(slot: u64, b: [u8]) needs { guest.Sys } {
+    let at = guest.Kernel.calloc(b.len() + 1, 1)
+    if at == 0 { return }
+    guest.put_bytes(at, b)
+    ov_keep(slot, at, b.len())
+    guest.Kernel.free(at)
+}
+priv fn ov_kept(slot: u64) -> Vec<u8> needs { guest.Sys } { guest.bytes(guest.r64(slot), guest.r64(slot + 8)) }
+
+// What opens the menu (the launcher's Controls page): BB_MENU_KEY, a key's name ("Insert", the default, "F10", ...) or
+// "none"; BB_MENU_PAD, "l3+r3" (the default), "back+start" or "off".
+
+const KEY_INSERT: u32 = 0x4000_0049
+const PAD_BACK: u32 = 1
+const PAD_START: u32 = 2
+const PAD_L3: u32 = 4
+const PAD_R3: u32 = 8
+
+priv fn ov_openers() needs { OvSys } {
+    let key = KEY_INSERT
+    let name = guest.env("BB_MENU_KEY") ?? ""
+    if ov_lower(name) == "none" { key = 0 } else if name != "" {
+        let found = OvWin.key_named(ov_b("$name\0"))
+        if found != 0 { key = found }
+    }
+    let pad = PAD_L3 | PAD_R3
+    let wanted = ov_lower(guest.env("BB_MENU_PAD") ?? "")
+    if wanted == "off" { pad = 0 }
+    if wanted == "back+start" { pad = PAD_BACK | PAD_START }
+    guest.w32(OV_MENU_KEY, key)
+    guest.w32(OV_MENU_PAD, pad)
+    // "Insert / L3+R3", as the window title and the log name it.
+    let text = if key != 0 { guest.text(OvWin.key_name(key)) } else { "" }
+    if pad != 0 {
+        if text != "" { text = "$text / " }
+        text = if pad == PAD_L3 | PAD_R3 { "${text}L3+R3" } else { "${text}Select+Start" }
+    }
+    ov_keep_bytes(OV_OPENERS, ov_b(if text == "" { "the launcher only" } else { text }))
+}
+priv fn ov_lower(s: str) -> str {
+    let b = ov_b(s)
+    for i in 0..b.len() { if b[i] >= 'A' && b[i] <= 'Z' { b[i] += 32 } }
+    std.text.from_utf8_lossy(b)
+}
+
+/// The launcher's language, for the texts about FSR 4.1.
+priv fn ov_language() -> u32 needs { guest.Sys } {
+    let v = ov_b(guest.env("BB_UI_LANGUAGE") ?? "")
+    if v.len() < 2 || v.len() > 2 && v[2] != '-' && v[2] != '_' { return 0 }
+    let codes = FSR41_LANGUAGES
+    for i in 1u32..13 {
+        let code = ov_b(codes[i.to_u64()])
+        if v[0] == code[0] && v[1] == code[1] { return i }
+    }
+    0
+}
+/// One of these texts: FSR41_...
+priv fn ov_fsr41(id: u64) -> str needs { std.Unsafe } { FSR41_TEXTS[guest.r32(OV_LANGUAGE).to_u64() * FSR41_TEXT_COUNT + id].clone() }
+
+// The start.
+
+/// The present thread, once: the context and its Vulkan backend, for `format` and that many images in flight.
+/// `instance` is a Vulkan::Instance; the text at `name` is its graphics card's.
+pub fn overlay_init(instance: u64, name: u64, bytes: u64, format: u32, images: u32) needs { OvSys } {
+    guest.Kernel.lock(OV_LOCK)
+    if guest.r32(OV_READY) == 0 {
+        overlay_context(name, bytes)
+        if OvUi.vulkan_new(instance, format, images) == 0 {
+            guest.say("Overlay: ImGui Vulkan backend init failed")
+            OvUi.end()
+        } else {
+            overlay_ready(clock_ns())
+        }
+    }
+    guest.Kernel.unlock(OV_LOCK)
+}
+pub fn overlay_ready(now: u64) needs { guest.Sys } {
+    guest.w32(OV_READY, 1)
+    ov_trophies_began(now)
+    guest.say("Overlay: menu ready (${std.text.from_utf8_lossy(ov_kept(OV_OPENERS))})")
+}
+
+/// All of it that needs no device.
+pub fn overlay_context(name: u64, bytes: u64) needs { OvSys } {
+    ov_keep(OV_GPU_NAME, name, bytes)
+    ov_openers()
+    guest.w32(OV_LANGUAGE, ov_language())
+    OvUi.new()
+    let io = OvUi.io()
+    // Window positions are not kept.
+    guest.w64(io + UI_IO_INI_FILENAME, 0)
+    // The keyboard and the pad move through the menu.
+    guest.w32(io + UI_IO_CONFIG_FLAGS, guest.r32(io + UI_IO_CONFIG_FLAGS) | 3)
+    guest.w32(io + UI_IO_BACKEND_FLAGS, guest.r32(io + UI_IO_BACKEND_FLAGS) | 1)
+    guest.w64(io + UI_IO_BACKEND_PLATFORM_NAME, guest.cstr("bbport"))
+    let style = OvUi.style()
+    guest.wf32(style + UI_STYLE_WINDOW_ROUNDING, 6.0)
+    guest.wf32(style + UI_STYLE_FRAME_ROUNDING, 4.0)
+    guest.wf32(style + UI_STYLE_GRAB_ROUNDING, 4.0)
+    guest.wf32(style + UI_STYLE_COLORS + UI_COLOR_WINDOW.to_u64() * 16 + 12, 0.92)
+    ov_fonts()
+}
+
+/// DejaVu Sans with the letters of the menu, of its language and of the trophies, then Windows' own fonts: it has no
+/// Hangul, kana or Han characters, and the game's text dialog drew Korean as "?". Letters are drawn as they are needed,
+/// from the first font that has them; a missing file is skipped.
+priv fn ov_fonts() needs { OvSys } {
+    let codes = FSR41_LANGUAGES
+    let menu = ov_cjk(codes[guest.r32(OV_LANGUAGE).to_u64()])
+    OvUi.glyphs(0, 0)
+    for i in 0..FSR41_TEXT_COUNT { OvUi.glyphs_of(ov_b(ov_fsr41(i))) }
+    let trophies = ov_cjk(ov_trophies_read())
+    OvUi.font()
+    let windows = guest.env("WINDIR") ?? ""
+    if windows == "" { return }
+    if menu || trophies {
+        for file in ["msyh.ttc", "YuGothM.ttc", "msgothic.ttc", "malgun.ttf", "msjh.ttc"] {
+            let path = "$windows\\Fonts\\$file"
+            if ov_is_file(path) { let _ = OvUi.font_file(ov_b(path), 0) }
+        }
+    }
+    if menu { return }
+    // Korean first, then Japanese and Chinese, each with a second choice.
+    for choices in [["malgun.ttf", "gulim.ttc"], ["YuGothM.ttc", "msgothic.ttc"], ["msyh.ttc", "simsun.ttc"]] {
+        for file in choices {
+            let path = "$windows\\Fonts\\$file"
+            if ov_is_file(path) && OvUi.font_file(ov_b(path), 1) != 0 {
+                guest.say("Overlay: font $file merged (Korean, Japanese, Chinese text)")
+                break
+            }
+        }
+    }
+}
+priv fn ov_cjk(code: str) -> bool { code == "zh" || code == "ja" || code == "ko" }
+priv fn ov_is_file(path: str) -> bool needs { FilesWin } { FilesWin.attributes(guest.wide(path)) & 0x10 == 0 }
+
+// Input.
+
+priv fn ov_set_open(open: bool) needs { OvSys } {
+    let v = ov_yes(open).to_u32()
+    if guest.swap32(OV_OPEN, v) == v { return }
+    guest.w8(OvUi.io() + UI_IO_MOUSE_DRAW_CURSOR, v.to_u8())
+    if !open && guest.r32(OV_DIRTY) != 0 {
+        guest.w32(OV_DIRTY, 0)
+        settings_save()
+    }
+}
+
+/// ImGui's number for SDL's key, or 0: tab, the arrows, page up and down, home, end, delete, backspace, space, the two
+/// enter keys, escape, then ctrl, shift and alt on both sides.
+priv fn ov_key(key: u32) -> i32 {
+    match key {
+        9 => 512, 0x4000_0050 => 513, 0x4000_004f => 514, 0x4000_0052 => 515, 0x4000_0051 => 516,
+        0x4000_004b => 517, 0x4000_004e => 518, 0x4000_004a => 519, 0x4000_004d => 520,
+        127 => 522, 8 => 523, 32 => 524, 13 => 525, 0x4000_0058 => 627, 27 => 526,
+        0x4000_00e0 => 527, 0x4000_00e4 => 531, 0x4000_00e1 => 528, 0x4000_00e5 => 532, 0x4000_00e2 => 529, 0x4000_00e6 => 533,
+        _ => 0,
+    }
+}
+/// The same for a pad's button: south, east, west, north, back, guide, start, sticks, shoulders, cross.
+const OV_PAD_KEYS: [i32; 15] = [637, 635, 634, 636, 633, 0, 632, 0, 0, 642, 643, 640, 641, 638, 639]
+
+const EVENT_QUIT: u32 = 0x100
+const EVENT_KEY_DOWN: u32 = 0x300
+const EVENT_KEY_UP: u32 = 0x301
+const EVENT_TYPED: u32 = 0x303
+const EVENT_MOTION: u32 = 0x400
+const EVENT_CLICK_DOWN: u32 = 0x401
+const EVENT_CLICK_UP: u32 = 0x402
+const EVENT_WHEEL: u32 = 0x403
+const EVENT_PAD_DOWN: u32 = 0x651
+const EVENT_PAD_UP: u32 = 0x652
+
+/// The window's thread, for each SDL_Event: true when the menu took it.
+pub fn overlay_event(e: u64) -> bool needs { OvSys } {
+    guest.Kernel.lock(OV_LOCK)
+    let taken = guest.r32(OV_READY) != 0 && ov_event(e)
+    guest.Kernel.unlock(OV_LOCK)
+    taken
+}
+priv fn ov_event(e: u64) -> bool needs { OvSys } {
+    let open = guest.r32(OV_OPEN) != 0
+    let kind = guest.r32(e)
+    if kind == EVENT_KEY_DOWN || kind == EVENT_KEY_UP {
+        let key = guest.r32(e + KEY_EVENT_KEY)
+        let down = kind == EVENT_KEY_DOWN
+        let menu = guest.r32(OV_MENU_KEY) != 0 && key == guest.r32(OV_MENU_KEY)
+        if down && guest.r8(e + KEY_EVENT_REPEAT) == 0 && (menu || open && key == 27) {
+            ov_set_open(menu && !open)
+            return true
+        }
+        if !open { return false }
+        let held = guest.r16(e + KEY_EVENT_MOD)
+        OvUi.key(0x1000, ov_yes(held & 0xc0 != 0))
+        OvUi.key(0x2000, ov_yes(held & 3 != 0))
+        OvUi.key(0x4000, ov_yes(held & 0x300 != 0))
+        let k = ov_key(key)
+        if k != 0 { OvUi.key(k, ov_yes(down)) }
+        return true
+    }
+    if kind == EVENT_PAD_DOWN || kind == EVENT_PAD_UP {
+        let button = guest.r8(e + PAD_EVENT_BUTTON)
+        let down = kind == EVENT_PAD_DOWN
+        let bit: u32 = match button { 4 => PAD_BACK, 6 => PAD_START, 7 => PAD_L3, 8 => PAD_R3, _ => 0 }
+        let all = if down { guest.r32(OV_PAD_DOWN) | bit } else { guest.r32(OV_PAD_DOWN) & ~bit }
+        guest.w32(OV_PAD_DOWN, all)
+        let menu = guest.r32(OV_MENU_PAD)
+        if down && menu != 0 && all & menu == menu { ov_set_open(!open); return true }
+        if !open { return false }
+        let k = if button < 15 { OV_PAD_KEYS[button.to_u64()] } else { 0 }
+        if k != 0 { OvUi.key(k, ov_yes(down)) }
+        return true
+    }
+    if !open { return false }
+    match kind {
+        // Typed characters (Ctrl+click on a slider): key events alone erase but do not type. SDL sends them while text
+        // input is on (`overlay_text_input`).
+        EVENT_TYPED => OvUi.typed(guest.r64(e + TEXT_EVENT_TEXT)),
+        EVENT_MOTION => {
+            let window = OvWin.window_of(guest.r32(e + MOTION_EVENT_WINDOW_ID))
+            let density = if window == 0 { 1.0f32 } else { OvWin.density(window) }
+            if !(density > 0.0) { density = 1.0 }
+            OvUi.mouse(guest.rf32(e + MOTION_EVENT_X) * density, guest.rf32(e + MOTION_EVENT_Y) * density)
+        }
+        EVENT_CLICK_DOWN | EVENT_CLICK_UP => {
+            // SDL counts left, middle, right.
+            let button: i32 = match guest.r8(e + CLICK_EVENT_BUTTON) { 1 => 0, 2 => 2, 3 => 1, _ => -1 }
+            if button >= 0 { OvUi.click(button, ov_yes(kind == EVENT_CLICK_DOWN)) }
+        }
+        EVENT_WHEEL => OvUi.wheel(guest.rf32(e + WHEEL_EVENT_X), guest.rf32(e + WHEEL_EVENT_Y)),
+        _ => return false,
+    }
+    true
+}
+
+/// Turns SDL's text input on while the menu edits a value (the window's thread, at each poll).
+pub fn overlay_text_input(window: u64) needs { OvSys } {
+    guest.Kernel.lock(OV_LOCK)
+    let want = guest.r32(OV_READY) != 0 && guest.r32(OV_OPEN) != 0 && guest.r8(OvUi.io() + UI_IO_WANT_TEXT_INPUT) != 0
+    guest.Kernel.unlock(OV_LOCK)
+    if want != (OvWin.typing(window) != 0) { let _ = if want { OvWin.typing_on(window) } else { OvWin.typing_off(window) } }
+}
+
+// A frame.
+
+/// Whether anything is drawn: asked before each frame. It also ends a trophy's message whose time is up, first of all,
+/// which a counter that is on must not skip.
+pub fn overlay_visible(now: u64) -> bool needs { OvSys } {
+    let trophy = ov_trophy_active(now)
+    guest.r32(OV_READY) != 0 && (trophy || overlay_captures() || ov_warning(now) || ov_readouts())
+}
+/// The menu is open or a text is typed: the game gets no input.
+pub fn overlay_captures() -> bool needs { std.Unsafe } { guest.r32(OV_OPEN) != 0 || guest.r32(OV_TEXT_ACTIVE) != 0 }
+
+/// The present thread: draws into `view`, an image of this size in the layout for color attachments.
+pub fn overlay_render(commands: u64, view: u64, width: u32, height: u32) needs { OvSys, vk.Api } {
+    let now = clock_ns()
+    if !overlay_begin(now, width, height) { return }
+    guest.Kernel.lock(OV_LOCK)
+    OvUi.vulkan_frame()
+    overlay_draw(now, width, height)
+    let attachment = OV_RENDERING + 0x100
+    std.ffi.MutPtr.from_raw<vk.RenderingAttachmentInfo>(attachment).write(vk.RenderingAttachmentInfo {
+        image_view: view, image_layout: vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, load_op: vk.ATTACHMENT_LOAD_OP_LOAD, store_op: vk.ATTACHMENT_STORE_OP_STORE })
+    std.ffi.MutPtr.from_raw<vk.RenderingInfo>(OV_RENDERING).write(vk.RenderingInfo {
+        render_area: vk.Rect2D { extent: vk.Extent2D { width: width, height: height } }, layer_count: 1, color_attachment_count: 1, p_color_attachments: attachment })
+    vk.cmd_begin_rendering(commands, OV_RENDERING)
+    OvUi.vulkan_draw(commands)
+    vk.cmd_end_rendering(commands)
+    guest.Kernel.unlock(OV_LOCK)
+}
+/// Notes the size of what is presented, which follows the window, unlike the settings'. False when there is nothing to
+/// draw.
+pub fn overlay_begin(now: u64, width: u32, height: u32) -> bool needs { OvSys } {
+    guest.w32(OV_WIDTH, width)
+    guest.w32(OV_HEIGHT, height)
+    overlay_visible(now)
+}
+/// Everything of a frame up to ImGui's draw data, with the lock.
+pub fn overlay_draw(now: u64, width: u32, height: u32) needs { OvSys } {
+    let io = OvUi.io()
+    guest.wf32(io + UI_IO_DISPLAY_SIZE_X, width.to_f32())
+    guest.wf32(io + UI_IO_DISPLAY_SIZE_Y, height.to_f32())
+    let ms = guest.rf32(OV_LAST_MS)
+    guest.wf32(io + UI_IO_DELTA_TIME, if ms > 0.0 && ms < 1000.0 { ms / 1000.0 } else { 1.0f32 / 60.0f32 })
+    let old = ov_scale()
+    let scale = ov_max(height.to_f32() / 1080.0, 0.75)
+    if std.f32.abs(scale - old) > 0.01 {
+        OvUi.scale_style(scale / old)
+        guest.wf32(OvUi.style() + UI_STYLE_FONT_SCALE_MAIN, scale)
+        guest.wf32(OV_SCALE, scale)
+    }
+    OvUi.frame()
+    if guest.r32(OV_OPEN) != 0 { ov_menu() }
+    if guest.r32(OV_OPEN) == 0 && ov_readouts() { ov_counter() }
+    if guest.r32(OV_TEXT_ACTIVE) != 0 { ov_text_box() }
+    if ov_warning(now) { ov_warning_banner() }
+    ov_trophy_popup(now)
+    OvUi.render()
+}
+
+// The game's text dialog (sceImeDialog): the window takes what is typed, the box only shows it.
+
+pub fn overlay_text_entry(active: bool, prompt: u64, prompt_bytes: u64, text: u64, text_bytes: u64) needs { guest.Sys } {
+    guest.Kernel.lock(OV_LOCK)
+    guest.w32(OV_TEXT_ACTIVE, ov_yes(active).to_u32())
+    ov_keep(OV_PROMPT, prompt, prompt_bytes)
+    ov_keep(OV_TYPED, text, text_bytes)
+    if !active { guest.w32(OV_TEXT_DRAWN, 0) }
+    guest.Kernel.unlock(OV_LOCK)
+}
+/// Writes where the typed line is in the picture: x, y, width, height, the place of the next character from x, and
+/// the picture's size. The list of an input method (Hanja, kanji) goes next to it. False before a dialog was drawn.
+pub fn overlay_text_area(to: u64) -> bool needs { guest.Sys } {
+    guest.Kernel.lock(OV_LOCK)
+    let there = guest.r32(OV_TEXT_ACTIVE) != 0 && guest.r32(OV_TEXT_DRAWN) != 0
+    if there { let _ = guest.Kernel.copy(to, OV_TEXT_AREA, 28) }
+    guest.Kernel.unlock(OV_LOCK)
+    there
+}
+
+priv fn ov_text_box() needs { OvSys } {
+    let v = ov_view()
+    OvUi.next_place(v[0] + v[2] * 0.5, v[1] + v[3] * 0.42, UI_ALWAYS, 0.5, 0.5)
+    OvUi.next_limits(v[2] * 0.32, 0.0, v[2] * 0.8, UI_ANY)
+    OvUi.next_alpha(0.92)
+    let _ = ov_begin("##text_entry", UI_SHOW_ONLY)
+    OvUi.colored(0.85, 0.72, 0.45, ov_kept(OV_PROMPT))
+    OvUi.separator()
+    OvUi.font_scale(1.4)
+    let typed = ov_kept(OV_TYPED)
+    typed.push('_')
+    OvUi.text(typed)
+    let from = OvUi.item(0)
+    let to = OvUi.item(1)
+    let cursor = ov_x(OvUi.text_size(typed[0..typed.len() - 1]))
+    let io = OvUi.io()
+    let area = [ov_x(from), ov_y(from), ov_x(to) - ov_x(from), ov_y(to) - ov_y(from), cursor, guest.rf32(io + UI_IO_DISPLAY_SIZE_X), guest.rf32(io + UI_IO_DISPLAY_SIZE_Y)]
+    for i in 0u64..7 { guest.wf32(OV_TEXT_AREA + i * 4, area[i]) }
+    guest.w32(OV_TEXT_DRAWN, 1)
+    OvUi.font_scale(1.0)
+    OvUi.separator()
+    ov_dim("Keyboard: type, Backspace to erase, Enter = OK, Esc = cancel")
+    ov_dim("Controller: Cross (A) = OK, Circle (B) = cancel")
+    OvUi.close()
+}
+
+// The warning: an amber banner at the top for ten seconds. The player should save before the game runs out of video
+// memory; nothing is stopped.
+
+/// Any thread: replaces a banner that still shows. `fraction` fills a bar, 0 to 1; negative is none.
+pub fn overlay_warn(now: u64, headline: u64, headline_bytes: u64, detail: u64, detail_bytes: u64, fraction: f32) needs { guest.Sys } {
+    guest.Kernel.lock(OV_WARN_LOCK)
+    ov_keep(OV_WARN_HEADLINE, headline, headline_bytes)
+    ov_keep(OV_WARN_DETAIL, detail, detail_bytes)
+    guest.wf32(OV_WARN_FRACTION, fraction)
+    guest.w64(OV_WARN_UNTIL, now + 10_000_000_000)
+    guest.Kernel.unlock(OV_WARN_LOCK)
+}
+priv fn ov_warning(now: u64) -> bool needs { guest.Sys } {
+    guest.Kernel.lock(OV_WARN_LOCK)
+    let on = guest.r64(OV_WARN_HEADLINE + 8) != 0 && now < guest.r64(OV_WARN_UNTIL)
+    guest.Kernel.unlock(OV_WARN_LOCK)
+    on
+}
+priv fn ov_warning_banner() needs { OvSys } {
+    guest.Kernel.lock(OV_WARN_LOCK)
+    let headline = ov_kept(OV_WARN_HEADLINE)
+    let detail = ov_kept(OV_WARN_DETAIL)
+    let fraction = guest.rf32(OV_WARN_FRACTION)
+    guest.Kernel.unlock(OV_WARN_LOCK)
+    let v = ov_view()
+    let scale = ov_scale()
+    OvUi.next_place(v[0] + v[2] * 0.5, v[1] + 24.0 * scale, UI_ALWAYS, 0.5, 0.0)
+    OvUi.next_alpha(0.92)
+    OvUi.color(UI_COLOR_WINDOW, 0.42, 0.20, 0.02, 1.0)
+    OvUi.color(UI_COLOR_BORDER, 0.95, 0.60, 0.20, 1.0)
+    if ov_begin("##vram-warning", UI_SHOW_ONLY | UI_NOT_SAVED) {
+        OvUi.wrap(560.0 * scale)
+        // Brighter than the detail, so that it is read first.
+        OvUi.color(UI_COLOR_TEXT, 1.0, 0.82, 0.45, 1.0)
+        OvUi.text(headline)
+        OvUi.color_end(1)
+        if fraction >= 0.0 {
+            if fraction > 0.90 { OvUi.color(UI_COLOR_BAR, 1.0, 0.45, 0.40, 1.0) } else { OvUi.color(UI_COLOR_BAR, 1.0, 0.72, 0.30, 1.0) }
+            // The least negative width: up to the right edge.
+            OvUi.bar(ov_min(fraction, 1.0), std.f32.from_bits(0x8080_0000), 5.0 * scale)
+            OvUi.color_end(1)
+        }
+        if detail.len() != 0 {
+            OvUi.spacing()
+            OvUi.text(detail)
+        }
+        OvUi.wrap_end()
+    }
+    OvUi.close()
+    OvUi.color_end(2)
+}
+
+// What C++ still calls (host/ported_gpu/overlay.cpp).
+
+@target(os: "windows")
+@c_fn("bb_gpu_overlay_init")
+pub fn overlay_init_c(instance: u64, name: u64, bytes: u64, format: u32, images: u32) {
+    provide { std.Unsafe } { provide { guest.Os, FilesWin, SettingsWin, OvUi, OvWin } { overlay_init(instance, name, bytes, format, images) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_overlay_event")
+pub fn overlay_event_c(event: u64) -> i32 { provide { std.Unsafe } { provide { guest.Os, FilesWin, SettingsWin, OvUi, OvWin } { ov_yes(overlay_event(event)) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_overlay_text_input")
+pub fn overlay_text_input_c(window: u64) { provide { std.Unsafe } { provide { guest.Os, FilesWin, SettingsWin, OvUi, OvWin } { overlay_text_input(window) } } }
+/// 0: whether anything is drawn, 1: whether the game gets no input.
+@target(os: "windows")
+@c_fn("bb_gpu_overlay_ask")
+pub fn overlay_ask_c(what: u32) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os, FilesWin, SettingsWin, OvUi, OvWin } { ov_yes(if what == 0 { overlay_visible(clock_ns()) } else { overlay_captures() }) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_overlay_render")
+pub fn overlay_render_c(commands: u64, view: u64, width: u32, height: u32) {
+    provide { std.Unsafe } { provide { guest.Os, FilesWin, SettingsWin, OvUi, OvWin, vk.Api } { overlay_render(commands, view, width, height) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_overlay_presented")
+pub fn overlay_presented_c() { provide { std.Unsafe } { provide { guest.Os, bridge.Win, HangOs, OvWin, OvFns } { overlay_presented(clock_ns()) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_overlay_text_entry")
+pub fn overlay_text_entry_c(active: i32, prompt: u64, prompt_bytes: u64, text: u64, text_bytes: u64) {
+    provide { std.Unsafe } { provide { guest.Os } { overlay_text_entry(active != 0, prompt, prompt_bytes, text, text_bytes) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_overlay_text_area")
+pub fn overlay_text_area_c(to: u64) -> i32 { provide { std.Unsafe } { provide { guest.Os } { ov_yes(overlay_text_area(to)) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_overlay_warn")
+pub fn overlay_warn_c(headline: u64, headline_bytes: u64, detail: u64, detail_bytes: u64, fraction: f32) {
+    provide { std.Unsafe } { provide { guest.Os } { overlay_warn(clock_ns(), headline, headline_bytes, detail, detail_bytes, fraction) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_overlay_trophy")
+pub fn overlay_trophy_c(id: i32) { provide { std.Unsafe } { provide { guest.Os } { overlay_trophy(id) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_overlay_vram")
+pub fn overlay_vram_c(used: u64, limit: u64, pressure: u64, critical: u64, card_free: u64) {
+    provide { std.Unsafe } { overlay_vram(used, limit, pressure, critical, card_free) }
+}
+
+@target(os: "windows")
+pub shareable extern service OvFns {
+    @c_symbol("bb_gpu_overlay_init") fn init() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_overlay_event") fn event() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_overlay_text_input") fn text_input() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_overlay_ask") fn ask() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_overlay_render") fn render() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_overlay_presented") fn presented() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_overlay_text_entry") fn text_entry() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_overlay_text_area") fn text_area() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_overlay_warn") fn warn() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_overlay_trophy") fn trophy() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_overlay_vram") fn vram() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_overlay_load") fn load() -> std.ffi.CFn<u64>;
+}
+pub bundle OvOwn = { OvUi, OvWin, OvFns }
+
+pub fn overlay_ports() -> Vec<guest.Port> needs { OvOwn } {
+    [
+        guest.Port { name: "gpu_overlay_init", at: OvFns.init().raw() }
+        guest.Port { name: "gpu_overlay_event", at: OvFns.event().raw() }
+        guest.Port { name: "gpu_overlay_text_input", at: OvFns.text_input().raw() }
+        guest.Port { name: "gpu_overlay_ask", at: OvFns.ask().raw() }
+        guest.Port { name: "gpu_overlay_render", at: OvFns.render().raw() }
+        guest.Port { name: "gpu_overlay_presented", at: OvFns.presented().raw() }
+        guest.Port { name: "gpu_overlay_text_entry", at: OvFns.text_entry().raw() }
+        guest.Port { name: "gpu_overlay_text_area", at: OvFns.text_area().raw() }
+        guest.Port { name: "gpu_overlay_warn", at: OvFns.warn().raw() }
+        guest.Port { name: "gpu_overlay_trophy", at: OvFns.trophy().raw() }
+        guest.Port { name: "gpu_overlay_vram", at: OvFns.vram().raw() }
+    ]
+}

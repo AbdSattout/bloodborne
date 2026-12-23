@@ -1,0 +1,398 @@
+/// The direct mouse camera by imedved (Nexus Mods) and mcrib884: a hook in the game's camera update (game 1.09) turns
+/// the camera by the mouse's motion itself, 1:1, without the stick's dead zone. The window (window.blood) switches it;
+/// while the player is locked on, motion goes to the stick instead, so that a flick still changes targets.
+/// From shim/bloodborne_cam.cpp.
+namespace gpu
+
+/// The one Core::BloodborneCam (host/ported_gpu/window.cpp), as bbgpu.cpp asks it through inline functions.
+pub const AIM: u64 = V_WINDOW + 0x1000
+/// Memory found usable: 8 times start, end, whether writable, when it was looked at. Then which is replaced next.
+const AIM_REGIONS: u64 = V_WINDOW + 0x1100
+const AIM_REGION_NEXT: u64 = V_WINDOW + 0x1200
+const AIM_REGION_COUNT: u64 = 8
+/// Code on its way to the game.
+const AIM_CODE: u64 = V_WINDOW + 0x1210
+
+// Where the code lies in the game as it was linked.
+const AIM_LINKED_MAIN: u64 = 0x8_0143_ceaa
+const AIM_LINKED_NOPS: [u64; 4] = [0x8_0143_c6e8, 0x8_0143_c984, 0x8_0143_dde6, 0x8_0143_c870]
+const AIM_LINKED_MONOCULAR: u64 = 0x8_0553_e8d0
+/// The game's image is one region of this size; the search goes only through such, so that the same instructions in
+/// another module are not hooked.
+const AIM_REGION_LEAST: u64 = 0x500_0000
+const AIM_REGION_MOST: u64 = 0x520_0000
+
+const AIM_MAIN_BYTES: u64 = 18
+const AIM_NOP_BYTES: u64 = 9
+/// The two loads the hook takes the place of: vmovss xmm0, [r13+0x140]; vmovss xmm1, [r13+0x150].
+const AIM_LOADS: [u8; 18] = [0xc4, 0xc1, 0x7a, 0x10, 0x85, 0x40, 0x01, 0x00, 0x00, 0xc4, 0xc1, 0x7a, 0x10, 0x8d, 0x50, 0x01, 0x00, 0x00]
+
+/// The hook. The game's camera update jumps here with the camera in r13, just before it loads the camera's pitch.
+/// It stamps the camera (0.7 at +0x130), calls bb_gpu_aim_apply, does the two loads it replaced and jumps back.
+/// The motion is applied here, once per update: that gives each frame exactly the motion since the one before.
+/// The game's registers are kept: the red zone is skipped, and what the Windows ABI lets a function change (rax, rcx,
+/// rdx, r8-r11, xmm0-5, flags) is saved. After it come the address to go back to and the one to call.
+const AIM_HOOK: [u8; 192] = [
+    0x4d, 0x85, 0xed,                                                       // test r13, r13
+    0x0f, 0x84, 0xa6, 0x00, 0x00, 0x00,                                     // jz to the last jump
+    0x41, 0xc7, 0x85, 0x30, 0x01, 0x00, 0x00, 0x33, 0x33, 0x33, 0x3f,       // mov dword [r13+0x130], 0.7f
+    0x48, 0x8d, 0x64, 0x24, 0x80, 0x9c,                                     // lea rsp, [rsp-128]; pushfq
+    0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53, 0x53, // push rax, rcx, rdx, r8-r11, rbx
+    0x48, 0x89, 0xe3, 0x48, 0x83, 0xe4, 0xf0,                               // mov rbx, rsp; and rsp, -16
+    0x48, 0x81, 0xec, 0x80, 0x00, 0x00, 0x00,                               // sub rsp, 0x80
+    0xf3, 0x0f, 0x7f, 0x44, 0x24, 0x20, 0xf3, 0x0f, 0x7f, 0x4c, 0x24, 0x30, // movdqu [rsp+0x20..], xmm0-5
+    0xf3, 0x0f, 0x7f, 0x54, 0x24, 0x40, 0xf3, 0x0f, 0x7f, 0x5c, 0x24, 0x50,
+    0xf3, 0x0f, 0x7f, 0x64, 0x24, 0x60, 0xf3, 0x0f, 0x7f, 0x6c, 0x24, 0x70,
+    0x4c, 0x89, 0xe9, 0xff, 0x15, 0x67, 0x00, 0x00, 0x00,                   // mov rcx, r13; call [the second address]
+    0xf3, 0x0f, 0x6f, 0x44, 0x24, 0x20, 0xf3, 0x0f, 0x6f, 0x4c, 0x24, 0x30, // movdqu xmm0-5, [rsp+0x20..]
+    0xf3, 0x0f, 0x6f, 0x54, 0x24, 0x40, 0xf3, 0x0f, 0x6f, 0x5c, 0x24, 0x50,
+    0xf3, 0x0f, 0x6f, 0x64, 0x24, 0x60, 0xf3, 0x0f, 0x6f, 0x6c, 0x24, 0x70,
+    0x48, 0x89, 0xdc,                                                       // mov rsp, rbx
+    0x5b, 0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, 0x5a, 0x59, 0x58, // pop them
+    0x9d, 0x48, 0x8d, 0xa4, 0x24, 0x80, 0x00, 0x00, 0x00,                   // popfq; lea rsp, [rsp+128]
+    0xc4, 0xc1, 0x7a, 0x10, 0x85, 0x40, 0x01, 0x00, 0x00,                   // the two loads
+    0xc4, 0xc1, 0x7a, 0x10, 0x8d, 0x50, 0x01, 0x00, 0x00,
+    0xff, 0x25, 0x0b, 0x00, 0x00, 0x00,                                     // jmp [the first address]
+    0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+]
+const AIM_HOOK_BACK: u64 = 0xc0
+const AIM_HOOK_CALL: u64 = 0xc8
+
+const AIM_CLASS: str = "Core"
+const AIM_COUNTS_PER_RADIAN: f32 = 900.0
+const AIM_PI: f32 = 3.14159265
+const AIM_TURN: f32 = 6.28318531
+
+@target(os: "windows")
+pub shareable extern service AimOs {
+    /// 48 bytes: base, allocation, its protection, size, state and protection, type.
+    fn query(at: u64, @ptr mut out: [u64], n: u64) -> u64 = "VirtualQuery";
+    fn system(@ptr mut out: [u64]) = "GetSystemInfo";
+    fn read(process: u64, at: u64, to: u64, bytes: u64, mut got: u64) -> i32 = "ReadProcessMemory";
+    fn this_process() -> u64 = "GetCurrentProcess";
+    fn ticks() -> u64 = "GetTickCount64";
+    fn flush_code(process: u64, at: u64, bytes: u64) -> i32 = "FlushInstructionCache";
+    // C's own, so that results stay the same to the last bit.
+    fn sin(x: f64) -> f64 = "sin";
+    fn cos(x: f64) -> f64 = "cos";
+    fn asin(x: f64) -> f64 = "asin";
+    fn atan2(y: f64, x: f64) -> f64 = "atan2";
+    @c_symbol("bb_gpu_aim_apply") fn apply() -> std.ffi.CFn<u64>;
+}
+pub bundle AimSys = { guest.Sys, AimOs }
+
+// ---- Memory.
+
+@derive(Copy) struct AimMemory { start: u64, end: u64, writable: bool }
+
+/// The region at `at` when all `n` bytes lie in it and can be read.
+@overflow(wrap)
+priv fn aim_memory(at: u64, n: u64) -> Option<AimMemory> needs { AimSys } {
+    if at == 0 || at + n < at { return .None }
+    let info: [u64; 6] = [0u64; 6]
+    if AimOs.query(at, mut info[0..6], 48) != 48 { return .None }
+    let protect = (info[4] >> 32).to_u32()
+    // Committed, no guard page, not without access.
+    if info[4] & 0xffff_ffff != 0x1000 || protect & 0x101 != 0 { return .None }
+    let end = info[0] + info[3]
+    if at < info[0] || at + n > end { return .None }
+    // Read and write or write copy, with or without execute.
+    let kind = protect & 0xff
+    .Some(AimMemory { start: info[0], end: end, writable: kind == 4 || kind == 8 || kind == 0x40 || kind == 0x80 })
+}
+
+/// The same for the camera's update, once per frame of mouse motion: what is found stays known for a second. The
+/// question can cost more than a frame allows on some PCs, where security software watches it.
+@overflow(wrap)
+priv fn aim_usable(at: u64, n: u64, write: bool) -> bool needs { AimSys } {
+    let now = AimOs.ticks()
+    for i in 0..AIM_REGION_COUNT {
+        let r = AIM_REGIONS + i * 32
+        if at >= guest.r64(r) && at + n <= guest.r64(r + 8) && now - guest.r64(r + 24) < 1000 { return !write || guest.r64(r + 16) != 0 }
+    }
+    let .Some(m) = aim_memory(at, n) else { return false }
+    if write && !m.writable { return false }
+    let next = guest.r64(AIM_REGION_NEXT)
+    let r = AIM_REGIONS + next * 32
+    guest.w64(r, m.start)
+    guest.w64(r + 8, m.end)
+    guest.w64(r + 16, if m.writable { 1 } else { 0 })
+    guest.w64(r + 24, now)
+    guest.w64(AIM_REGION_NEXT, (next + 1) % AIM_REGION_COUNT)
+    true
+}
+
+/// 0 for what cannot be read.
+priv fn aim_r64(at: u64) -> u64 needs { AimSys } { if aim_usable(at, 8, false) { guest.r64(at) } else { 0 } }
+priv fn aim_r32(at: u64) -> u32 needs { AimSys } { if aim_usable(at, 4, false) { guest.r32(at) } else { 0 } }
+priv fn aim_rf(at: u64) -> f32 needs { AimSys } { std.f32.from_bits(aim_r32(at)) }
+priv fn aim_wf(at: u64, v: f32) needs { AimSys } { if aim_usable(at, 4, true) { guest.wf32(at, v) } }
+
+/// The steady clock in milliseconds.
+@inline priv fn aim_ms() -> i64 needs { guest.Sys } { (clock_ns() / 1_000_000).to_i64() }
+
+// ---- Switching.
+
+/// Any thread, when input.ini is read: whether the direct camera is wanted, its sensitivity (1 is 900 counts per
+/// radian), a factor for each axis (-1 inverts), and whether the drawn position turns too (aim_turn_drawn).
+pub fn aim_configure(direct: bool, sensitivity: f32, x: f32, y: f32, sync: bool) needs { std.Unsafe } {
+    guest.wf32(AIM + AIM_SCALE, if sensitivity > 0.0 && sensitivity <= 20.0 { sensitivity } else { 1.0 })
+    guest.wf32(AIM + AIM_SCALE_X, x)
+    guest.wf32(AIM + AIM_SCALE_Y, y)
+    guest.w8(AIM + AIM_SYNC, if sync { 1 } else { 0 })
+    guest.w8(AIM + AIM_CONFIGURED, if direct { 1 } else { 0 })
+}
+pub fn aim_configured() -> bool needs { std.Unsafe } { guest.r8(AIM + AIM_CONFIGURED) != 0 }
+@inline pub fn aim_enabled() -> bool needs { std.Unsafe } { guest.r8(AIM + AIM_ENABLED) != 0 }
+
+/// Finds the camera's code. The answer stays: the search goes through the whole process.
+@overflow(wrap)
+priv fn aim_find() -> bool needs { AimSys } {
+    if guest.r8(AIM + AIM_ADDRESSES_RESOLVED) != 0 { return true }
+    if guest.r8(AIM + AIM_ADDRESS_SEARCH_FAILED) != 0 { return false }
+    let system: [u64; 6] = [0u64; 6]
+    AimOs.system(mut system[0..6])
+    let at = system[1]
+    let last = system[2]
+    let found: u64 = 0
+    while at < last && found == 0 {
+        let info: [u64; 6] = [0u64; 6]
+        if AimOs.query(at, mut info[0..6], 48) == 0 { break }
+        if info[4] & 0xffff_ffff == 0x1000 && info[3] >= AIM_REGION_LEAST && info[3] <= AIM_REGION_MOST { found = aim_search(info[0], info[3]) }
+        let next = info[0] + info[3]
+        if next <= at { break }
+        at = next
+    }
+    if found == 0 { guest.w8(AIM + AIM_ADDRESS_SEARCH_FAILED, 1); return false }
+    let moved = found - AIM_LINKED_MAIN
+    guest.w64(AIM + AIM_CAMERA_OFFSET, moved)
+    guest.w64(AIM + AIM_ADDR_CAM_MAIN, found)
+    for i in 0u64..4 { guest.w64(AIM + AIM_ADDR_CAM_NOP + i * 8, AIM_LINKED_NOPS[i] + moved) }
+    guest.w64(AIM + AIM_MONOCULAR_BASE, AIM_LINKED_MONOCULAR + moved)
+    guest.w8(AIM + AIM_ADDRESSES_RESOLVED, 1)
+    true
+}
+
+/// The two loads in a region, through a copy: that way a page without access is no fault.
+priv fn aim_search(base: u64, bytes: u64) -> u64 needs { AimSys } {
+    let copy = guest.Kernel.malloc(bytes)
+    if copy == 0 { return 0 }
+    let got: u64 = 0
+    let found: u64 = 0
+    if AimOs.read(AimOs.this_process(), base, copy, bytes, mut got) != 0 && got == bytes {
+        for i in 0..bytes - AIM_MAIN_BYTES + 1 {
+            // The first load's 8 bytes, then all of it.
+            if guest.r64(copy + i) == 0x0001_4085_107a_c1c4 && aim_is_loads(copy + i) { found = base + i; break }
+        }
+    }
+    guest.Kernel.free(copy)
+    found
+}
+priv fn aim_is_loads(at: u64) -> bool needs { std.Unsafe } {
+    for i in 0..AIM_MAIN_BYTES { if guest.r8(at + i) != AIM_LOADS[i] { return false } }
+    true
+}
+
+/// Code in place of other code; false when it cannot be made writable.
+priv fn aim_patch(at: u64, code: u64, n: u64) -> bool needs { AimSys } {
+    let old: u32 = 0
+    if guest.Kernel.protect(at, n, 0x40, mut old) == 0 { return false }
+    let _ = guest.Kernel.copy(at, code, n)
+    let was: u32 = 0
+    let _ = guest.Kernel.protect(at, n, old, mut was)
+    let _ = AimOs.flush_code(AimOs.this_process(), at, n)
+    true
+}
+
+/// Window thread: puts the hook in or takes it out. True while it is in; false too if the code was not found.
+pub fn aim_enable(on: bool) -> bool needs { AimSys } {
+    if on == aim_enabled() { return on }
+    if !on {
+        // First no more motion, then the game's own instructions. The hook's page stays: the game may be in it.
+        guest.w8(AIM + AIM_ENABLED, 0)
+        guest.w8(AIM + AIM_LOCKED_ON, 0)
+        if guest.r8(AIM + AIM_ADDRESSES_RESOLVED) != 0 {
+            let _ = aim_patch(guest.r64(AIM + AIM_ADDR_CAM_MAIN), AIM + AIM_CAM_MAIN_ORIG, AIM_MAIN_BYTES)
+            for i in 0u64..4 { let _ = aim_patch(guest.r64(AIM + AIM_ADDR_CAM_NOP + i * 8), AIM + AIM_CAM_NOP_ORIG + i * AIM_NOP_BYTES, AIM_NOP_BYTES) }
+        }
+        log(LOG_INFO, AIM_CLASS, "bloodborne_cam.cpp:358 SetEnabled", "Mouse camera: direct mode off")
+        return false
+    }
+    if !aim_find() {
+        log_warning(AIM_CLASS, "bloodborne_cam.cpp:363 SetEnabled", "Mouse camera: camera code not found (game 1.09 needed); using the stick mode")
+        return false
+    }
+    let main = guest.r64(AIM + AIM_ADDR_CAM_MAIN)
+    // Only code that still looks like the original camera update.
+    if !aim_is_loads(main) {
+        log_warning(AIM_CLASS, "bloodborne_cam.cpp:369 SetEnabled", "Mouse camera: camera code changed; using the stick mode")
+        return false
+    }
+    for i in 0u64..4 {
+        if aim_memory(guest.r64(AIM + AIM_ADDR_CAM_NOP + i * 8), AIM_NOP_BYTES) is .None {
+            log_warning(AIM_CLASS, "bloodborne_cam.cpp:374 SetEnabled", "Mouse camera: camera code not readable; using the stick mode")
+            return false
+        }
+    }
+    let _ = guest.Kernel.copy(AIM + AIM_CAM_MAIN_ORIG, main, AIM_MAIN_BYTES)
+    for i in 0u64..4 { let _ = guest.Kernel.copy(AIM + AIM_CAM_NOP_ORIG + i * AIM_NOP_BYTES, guest.r64(AIM + AIM_ADDR_CAM_NOP + i * 8), AIM_NOP_BYTES) }
+
+    let hook = guest.r64(AIM + AIM_TRAMPOLINE)
+    if hook == 0 {
+        hook = guest.Kernel.alloc(0, 0x1000, 0x3000, 0x40)
+        if hook == 0 { guest.halt("no memory for the mouse camera") }
+        guest.put_bytes(hook, AIM_HOOK[0..192])
+        guest.w64(hook + AIM_HOOK_CALL, AimOs.apply().raw())
+        guest.w64(AIM + AIM_TRAMPOLINE, hook)
+    }
+    guest.w64(hook + AIM_HOOK_BACK, main + AIM_MAIN_BYTES)
+    let _ = AimOs.flush_code(AimOs.this_process(), hook, 0x1000)
+    guest.w32(AIM + AIM_PENDING_X, 0)
+    guest.w32(AIM + AIM_PENDING_Y, 0)
+
+    // jmp [rip+0] and the hook's address, then NOPs.
+    let _ = guest.Kernel.fill(AIM_CODE, 0x90, AIM_MAIN_BYTES)
+    guest.w16(AIM_CODE, 0x25ff)
+    guest.w32(AIM_CODE + 2, 0)
+    guest.w64(AIM_CODE + 6, hook)
+    if !aim_patch(main, AIM_CODE, AIM_MAIN_BYTES) {
+        log_error(AIM_CLASS, "bloodborne_cam.cpp:390 SetEnabled", "Mouse camera: camera code not writable")
+        return false
+    }
+    let _ = guest.Kernel.fill(AIM_CODE, 0x90, AIM_NOP_BYTES)
+    for i in 0u64..4 { let _ = aim_patch(guest.r64(AIM + AIM_ADDR_CAM_NOP + i * 8), AIM_CODE, AIM_NOP_BYTES) }
+    guest.w8(AIM + AIM_LOCKED_ON, 0)
+    guest.w8(AIM + AIM_ENABLED, 1)
+    log(LOG_INFO, AIM_CLASS, "bloodborne_cam.cpp:407 SetEnabled", "Mouse camera: direct mode on")
+    true
+}
+
+// ---- Turning.
+
+/// The game says that it is locked on, or its camera update has not run for 100 ms: the game may move a locked-on
+/// camera without it, and then motion must go to the stick.
+pub fn aim_locked_on() -> bool needs { guest.Sys } {
+    if guest.r8(AIM + AIM_LOCKED_ON) != 0 { return true }
+    let last = guest.ri64(AIM + AIM_LAST_APPLY_MS)
+    aim_enabled() && last != 0 && aim_ms() - last > 100
+}
+
+/// The mouse's thread: motion for the next camera update.
+pub fn aim_motion(x: f32, y: f32) needs { guest.Sys } {
+    if !aim_enabled() || guest.r64(AIM + AIM_TRAMPOLINE) == 0 { return }
+    // While the camera is not updated (a loading screen), motion is not saved up.
+    if aim_ms() - guest.ri64(AIM + AIM_LAST_APPLY_MS) > 100 {
+        guest.wf32(AIM + AIM_PENDING_X, x)
+        guest.wf32(AIM + AIM_PENDING_Y, y)
+        return
+    }
+    aim_add(AIM + AIM_PENDING_X, x)
+    aim_add(AIM + AIM_PENDING_Y, y)
+}
+priv fn aim_add(at: u64, v: f32) needs { guest.Sys } {
+    let old = guest.load32(at)
+    loop {
+        let seen = guest.cas32(at, old, std.f32.to_bits(std.f32.from_bits(old) + v))
+        if seen == old { return }
+        old = seen
+    }
+}
+
+/// The game's thread, from the hook: turns `camera` by the motion since the last update.
+pub fn aim_apply(camera: u64) needs { AimSys } {
+    guest.wi64(AIM + AIM_LAST_APPLY_MS, aim_ms())
+    if !aim_enabled() { return }
+    let x = std.f32.from_bits(guest.swap32(AIM + AIM_PENDING_X, 0))
+    let y = std.f32.from_bits(guest.swap32(AIM + AIM_PENDING_Y, 0))
+    // Locked on, the game moves the camera.
+    let locked = guest.rf32(camera + 0x154) == 1.0
+    guest.w8(AIM + AIM_LOCKED_ON, if locked { 1 } else { 0 })
+    if locked || (x == 0.0 && y == 0.0) { return }
+    aim_turn(camera, x, y)
+}
+
+priv fn aim_wrap(yaw: f32) -> f32 {
+    let v = yaw
+    while v > AIM_PI { v -= AIM_TURN }
+    while v < -AIM_PI { v += AIM_TURN }
+    v
+}
+
+/// Turns `camera` by mouse counts, or the monocular while the player looks through it.
+@overflow(wrap)
+pub fn aim_turn(camera: u64, x: f32, y: f32) needs { AimSys } {
+    let scale = guest.rf32(AIM + AIM_SCALE)
+    let by_pitch = y / AIM_COUNTS_PER_RADIAN * scale * guest.rf32(AIM + AIM_SCALE_Y)
+    let by_yaw = x / AIM_COUNTS_PER_RADIAN * scale * guest.rf32(AIM + AIM_SCALE_X)
+    let base = guest.r64(AIM + AIM_MONOCULAR_BASE)
+    if base != 0 {
+        let a = aim_r64(base)
+        let b = if a != 0 { aim_r64(a + 0x68) } else { 0 }
+        if b != 0 && aim_r32(b + 0x84) != 0 {
+            let c = aim_r64(b + 0x68)
+            if c != 0 {
+                let pitch = aim_rf(c + 0x148) + by_pitch * 0.5
+                let yaw = aim_rf(c + 0x14c) + by_yaw * 0.5
+                if pitch > 1.71 { pitch = 1.71 } else if pitch < -1.94 { pitch = -1.94 }
+                aim_wf(c + 0x148, pitch)
+                aim_wf(c + 0x14c, aim_wrap(yaw))
+                return
+            }
+        }
+    }
+    let old = guest.rf32(camera + 0x140)
+    let pitch = old + by_pitch
+    let least = guest.rf32(camera + 0x1f0)
+    let most = guest.rf32(camera + 0x1ec)
+    if least >= most || least < -3.0 || most > 3.0 { least = -1.94; most = 1.71 }
+    if pitch > most { pitch = most } else if pitch < least { pitch = least }
+    let yaw = aim_wrap(guest.rf32(camera + 0x144) + by_yaw)
+    // The pitch, the smoothed one that is drawn and the one it converges to; the yaw and the one it converges to.
+    guest.wf32(camera + 0x140, pitch)
+    guest.wf32(camera + 0x150, pitch)
+    guest.wf32(camera + 0x26c, pitch)
+    guest.wf32(camera + 0x144, yaw)
+    guest.wf32(camera + 0x270, yaw)
+    if guest.r8(AIM + AIM_SYNC) != 0 { aim_turn_drawn(camera, pitch - old, by_yaw) }
+}
+
+/// The camera is drawn from a position (+0x100) that follows its ideal one around the pivot (+0xd0) with a spring, so a
+/// turn of the angles alone arrives over about 100 ms. Turned by the same angles, the position is there at once. From
+/// Ryan Sousa's keyboard and mouse fork: the position is pivot - direction * r, with the direction
+/// (sin y cos p, -sin p, cos y cos p).
+@overflow(wrap)
+priv fn aim_turn_drawn(camera: u64, by_pitch: f32, by_yaw: f32) needs { AimSys } {
+    if !aim_usable(camera + 0xd0, 0x40, true) { return }
+    let px = guest.rf32(camera + 0xd0)
+    let py = guest.rf32(camera + 0xd4)
+    let pz = guest.rf32(camera + 0xd8)
+    let ox = (guest.rf32(camera + 0x100) - px).to_f64()
+    let oy = (guest.rf32(camera + 0x104) - py).to_f64()
+    let oz = (guest.rf32(camera + 0x108) - pz).to_f64()
+    let r = std.f64.sqrt(ox * ox + oy * oy + oz * oz)
+    // Not a camera around its pivot: a cutscene, a transition.
+    if !(r > 1e-3 && r < 100.0) { return }
+    let s = oy / r
+    if s < -1.0 { s = -1.0 } else if s > 1.0 { s = 1.0 }
+    let p = AimOs.asin(s) + by_pitch.to_f64()
+    let y = AimOs.atan2(-ox, -oz) + by_yaw.to_f64()
+    guest.wf32(camera + 0x100, (px.to_f64() - AimOs.sin(y) * AimOs.cos(p) * r).to_f32())
+    guest.wf32(camera + 0x104, (py.to_f64() + AimOs.sin(p) * r).to_f32())
+    guest.wf32(camera + 0x108, (pz.to_f64() - AimOs.cos(y) * AimOs.cos(p) * r).to_f32())
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_aim_apply")
+pub fn aim_apply_c(camera: u64) { provide { std.Unsafe } { provide { guest.Os, AimOs } { aim_apply(camera) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_aim_at")
+pub fn aim_at_c() -> u64 { AIM }
+
+@target(os: "windows")
+@c_fn("bb_gpu_aim_configure")
+pub fn aim_configure_c(direct: u32, sensitivity: f32, x: f32, y: f32, sync: u32) { provide { std.Unsafe } { aim_configure(direct != 0, sensitivity, x, y, sync != 0) } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_aim_locked_on")
+pub fn aim_locked_on_c() -> u32 { provide { std.Unsafe } { provide { guest.Os } { if aim_locked_on() { 1 } else { 0 } } } }
