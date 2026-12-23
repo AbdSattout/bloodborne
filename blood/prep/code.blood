@@ -1,0 +1,309 @@
+/// Small pieces of machine code put into the game, with their references to each other and to it.
+/// Offsets are from the start of the game's image.
+namespace prep
+
+/// Where the image is in the executable's addresses.
+pub const IMAGE_BASE: u64 = 0x400000
+/// The game's call that opens the web browser: this port answers it, so patches talk to the port through it.
+const BROWSER: u64 = 0x2bc09a8
+/// The last page of the code segment, where nothing of the game's is.
+const CODE_END: u64 = 0x50d96dc
+const CAVE_END: u64 = 0x50da000
+
+/// Bytes to put at an offset of the image.
+pub struct Write { pub at: u64, pub data: Vec<u8> }
+
+pub struct Code { pub at: u64, pub data: Vec<u8> = [], asks: Vec<(u64, str)> = [] }
+
+pub fn Code.here(c: Code) -> u64 { c.at + c.data.len() }
+pub fn Code.raw(mut c: Code, s: str) { c.data.push_bytes(hex(s)) }
+
+/// The distance to `target`, from the end of the instruction that ends after it.
+priv fn Code.distance(mut c: Code, target: u64) {
+    let from = c.at + c.data.len() + 4
+    c.data.push_u32_le(target.to_u32().wrapping_sub(from.to_u32()))
+}
+
+pub fn Code.call(mut c: Code, target: u64) { c.data.push(0xe8); c.distance(target) }
+pub fn Code.jmp(mut c: Code, target: u64) { c.data.push(0xe9); c.distance(target) }
+/// `instruction` with an address relative to it.
+pub fn Code.lea(mut c: Code, instruction: str, target: u64) { c.raw(instruction); c.distance(target) }
+pub fn Code.word(mut c: Code, instruction: str, n: u64) { c.raw(instruction); c.data.push_u32_le(n.to_u32()) }
+
+/// Tells the port `message`; `argument` is the instruction that sets rsi. Its answer is in eax.
+pub fn Code.ask(mut c: Code, message: str, argument: str) {
+    c.asks.push((c.data.len(), message.clone()))
+    c.raw("488d3d00000000 $argument")
+    c.call(BROWSER)
+}
+
+/// The messages' texts, here, and the references to them.
+pub fn Code.messages(mut c: Code, texts: [str]) {
+    for t in texts {
+        let at = c.data.len()
+        c.data.push_str(t)
+        c.data.push(0)
+        for i in 0..c.asks.len() { if c.asks[i].1 == t { let from = c.asks[i].0; c.data.put_u32_le(from + 3, (at - from - 7).to_u32()) } }
+    }
+}
+
+pub fn Code.done(move c: Code) -> Write { assert_fits(c.at, c.data.len()); Write { at: c.at, data: move c.data } }
+priv fn assert_fits(at: u64, len: u64) { assert at < CODE_END || at + len <= CAVE_END || at >= CAVE_END }
+
+/// What the game has at an offset, checked before anything is changed.
+pub struct Expected { pub at: u64, pub code: str }
+
+// ---- Quit to Desktop
+
+const TEXT: u64 = 0x1ae8cc0
+const ADD_DELEGATE: u64 = 0x1b4c9a0
+const EXIT_HANDLER: u64 = 0x1c0c9f0
+const OPINION_INVOKE: u64 = 0x1b46030
+const OPINION_SLOT: u64 = 0x533b960
+const TITLE_CONDITION: u64 = 0x1b4abf3
+const ONLINE_LABEL: u64 = 0x1b390a7
+const SYSTEM_ITEM: u64 = 0x1bb4412
+const SYSTEM_TEXT: u64 = 0x1bb441e
+const SYSTEM_KEEP: u64 = 0x1bb4561
+const EXIT_DIALOG: u64 = 0x1c0ca1b
+
+/// The texts' ids: the title menu's entry, the System menu's, and the question.
+pub const TITLE_ID: i64 = 401307
+pub const SYSTEM_ID: i64 = 110006
+pub const DIALOG_ID: i64 = 110005
+
+pub fn quit_original() -> Vec<Expected> {
+    [
+        Expected { at: TITLE_CONDITION, code: "e8c8eef9ff" },
+        Expected { at: ONLINE_LABEL, code: "e814fcfaff" },
+        Expected { at: SYSTEM_ITEM, code: "4c8db5a0dfffff bec8000000 bab5ad0100" },
+        Expected { at: SYSTEM_KEEP, code: "488bbd90dfffff" },
+        Expected { at: EXIT_DIALOG, code: "becc000000 bab0ad0100" },
+    ]
+}
+
+const PUSH_DI_SI: str = "57 56 4883ec08"
+const POP_SI_DI: str = "4883c408 5e 5f"
+
+pub fn quit_code() -> Vec<Write> {
+    let c = Code { at: 0x50d9700 }
+    // The title menu is being built: the port hears of it, and the entry shows.
+    let title_condition = c.here()
+    c.raw("4883ec08"); c.ask("bb:t", "31f6"); c.raw("4883c408 b001 c3")
+    // The title menu's entry closes the game, then does what the game's own does.
+    let title_invoke = c.here()
+    c.raw(PUSH_DI_SI); c.ask("bb:q", "31f6"); c.raw(POP_SI_DI); c.jmp(OPINION_INVOKE)
+    // The System menu's: the quit is noted, then Exit Game.
+    let system_handler = c.here()
+    c.raw(PUSH_DI_SI); c.ask("bb:p", "31f6"); c.raw(POP_SI_DI); c.jmp(EXIT_HANDLER)
+    // Exit Game's question: Quit to Desktop's when the port says so.
+    let dialog = c.here()
+    c.raw("4883ec08"); c.ask("bb:d", "31f6"); c.raw("4883c408 becc000000 bab0ad0100 85c0 7405")
+    c.word("ba", DIALOG_ID.to_u64()); c.raw("c3")
+    // Play Online or Play Offline: the game is back at its title screen.
+    let online = c.here()
+    c.raw("57 56 52"); c.ask("bb:t", "31f6"); c.raw("5a 5e 5f"); c.jmp(TEXT)
+    // The System menu's Language entry stays outside the world (r15b clear); in it, where the game takes it
+    // out again, Quit to Desktop: an entry with a callback like Exit Game's, whose context is at [rbp-0x1fe0].
+    let system_item = c.here()
+    c.raw("4c8db5a0dfffff bec8000000 4584ff 7505"); c.jmp(SYSTEM_TEXT)
+    c.word("ba", SYSTEM_ID.to_u64()); c.raw("4c89f7"); c.call(TEXT)
+    c.raw("488dbde0dfffff bec9000000"); c.word("ba", SYSTEM_ID.to_u64()); c.call(TEXT)
+    c.raw("488b8520e0ffff 48898570dfffff"); c.lea("488d05", system_handler)
+    c.raw("48898578dfffff 488d9570dfffff 48899590dfffff 31c9 4c89ef 4c89f6"); c.call(ADD_DELEGATE)
+    c.raw("4989c5"); c.jmp(SYSTEM_KEEP)
+    c.messages(["bb:t", "bb:q", "bb:p", "bb:d"])
+
+    let item = Code { at: SYSTEM_ITEM }
+    item.jmp(system_item)
+    while item.here() < SYSTEM_TEXT { item.raw("90") }
+    let title = Code { at: TITLE_CONDITION }
+    title.call(title_condition)
+    let exit_dialog = Code { at: EXIT_DIALOG }
+    exit_dialog.call(dialog)
+    exit_dialog.raw("0f1f440000")
+    let online_label = Code { at: ONLINE_LABEL }
+    online_label.call(online)
+    let slot: Vec<u8> = []
+    slot.push_u64_le(IMAGE_BASE + title_invoke)
+    [Code.done(move c), Code.done(move item), Code.done(move title), Code.done(move exit_dialog), Code.done(move online_label), Write { at: OPINION_SLOT, data: move slot }]
+}
+
+/// Whether the code segment ends where the pieces above begin, and nothing else is in the rest of its page.
+pub fn cave_is_free(segments: [(u64, u64)]) -> bool {
+    let ends = false
+    for s in segments {
+        if s.1 == CODE_END { ends = true } else if s.0 < CAVE_END && s.1 > CODE_END { return false }
+    }
+    ends
+}
+
+// ---- PC Settings
+
+const EXIT_LINE: u64 = 0x1bb4313
+const PAGE_TABLE: u64 = 0x1b20987
+const PAGE_COUNT: u64 = 0x1b20e1e
+const HIDE_PAGES: u64 = 0x1bdacf2
+const DEFAULTS_NAME: u64 = 0x1b20cb8
+const DEFAULTS_HELP: u64 = 0x1b20cd1
+const DEFAULTS_QUESTION: u64 = 0x1b24887
+const DEFAULTS_YES: u64 = 0x1b24c10
+const YES_CODE: str = "554889e55350488b5f08"
+
+/// The new page's name in the settings screen's movie.
+pub const PC_PAGE: str = "PcSettings"
+
+pub fn pc_original() -> Vec<Expected> {
+    [
+        Expected { at: EXIT_LINE, code: "488d9d50e0ffff" },
+        Expected { at: PAGE_TABLE, code: "488d05228f8103" },
+        Expected { at: PAGE_COUNT, code: "4883fa06" },
+        Expected { at: HIDE_PAGES, code: "488d15bd93d502" },
+        Expected { at: DEFAULTS_NAME, code: "ba8a9d0000" },
+        Expected { at: DEFAULTS_HELP, code: "ba8a9d0000" },
+        Expected { at: DEFAULTS_QUESTION, code: "ba6c9d0000" },
+        Expected { at: DEFAULTS_YES, code: YES_CODE },
+    ]
+}
+
+pub fn pc_code() -> Vec<Write> {
+    // The game's own pages: where their names are, in its table's order.
+    let pages: Vec<u64> = [0x49340b6, 0x4934055, 0x4934065, 0x4934075, 0x4934088, 0x493409a]
+    let c = Code { at: 0x50d9b00 }
+    // Before Exit Game's line: the port adds its lines to the list in r12, and may replace it.
+    let line = c.here()
+    c.raw("4154 4889e6 4883ec08"); c.ask("bb:o", ""); c.raw("4883c408 415c 488d9d50e0ffff"); c.jmp(EXIT_LINE + 7)
+    // The movie's setup hides the game's pages: this one too.
+    let hide = c.here()
+    c.ask("bb:h", "488db570ffffff"); c.lea("488d15", pages[0]); c.jmp(HIDE_PAGES + 7)
+    c.messages(["bb:o", "bb:h"])
+    // The Defaults button is Restart Game on this page: the port says which texts, and what Yes does.
+    let name = c.here()
+    c.ask("bb:l", "4c89e6"); c.raw("89c2 bec8000000"); c.jmp(DEFAULTS_NAME + 5)
+    let help = c.here()
+    c.ask("bb:l", "4c89e6"); c.raw("89c2 bec9000000"); c.jmp(DEFAULTS_HELP + 5)
+    let question = c.here()
+    c.ask("bb:r", "4c89ee"); c.raw("89c2 becc000000"); c.jmp(DEFAULTS_QUESTION + 5)
+    let yes = c.here()
+    c.raw("57 488b7708"); c.ask("bb:y", ""); c.raw("5f 85c0 7401 c3"); c.raw(YES_CODE); c.jmp(DEFAULTS_YES + 10)
+    c.messages(["bb:l", "bb:r", "bb:y"])
+    // The table of names, one more than the game's: offsets here, made addresses when the game is loaded.
+    pages.push(c.here())
+    c.data.push_str(PC_PAGE)
+    c.data.push(0)
+    for _ in 0..padding(c.data.len(), 8) { c.data.push(0) }
+    c.data.push_bytes(b"bbPCpag\0")
+    let table = c.here()
+    for p in pages { c.data.push_u64_le(p) }
+
+    let keep = Code { at: EXIT_LINE }
+    keep.jmp(line)
+    keep.raw("9090")
+    let opener = Code { at: PAGE_TABLE }
+    opener.lea("488d05", table)
+    let count = Code { at: PAGE_COUNT }
+    count.raw("4883fa07")
+    let hidden = Code { at: HIDE_PAGES }
+    hidden.jmp(hide)
+    hidden.raw("9090")
+    let out = [Code.done(move c), Code.done(move keep), Code.done(move opener), Code.done(move count), Code.done(move hidden)]
+    for (site, target, more) in [(DEFAULTS_NAME, name, 0u64), (DEFAULTS_HELP, help, 0), (DEFAULTS_QUESTION, question, 0), (DEFAULTS_YES, yes, 5)] {
+        let hook = Code { at: site }
+        hook.jmp(target)
+        for _ in 0..more { hook.raw("90") }
+        out.push(Code.done(move hook))
+    }
+    out
+}
+
+// ---- Rebirth at the Doll
+
+/// Flags the game does not use: the request, the port's answers, and the level-up screen closed.
+pub const REQUEST: i64 = 72100090
+pub const RESULT: i64 = 72100091
+pub const NOTHING: i64 = 72100092
+pub const CLOSED: i64 = 72100093
+
+const SET_FLAG: u64 = 0x13cfcc0
+const RAISE: u64 = 0x169ca2d
+const LOWER: u64 = 0x169ca93
+const TOTAL: u64 = 0x1b2e5c0
+const AFFORD: u64 = 0x1b2f6dc
+const SHOWN: u64 = 0x1b2f9aa
+const SHOWN_RED: u64 = 0x1b2fa51
+
+pub fn rebirth_original() -> Vec<Expected> {
+    [
+        Expected { at: SET_FLAG, code: "4189d0 8b4f1c 31d2" },
+        Expected { at: RAISE, code: "c4e1fa2cc0 8b8bf8010000" },
+        Expected { at: LOWER, code: "c4e1fa2cc0 2983f4010000" },
+        Expected { at: TOTAL, code: "c4e1fa2cc0 41018424b00e0000" },
+        Expected { at: AFFORD, code: "c4e1fa2cc8 39c1" },
+        Expected { at: SHOWN, code: "c461fa2cf0" },
+        Expected { at: SHOWN_RED, code: "c4e1fa2cc0" },
+    ]
+}
+
+pub fn rebirth_code() -> Vec<Write> {
+    let c = Code { at: 0x50d9900 }
+    // The game sets a flag: REQUEST goes to the port, whose answer is set in its place; CLOSED tells the port.
+    let hook = c.here()
+    c.word("81fe", REQUEST.to_u64())
+    let to_rebirth = c.data.len()
+    c.raw("7400"); c.word("81fe", CLOSED.to_u64())
+    let to_closed = c.data.len()
+    c.raw("7400")
+    let original = c.here()
+    c.raw("4189d0 8b4f1c 31d2"); c.jmp(SET_FLAG + 8)
+    // Bit 0 of the answer opens the level-up screen, bit 1 says there is nothing to put back.
+    c.data[to_rebirth + 1] = (c.data.len() - to_rebirth - 2).to_u8()
+    c.raw("57"); c.ask("bb:b", "31f6"); c.raw("5f 57 50 4883ec08 89c2 83e201"); c.word("be", RESULT.to_u64()); c.call(original)
+    c.raw("4883c408 58 5f 89c2 d1ea 83e201"); c.word("be", NOTHING.to_u64()); c.jmp(original)
+    c.data[to_closed + 1] = (c.data.len() - to_closed - 2).to_u8()
+    c.raw("57 56 52"); c.ask("bb:e", "31f6"); c.raw("5a 5e 5f"); c.jmp(original)
+    // The older level-up screen's price in rax, 0 when the port says that level (r13d - 0x51) is free.
+    let raise_price = price(mut c, "8b8bf8010000")
+    let lower_price = price(mut c, "2983f4010000")
+    // Whether level esi is free, in eax; every other register is kept.
+    let is_free = c.here()
+    c.raw("55 4889e5 4883e4f0 51 52 56 57 4150 4151 4152 4153"); c.ask("bb:f", "")
+    c.raw("415b 415a 4159 4158 5f 5e 5a 59 4889ec 5d c3")
+    let total_price = screen_price(mut c, is_free, "c4e1fa2cc0", "31c0", "41018424b00e0000")
+    let afford_price = screen_price(mut c, is_free, "c4e1fa2cc8", "31c9", "39c1")
+    let shown_price = screen_price(mut c, is_free, "c461fa2cf0", "4531f6", "")
+    let shown_red_price = screen_price(mut c, is_free, "c4e1fa2cc0", "31c0", "")
+    c.messages(["bb:b", "bb:f", "bb:e"])
+
+    let flag = Code { at: SET_FLAG }
+    flag.jmp(hook)
+    flag.raw("909090")
+    let out = [Code.done(move c), Code.done(move flag)]
+    for (site, target, more) in [(RAISE, raise_price, 6u64), (LOWER, lower_price, 6), (TOTAL, total_price, 8), (AFFORD, afford_price, 2), (SHOWN, shown_price, 0), (SHOWN_RED, shown_red_price, 0)] {
+        let call = Code { at: site }
+        call.call(target)
+        for _ in 0..more { call.raw("90") }
+        out.push(Code.done(move call))
+    }
+    out
+}
+
+priv fn price(mut c: Code, tail: str) -> u64 {
+    let at = c.here()
+    c.raw("c4e1fa2cc0 50 4489ee 83ee51"); c.ask("bb:f", ""); c.raw("89c1 58 85c9 7402 31c0 $tail c3")
+    at
+}
+
+/// The conversion the call takes the place of, then `zero` when level ebx - 0x51 is free.
+priv fn screen_price(mut c: Code, is_free: u64, convert: str, zero: str, tail: str) -> u64 {
+    let at = c.here()
+    c.raw("$convert 50 89de 83ee51"); c.call(is_free); c.raw("85c0 58 74"); c.data.push((zero.len() / 2).to_u8()); c.raw("$zero $tail c3")
+    at
+}
+
+test "the pieces fit, one after another" {
+    let all = [quit_code(), rebirth_code(), pc_code()]
+    assert all[0][0].at + all[0][0].data.len() <= all[1][0].at
+    assert all[1][0].at + all[1][0].data.len() <= all[2][0].at
+    assert all[2][0].at + all[2][0].data.len() <= CAVE_END
+    assert hex_of(all[0][2].data) == hex_of({ let c = Code { at: TITLE_CONDITION }; c.call(0x50d9700); c.data })
+}

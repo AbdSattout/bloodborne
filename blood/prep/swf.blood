@@ -1,0 +1,211 @@
+/// The game's menu movies (GFX, Scaleform's kind of SWF): reading their tags and writing changed ones.
+namespace prep
+
+pub struct Bits { at: u64 }
+
+pub fn Bits.unsigned(mut b: Bits, d: [u8], n: u64) -> u64 fails { Trouble } {
+    let v: u64 = 0
+    for _ in 0..n { v = (v << 1) | ((u8_at(d, b.at >> 3)? >> (7 - (b.at & 7))) & 1); b.at += 1 }
+    v
+}
+
+pub fn Bits.signed(mut b: Bits, d: [u8], n: u64) -> i64 fails { Trouble } {
+    let v = b.unsigned(d, n)?
+    if n > 0 && (v >> (n - 1)) != 0 { v.to_i64() - (1u64 << n).to_i64() } else { v.to_i64() }
+}
+
+/// Where the next whole byte is.
+pub fn Bits.end(b: Bits) -> u64 { (b.at + 7) >> 3 }
+
+struct BitsOut { out: Vec<u8> = [], used: u64 = 0 }
+
+priv fn BitsOut.put(mut b: BitsOut, v: i64, n: u64) {
+    for i in 0..n {
+        if b.used % 8 == 0 { b.out.push(0) }
+        let bit = (v.cast_unsigned() >> (n - 1 - i)) & 1
+        let last = b.out.len() - 1
+        if bit != 0 { b.out[last] = b.out[last] | (0x80u64 >> (b.used % 8)).to_u8() }
+        b.used += 1
+    }
+}
+
+/// Bits a signed number needs.
+priv fn width(v: i64) -> u64 {
+    let x = if v >= 0 { v } else { -1 - v }
+    let n: u64 = 1
+    while x != 0 { n += 1; x = x >> 1 }
+    n
+}
+
+/// Where something sits: its scale and rotation in 1/65536, and its place in twips (1/20 pixel).
+@derive(Copy) pub struct Matrix { pub scale: Option<(i64, i64)>, pub rotate: Option<(i64, i64)>, pub x: i64, pub y: i64 }
+
+pub fn Matrix.moved(m: Matrix, dy: f64) -> Matrix { Matrix { y: m.y + round_even(dy), ..m } }
+
+/// The matrix at `at`, and where it ends.
+pub fn read_matrix(d: [u8], at: u64) -> (Matrix, u64) fails { Trouble } {
+    let b = Bits { at: at * 8 }
+    let m = Matrix { scale: .None, rotate: .None, x: 0, y: 0 }
+    if b.unsigned(d, 1)? != 0 { let n = b.unsigned(d, 5)?; let x = b.signed(d, n)?; m.scale = .Some((x, b.signed(d, n)?)) }
+    if b.unsigned(d, 1)? != 0 { let n = b.unsigned(d, 5)?; let x = b.signed(d, n)?; m.rotate = .Some((x, b.signed(d, n)?)) }
+    let n = b.unsigned(d, 5)?
+    m.x = b.signed(d, n)?
+    m.y = b.signed(d, n)?
+    (m, b.end())
+}
+
+pub fn write_matrix(m: Matrix) -> Vec<u8> {
+    let b = BitsOut {}
+    for pair in [m.scale, m.rotate] {
+        if pair is .Some(p) {
+            b.put(1, 1)
+            let n = std.num.max(width(p.0), width(p.1))
+            b.put(n.to_i64(), 5)
+            b.put(p.0, n)
+            b.put(p.1, n)
+        } else { b.put(0, 1) }
+    }
+    let n = if m.x == 0 && m.y == 0 { 0 } else { std.num.max(width(m.x), width(m.y)) }
+    b.put(n.to_i64(), 5)
+    b.put(m.x, n)
+    b.put(m.y, n)
+    std.mem.take(mut b.out)
+}
+
+@derive(Copy) pub struct Tag { pub code: u64, pub head: u64, pub body: u64, pub len: u64 }
+
+const DEFINE_SPRITE: u64 = 39
+const SHOW_FRAME: u64 = 1
+const REMOVE: u64 = 28
+
+/// The tags from `at` to `end`.
+pub fn tags(d: [u8], at: u64, end: u64) -> Vec<Tag> fails { Trouble } {
+    let out: Vec<Tag> = []
+    let i = at
+    while i < end {
+        let head = u16_at(d, i)?
+        let t = Tag { code: head >> 6, head: i, body: i + 2, len: head & 63 }
+        if t.len == 63 { t.len = u32_at(d, t.body)?; t.body += 4 }
+        let _ = part(d, t.body, t.len)?
+        out.push(t)
+        i = t.body + t.len
+    }
+    out
+}
+
+pub fn put_tag(mut out: Vec<u8>, code: u64, body: [u8]) {
+    if body.len() < 63 && code != DEFINE_SPRITE { out.push_u16_le(((code << 6) | body.len()).to_u16()) }
+    else { out.push_u16_le(((code << 6) | 63).to_u16()); out.push_u32_le(body.len().to_u32()) }
+    out.push_bytes(body)
+}
+
+/// Whether a tag puts something on the stage (PlaceObject2 or 3).
+pub fn places(code: u64) -> bool { code == 26 || code == 70 }
+
+/// Where PlaceObject keeps its depth, from the start of its body.
+pub fn depth_offset(code: u64) -> u64 { if code == 70 { 2 } else { 1 } }
+
+pub fn depth_of(d: [u8], body: u64, code: u64) -> u64 fails { Trouble } { u16_at(d, body + depth_offset(code))? }
+
+/// What a PlaceObject says: which character, where its matrix is, and its instance's name.
+/// `character_at` and `name_at` are where those are, or would be.
+pub struct Place { pub character: Option<u64>, pub matrix: Option<(u64, u64)>, pub name: str, pub character_at: u64, pub name_at: u64 }
+
+pub fn read_place(d: [u8], body: u64, code: u64) -> Place fails { Trouble } {
+    let flags = u8_at(d, body)?
+    let i = body + depth_offset(code) + 2
+    if code == 70 && u8_at(d, body + 1)? & 8 != 0 { i = zero_at(d, i)? + 1 }
+    let p = Place { character: .None, matrix: .None, name: "", character_at: i, name_at: 0 }
+    if flags & 2 != 0 { p.character = .Some(u16_at(d, i)?); i += 2 }
+    if flags & 4 != 0 { let (_, end) = read_matrix(d, i)?; p.matrix = .Some((i, end)); i = end }
+    if flags & 8 != 0 { i = skip_colours(d, i)? }
+    if flags & 16 != 0 { i += 2 }
+    p.name_at = i
+    if flags & 32 != 0 { p.name = text_at(d, i)? }
+    p
+}
+
+/// Past a colour transform.
+pub fn skip_colours(d: [u8], at: u64) -> u64 fails { Trouble } {
+    let b = Bits { at: at * 8 }
+    let terms = b.unsigned(d, 1)? + b.unsigned(d, 1)?
+    let n = b.unsigned(d, 4)?
+    b.at += n * 4 * terms
+    b.end()
+}
+
+/// Changes to a movie: new matrices for placements, tags to put in before a timeline's first frame
+/// ends, and tags to put in after a tag. The keys are offsets of bodies and of timelines.
+pub struct Edits { pub matrices: Map<u64, Matrix> = Map.new<u64, Matrix>(), pub first: Map<u64, Vec<u8>> = Map.new<u64, Vec<u8>>(), pub after: Map<u64, Vec<u8>> = Map.new<u64, Vec<u8>>() }
+
+pub fn add_to(mut m: Map<u64, Vec<u8>>, at: u64, bytes: [u8]) {
+    let v = m.remove(at) ?? []
+    v.push_bytes(bytes)
+    m.insert(at, move v)
+}
+
+priv fn Edits.inside(e: Edits, from: u64, to: u64) -> bool {
+    e.matrices.keys_view().any { k => k > from && k < to } || e.first.keys_view().any { k => k > from && k < to } || e.after.keys_view().any { k => k > from && k < to }
+}
+
+priv fn rewrite(d: [u8], start: u64, end: u64, e: Edits, mut out: Vec<u8>) fails { Trouble } {
+    let pending = e.first.get_view(start).is_some()
+    for t in tags(d, start, end)? {
+        if t.code == SHOW_FRAME && pending { if e.first.get_view(start) is .Some(x) { out.push_bytes(x.view_of()) }; pending = false }
+        if e.matrices.get_view(t.body) is .Some(m) {
+            let p = read_place(d, t.body, t.code)?
+            if p.matrix is .Some(span) {
+                let body = d[t.body..span.0].to_vec()
+                body.push_bytes(write_matrix(m))
+                body.push_bytes(part(d, span.1, t.body + t.len - span.1)?)
+                put_tag(mut out, t.code, body)
+            }
+        } else if t.code == DEFINE_SPRITE && e.inside(t.body, t.body + t.len) {
+            let body = part(d, t.body, 4)?.to_vec()
+            rewrite(d, t.body + 4, t.body + t.len, e, mut body)?
+            put_tag(mut out, t.code, body)
+        } else { out.push_bytes(d[t.head..t.body + t.len]) }
+        if e.after.get_view(t.body) is .Some(x) { out.push_bytes(x.view_of()) }
+    }
+}
+
+/// The movie with the changes, and its length in its header set right.
+pub fn rebuild(d: [u8], e: Edits) -> Vec<u8> fails { Trouble } {
+    let start = stage_start(d)?
+    let out = d[0..start].to_vec()
+    rewrite(d, start, d.len(), e, mut out)?
+    out.put_u32_le(4, out.len().to_u32())
+    out
+}
+
+/// Where the movie's own timeline begins.
+pub fn stage_start(d: [u8]) -> u64 fails { Trouble } {
+    let at = 8 + (5 + 4 * (u8_at(d, 8)? >> 3) + 7) / 8 + 4
+    let _ = part(d, 0, at)?
+    at
+}
+
+/// Every sprite: where its timeline begins and ends.
+pub fn sprites(d: [u8]) -> Map<u64, (u64, u64)> fails { Trouble } {
+    let found = Map.new<u64, (u64, u64)>()
+    find_sprites(d, stage_start(d)?, d.len(), mut found)?
+    found
+}
+
+priv fn find_sprites(d: [u8], start: u64, end: u64, mut found: Map<u64, (u64, u64)>) fails { Trouble } {
+    for t in tags(d, start, end)? {
+        if t.code != DEFINE_SPRITE { continue }
+        found.insert(u16_at(d, t.body)?, (t.body + 4, t.body + t.len))
+        find_sprites(d, t.body + 4, t.body + t.len, mut found)?
+    }
+}
+
+pub fn is_shape(code: u64) -> bool { code == 2 || code == 22 || code == 32 || code == 83 }
+
+/// A shape's edges in twips: left, right, top, bottom.
+pub fn shape_box(d: [u8], body: u64) -> (i64, i64, i64, i64) fails { Trouble } {
+    let b = Bits { at: (body + 2) * 8 }
+    let n = b.unsigned(d, 5)?
+    let (x0, x1) = (b.signed(d, n)?, b.signed(d, n)?)
+    (x0, x1, b.signed(d, n)?, b.signed(d, n)?)
+}

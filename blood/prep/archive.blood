@@ -1,0 +1,128 @@
+/// The game's archives: DCX (compressed), BND4 (files) and FMG (texts).
+namespace prep
+
+pub fn unpack_dcx(d: [u8]) -> Vec<u8> fails { Trouble } {
+    if d.len() < 0x4c || !std.bytes.starts_with(d, b"DCX\0") || !std.bytes.starts_with(d[0x28..], b"DFLT") { fail Trouble { why: "it is not a DCX archive" } }
+    try { std.compress.deflate.inflate_zlib(d[0x4c..], std.compress.deflate.Options { max_out: 1u64 << 30, ..std.compress.deflate.Options.default() })? } catch { _ => fail Trouble { why: "its compressed data is damaged" } }
+}
+
+
+/// `body` in an archive with the header of `like`.
+pub fn pack_dcx(like: [u8], body: [u8]) -> Vec<u8> {
+    let packed = compress(body)
+    let out = like[0..0x4c].to_vec()
+    out.put_u32_be(0x1c, body.len().to_u32())
+    out.put_u32_be(0x20, packed.len().to_u32())
+    out.push_bytes(packed)
+    out
+}
+
+@derive(Copy) pub struct Entry { pub at: u64, pub offset: u64, pub len: u64, pub id: u64 }
+
+/// The files in a BND4.
+pub fn bnd4(d: [u8]) -> Vec<Entry> fails { Trouble } {
+    if !std.bytes.starts_with(d, b"BND4") { fail Trouble { why: "it is not a BND4 archive" } }
+    let count = u32_at(d, 0x0c)?
+    let size = u64_at(d, 0x20)?
+    if size != 0x24 { fail Trouble { why: "its BND4 entries have an unknown size (${hex_number(size)})" } }
+    let out: Vec<Entry> = []
+    for i in 0..count {
+        let at = 0x40 + i * size
+        let e = Entry { at, offset: u32_at(d, at + 0x18)?, len: u64_at(d, at + 8)?, id: u32_at(d, at + 0x1c)? }
+        let _ = part(d, e.offset, e.len)?
+        out.push(e)
+    }
+    out
+}
+
+/// The file with that id.
+pub fn bnd4_file(d: [u8], id: u64) -> Option<[u8]> from { d } fails { Trouble } {
+    let found: Option<[u8]> = .None
+    for e in bnd4(d)? { if e.id == id { found = .Some(part(d, e.offset, e.len)?) } }
+    found
+}
+
+/// A file's name in its archive, without folders.
+pub fn bnd4_name(d: [u8], e: Entry) -> str fails { Trouble } {
+    let at = u32_at(d, e.at + 0x20)?
+    let name = if u8_at(d, 0x30)? != 0 { wide_text(wide_at(d, at)?) } else { text_at(d, at)? }
+    name = name.replace("\\", "/")
+    let from = name.rfind("/") catch { std.NotFound {} => return name }
+    name[from + 1..name.len()].clone()
+}
+
+/// The archive with new contents for some of its files, laid out as the game's are.
+pub fn rebuild_bnd4(d: [u8], new: Map<u64, Vec<u8>>) -> Vec<u8> fails { Trouble } {
+    let files = bnd4(d)?
+    if files.len() == 0 { return d.to_vec() }
+    files.sort_by { a, b => a.offset.cmp(b.offset) }
+    let out = part(d, 0, files[0].offset)?.to_vec()
+    for e in files {
+        for _ in 0..padding(out.len(), 16) { out.push(0) }
+        let at = out.len()
+        if new.get_view(e.id) is .Some(body) { out.push_bytes(body.view_of()) } else { out.push_bytes(part(d, e.offset, e.len)?) }
+        let len = out.len() - at
+        out.put_u64_le(e.at + 8, len)
+        out.put_u64_le(e.at + 0x10, len)
+        out.put_u32_le(e.at + 0x18, at.to_u32())
+    }
+    out
+}
+
+/// Texts by id, as UTF-16 bytes; some ids are there without a text.
+pub struct Texts { pub by_id: Map<i64, Option<Vec<u8>>> }
+
+pub fn Texts.set(mut t: Texts, id: i64, text: str) { t.by_id.insert(id, Option.Some(to_wide(text))) }
+
+pub fn Texts.has(t: Texts, id: i64) -> bool { if t.by_id.get_view(id) is .Some(x) { if x is .Some(s) { s.len() > 0 } else { false } } else { false } }
+
+pub fn read_fmg(d: [u8]) -> Texts fails { Trouble } {
+    let t = Texts { by_id: Map.new<i64, Option<Vec<u8>>>() }
+    let offsets = u64_at(d, 0x18)?
+    let _ = part(d, offsets, 0)?
+    for g in 0..u32_at(d, 0x0c)? {
+        let at = 0x28 + 16 * g
+        let index = u32_at(d, at)?
+        let first = i32_at(d, at + 4)?
+        let last = i32_at(d, at + 8)?
+        let k: u64 = 0
+        while first + k.to_i64() <= last {
+            let text = u64_at(d, offsets + 8 * (index + k))?
+            t.by_id.insert(first + k.to_i64(), if text == 0 || text >> 63 != 0 { Option<Vec<u8>>.None } else { Option.Some(wide_at(d, text)?.to_vec()) })
+            k += 1
+        }
+    }
+    t
+}
+
+/// An FMG with the header of `like` and these texts.
+pub fn write_fmg(like: [u8], t: Texts) -> Vec<u8> fails { Trouble } {
+    let ids = t.by_id.keys()
+    ids.sort()
+    // Runs of ids that follow each other: the first one's place, the first id and the last.
+    let groups: Vec<(u64, i64, i64)> = []
+    for i in 0..ids.len() {
+        let n = groups.len()
+        if n > 0 && groups[n - 1].2 == ids[i] - 1 { groups[n - 1].2 = ids[i] } else { groups.push((i, ids[i], ids[i])) }
+    }
+    let slots_at = 0x28 + 16 * groups.len()
+    let texts_at = slots_at + 8 * ids.len()
+    let texts: Vec<u8> = []
+    let slots: Vec<u8> = []
+    for id in ids {
+        let at: u64 = 0
+        if t.by_id.get_view(id) is .Some(x) { if x is .Some(s) { at = texts_at + texts.len(); texts.push_bytes(s); texts.push_u16_le(0) } }
+        slots.push_u64_le(at)
+    }
+    let out = part(like, 0, 0x28)?.to_vec()
+    out.put_u32_le(0x0c, groups.len().to_u32())
+    out.put_u32_le(0x10, ids.len().to_u32())
+    out.put_u64_le(0x18, slots_at)
+    for g in groups { out.push_u32_le(g.0.to_u32()); out.push_u32_le(g.1.to_i32().cast_unsigned()); out.push_u32_le(g.2.to_i32().cast_unsigned()); out.push_u32_le(0) }
+    out.push_bytes(slots)
+    out.push_bytes(texts)
+    // The game's files end in zeros like this.
+    for _ in 0..4 + padding(out.len() + 4, 4) { out.push(0) }
+    out.put_u32_le(4, out.len().to_u32())
+    out
+}

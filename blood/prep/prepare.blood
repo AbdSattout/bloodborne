@@ -1,0 +1,94 @@
+/// What the start tells about the game: analysis.json, and the profile of its contents.
+namespace prep
+
+/// Functions whose names an import is shown with.
+const KNOWN: [str; 57] = ["_init_env", "atexit", "exit", "_exit", "__cxa_atexit", "__cxa_finalize", "__cxa_guard_acquire", "__cxa_guard_release", "__cxa_guard_abort", "__stack_chk_guard", "__stack_chk_fail", "malloc", "free", "memcpy", "memmove", "memset", "memcmp", "strlen", "printf", "_ZNSt8ios_base4InitC1Ev", "sceKernelLoadStartModule", "sceVideoOutOpen", "sceKernelCreateSema", "sceKernelWaitSema", "sceKernelPollSema", "sceKernelSignalSema", "sceKernelCancelSema", "sceKernelDeleteSema", "sceAppContentInitialize", "sceAppContentAppParamGetInt", "sceAppContentGetAddcontInfoList", "pthread_cond_init", "sceSysmoduleLoadModule", "pthread_mutexattr_init", "gettimeofday", "scePthreadMutexattrInit", "scePthreadMutexattrSettype", "scePthreadMutexattrDestroy", "scePthreadMutexInit", "scePthreadMutexLock", "scePthreadMutexTrylock", "scePthreadMutexUnlock", "scePthreadMutexDestroy", "scePthreadRwlockInit", "scePthreadRwlockDestroy", "scePthreadRwlockRdlock", "scePthreadRwlockWrlock", "scePthreadRwlockTryrdlock", "scePthreadRwlockTrywrlock", "scePthreadRwlockUnlock", "scePthreadRwlockTimedrdlock", "scePthreadRwlockTimedwrlock", "sceKernelGetDirectMemorySize", "sceKernelAllocateDirectMemory", "sceKernelMapDirectMemory", "sceKernelReleaseDirectMemory", "sceKernelMunmap"]
+
+/// What is known of the C library: whether its _init_env does nothing is read from its code, never assumed.
+pub struct Evidence { pub all: Vec<(str, Json)>, pub plain_init: bool }
+
+pub fn libc_evidence(m: Module) -> Evidence fails { Trouble } {
+    let e = Evidence { all: [("sha256", .Text(m.sha256.clone())), ("init_env_is_ret", .Bool(false))], plain_init: false }
+    let (init, ios) = (nid("_init_env"), nid("_ZNSt8ios_base4InitC1Ev"))
+    for s in m.link.symbols {
+        let key = s.name.split("#")[0].clone()
+        if (key != init && key != ios) || s.section == 0 || s.kind != 2 { continue }
+        let code: Option<Vec<u8>> = .None
+        for x in m.program.parts {
+            if code.is_none() && x.kind == LOAD && x.flags & 1 != 0 && x.address <= s.value && s.value < x.address + x.filesz { code = .Some(part(m.program.elf.view_of(), x.offset + s.value - x.address, s.size)?.to_vec()) }
+        }
+        let bytes = if code is .Some(c) { c.clone() } else { fail Trouble { why: "sce_module/${m.file}: ${s.name} is not in its code" } }
+        if key == init {
+            e.plain_init = bytes.len() == 1 && bytes[0] == 0xc3
+            e.all[1] = ("init_env_is_ret", .Bool(e.plain_init))
+            put_field(mut e.all, "symbol", .Text(s.name.clone()))
+            put_field(mut e.all, "address", Json.hex(s.value))
+            put_field(mut e.all, "size", Json.of(s.size))
+            put_field(mut e.all, "bytes", .Text(hex_of(bytes.view_of())))
+        } else {
+            put_field(mut e.all, "ios_base_init", .Object([("symbol", .Text(s.name.clone())), ("address", Json.hex(s.value)), ("size", Json.of(s.size)), ("code_sha256", .Text(sha256(bytes.view_of()))), ("name", .Text("_ZNSt8ios_base4InitC1Ev"))]))
+        }
+    }
+    e
+}
+
+/// analysis.json, with `\n` ends. `names`: the executable's imports.
+pub fn analysis(m: Module, size: u64, names: Vec<str>, counts: Map<u64, u64>, sfo: Vec<(str, Setting)>, evidence: Evidence, bundled: Vec<str>, bytes: u64) -> Vec<u8> {
+    let settings: Vec<(str, Json)> = []
+    for s in sfo { put_field(mut settings, s.0, match s.1 { .Number { n } => Json.of(n), .Text { s } => .Text(s.clone()) }) }
+    let parts: Vec<Json> = []
+    for x in m.program.parts { parts.push(.Object([("type", Json.of(x.kind)), ("flags", Json.of(x.flags)), ("offset", Json.of(x.offset)), ("vaddr", Json.of(x.address)), ("paddr", Json.of(x.paddr)), ("filesz", Json.of(x.filesz)), ("memsz", Json.of(x.memsz)), ("align", Json.of(x.align))])) }
+    let pieces: Vec<Json> = []
+    for x in m.program.pieces { pieces.push(.Object([("flags", Json.hex(x.0)), ("offset", Json.of(x.1)), ("size", Json.of(x.2))])) }
+    let missing: Vec<Json> = []
+    for i in m.program.missing { missing.push(Json.of(i)) }
+    let kinds: Vec<(str, Json)> = []
+    for (k, n) in counts.entries() { put_field(mut kinds, "$k", Json.of(n)) }
+    let known = Map.new<str, str>()
+    for k in KNOWN { known.insert(nid(k), k.clone()) }
+    let hints: Vec<(str, Json)> = []
+    for n in names { if known.lookup(n.split("#")[0]) is .Some(k) { put_field(mut hints, n, .Text(k)) } }
+    let r: Vec<(str, Json)> = []
+    put_field(mut r, "source_sha256", .Text(m.sha256.clone()))
+    put_field(mut r, "source_bytes", Json.of(bytes))
+    put_field(mut r, "sfo", .Object(settings))
+    put_field(mut r, "entry", Json.hex(m.program.entry))
+    put_field(mut r, "image_bytes", Json.of(size))
+    put_field(mut r, "program_headers", .List(parts))
+    put_field(mut r, "self_segments", .List(pieces))
+    put_field(mut r, "unavailable_metadata_headers", .List(missing))
+    put_field(mut r, "needed", Json.texts(m.link.needed))
+    put_field(mut r, "relocation_counts", .Object(kinds))
+    put_field(mut r, "import_count", Json.of(names.len()))
+    put_field(mut r, "imports", Json.texts(names))
+    put_field(mut r, "import_name_hints", .Object(hints))
+    put_field(mut r, "libc_evidence", .Object(evidence.all.clone()))
+    put_field(mut r, "bundled_modules", Json.texts(bundled))
+    put_field(mut r, "status", .Text("Prepared only; execution and Vulkan are tested separately."))
+    Json.Object(r).write(false)
+}
+
+/// The same with the line ends of a Windows text file.
+pub fn windows_lines(d: [u8]) -> Vec<u8> { let out: Vec<u8> = []; for b in d { if b == '\n' { out.push('\r') }; out.push(b) }; out }
+
+/// The profile of the game's contents (content.bin, content-profile.json) and what the log says of it.
+/// `trial`: only the trial's content.
+pub struct Contents { pub data: Vec<u8>, pub text: Vec<u8>, pub note: str }
+
+pub fn contents(sfo: Vec<(str, Setting)>, trial: bool) -> Contents fails { Trouble } {
+    let d = b"BBCONT01".to_vec()
+    d.push_u32_le(if trial { 1 } else { 3 })
+    let list: Vec<Json> = []
+    let said: Vec<str> = []
+    for i in 1..5u64 {
+        let n: u64 = 0
+        for s in sfo { if s.0 == "USER_DEFINED_PARAM_$i" { match s.1 { .Number { n: v } => n = v, .Text { .. } => fail Trouble { why: "sce_sys/param.sfo: invalid user-defined parameter" } } } }
+        d.push_u32_le(n.to_u32())
+        list.push(Json.of(n))
+        said.push("$n")
+    }
+    let sku = if trial { "trial" } else { "full" }
+    let title: Json = if sfo_text(sfo, "TITLE_ID") is .Some(t) { .Text(t) } else { Json.Null }
+    let text = Json.Object([("title_id", title), ("sku", .Text(sku.clone())), ("sku_source", .Text("explicit probe setting")), ("user_params", .List(list)), ("mounted_addons", .List([])), ("boot_attr", Json.of(0))])
+    Contents { data: d, text: windows_lines(text.write(true).view_of()), note: "AppContent profile: SKU=$sku (probe setting), user params=[${listed(said)}], mounted add-ons=0" }
+}
