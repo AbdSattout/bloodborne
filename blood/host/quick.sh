@@ -11,10 +11,10 @@ flags=(-O2 -g -DNDEBUG -DMINIZ_STATIC_DEFINE -DNOMINMAX -DPROTOBUF_USE_DLLS -DVK
     -Ihost -I.. -I../src -I"$tree" -I"$tree/gpu/third_party/magic_enum/include" -I"$tree/gpu/third_party/magic_enum/include/magic_enum"
     -I/clang64/include/vma -I"$tree/gpu/third_party/miniz" -I"$built/out/host/gpu/third_party/miniz"
     -I"$tree/gpu/third_party/sirit/include" -I"$tree/gpu/third_party/sirit/externals/SPIRV-Headers/include")
-files=(host/host.c ../src/compat_win.c ../src/local_chalice.cpp ../src/lc_desc.cpp ../src/lc_platform.cpp ../src/offline_slot.cpp)
-for f in ../src/runtime*.c ../src/local_chalice.cpp; do
-    [[ -z $ref && -f host/ported/$(basename "$f") || $f == *.cpp ]] || files+=("$f")
-done
+files=(host/host.c ../src/compat_win.c)
+for f in ../src/runtime*.c; do [[ -z $ref && -f host/ported/$(basename "$f") ]] || files+=("$f"); done
+# The four files of the chalice module are one: ported/local_chalice.c takes them all out.
+[[ -z $ref && -f host/ported/local_chalice.c ]] || files+=(../src/local_chalice.cpp ../src/lc_desc.cpp ../src/lc_platform.cpp ../src/offline_slot.cpp)
 for f in host/ported/*.c; do [[ -z $ref && -f $f ]] && files+=("$f"); done
 objects=(); jobs=()
 for f in "${files[@]}"; do
@@ -29,7 +29,7 @@ for j in "${jobs[@]:-}"; do [[ -z $j ]] || wait "$j"; done
 libs=$(sed -E "s#^gpu/#$built/out/host/gpu/#" "$built/out/host/libs.txt")
 if [[ -n $ref ]]; then
     # Everything the header declares, so that tests can call it.
-    { cat host/bbhost.def; grep -ohE '\bruntime_[a-z0-9_]+ ?\(' ../src/runtime.h | tr -d ' (' | sort -u | grep -vxFf <(awk '{print $1}' host/bbhost.def) | sed 's/^/    /'; } |
+    { cat host/bbhost.def; printf '    %s\n' lc_install lc_set_host; grep -ohE '\bruntime_[a-z0-9_]+ ?\(' ../src/runtime.h | tr -d ' (' | sort -u | grep -vxFf <(awk '{print $1}' host/bbhost.def) | sed 's/^/    /'; } |
         sed 's/^LIBRARY.*/LIBRARY bbref.dll/' > "$obj/bbref.def"
     clang++ -O2 -g -shared -mwindows "$obj/bbref.def" -o out/ref/bbref.dll "${objects[@]}" $libs
     echo "Built out/ref/bbref.dll"; exit

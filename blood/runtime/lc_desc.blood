@@ -1,0 +1,291 @@
+/// The help line of a glyph dungeon, composed from the game's own text in its language: Farm and False
+/// depth, then layers 1 to 4 (runes, gems, weapons, tags, that layer's bosses), items without a layer, the
+/// chalice, and the other bosses. The least important items are dropped until the line fits.
+/// Replaces src/lc_desc.cpp.
+namespace runtime
+
+const LC_FARM: u8 = 1
+const LC_FALSE: u8 = 2
+const LC_RUNE: u8 = 3
+const LC_GEM: u8 = 4
+const LC_WEAPON: u8 = 5
+const LC_GAME_TAG: u8 = 6
+const LC_OWN_TAG: u8 = 7
+const LC_BOSS: u8 = 8
+const LC_CHALICE: u8 = 9
+
+/// An item of a recipe, as the catalog stores it in 16 bytes.
+const LC_ITEM_BYTES: u64 = 16
+@derive(Copy)
+priv struct LcItem { kind: u8, layer: u8, rank: u32, fmg: u32, extra: u32, id: u32, value: u32 }
+
+priv fn lc_item(at: u64) -> LcItem needs { std.Unsafe } {
+    LcItem {
+        kind: guest.r8(at), layer: guest.r8(at + 1)
+        // Priority, then order: the lower, the more important.
+        rank: guest.r8(at + 2).to_u32() * 256 + guest.r8(at + 3).to_u32()
+        fmg: guest.r16(at + 4).to_u32(), extra: guest.r16(at + 6).to_u32()
+        id: guest.r32(at + 8), value: guest.r32(at + 12)
+    }
+}
+
+/// The catalog's words of one language. `probe` is the hash of the game's texts that recognises it.
+priv struct LcLanguage {
+    probe: u32 = 0
+    code: Vec<u16> = []
+    comma: Vec<u16> = []
+    farm: Vec<u16> = []
+    rare: Vec<u16> = []
+    glitch: Vec<u16> = []
+    false_depth: Vec<u16> = []
+    messages: Vec<Vec<u16>> = []
+}
+
+/// The widest description, in columns.
+const LC_LIMIT: u64 = 150
+
+priv fn lc_wide(s: str) -> Vec<u16> { std.utf16.utf8_to_utf16(s) }
+priv fn lc_add(mut s: Vec<u16>, more: [u16]) { for c in more { s.push(c) } }
+
+/// Text of a catalog. Takes broken UTF-8 as the original does: it never fails.
+priv fn lc_utf16(s: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i].to_u32()
+        let more: u64 = 0
+        if c >= 0xf0 { c &= 7; more = 3 } else if c >= 0xe0 { c &= 15; more = 2 } else if c >= 0xc0 { c &= 31; more = 1 }
+        i += 1
+        while more > 0 && i < s.len() { c = (c << 6) | (s[i].to_u32() & 63); i += 1; more -= 1 }
+        if c >= 0x1_0000 {
+            c -= 0x1_0000
+            out.push((0xd800 + (c >> 10)).to_u16())
+            out.push((0xdc00 + (c & 1023)).to_u16())
+        } else { out.push(c.to_u16()) }
+    }
+    out
+}
+
+/// The game's text, empty when it has none.
+priv fn lc_text(fmg: u32, id: u32) -> Vec<u16> needs { guest.Sys, LcSys } {
+    let out: Vec<u16> = []
+    let p = if fmg == 0 || id == 0 { 0 } else { lc_game_text(fmg, id) }
+    if p == 0 { return out }
+    while guest.r16(p) != 0 { out.push(guest.r16(p)); p += 2 }
+    out
+}
+
+priv fn lc_digit(c: u16) -> bool { (c >= '0' && c <= '9') || (c >= 0xff10 && c <= 0xff19) }
+priv fn lc_space(c: u16) -> bool { c == ' ' || c == 9 || c == 10 || c == 13 || c == 0x3000 || c == 0xa0 }
+
+/// Where the quotation that opens at `at` closes, or 0. An empty one does not count.
+priv fn lc_quote_end(s: [u16], at: u64) -> u64 {
+    let a: u16 = match s[at] {
+        0x201c | 0x201d | 0x201e => 0x201d,
+        0x22 => 0x22,
+        0x300c => 0x300d,
+        0xab => 0xbb,
+        0x2018 => 0x2019,
+        _ => return 0,
+    }
+    let b: u16 = if s[at] == 0x201e { 0x201c } else { a }
+    for i in at + 1..s.len() { if s[i] == a || s[i] == b { return if i == at + 1 { 0 } else { i } } }
+    0
+}
+
+/// 'Caryll Rune: "Deep Sea"': the last quoted name, with its quotes; else the text after the first colon;
+/// else all of it.
+priv fn lc_rune_name(name: [u16]) -> Vec<u16> {
+    let last: Vec<u16> = []
+    let at: u64 = 0
+    while at < name.len() {
+        let end = lc_quote_end(name, at)
+        if end == 0 { at += 1; continue }
+        last = name[at..end + 1].to_vec()
+        at = end + 1
+    }
+    if last.len() != 0 { return last }
+    for i in 0..name.len() {
+        if name[i] != ':' && name[i] != 0xff1a { continue }
+        let start = i + 1
+        while start < name.len() && lc_space(name[start]) { start += 1 }
+        let end = start
+        while end < name.len() && name[end] != 10 { end += 1 }
+        if end > start { return name[start..end].to_vec() }
+        break
+    }
+    name.to_vec()
+}
+
+priv fn lc_number(hundredths: u32, sep: u16) -> Vec<u16> {
+    let s = lc_wide("${hundredths / 100}")
+    let rest = (hundredths % 100).to_u16()
+    if rest != 0 {
+        s.push(sep)
+        s.push(0x30 + rest / 10)
+        if rest % 10 != 0 { s.push(0x30 + rest % 10) }
+    }
+    s
+}
+
+/// The first number in `line` (sign, digits, decimals), replaced by `with`.
+priv fn lc_replace_number(line: [u16], with: [u16]) -> Vec<u16> {
+    let n = line.len()
+    for i in 0..n {
+        let j = i
+        if (line[i] == '+' || line[i] == '-') && i + 1 < n && lc_digit(line[i + 1]) { j = i + 1 }
+        else if !lc_digit(line[i]) { continue }
+        while j < n && lc_digit(line[j]) { j += 1 }
+        if j + 1 < n && (line[j] == '.' || line[j] == ',') && lc_digit(line[j + 1]) {
+            j += 1
+            while j < n && lc_digit(line[j]) { j += 1 }
+        }
+        let out = line[0..i].to_vec()
+        lc_add(mut out, with)
+        lc_add(mut out, line[j..n])
+        return out
+    }
+    line.to_vec()
+}
+
+/// "." or ",", whichever an effect line of the game with a decimal has.
+priv fn lc_separator() -> u16 needs { guest.Sys, LcSys } {
+    let probe = lc_text(35, 23105)
+    for i in 1..std.num.max(probe.len(), 2) - 1 {
+        if probe[i] == ',' && lc_digit(probe[i - 1]) && lc_digit(probe[i + 1]) { return ',' }
+    }
+    '.'
+}
+
+priv fn lc_item_text(a: LcItem, l: LcLanguage, sep: u16) -> Vec<u16> needs { guest.Sys, LcSys } {
+    match a.kind {
+        LC_FARM => {
+            let s = l.farm.clone()
+            if a.fmg != 0 && a.id != 0 { lc_add(mut s, lc_wide(": ")); lc_add(mut s, lc_text(a.fmg, a.id)) }
+            s
+        },
+        LC_FALSE => l.false_depth.clone(),
+        LC_RUNE | LC_WEAPON => {
+            let s = lc_text(a.fmg, a.id)
+            if a.kind == LC_RUNE { s = lc_rune_name(s) }
+            if a.extra != 0 { s.push(' '); s.push(((0x30 + a.extra) & 0xffff).to_u16()) }
+            s
+        },
+        LC_GEM => {
+            if a.id != 0 {
+                let with: Vec<u16> = ['+']
+                lc_add(mut with, lc_number(a.value, sep))
+                let s = lc_replace_number(lc_text(35, a.id), with)
+                while s.len() > 0 && (s[s.len() - 1] == '.' || s[s.len() - 1] == 0x3002) { s.truncate(s.len() - 1) }
+                return s
+            }
+            // "Blood Gem".
+            let s = lc_text(2, 34004)
+            s.push(' ')
+            lc_add(mut s, lc_number(a.value, sep))
+            s.push('%')
+            s
+        },
+        LC_OWN_TAG => if a.extra == 1 { l.rare.clone() } else if a.extra == 2 { l.glitch.clone() } else { [] },
+        LC_GAME_TAG | LC_BOSS | LC_CHALICE => lc_text(a.fmg, a.id),
+        _ => [],
+    }
+}
+
+/// By rank; equals keep their order.
+priv fn lc_ranked(mut items: Vec<LcItem>) {
+    for i in 1..std.num.max(items.len(), 1) {
+        let j = i
+        while j > 0 && items[j].rank < items[j - 1].rank { items.swap(j, j - 1); j -= 1 }
+    }
+}
+
+/// One group's items; gems of the same shape share it: "Triangle: A / B".
+priv fn lc_join(items: [LcItem], l: LcLanguage, sep: u16) -> Vec<u16> needs { guest.Sys, LcSys } {
+    let s: Vec<u16> = []
+    let any = false
+    let gem = false
+    let shape: u32 = 0
+    for a in items {
+        let t = lc_item_text(a, l, sep)
+        if t.len() == 0 { continue }
+        let is_gem = a.kind == LC_GEM
+        if is_gem && gem && shape == a.extra { lc_add(mut s, lc_wide(" / ")); lc_add(mut s, t); continue }
+        if any { lc_add(mut s, l.comma) }
+        if is_gem && a.extra != 0 { lc_add(mut s, lc_text(200, a.extra)); lc_add(mut s, lc_wide(": ")) }
+        lc_add(mut s, t)
+        any = true
+        gem = is_gem
+        shape = a.extra
+    }
+    s
+}
+
+priv fn lc_segment(mut s: Vec<u16>, more: [u16]) {
+    if more.len() == 0 { return }
+    if s.len() != 0 { lc_add(mut s, lc_wide(" · ")) }
+    lc_add(mut s, more)
+}
+
+priv fn lc_layout(items: [LcItem], l: LcLanguage, sep: u16) -> Vec<u16> needs { guest.Sys, LcSys } {
+    let s: Vec<u16> = []
+    for a in items { if a.kind == LC_FARM || a.kind == LC_FALSE { lc_segment(mut s, lc_item_text(a, l, sep)) } }
+    for layer in 1..5 {
+        let group = [a for a in items if a.layer.to_u64() == layer]
+        lc_ranked(mut group)
+        let g = lc_join(group, l, sep)
+        if g.len() == 0 { continue }
+        lc_segment(mut s, lc_wide("L$layer "))
+        lc_add(mut s, g)
+    }
+    let rest = [a for a in items if a.layer == 0 && a.kind != LC_BOSS && a.kind != LC_FARM && a.kind != LC_FALSE && a.kind != LC_CHALICE]
+    lc_ranked(mut rest)
+    for a in rest { lc_segment(mut s, lc_join([a], l, sep)) }
+    for a in items { if a.kind == LC_CHALICE { lc_segment(mut s, lc_item_text(a, l, sep)) } }
+    let bosses = [a for a in items if a.layer == 0 && a.kind == LC_BOSS]
+    lc_ranked(mut bosses)
+    let names: Vec<u16> = []
+    for a in bosses {
+        let t = lc_item_text(a, l, sep)
+        if t.len() == 0 { continue }
+        if names.len() != 0 { lc_add(mut names, lc_wide(" / ")) }
+        lc_add(mut names, t)
+    }
+    lc_segment(mut s, names)
+    s
+}
+
+/// East Asian wide and fullwidth characters take two columns.
+priv fn lc_is_wide(c: u32) -> bool {
+    (c >= 0x1100 && c <= 0x115f) || c == 0x2329 || c == 0x232a || (c >= 0x2e80 && c <= 0x303e) ||
+        (c >= 0x3041 && c <= 0x33ff) || (c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff) ||
+        (c >= 0xa000 && c <= 0xa4cf) || (c >= 0xa960 && c <= 0xa97f) || (c >= 0xac00 && c <= 0xd7a3) ||
+        (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe10 && c <= 0xfe19) || (c >= 0xfe30 && c <= 0xfe6f) ||
+        (c >= 0xff00 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6) || (c >= 0x2_0000 && c <= 0x3_fffd)
+}
+
+priv fn lc_width(s: [u16]) -> u64 {
+    let w: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i].to_u32()
+        if c >= 0xd800 && c < 0xdc00 && i + 1 < s.len() { i += 1; c = 0x1_0000 + ((c - 0xd800) << 10) + s[i].to_u32() - 0xdc00 }
+        w += if lc_is_wide(c) { 2 } else { 1 }
+        i += 1
+    }
+    w
+}
+
+/// The description of the `n` items at `at`, a dash when nothing is left.
+priv fn lc_compose(at: u64, n: u64, l: LcLanguage) -> Vec<u16> needs { guest.Sys, LcSys } {
+    let sep = lc_separator()
+    let items = [lc_item(at + i * LC_ITEM_BYTES) for i in 0..n]
+    let s = lc_layout(items, l, sep)
+    while lc_width(s) > LC_LIMIT && items.len() > 0 {
+        let worst: u64 = 0
+        for i in 1..items.len() { if items[i].rank > items[worst].rank { worst = i } }
+        let _ = try items.remove(worst)
+        s = lc_layout(items, l, sep)
+    }
+    if s.len() == 0 { lc_wide("—") } else { s }
+}

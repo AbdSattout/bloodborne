@@ -1,0 +1,63 @@
+/// The dungeon record of a ritual altar: 43 words in the save's event flags. Only an empty altar is
+/// written, every word is read back, and a failed write is undone. Replaces src/offline_slot.cpp.
+namespace runtime
+
+const LC_WORDS: u64 = 43
+
+// How an installation ended; the numbers are in the log.
+const LC_INSTALLED: u64 = 0
+const LC_INVALID_SOURCE: u64 = 2
+const LC_NO_EMPTY_SLOT: u64 = 4
+const LC_CONCURRENT_CHANGE: u64 = 5
+const LC_RESTORED: u64 = 6
+const LC_UNRESTORED: u64 = 7
+
+// The game keeps flags in blocks of 1000 bits. A range across two of them (record word 31) would land
+// shifted in the save through its functions, so it is split, high bits first.
+priv fn lc_get_flag(man: u64, id: u64, bits: u64) -> u64 needs { guest.Sys } {
+    let get = guest.r64(LC_BASE) + LC_GET_FLAG
+    let head = 1000 - id % 1000
+    if bits <= head { return guest.enter(get, [man, id, bits]) & 0xffff_ffff }
+    let tail = bits - head
+    let high = guest.enter(get, [man, id, head]) & 0xffff_ffff
+    ((high << tail) | (guest.enter(get, [man, id + head, tail]) & 0xffff_ffff)) & 0xffff_ffff
+}
+priv fn lc_set_flag(man: u64, id: u64, bits: u64, value: u64) needs { guest.Sys } {
+    let set = guest.r64(LC_BASE) + LC_SET_FLAG
+    let head = 1000 - id % 1000
+    if bits <= head { let _ = guest.enter(set, [man, id, bits, value]); return }
+    let tail = bits - head
+    let _ = guest.enter(set, [man, id, head, value >> tail])
+    let _ = guest.enter(set, [man, id + head, tail, value & ((1u64 << tail) - 1)])
+}
+
+priv fn lc_word(slot: u64, word: u64) -> u64 { 94_000_000 + slot * 100_000 + word * 32 }
+priv fn lc_record(man: u64, slot: u64) -> Vec<u64> needs { guest.Sys } {
+    [lc_get_flag(man, lc_word(slot, i), 32) for i in 0..LC_WORDS]
+}
+priv fn lc_same(a: [u64], b: [u64]) -> bool {
+    for i in 0..LC_WORDS { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Word 3, the map, goes last, when all others have been read back.
+priv fn lc_put_record(man: u64, slot: u64, r: [u64]) -> bool needs { guest.Sys } {
+    for i in 0..LC_WORDS {
+        if i == 3 { continue }
+        lc_set_flag(man, lc_word(slot, i), 32, r[i])
+        if lc_get_flag(man, lc_word(slot, i), 32) != r[i] { return false }
+    }
+    lc_set_flag(man, lc_word(slot, 3), 32, r[3])
+    lc_same(lc_record(man, slot), r)
+}
+
+/// `slot` is 1 to 6. The same dungeon may be on several altars, as in the game.
+priv fn lc_put(man: u64, slot: u64, r: [u64]) -> u64 needs { guest.Sys } {
+    // A channel whose top bit, "never uploaded", is clear, and a chalice dungeon map (area 29) in words 0 and 3.
+    if (r[1] == 0 && r[2] == 0) || (r[2] >> 31) != 0 || (r[3] >> 24) != 0x1d || r[0] != r[3] { return LC_INVALID_SOURCE }
+    let before = lc_record(man, slot)
+    if before[1] != 0 || before[2] != 0x8000_0000 || before[3] != 0xffff_ffff || before[4] != 0xffff_ffff { return LC_NO_EMPTY_SLOT }
+    if !lc_same(lc_record(man, slot), before) { return LC_CONCURRENT_CHANGE }
+    if lc_put_record(man, slot, r) { return LC_INSTALLED }
+    if lc_put_record(man, slot, before) { LC_RESTORED } else { LC_UNRESTORED }
+}
