@@ -137,8 +137,9 @@ struct Rasterizer {
     std::atomic<bool> stop{false};
     std::thread recorder;
     u64 calls = 0, draws = 0, ready = 0, stale = 0;
-    std::vector<u64> known; // the prepared draws of a run that waited for each
-    bool wait_ready{}, compare_known{};
+    static inline std::vector<u64> known; // the prepared draws of the last run that waited for each
+    u64 wait_ready{}; // 1: every draw waits for its preparation and notes it, 2: only waits
+    bool compare_known{};
 
     void RunOne() {
         Later l = std::move(later.front());
@@ -279,7 +280,8 @@ struct Rasterizer {
 // ---- draws as a pipeline cache would choose them, from nothing but the registers ----
 
 constexpr u64 Programs = 24;
-alignas(16) static u32 tables[4096];
+static u32 *tables; // at the same address for both sides, since descriptors may be read from pointers
+constexpr u32 TableWords = 4096;
 static Shader::Info templates[Programs];
 static u64 attribute_sets[Programs];
 struct Rolls {
@@ -294,7 +296,10 @@ static void MakeTemplates() {
     if (made) return;
     made = true;
     Rolls roll{0x1234567};
-    for (auto &t : tables) t = roll(0x7fffffff);
+    void *const at = reinterpret_cast<void *>(0x480000000);
+    VirtualAlloc(at, TableWords * 4, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); // the second side finds the first's
+    tables = static_cast<u32 *>(at);
+    for (u32 i = 0; i < TableWords; ++i) tables[i] = roll(0x7fffffff);
     // Descriptors of vertex buffers near each other, so that ranges meet.
     for (u32 i = 0; i < 4096; i += 4) {
         tables[i] = 0x10000000 + roll(64) * 0x400;
@@ -371,7 +376,8 @@ bool PipelineCache::PrepareGraphicsPipeline(PipelineSelection &sel) {
                 for (u32 i = 0, n = roll(9); i < n; ++i) {
                     Shader::Gcn::VertexAttribute a{};
                     a.semantic = static_cast<u8>(i);
-                    a.sgpr_base = static_cast<u8>(roll(4) == 0 ? 104 : roll(16) * 2);
+                    const u32 table = roll(12) * 2; // not 8 to 15, where a descriptor may lie
+                    a.sgpr_base = static_cast<u8>(roll(4) == 0 ? 104 : table < 8 ? table : table + 8);
                     a.dword_offset = static_cast<u8>(a.sgpr_base == 104 ? 8 : roll(16) * 4);
                     a.instance_data = static_cast<u8>(roll(4));
                     a.inst_offset = static_cast<u8>(roll(3) * 4);
@@ -385,25 +391,36 @@ bool PipelineCache::PrepareGraphicsPipeline(PipelineSelection &sel) {
 }
 
 /// Everything a prepared draw says and points to.
-static u64 Digest(const PreparedDraw &d) {
+static u64 Digest(const PreparedDraw &d, bool note) {
     u64 h = d.reg_checksum;
     const auto mix = [&](const void *data, size_t bytes) { h = XXH3_64bits_withSeed(data, bytes, h); };
     const auto value = [&](u64 v) { mix(&v, 8); };
     mix(&d.key, sizeof(d.key));
+    if (note) Note(30, h);
     value(d.num_stages);
     for (u32 i = 0; i < d.num_stages; ++i) {
         const auto &s = d.stages[i];
         value(reinterpret_cast<u64>(s.program)), value(s.hash), value(static_cast<u64>(s.hw_stage)), value(s.pgm_base), value(s.flat_size);
         mix(s.flat, s.flat_size * 4);
+        if (note) Note(31, h);
         value(s.num_images), value(s.num_samplers), value(s.num_buffers);
         mix(s.image_sharps, s.num_images * 32), mix(s.image_hashes, s.num_images * 8);
         mix(s.sampler_sharps, s.num_samplers * 16), mix(s.buffer_sharps, s.num_buffers * 16);
+        if (note) Note(32, h);
     }
     const auto &v = d.vertex;
     value(v.valid);
     if (v.valid) {
         value(v.count), value(v.num_ranges), value(v.buffers_hash);
-        mix(v.attributes, v.count * sizeof(*v.attributes)), mix(v.bindings, v.count * sizeof(*v.bindings)), mix(v.buffers, v.count * 16);
+        for (u32 i = 0; i < v.count; ++i) {
+            // Not the 4 bytes between the type and the pointer.
+            static_assert(sizeof(*v.attributes) == 32 && sizeof(*v.bindings) == 32);
+            value(static_cast<u64>(v.attributes[i].sType)), mix(&v.attributes[i].pNext, 24);
+            value(static_cast<u64>(v.bindings[i].sType)), mix(&v.bindings[i].pNext, 24);
+        }
+        if (note) Note(34, h);
+        mix(v.buffers, v.count * 16);
+        if (note) Note(33, h);
         mix(v.ranges, v.num_ranges * 16);
         u32 with_memory = 0;
         for (u32 i = 0; i < v.count; ++i) with_memory += v.buffers[i].base_address != 0 && v.buffers[i].GetSize() > 0;
@@ -415,14 +432,16 @@ static u64 Digest(const PreparedDraw &d) {
 void Rasterizer::Draw(bool indexed, u32 first, const PreparedDraw *prepared) {
     Note(26, indexed, first);
     State();
-    if (wait_ready) {
+    if (wait_ready == 2) {
+        while (prepared && prepared->state.load(std::memory_order_acquire) == PreparedDraw::Pending) _mm_pause();
+    } else if (wait_ready) {
         for (u64 i = 0; prepared && prepared->state.load(std::memory_order_acquire) == PreparedDraw::Pending && i < 5000; ++i) std::this_thread::sleep_for(std::chrono::microseconds(200));
         const u32 state = prepared ? prepared->state.load(std::memory_order_acquire) : 9;
-        known.push_back(state == PreparedDraw::Ready ? Digest(*prepared) : state);
+        known.push_back(state == PreparedDraw::Ready ? Digest(*prepared, true) : state);
         Note(27, state, known.back());
     } else if (compare_known && prepared && prepared->state.load(std::memory_order_acquire) == PreparedDraw::Ready && prepared->reg_checksum == cp->gfx_reg_checksum) {
         ++ready;
-        stale += draws >= known.size() || known[draws] != Digest(*prepared);
+        stale += draws >= known.size() || known[draws] != Digest(*prepared, false);
     }
     ++draws;
     prep->Count(prepared != nullptr);
@@ -532,7 +551,7 @@ DOORS void DOOR(show)(u64 i, u64 value, u64 ms) {
 DOORS void DOOR(set)(u64 what, u64 v) {
     switch (what) {
     case 0: noting = v; break;
-    case 1: r->wait_ready = v; break;
+    case 1: if ((r->wait_ready = v)) r->known.clear(); break;
     case 2: r->compare_known = v; break;
     case 3: r->draws = r->ready = r->stale = 0; break;
     case 4: runtime_disabled_optimizations = v; break;

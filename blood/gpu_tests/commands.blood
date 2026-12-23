@@ -2,7 +2,8 @@
 /// queues, nested buffers, the constant engine and garbage, through both, each with a rasterizer that only notes what it
 /// is asked for (ref/commands.cpp). The notes, the registers and the memory must be equal. Then the times.
 ///
-/// BB_TEST_STREAMS=folder: also recorded buffers, *.bin, one after the other. BB_TEST_ONLY=times.
+/// BB_TEST_STREAMS=folder: also recorded buffers, *.bin, one after the other. BB_TEST_ONLY: one of streams, loud
+/// (the same, saying where it is), garbage, display, many, prepared, times.
 namespace gpu_tests
 
 // The memory the streams write to, at the same address for both sides: semaphores have 40 bits, and `main` reserves the
@@ -646,7 +647,7 @@ priv fn commands_many(mut t: Test, d: Doors, side: str) needs { Os, std.Unsafe }
 priv fn game_like(draws: u32, parts: u32) -> Maker needs { std.Unsafe } {
     let m = Maker { r: Random.new(7), room: CT_STREAMS, queues: [], submits: [], semaphores: 0, waits: false }
     for _ in 0..parts {
-        let s = Stream { at: m.space(0x10_0000), words: 0 }
+        let s = Stream { at: m.space((draws / parts).to_u64() * 600), words: 0 }
         like_the_game(mut s, mut m.r, draws / parts)
         m.submits.push(Submit { queue: 0, at: s.at, words: s.words, constants: 0, constant_words: 0 })
     }
@@ -672,7 +673,7 @@ priv fn commands_times(ours: Doors, theirs: Doors) needs { Os, std.Unsafe } {
     let packets: u64 = draws.to_u64() * 26
     let _ = guest.Kernel.fill(CT, 0, CT_BYTES)
     let m = game_like(draws, 8)
-    let least = [0xffff_ffff_ffffu64; 6]
+    let least = [0xffff_ffff_ffffu64; 8]
     for _ in 0u32..5 {
         for side in 0u64..2 {
             let d = if side == 0 { ours } else { theirs }
@@ -684,9 +685,12 @@ priv fn commands_times(ours: Doors, theirs: Doors) needs { Os, std.Unsafe } {
                 least[i] = std.num.min(least[i], time_streams(d, m, 20))
                 let _ = door(d.close, 0, 0, 0, 0)
             }
-            // How long one worker takes for every draw: the command thread waits for each.
+            // One worker, and the command thread waits for every draw.
             let _ = door(d.open, 1, 0, CT_CLOCKS, 0)
             let _ = door(d.set, 0, 0, 0, 0)
+            let _ = door(d.set, 1, 2, 0, 0)
+            least[6 + side] = std.num.min(least[6 + side], time_streams(d, m, 5))
+            // Handing over the buffers, on the game's thread.
             let _ = door(d.hold, 0, 0, 0, 0)
             let t0 = std.perf.now_ns()
             for s in m.submits { let _ = door(d.submit, s.at, s.words.to_u64(), 0, 0) }
@@ -698,6 +702,7 @@ priv fn commands_times(ours: Doors, theirs: Doors) needs { Os, std.Unsafe } {
     }
     guest.say("  a packet: Blood ${tenths(least[0], packets)} ns, C++ ${tenths(least[1], packets)} ns; with draw preparation ${tenths(least[2], packets)} and ${tenths(least[3], packets)} ns")
     guest.say("  submitting ${m.submits.len()} buffers of ${m.submits[0].words} words: Blood ${tenths(least[4], 1000)} us, C++ ${tenths(least[5], 1000)} us")
+    guest.say("  a draw prepared by one worker: Blood ${tenths(least[6], draws.to_u64())} ns, C++ ${tenths(least[7], draws.to_u64())} ns")
 }
 
 /// Every draw's preparation, waited for; then with the command thread as fast as it can.
@@ -716,21 +721,20 @@ priv fn commands_prepared(mut t: Test, ours: Doors, theirs: Doors, before: u64, 
     commands_ready(before)
     for side in 0u64..2 {
         let d = if side == 0 { ours } else { theirs }
-        let _ = door(d.open, 4, 0, CT_CLOCKS, 0)
-        let _ = door(d.set, 0, 0, 0, 0)
-        let _ = door(d.set, 1, 1, 0, 0)
-        let _ = time_streams(d, m, 1)
-        let _ = door(d.set, 1, 0, 0, 0)
-        let _ = door(d.set, 2, 1, 0, 0)
         let ready: u64 = 0
-        for _ in 0u32..60 {
-            let _ = door(d.set, 3, 0, 0, 0)
+        for round in 0u32..60 {
+            // From the same registers each time.
+            let _ = door(d.open, 4, 0, CT_CLOCKS, 0)
+            let _ = door(d.set, 0, 0, 0, 0)
+            let _ = door(d.set, if round == 0 { 1 } else { 2 }, 1, 0, 0)
             let _ = time_streams(d, m, 1)
-            ready += door(d.get, 12, 0, 0, 0)
-            t.same("side $side: prepared draws that are wrong", door(d.get, 13, 0, 0, 0), 0)
+            if round != 0 {
+                ready += door(d.get, 12, 0, 0, 0)
+                t.same("side $side: prepared draws that are wrong", door(d.get, 13, 0, 0, 0), 0)
+            }
+            let _ = door(d.close, 0, 0, 0, 0)
         }
-        guest.say("  ${if side == 0 { "Blood" } else { "C++" }}: ${ready * 100 / (1400 * 60)}% of the draws were prepared in time by 4 workers")
-        let _ = door(d.close, 0, 0, 0, 0)
+        guest.say("  ${if side == 0 { "Blood" } else { "C++" }}: ${ready * 100 / (1400 * 59)}% of the draws were prepared in time by 4 workers")
     }
 }
 
@@ -747,7 +751,7 @@ pub fn commands(mut t: Test) needs { Os, std.Unsafe } {
     let regs = room(FILE * 2)
     let memory = room(CT_BYTES * 2)
     let only = guest.env("BB_TEST_ONLY") ?? ""
-    if only != "times" {
+    if only == "" || only == "streams" || only == "loud" {
         for round in 0u64..240 {
             let _ = guest.Kernel.fill(CT, 0, CT_BYTES)
             let queues = [1u32, 2, 4, 9][round % 4]
@@ -762,12 +766,16 @@ pub fn commands(mut t: Test) needs { Os, std.Unsafe } {
             let b = run_streams(theirs, m, before, mode + more, 0, 0, regs + FILE, memory + CT_BYTES)
             compare_runs(mut t, "streams $round", a, b, mode != 2)
         }
-        commands_garbage(mut t, ours, theirs, before, regs, memory)
+    }
+    if only == "" || only == "garbage" { commands_garbage(mut t, ours, theirs, before, regs, memory) }
+    if only == "" || only == "display" {
         commands_display(mut t, ours, "Blood")
         commands_display(mut t, theirs, "C++")
+    }
+    if only == "" || only == "many" {
         commands_many(mut t, ours, "Blood")
         commands_many(mut t, theirs, "C++")
-        commands_prepared(mut t, ours, theirs, before, regs, memory)
     }
-    commands_times(ours, theirs)
+    if only == "" || only == "prepared" { commands_prepared(mut t, ours, theirs, before, regs, memory) }
+    if only == "" || only == "times" { commands_times(ours, theirs) }
 }
