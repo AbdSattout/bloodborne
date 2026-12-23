@@ -51,7 +51,7 @@ parts = ([int(p) for p in version.split(".")] + [0, 0, 0, 0])[:4]
 hi, lo = parts[0] << 16 | parts[1], parts[2] << 16 | parts[3]
 fixed = struct.pack("<13I", 0xFEEF04BD, 0x10000, hi, lo, hi, lo, 0x3F, 0, 0x40004, 1, 0, 0, 0)
 strings = b"".join(node(a, b.encode("utf-16-le") + b"\0\0", text=True) for a, b in {
-    "FileDescription": title, "FileVersion": version, "ProductName": "Bloodborne in Blood", "ProductVersion": version,
+    "FileDescription": title, "FileVersion": version, "ProductName": "blood-borne", "ProductVersion": version,
     "OriginalFilename": pathlib.Path(path).name}.items())
 put(16, 1, node("VS_VERSION_INFO", fixed,
     node("StringFileInfo", children=node("040904b0", children=strings), text=True)

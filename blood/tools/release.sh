@@ -9,7 +9,9 @@
 # Blood keeps deep folders in .blood, so run it from a short path (`subst B: <this repository>`).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-repo=bentsignal/bloodborne-blood
+repo=bentsignal/blood-borne
+# Says which script signs files: git config blood.sign C:/path/to/sign-files.ps1
+sign="$(git config --get blood.sign)" || { echo "Say what signs files: git config blood.sign PATH" >&2; exit 1; }
 
 [[ -f out/bin/bbhost.dll ]] || { echo "Build host first: bash host/build.sh" >&2; exit 1; }
 publish=yes
@@ -33,9 +35,9 @@ work="dist/$version"
 mkdir -p "$work/app/game" "$work/packed" "$work/release"
 
 blood build launcher.main -o "$work/app/BloodborneBlood.exe" --release
-python tools/finish.py "$work/app/BloodborneBlood.exe" "Bloodborne in Blood" "$version" --window
+python tools/finish.py "$work/app/BloodborneBlood.exe" "blood-borne" "$version" --window
 blood build loader.main -o "$work/app/game/bb-blood.exe" --release
-python tools/finish.py "$work/app/game/bb-blood.exe" "Bloodborne, run by Blood" "$version"
+python tools/finish.py "$work/app/game/bb-blood.exe" "blood-borne: the game" "$version"
 cp -- out/bin/*.dll "$work/app/game/"
 
 # Blood programs need Microsoft's C runtime, which a fresh Windows does not have.
@@ -43,14 +45,24 @@ runtime=("/c/Program Files (x86)/Microsoft Visual Studio/"*/*/VC/Redist/MSVC/*/x
 cp -- "${runtime[-1]}" "$work/app/"
 cp -- "${runtime[-1]}" "$work/app/game/"
 cp -- ../LICENSE "$work/app/LICENSE.txt"
+for f in "$work/app/BloodborneBlood.exe" "$work/app/game/bb-blood.exe" "$work/app/game/bbhost.dll"; do
+  powershell -NoProfile -ExecutionPolicy Bypass -File "$sign" -NoCache -Path "$f"
+done
 
+# The package keeps its first name, or installed copies would not update. vpk signs its
+# updater and the installer as it makes them; tools/sign.ps1 leaves the libraries of others alone.
 vpk pack -u BloodborneBlood -v "$version" -p "$work/app" -e BloodborneBlood.exe \
-  --packTitle "Bloodborne in Blood" --packAuthors bentsignal -i ../launcher/bloodborne.ico \
-  -c win -r win-x64 -o "$work/packed" --delta None --noPortable --skipVeloAppCheck --shortcuts StartMenuRoot
+  --packTitle "blood-borne" --packAuthors bentsignal -i ../launcher/bloodborne.ico \
+  -c win -r win-x64 -o "$work/packed" --delta None --noPortable --skipVeloAppCheck --shortcuts StartMenuRoot \
+  --signTemplate "powershell -NoProfile -ExecutionPolicy Bypass -File \"$(cygpath -m "$PWD/tools/sign.ps1")\" \"$sign\" {{file}}"
 
 out="$work/release"
-cp -- "$work"/packed/*Setup.exe "$out/BloodborneBlood-Setup.exe"
+cp -- "$work"/packed/*Setup.exe "$out/blood-borne-Setup.exe"
 cp -- "$work"/packed/*-full.nupkg "$work/packed/releases.win.json" "$out/"
+for f in "$out/blood-borne-Setup.exe" "$work/app/BloodborneBlood.exe" "$work/app/game/bb-blood.exe" "$work/app/game/bbhost.dll"; do
+  powershell -NoProfile -Command "if ((Get-AuthenticodeSignature -LiteralPath '$f').Status -ne 'Valid') { exit 1 }" \
+    || { echo "$f is not signed." >&2; exit 1; }
+done
 ls -l "$out"
 
 if [[ $publish == yes ]]; then
@@ -58,6 +70,6 @@ if [[ $publish == yes ]]; then
   git push --quiet fork blood "blood-v$version"
   # The installed launchers read "latest", so the release appears only once every file is there.
   gh release create "blood-v$version" "$out"/* --repo "$repo" --draft --verify-tag \
-    --title "Bloodborne in Blood $version" --notes-file tools/notes.md
+    --title "blood-borne $version" --notes-file tools/notes.md
   gh release edit "blood-v$version" --repo "$repo" --draft=false --latest
 fi

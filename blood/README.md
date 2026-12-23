@@ -1,14 +1,15 @@
-# Bloodborne in Blood
+# blood-borne
 
+Bloodborne in Blood:
 [Supermedo's Bloodborne port](https://github.com/Supermedo/bloodborne_pc), piece by piece rewritten in
 [Blood](https://blood-lang.org). For fun: to play the game, the original is the better choice.
 
-**[Download the installer](https://github.com/bentsignal/bloodborne-blood/releases/latest/download/BloodborneBlood-Setup.exe)**
-(Windows 10 or 11, 64-bit). It is not signed, so Windows asks first: *More info*, then *Run anyway*.
+**[Download the installer](https://github.com/bentsignal/blood-borne/releases/latest/download/blood-borne-Setup.exe)**
+(Windows 10 or 11, 64-bit).
 Choose your own game folder, press **Install** once and then **Play**. New versions appear in the
 launcher as an **Update** button. No game files are included.
 
-It keeps its saves, settings and caches in `%LOCALAPPDATA%\Bloodborne in Blood`, apart from every
+It keeps its saves, settings and caches in `%LOCALAPPDATA%\blood-borne`, apart from every
 other installation of the port.
 
 ## What is Blood so far
