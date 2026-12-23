@@ -109,9 +109,9 @@ const ARENA_USAGE: u32 = vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRAN
 @overflow(wrap) pub fn arena_open(at: u64) needs { BuffersSys } {
     guest.w64(ARENA_SELF, at)
     guest.w64(ARENA_DEBUG, if (guest.env("BB_ARENA_DEBUG") ?? "").starts_with("1") { 1 } else { 0 })
-    guest.w64(ARENA_LIMIT, buffers_env("BB_ARENA_LIMIT_MB", 0) << 20)
-    guest.w64(ARENA_TARGET, buffers_env("BB_ARENA_TARGET_MB", 0) << 20)
-    guest.w64(ARENA_IDLE, buffers_env("BB_ARENA_IDLE_SECONDS", 60) & 0xffff_ffff)
+    guest.w64(ARENA_LIMIT, (ground_env("BB_ARENA_LIMIT_MB") ?? 0) << 20)
+    guest.w64(ARENA_TARGET, (ground_env("BB_ARENA_TARGET_MB") ?? 0) << 20)
+    guest.w64(ARENA_IDLE, (ground_env("BB_ARENA_IDLE_SECONDS") ?? 60) & 0xffff_ffff)
 
     let bits = ARENA_MOST_PAGE_BITS
     while bits > ARENA_LEAST_PAGE_BITS && 2u64 << bits > guest.r64(BUFFERS_MAX_BYTES) { bits -= 1 }
@@ -176,13 +176,13 @@ pub fn arena_ready(table: u64, semaphore: u64) needs { BuffersSys } {
 
 /// The GPU must be done. The slabs go with the device, as in the original.
 pub fn arena_close() needs { BuffersSys } {
-    let i = rows_begin(ARENA_ALL)
-    while i < rows_end(ARENA_ALL) {
-        BuffersOut.buffers_f_free(guest.r64(BUFFERS_F_FREE), guest.r64(i))
+    let i = vector_begin(ARENA_ALL)
+    while i < vector_end(ARENA_ALL) {
+        buffers_free(guest.r64(i))
         guest.Kernel.free(guest.r64(i))
         i += 8
     }
-    rows_free(ARENA_ALL)
+    vector_free(ARENA_ALL)
 }
 
 @inline @overflow(wrap) priv fn arena_type_flags(kind: u64) -> u32 needs { std.Unsafe } { guest.r32(ARENA_MEMORY + 4 + kind * 8) }
@@ -217,9 +217,9 @@ pub fn arena_close() needs { BuffersSys } {
     }
     buffers_log(BUFFERS_LOG_MIGRATING, 0, 0)
     let binds_before = guest.r64(ARENA_BINDS_USED)
-    let address = if first != 0 { guest.r64(first + BUFFER_CPU_ADDR) } else { first_page << bits }
-    let first_size = if first != 0 { guest.r64(first + BUFFER_SIZE_BYTES) } else { 1u64 << bits }
-    let last_size = if last != 0 { guest.r64(last + BUFFER_SIZE_BYTES) } else { 1u64 << bits }
+    let address = if first != 0 { buffer_guest(first) } else { first_page << bits }
+    let first_size = if first != 0 { buffer_size(first) } else { 1u64 << bits }
+    let last_size = if last != 0 { buffer_size(last) } else { 1u64 << bits }
     let size = first_size + last_size
     let new = arena_make(address, size)
     let _ = arena_binds_of(new)
@@ -237,12 +237,12 @@ pub fn arena_close() needs { BuffersSys } {
     }
     // The old one keeps its memory, because the shaders' table still points into it: the slabs of it are never
     // freed, and a released piece is only taken again.
-    let slab = rows_begin(ARENA_SLABS)
-    while slab < rows_end(ARENA_SLABS) {
+    let slab = vector_begin(ARENA_SLABS)
+    while slab < vector_end(ARENA_SLABS) {
         if guest.r64(slab + SLAB_MEMORY) != 0 { guest.w64(slab + SLAB_FLAGS, guest.r64(slab + SLAB_FLAGS) | SLAB_PINNED) }
         slab += SLAB_BYTES
     }
-    guest.say("Game memory: arena at ${buffers_hex(address)} migrated (${size >> 20} MiB): $n ranges bound again; ${rows_bytes(ARENA_UNBINDS) / UNBIND_BYTES} releases not unbound yet, $binds_before pending bind lists before")
+    guest.say("Game memory: arena at ${buffers_hex(address)} migrated (${size >> 20} MiB): $n ranges bound again; ${vector_bytes(ARENA_UNBINDS) / UNBIND_BYTES} releases not unbound yet, $binds_before pending bind lists before")
     for page in 0..first_size >> bits { guest.w64(ARENA_SPACE + ((address >> bits) + page) * 8, new) }
     for page in 0..last_size >> bits { guest.w64(ARENA_SPACE + (last_page + page) * 8, new) }
     new
@@ -251,8 +251,8 @@ pub fn arena_close() needs { BuffersSys } {
 priv fn arena_make(address: u64, size: u64) -> u64 needs { BuffersSys } {
     let at = guest.Kernel.calloc(1, BUFFER_BYTES)
     if at == 0 { guest.halt("out of memory") }
-    BuffersOut.buffers_f_new(guest.r64(BUFFERS_F_NEW), guest.r64(BUFFERS_INSTANCE), at, address, size)
-    guest.w64(rows_push(ARENA_ALL, 8), at)
+    buffers_sparse(at, address, size)
+    guest.w64(vector_push(ARENA_ALL, 8), at)
     at
 }
 
@@ -260,11 +260,11 @@ priv fn arena_make(address: u64, size: u64) -> u64 needs { BuffersSys } {
 @overflow(wrap) priv fn arena_binds_of(arena: u64) -> u64 needs { guest.Sys } {
     let used = guest.r64(ARENA_BINDS_USED)
     for i in 0..used {
-        let at = rows_begin(ARENA_BINDS) + i * 32
+        let at = vector_begin(ARENA_BINDS) + i * 32
         if guest.r64(at) == arena { return at + 8 }
     }
-    if used * 32 == rows_bytes(ARENA_BINDS) { let _ = guest.Kernel.fill(rows_push(ARENA_BINDS, 32), 0, 32) }
-    let at = rows_begin(ARENA_BINDS) + used * 32
+    if used * 32 == vector_bytes(ARENA_BINDS) { let _ = guest.Kernel.fill(vector_push(ARENA_BINDS, 32), 0, 32) }
+    let at = vector_begin(ARENA_BINDS) + used * 32
     guest.w64(at, arena)
     guest.w64(ARENA_BINDS_USED, used + 1)
     at + 8
@@ -272,8 +272,8 @@ priv fn arena_make(address: u64, size: u64) -> u64 needs { BuffersSys } {
 
 /// Blocks `from` to `to` get memory from `piece` on, or lose what they have when `memory` is 0.
 @overflow(wrap) priv fn arena_bind(arena: u64, from: u64, to: u64, memory: u64, piece: u64) needs { guest.Sys } {
-    let _ = buffers_put(rows_push(arena_binds_of(arena), BIND_BYTES), vk.SparseMemoryBind {
-        resource_offset: arena_bytes(from) - guest.r64(arena + BUFFER_CPU_ADDR), size: arena_bytes(to - from), memory: memory, memory_offset: arena_bytes(piece),
+    let _ = buffers_put(vector_push(arena_binds_of(arena), BIND_BYTES), vk.SparseMemoryBind {
+        resource_offset: arena_bytes(from) - buffer_guest(arena), size: arena_bytes(to - from), memory: memory, memory_offset: arena_bytes(piece),
     })
 }
 
@@ -313,10 +313,10 @@ priv fn arena_make(address: u64, size: u64) -> u64 needs { BuffersSys } {
     }
     if gaps == 0 { return }
     let start = buffers_clock()
-    let staging = buffers_staging(blocks * 8, BUFFERS_TO_GPU, 0)
+    let staging = buffers_staging(blocks * 8, HOST_UNCACHED, 0)
     let entry = staging.mapped
     let offset = staging.offset
-    let address = guest.r64(arena + BUFFER_BUFFER_BDA_ADDR) - guest.r64(arena + BUFFER_CPU_ADDR)
+    let address = buffer_address(arena) - buffer_guest(arena)
     for g in 0..copies_count(gaps) {
         let gap = copies_at(gaps) + g * COPY_BYTES
         let from = guest.r64(gap + COPY_FROM)
@@ -364,9 +364,9 @@ priv fn arena_allocate(size: u64, kind: u64, more: u64) -> u64 needs { BuffersSy
 
 /// Returns the slab; good until the next one is made.
 @overflow(wrap) priv fn arena_add_slab(memory: u64, size: u64, flags: u64) -> u64 needs { guest.Sys } {
-    let slab = rows_begin(ARENA_SLABS)
-    while slab < rows_end(ARENA_SLABS) && guest.r64(slab + SLAB_MEMORY) != 0 { slab += SLAB_BYTES }
-    if slab == rows_end(ARENA_SLABS) { slab = rows_push(ARENA_SLABS, SLAB_BYTES) }
+    let slab = vector_begin(ARENA_SLABS)
+    while slab < vector_end(ARENA_SLABS) && guest.r64(slab + SLAB_MEMORY) != 0 { slab += SLAB_BYTES }
+    if slab == vector_end(ARENA_SLABS) { slab = vector_push(ARENA_SLABS, SLAB_BYTES) }
     let pieces = arena_blocks(size)
     let free = guest.Kernel.calloc((pieces + 63) / 64, 8)
     if free == 0 { guest.halt("out of memory") }
@@ -415,8 +415,8 @@ priv fn arena_new_slab(kind: u64, flags: u64) -> u64 needs { BuffersSys } {
 
 /// The first slab with exactly these flags, but for SLAB_PINNED, that has a free piece, or 0.
 @overflow(wrap) priv fn arena_find_slab(flags: u64) -> u64 needs { std.Unsafe } {
-    let slab = rows_begin(ARENA_SLABS)
-    while slab < rows_end(ARENA_SLABS) {
+    let slab = vector_begin(ARENA_SLABS)
+    while slab < vector_end(ARENA_SLABS) {
         if guest.r64(slab + SLAB_MEMORY) != 0 && guest.r64(slab + SLAB_FLAGS) & (SLAB_VRAM | SLAB_RESERVE) == flags
             && guest.r64(slab + SLAB_USED) < guest.r64(slab + SLAB_PIECES) { return slab }
         slab += SLAB_BYTES
@@ -445,7 +445,7 @@ priv fn arena_new_slab(kind: u64, flags: u64) -> u64 needs { BuffersSys } {
         if guest.r64(ARENA_TYPES) >> kind & 1 == 0 || arena_type_heap(kind) == arena_type_heap(guest.r64(ARENA_TYPE)) { continue }
         slab = arena_new_slab(kind, 0)
         if slab != 0 {
-            BuffersOut.buffers_f_over_budget(guest.r64(BUFFERS_F_OVER_BUDGET))
+            buffers_over_budget()
             return slab_take(slab, most)
         }
     }
@@ -464,15 +464,15 @@ priv fn arena_new_slab(kind: u64, flags: u64) -> u64 needs { BuffersSys } {
 // ---- giving memory back ----
 
 /// Pieces whose unbinding the GPU is past can be taken again, and slabs without any in use go back to the driver.
-@inline priv fn arena_put_back() needs { BuffersSys } { if rows_bytes(ARENA_RELEASED) != 0 { arena_put_back_some() } }
+@inline priv fn arena_put_back() needs { BuffersSys } { if vector_bytes(ARENA_RELEASED) != 0 { arena_put_back_some() } }
 
 @overflow(wrap) priv fn arena_put_back_some() needs { BuffersSys } {
     let first = guest.r64(ARENA_RELEASED_FIRST)
     let any = false
-    while first < rows_bytes(ARENA_RELEASED) {
-        let item = rows_begin(ARENA_RELEASED) + first
+    while first < vector_bytes(ARENA_RELEASED) {
+        let item = vector_begin(ARENA_RELEASED) + first
         if !buffers_is_free(guest.r64(item)) { break }
-        let slab = rows_begin(ARENA_SLABS) + guest.r64(item + 8) * SLAB_BYTES
+        let slab = vector_begin(ARENA_SLABS) + guest.r64(item + 8) * SLAB_BYTES
         let count = guest.r64(item + 24)
         for i in 0..count { slab_set_free(slab, guest.r64(item + 16) + i) }
         arena_count(slab + SLAB_USED, 0 - count)
@@ -481,24 +481,24 @@ priv fn arena_new_slab(kind: u64, flags: u64) -> u64 needs { BuffersSys } {
         any = true
     }
     if !any { return }
-    if first == rows_bytes(ARENA_RELEASED) {
-        rows_clear(ARENA_RELEASED)
+    if first == vector_bytes(ARENA_RELEASED) {
+        vector_clear(ARENA_RELEASED)
         first = 0
     } else if first >= 0x1_0000 {
-        rows_remove(ARENA_RELEASED, rows_begin(ARENA_RELEASED), first)
+        vector_remove(ARENA_RELEASED, vector_begin(ARENA_RELEASED), first)
         first = 0
     }
     guest.w64(ARENA_RELEASED_FIRST, first)
     // One in video memory stays for the next area.
     let spare = false
-    let slab = rows_begin(ARENA_SLABS)
-    while slab < rows_end(ARENA_SLABS) {
+    let slab = vector_begin(ARENA_SLABS)
+    while slab < vector_end(ARENA_SLABS) {
         let memory = guest.r64(slab + SLAB_MEMORY)
         let flags = guest.r64(slab + SLAB_FLAGS)
         if memory != 0 && flags & (SLAB_RESERVE | SLAB_PINNED) == 0 && guest.r64(slab + SLAB_USED) == 0 {
             if flags & SLAB_VRAM != 0 && !spare { spare = true } else {
                 if guest.r64(ARENA_DEBUG) != 0 {
-                    guest.say("Game memory: slab ${(slab - rows_begin(ARENA_SLABS)) / SLAB_BYTES} freed (${if flags & SLAB_VRAM != 0 { "VRAM" } else { "system memory" }})")
+                    guest.say("Game memory: slab ${(slab - vector_begin(ARENA_SLABS)) / SLAB_BYTES} freed (${if flags & SLAB_VRAM != 0 { "VRAM" } else { "system memory" }})")
                 }
                 vk.free_memory(device(), memory, 0)
                 arena_count(if flags & SLAB_VRAM != 0 { ARENA_VRAM_BYTES } else { ARENA_SYSTEM_BYTES }, 0 - ARENA_SLAB)
@@ -511,7 +511,7 @@ priv fn arena_new_slab(kind: u64, flags: u64) -> u64 needs { BuffersSys } {
 }
 
 priv fn arena_release_piece(tick: u64, slab: u64, piece: u64, count: u64) needs { guest.Sys } {
-    let at = rows_push(ARENA_RELEASED, RELEASED_BYTES)
+    let at = vector_push(ARENA_RELEASED, RELEASED_BYTES)
     guest.w64(at, tick)
     guest.w64(at + 8, slab)
     guest.w64(at + 16, piece)
@@ -544,7 +544,7 @@ priv fn unbind_write(at: u64, arena: u64, start: u64, end: u64, slab: u64, piece
         let piece = guest.r64(e + RANGE_OFFSET) + (from - guest.r64(e + RANGE_START))
         let slab = arena_slab_of(guest.r64(e + RANGE_VALUE))
         buffers_fill(guest.r64(ARENA_TABLE), from * 8, (to - from) * 8, 0)
-        unbind_write(rows_push(ARENA_UNBINDS, UNBIND_BYTES), arena, from, to, slab, piece, tick)
+        unbind_write(vector_push(ARENA_UNBINDS, UNBIND_BYTES), arena, from, to, slab, piece, tick)
         // It is copied from the game's memory again when it is used again.
         dirty_mark_cpu(arena_bytes(from), arena_bytes(to - from))
         bytes += arena_bytes(to - from)
@@ -565,9 +565,9 @@ priv fn unbind_write(at: u64, arena: u64, start: u64, end: u64, slab: u64, piece
 }
 
 @overflow(wrap) priv fn arena_slab_of(memory: u64) -> u64 needs { guest.Sys } {
-    let slab = rows_begin(ARENA_SLABS)
-    while slab < rows_end(ARENA_SLABS) {
-        if guest.r64(slab + SLAB_MEMORY) == memory { return (slab - rows_begin(ARENA_SLABS)) / SLAB_BYTES }
+    let slab = vector_begin(ARENA_SLABS)
+    while slab < vector_end(ARENA_SLABS) {
+        if guest.r64(slab + SLAB_MEMORY) == memory { return (slab - vector_begin(ARENA_SLABS)) / SLAB_BYTES }
         slab += SLAB_BYTES
     }
     guest.halt("game memory in no slab")
@@ -576,14 +576,14 @@ priv fn unbind_write(at: u64, arena: u64, start: u64, end: u64, slab: u64, piece
 
 /// While submitting: the submission signals the tick before the current one.
 @overflow(wrap) priv fn arena_flush_unbinds() needs { BuffersSys } {
-    if rows_bytes(ARENA_UNBINDS) == 0 { return }
+    if vector_bytes(ARENA_UNBINDS) == 0 { return }
     let tick = buffers_tick() - 1
-    let n = rows_bytes(ARENA_UNBINDS) / UNBIND_BYTES
+    let n = vector_bytes(ARENA_UNBINDS) / UNBIND_BYTES
     let kept: u64 = 0
     for i in 0..n {
-        let u = rows_begin(ARENA_UNBINDS) + i * UNBIND_BYTES
+        let u = vector_begin(ARENA_UNBINDS) + i * UNBIND_BYTES
         if !buffers_is_free(guest.r64(u + 40)) {
-            if kept != i { let _ = guest.Kernel.copy(rows_begin(ARENA_UNBINDS) + kept * UNBIND_BYTES, u, UNBIND_BYTES) }
+            if kept != i { let _ = guest.Kernel.copy(vector_begin(ARENA_UNBINDS) + kept * UNBIND_BYTES, u, UNBIND_BYTES) }
             kept += 1
             continue
         }
@@ -596,18 +596,18 @@ priv fn unbind_write(at: u64, arena: u64, start: u64, end: u64, slab: u64, piece
             guest.say("Game memory: unbind ${buffers_hex(arena_bytes(start))}-${buffers_hex(arena_bytes(end))} of arena ${buffers_hex(arena)} with submission $tick")
         }
     }
-    guest.w64(ARENA_UNBINDS + 8, rows_begin(ARENA_UNBINDS) + kept * UNBIND_BYTES)
+    guest.w64(ARENA_UNBINDS + 8, vector_begin(ARENA_UNBINDS) + kept * UNBIND_BYTES)
 }
 
 /// Blocks that get memory again before their release was unbound: the new bind takes the place of that, and their
 /// pieces can be taken again once the GPU is past it.
-@inline priv fn arena_cancel_unbinds(arena: u64, start: u64, end: u64) needs { BuffersSys } { if rows_bytes(ARENA_UNBINDS) != 0 { arena_cancel_some(arena, start, end) } }
+@inline priv fn arena_cancel_unbinds(arena: u64, start: u64, end: u64) needs { BuffersSys } { if vector_bytes(ARENA_UNBINDS) != 0 { arena_cancel_some(arena, start, end) } }
 
 @overflow(wrap) priv fn arena_cancel_some(arena: u64, start: u64, end: u64) needs { BuffersSys } {
     let tick = buffers_tick()
     let i: u64 = 0
-    while i < rows_bytes(ARENA_UNBINDS) {
-        let u = rows_begin(ARENA_UNBINDS) + i
+    while i < vector_bytes(ARENA_UNBINDS) {
+        let u = vector_begin(ARENA_UNBINDS) + i
         let from = guest.r64(u + 8)
         let to = guest.r64(u + 16)
         if guest.r64(u) != arena || to <= start || end <= from { i += UNBIND_BYTES; continue }
@@ -625,9 +625,9 @@ priv fn unbind_write(at: u64, arena: u64, start: u64, end: u64, slab: u64, piece
             guest.w64(u + 16, a)
             i += UNBIND_BYTES
             if b < to {
-                let _ = rows_push(ARENA_UNBINDS, UNBIND_BYTES)
-                let next = rows_begin(ARENA_UNBINDS) + i
-                let _ = guest.Kernel.copy(next + UNBIND_BYTES, next, rows_end(ARENA_UNBINDS) - next - UNBIND_BYTES)
+                let _ = vector_push(ARENA_UNBINDS, UNBIND_BYTES)
+                let next = vector_begin(ARENA_UNBINDS) + i
+                let _ = guest.Kernel.copy(next + UNBIND_BYTES, next, vector_end(ARENA_UNBINDS) - next - UNBIND_BYTES)
                 unbind_write(next, arena, b, to, slab, piece + (b - from), clears)
                 i += UNBIND_BYTES
             }
@@ -635,7 +635,7 @@ priv fn unbind_write(at: u64, arena: u64, start: u64, end: u64, slab: u64, piece
             guest.w64(u + 8, b)
             guest.w64(u + 32, piece + (b - from))
             i += UNBIND_BYTES
-        } else { rows_remove(ARENA_UNBINDS, u, UNBIND_BYTES) }
+        } else { vector_remove(ARENA_UNBINDS, u, UNBIND_BYTES) }
     }
 }
 
@@ -725,8 +725,8 @@ priv fn unbind_write(at: u64, arena: u64, start: u64, end: u64, slab: u64, piece
 @cold @overflow(wrap) priv fn arena_report() needs { guest.Sys } {
     guest.w64(ARENA_LAST_REPORT, guest.r64(ARENA_NOW))
     let live: u64 = 0
-    let slab = rows_begin(ARENA_SLABS)
-    while slab < rows_end(ARENA_SLABS) {
+    let slab = vector_begin(ARENA_SLABS)
+    while slab < vector_end(ARENA_SLABS) {
         if guest.r64(slab + SLAB_MEMORY) != 0 { live += 1 }
         slab += SLAB_BYTES
     }
@@ -742,25 +742,24 @@ priv fn unbind_write(at: u64, arena: u64, start: u64, end: u64, slab: u64, piece
     arena_flush_unbinds()
     let used = guest.r64(ARENA_BINDS_USED)
     if used == 0 { return }
-    rows_clear(ARENA_BIND_INFOS)
+    vector_clear(ARENA_BIND_INFOS)
     let total: u64 = 0
     for i in 0..used {
-        let at = rows_begin(ARENA_BINDS) + i * 32
-        let n = rows_bytes(at + 8) / BIND_BYTES
-        let _ = buffers_put(rows_push(ARENA_BIND_INFOS, 24), vk.SparseBufferMemoryBindInfo {
-            buffer: guest.r64(guest.r64(at) + BUFFER_BUFFER_BUFFER), bind_count: n.to_u32(), p_binds: rows_begin(at + 8),
+        let at = vector_begin(ARENA_BINDS) + i * 32
+        let n = vector_bytes(at + 8) / BIND_BYTES
+        let _ = buffers_put(vector_push(ARENA_BIND_INFOS, 24), vk.SparseBufferMemoryBindInfo {
+            buffer: buffer_handle(guest.r64(at)), bind_count: n.to_u32(), p_binds: vector_begin(at + 8),
         })
         total += n
     }
     let s = guest.r64(ARENA_SEMAPHORE)
-    let tick = guest.add64(s + SEMAPHORE_CURRENT_TICK, 1)
-    // The handle is the last word of its owner.
-    let semaphore = guest.r64(s + SEMAPHORE_SEMAPHORE + 24)
+    let tick = semaphore_next_tick(s)
+    let semaphore = semaphore_handle(s)
     let ticks = buffers_put(ARENA_CALL, tick)
     let semaphores = buffers_put(ARENA_CALL + 8, semaphore)
     let timeline = buffers_put(ARENA_CALL + 64, vk.TimelineSemaphoreSubmitInfo { signal_semaphore_value_count: 1, p_signal_semaphore_values: ticks })
     let binds = buffers_put(ARENA_CALL + 128, vk.BindSparseInfo {
-        p_next: timeline, buffer_bind_count: used.to_u32(), p_buffer_binds: rows_begin(ARENA_BIND_INFOS), signal_semaphore_count: 1, p_signal_semaphores: semaphores,
+        p_next: timeline, buffer_bind_count: used.to_u32(), p_buffer_binds: vector_begin(ARENA_BIND_INFOS), signal_semaphore_count: 1, p_signal_semaphores: semaphores,
     })
     let waits = guest.r32(info + SUBMIT_NUM_WAIT_SEMAS)
     if waits >= 4 { guest.halt("no room for the wait on the game's memory") }
@@ -769,11 +768,11 @@ priv fn unbind_write(at: u64, arena: u64, start: u64, end: u64, slab: u64, piece
     guest.w32(info + SUBMIT_NUM_WAIT_SEMAS, waits + 1)
     let result = vk.queue_bind_sparse(guest.r64(BUFFERS_QUEUE), 1, binds, 0)
     if result != vk.SUCCESS {
-        if result == vk.ERROR_DEVICE_LOST { BuffersOut.buffers_f_lost(guest.r64(BUFFERS_F_LOST), guest.r64(BUFFERS_INSTANCE), b"sparse binding\0") }
+        if result == vk.ERROR_DEVICE_LOST { buffers_lost(b"sparse binding\0") }
         // Binds that fail never signal: the submission that waits for them would stop the game without a word.
         guest.say("GPU: game memory binding ${vk.result_name(result)}: $total binds in $used buffers")
         vk.check(result, "binding the game's memory")
     }
-    for i in 0..used { rows_clear(rows_begin(ARENA_BINDS) + i * 32 + 8) }
+    for i in 0..used { vector_clear(vector_begin(ARENA_BINDS) + i * 32 + 8) }
     guest.w64(ARENA_BINDS_USED, 0)
 }

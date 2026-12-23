@@ -158,7 +158,7 @@ for m in re.finditer(r"typedef enum Spv(\w+?)_ \{(.*?)\}", spv, re.S):
     if m[1] in ("SourceLanguage", "LinkageType", "KernelProfilingInfoShift", "KernelProfilingInfoMask") or m[1].endswith("Shift"): continue
     for k, v in re.findall(r"Spv(\w+) = (0x[0-9a-fA-F]+|\d+)", m[2]):
         # INTEL's are for kernels.
-        if k not in seen and not re.search(r"INTEL|ALTERA|ARM$|QCOM|HUAWEI|TileImage|CooperativeMatrix|Max$", k):
+        if k not in seen and not re.search(r"INTEL|ALTERA|ARM$|QCOM|HUAWEI|TileImage|CooperativeMatrix|(?<!OpAtomic[SU])Max$", k):
             seen.add(k)
             s += f"pub const {k}: u32 = {int(v, 0)}\n"
 glsl = text(hdr / "GLSL.std.450.h")

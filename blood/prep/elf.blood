@@ -1,0 +1,233 @@
+/// The game's programs: the plaintext SELF or ELF files of a dump, their image in memory, symbols and relocations.
+/// Every offset is checked before use.
+namespace prep
+
+const LIMIT: u64 = 512 * 1024 * 1024
+
+const LOAD: u64 = 1
+const DYNAMIC: u64 = 2
+const TLS: u64 = 7
+const LIBRARY_DATA: u64 = 0x61000000
+const PROCESS_PARAMETERS: u64 = 0x61000001
+/// Read-only after relocation: loaded like the others.
+const RELRO: u64 = 0x61000010
+
+@derive(Copy) pub struct Part { pub kind: u64, pub flags: u64, pub offset: u64, pub address: u64, pub paddr: u64, pub filesz: u64, pub memsz: u64, pub align: u64 }
+pub fn Part.loaded(p: Part) -> bool { p.kind == LOAD || p.kind == RELRO }
+
+pub struct Program {
+    pub elf: Vec<u8>, pub entry: u64, pub parts: Vec<Part>,
+    /// The SELF's own pieces: flags, offset, size; and the parts the file does not have.
+    pub pieces: Vec<(u64, u64, u64)> = [], pub missing: Vec<u64> = []
+}
+
+/// a + b, for sizes from a file.
+priv fn sum(a: u64, b: u64) -> u64 fails { Trouble } { if a > LIMIT * 8 || b > LIMIT * 8 { fail Trouble { why: "it is damaged (an offset is out of bounds)" } }; a + b }
+
+pub fn read_program(d: [u8]) -> Program fails { Trouble } {
+    if std.bytes.starts_with(d, b"\x7fELF") {
+        let p = Program { elf: [], entry: 0, parts: [] }
+        let end = p.header(d, 0)?
+        for x in p.parts { end = std.num.max(end, sum(x.offset, x.filesz)?) }
+        if end > LIMIT { fail Trouble { why: "probe image exceeds 512 MiB limit" } }
+        p.elf = part(d, 0, end)?.to_vec()
+        return p
+    }
+    if !std.bytes.starts_with(d, b"O\x15=\x1d") { fail Trouble { why: "expected PS4 SELF or ELF" } }
+    let count = u16_at(d, 24)?
+    let base = 32 + count * 32
+    let p = Program { elf: [], entry: 0, parts: [] }
+    let head = p.header(d, base)?
+    let end = head
+    for x in p.parts { end = std.num.max(end, sum(x.offset, x.filesz)?) }
+    if end > LIMIT { fail Trouble { why: "probe image exceeds 512 MiB limit" } }
+    let elf = Vec.filled(end, 0u8)
+    elf.copy_from_slice(0, part(d, base, head)?, 0, head)
+    let there: Vec<(u64, u64)> = [(0, head)]
+    for i in 0..count {
+        let at = 32 + i * 32
+        let (flags, from, size) = (u64_at(d, at)?, u64_at(d, at + 8)?, u64_at(d, at + 16)?)
+        p.pieces.push((flags, from, size))
+        if flags & 0x800 == 0 { continue }
+        if flags & 10 != 0 { fail Trouble { why: "encrypted/compressed SELF segment is unsupported" } }
+        let index = (flags >> 20) & 4095
+        if index >= p.parts.len() { fail Trouble { why: "invalid segment index" } }
+        let x = p.parts[index]
+        if size != x.filesz || size != u64_at(d, at + 24)? { fail Trouble { why: "unsupported blocked segment layout" } }
+        elf.copy_from_slice(x.offset, part(d, from, size)?, 0, size)
+        there.push((x.offset, x.offset + size))
+    }
+    for i in 0..p.parts.len() {
+        let x = p.parts[i]
+        if x.filesz == 0 || there.any({ t => t.0 <= x.offset && x.offset + x.filesz <= t.1 }) { continue }
+        p.missing.push(i)
+        if x.loaded() || x.kind == DYNAMIC || x.kind == LIBRARY_DATA { fail Trouble { why: "required segment $i is unavailable" } }
+    }
+    p.elf = move elf
+    p
+}
+
+/// Reads the ELF header at `at`; returns where its table of parts ends.
+priv fn Program.header(mut p: Program, d: [u8], at: u64) -> u64 fails { Trouble } {
+    if !std.bytes.starts_with(part(d, at, 64)?, b"\x7fELF\x02\x01\x01") || u16_at(d, at + 18)? != 62 { fail Trouble { why: "expected little-endian x86-64 ELF" } }
+    let count = u16_at(d, at + 56)?
+    if u16_at(d, at + 54)? != 56 || count == 0 || count >= 256 { fail Trouble { why: "unsupported program headers" } }
+    p.entry = u64_at(d, at + 24)?
+    let table = sum(at, u64_at(d, at + 32)?)?
+    for i in 0..count {
+        let h = part(d, table + i * 56, 56)?
+        p.parts.push(Part { kind: u32_at(h, 0)?, flags: u32_at(h, 4)?, offset: u64_at(h, 8)?, address: u64_at(h, 16)?, paddr: u64_at(h, 24)?, filesz: u64_at(h, 32)?, memsz: u64_at(h, 40)?, align: u64_at(h, 48)? })
+    }
+    table - at + count * 56
+}
+
+pub fn Program.part_of(p: Program, kind: u64) -> Option<Part> { for x in p.parts { if x.kind == kind { return .Some(x) } }; .None }
+pub fn Program.bytes_of(p: Program, x: Part) -> [u8] from { p } fails { Trouble } { part(p.elf.view_of(), x.offset, x.filesz)? }
+
+/// How much memory its loaded parts reach over.
+pub fn Program.extent(p: Program) -> u64 fails { Trouble } {
+    let n: u64 = 0
+    for x in p.parts { if x.loaded() { if x.filesz > x.memsz { fail Trouble { why: "segment file size exceeds memory size" } }; n = std.num.max(n, sum(x.address, x.memsz)?) } }
+    if n > LIMIT { fail Trouble { why: "invalid memory image" } }
+    n
+}
+
+/// Whether so much memory at an address is one part's.
+pub fn Program.maps(p: Program, at: u64, size: u64) -> bool { for x in p.parts { if x.loaded() && x.address <= at && at <= x.address + x.memsz && size <= x.address + x.memsz - at { return true } }; false }
+
+/// Puts its loaded parts into `image` at `base`.
+pub fn Program.place(p: Program, mut image: Vec<u8>, base: u64) fails { Trouble } { for x in p.parts { if x.loaded() { image.copy_from_slice(base + x.address, p.bytes_of(x)?, 0, x.filesz) } } }
+
+/// The program in memory, as it is before relocation.
+pub fn Program.image(p: Program) -> Vec<u8> fails { Trouble } { let v = Vec.filled(p.extent()?, 0u8); p.place(mut v, 0)?; v }
+
+// ---- symbols and relocations
+
+pub struct Symbol { pub name: str, pub kind: u64, pub binding: u64, pub section: u64, pub value: u64, pub size: u64 }
+@derive(Copy) pub struct Relocation { pub at: u64, pub kind: u64, pub symbol: u64, pub addend: i64 }
+
+/// What a symbol means apart from this file's numbering: its name's code, its library and module with their
+/// versions. `key` is all of it.
+pub struct Identity { pub nid: str, pub library: str, pub module: str, pub key: str }
+
+pub struct Linkage {
+    pub dynamic: Vec<(u64, u64)>, pub symbols: Vec<Symbol> = [], pub relocations: Vec<Relocation> = [], pub needed: Vec<str> = []
+    /// Its short names for libraries and modules, and what they stand for.
+    pub libraries: Map<str, str> = Map.new<str, str>(), pub modules: Map<str, str> = Map.new<str, str>()
+}
+
+priv fn table_name(key: u64) -> str {
+    match key {
+        DYNAMIC => "dynamic section"
+        LIBRARY_DATA => "library data"
+        0x61000035 | 0x61000037 => "string table"
+        0x61000039 | 0x6100003f => "symbol table"
+        0x61000029 | 0x6100002d => "relocation table"
+        0x6100002f | 0x61000031 => "jump table"
+        _ => hex_number(key)
+    }
+}
+
+priv fn not_original(name: str, key: u64) -> Trouble { Trouble { why: "$name is not the original file: its ${table_name(key)} is missing (converted by another tool, or from another release)" } }
+
+pub fn Linkage.tag(l: Linkage, key: u64) -> Option<u64> { tag_of(l.dynamic.view_of(), key) }
+priv fn tag_of(all: [(u64, u64)], key: u64) -> Option<u64> { let v: Option<u64> = .None; for t in all { if t.0 == key { v = .Some(t.1) } }; v }
+
+/// `name` is what messages call the file.
+pub fn Program.linkage(p: Program, name: str) -> Linkage fails { Trouble } {
+    let dynamic: Vec<(u64, u64)> = []
+    let d = p.bytes_of(p.part_of(DYNAMIC) ?? no_table(name, DYNAMIC)?)?
+    for i in 0..d.len() / 16 { let tag = u64_at(d, i * 16)?; if tag == 0 { break }; dynamic.push((tag, u64_at(d, i * 16 + 8)?)) }
+    let data = p.bytes_of(p.part_of(LIBRARY_DATA) ?? no_table(name, LIBRARY_DATA)?)?
+    let strings = table_of(dynamic.view_of(), data, 0x61000035, 0x61000037, name)?
+    let l = Linkage { dynamic: dynamic.clone() }
+    for (tag, value) in dynamic {
+        match tag {
+            1 => l.needed.push(text_at(strings, value)?)
+            0x61000013 | 0x61000015 => name_part(mut l.libraries, strings, value)?
+            0x6100000d | 0x6100000f => name_part(mut l.modules, strings, value)?
+            _ => {}
+        }
+    }
+    let table = table_of(dynamic.view_of(), data, 0x61000039, 0x6100003f, name)?
+    if table.len() % 24 != 0 { fail Trouble { why: "$name: bad symbol table size" } }
+    for i in 0..table.len() / 24 {
+        let s = table[i * 24..i * 24 + 24]
+        l.symbols.push(Symbol { name: text_at(strings, u32_at(s, 0)?)?, kind: u8_at(s, 4)? & 15, binding: u8_at(s, 4)? >> 4, section: u16_at(s, 6)?, value: u64_at(s, 8)?, size: u64_at(s, 16)? })
+    }
+    for (from, size) in [(0x61000029u64, 0x6100002du64), (0x6100002f, 0x61000031)] {
+        let table = table_of(dynamic.view_of(), data, from, size, name)?
+        if table.len() % 24 != 0 { fail Trouble { why: "$name: bad relocation table size" } }
+        for i in 0..table.len() / 24 {
+            let r = table[i * 24..i * 24 + 24]
+            let info = u64_at(r, 8)?
+            l.relocations.push(Relocation { at: u64_at(r, 0)?, kind: info & 0xffff_ffff, symbol: info >> 32, addend: u64_at(r, 16)?.cast_signed() })
+        }
+    }
+    l
+}
+
+priv fn no_table(name: str, key: u64) -> Part fails { Trouble } { fail not_original(name, key) }
+priv fn table_of(tags: [(u64, u64)], data: [u8], from: u64, size: u64, name: str) -> [u8] from { data } fails { Trouble } {
+    let (a, b) = (tag_of(tags, from), tag_of(tags, size))
+    if a is .Some(at) { if b is .Some(n) { return part(data, at, n)? } else { fail not_original(name, size) } }
+    fail not_original(name, from)
+}
+
+const SIGNS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-"
+
+/// A library's or module's short name (its number in 64 signs) and what it is: its name and version.
+priv fn name_part(mut names: Map<str, str>, strings: [u8], value: u64) fails { Trouble } {
+    let n = value >> 48
+    let key = SIGNS[n & 63..(n & 63) + 1].clone()
+    n = n >> 6
+    while n != 0 { key = "${SIGNS[n & 63..(n & 63) + 1]}$key"; n = n >> 6 }
+    let means = "${text_at(strings, value & 0xffff_ffff)?}\t${(value >> 32) & 65535}"
+    if names.get_view_str(key) is .Some(old) { if old != means { fail Trouble { why: "conflicting module/library IDs" } } }
+    names.insert(key, means)
+}
+
+/// None for plain names such as module_start.
+pub fn Linkage.identity(l: Linkage, name: str) -> Option<Identity> fails { Trouble } {
+    let parts = name.split("#")
+    if parts.len() != 3 { return .None }
+    if l.libraries.get_view_str(parts[1]) is .Some(library) { if l.modules.get_view_str(parts[2]) is .Some(module) {
+        return .Some(Identity { nid: parts[0].clone(), library: library.to_owned(), module: module.to_owned(), key: "${parts[0]}\t$library\t$module" })
+    } }
+    fail Trouble { why: "a symbol of an unknown library: $name" }
+}
+
+/// The code the system's libraries use for a function's name.
+pub fn nid(name: str) -> str {
+    let salted: Vec<u8> = []
+    salted.push_str(name)
+    salted.push_bytes(hex("518d64a635ded8c1e6b039b1c3e55230").view_of())
+    let h = std.crypto.sha1(salted.view_of())
+    let n = std.bytes.load_u64_le(h, 0)
+    let out = ""
+    // Eleven signs of six bits hold 64 bits; the last has two to spare.
+    for i in 0..11u64 { let v = if i < 10 { (n >> (58 - i * 6)) & 63 } else { (n << 2) & 63 }; out.push(SIGNS[v..v + 1]) }
+    out
+}
+
+// ---- param.sfo
+
+pub enum Setting { Number { n: u64 }, Text { s: str } }
+
+pub fn read_sfo(d: [u8]) -> Vec<(str, Setting)> fails { Trouble } {
+    if !std.bytes.starts_with(d, b"\0PSF") { fail Trouble { why: "bad SFO signature" } }
+    let (keys, values) = (u32_at(d, 8)?, u32_at(d, 12)?)
+    let out: Vec<(str, Setting)> = []
+    for i in 0..u32_at(d, 16)? {
+        let e = part(d, 20 + i * 16, 16)?
+        let v = part(d, values + u32_at(e, 12)?, u32_at(e, 4)?)?
+        let key = text_at(d, keys + u16_at(e, 0)?)?
+        if u16_at(e, 2)? == 0x404 { out.push((key, .Number(u32_at(v, 0)?))) }
+        else { let n = v.len(); while n > 0 && v[n - 1] == 0 { n -= 1 }; out.push((key, .Text(std.text.from_utf8_lossy(v[0..n])))) }
+    }
+    out
+}
+
+pub fn sfo_text(all: Vec<(str, Setting)>, key: str) -> Option<str> { for s in all { if s.0 == key { match s.1 { .Text { s } => return .Some(s.clone()), _ => {} } } }; .None }
+
+test "the name's code" { assert nid("strlen") == "j4ViWNHEgww" }

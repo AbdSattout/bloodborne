@@ -1,5 +1,5 @@
 // What Blood's buffer cache uses of the C++ around it: the table in gpu/buffers_outside.blood, in the same order.
-// `gpu_tests/ref/buffers.cpp` fills it with stand-ins.
+// Null: Blood calls its own pieces. `gpu_tests/ref/buffers.cpp` fills all of it with stand-ins.
 #pragma once
 #include <cstdint>
 struct BuffersOutside {
@@ -13,7 +13,6 @@ struct BuffersOutside {
     void (*later)(void *scheduler, void (*run)(u64), u64 a);
     void (*queue_copy)(void *scheduler, const u64 *item);
     void (*start_copy)(const u64 *item);
-    void (*start)(void (*run)(u64), u64 a);
     void (*parallel)(u64 n, void (*run)(u64, u64), u64 a);
     void (*staging)(void *pool, u64 *out, u64 size, u32 kind, u64 alignment);
     u64 (*reserve)(void *stream, u64 size, u64 alignment);
@@ -46,4 +45,4 @@ struct BuffersOutside {
     u64 timed;
     void *tracker_faults, *hot_pages, *fault_wait, *gpu_wait, *upload_held, *resident, *uploaded;
 };
-static_assert(sizeof(BuffersOutside) == 472);
+static_assert(sizeof(BuffersOutside) == 464);

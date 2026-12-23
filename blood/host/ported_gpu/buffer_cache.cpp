@@ -46,25 +46,8 @@ template <typename T> T &At(void *p) { return *static_cast<T *>(p); }
 auto &Scheduler(void *p) { return At<Vulkan::Scheduler>(p); }
 auto &Textures(void *p) { return At<TextureCache>(p); }
 
-void Log(u32 line, u64 a, u64 b) {
-    switch (line) {
-    case 0: LOG_INFO(Render_Vulkan, "Buffer arenas of {} MiB (driver buffer limit {} MiB)", a, b); break;
-    case 1: LOG_WARNING(Render, "Migrating arena"); break;
-    case 2: LOG_INFO(Render, "Making range start={}, end={} resident", a, b); break;
-    case 3: LOG_WARNING(Render_Vulkan, "Unhandled metadata type {}", magic_enum::enum_name(TextureCache::MetaType(a))); break;
-    case 4: LOG_INFO(Render_Vulkan, "Accessed non-GPU cached memory at {:#x}", a); break;
-    }
-}
-
+// The rest of the table is null: Blood's own pieces.
 const BuffersOutside functions{
-    .watch = [](void *pages, u64 base, u64 *mask, u32 track, u32 read) {
-        auto &p = At<PageManager>(pages);
-        auto &bits = *reinterpret_cast<RegionBits *>(mask);
-        if (track) read ? p.UpdatePageWatchersForRegion<true, true>(base, bits) : p.UpdatePageWatchersForRegion<true, false>(base, bits);
-        else read ? p.UpdatePageWatchersForRegion<false, true>(base, bits) : p.UpdatePageWatchersForRegion<false, false>(base, bits);
-    },
-    .tick = [](void *s) -> u64 { return Scheduler(s).CurrentTick(); },
-    .is_free = [](void *s, u64 tick) -> u32 { return Scheduler(s).IsFree(tick); },
     .wait = [](void *s, u64 tick, u32 then_run) {
         Scheduler(s).Wait(tick);
         if (then_run) Scheduler(s).PopPendingOperations();
@@ -81,20 +64,6 @@ const BuffersOutside functions{
         if (Scheduler(s).IsRecordingDeferred() && !BbToggle::Disabled(BbToggle::PoolSmallCopies)) Scheduler(s).RecordHostCopy(item);
         else BbCopy::QueueCopy(item);
     },
-    .start_copy = [](const u64 *words) { BbCopy::Async([item = *reinterpret_cast<const BbCopy::Item *>(words)] { item.run(item); }); },
-    .start = [](void (*run)(u64), u64 a) { BbCopy::Async([run, a] { run(a); }); },
-    .parallel = [](u64 n, void (*run)(u64, u64), u64 a) { BbCopy::ParallelFor(n, [run, a](std::size_t i) { run(a, i); }); },
-    .staging = [](void *pool, u64 *out, u64 size, u32 kind, u64 alignment) {
-        static_assert(sizeof(Vulkan::StagingBufferRef) == 40);
-        *reinterpret_cast<Vulkan::StagingBufferRef *>(out) = At<Vulkan::StagingBufferPool>(pool).Request(size, MemoryType(kind), alignment);
-    },
-    .reserve = [](void *stream, u64 size, u64 alignment) -> u64 { return At<StreamBuffer>(stream).Reserve(size, alignment).value_or(~0ull); },
-    .map = [](void *stream, u64 size, u64 alignment) -> u64 { return At<StreamBuffer>(stream).Map(size, alignment).second; },
-    .commit = [](void *stream) { At<StreamBuffer>(stream).Commit(); },
-    .make = [](void *instance, void *at, u64 address, u64 size) { new (at) Buffer(At<const Vulkan::Instance>(instance), address, size, MemoryType::Sparse); },
-    .free = [](void *buffer) { At<Buffer>(buffer).~Buffer(); },
-    .flush = [](void *buffer, u64 offset, u64 size) { At<Buffer>(buffer).Flush(offset, size); },
-    .invalidate = [](void *buffer, u64 offset, u64 size) { At<Buffer>(buffer).Invalidate(offset, size); },
     .copy = [](void *runtime, void *from, void *to, const void *copies, u64 n) {
         At<Vulkan::Runtime>(runtime).CopyBuffer(static_cast<Buffer *>(from), static_cast<Buffer *>(to), {static_cast<const vk::BufferCopy *>(copies), n});
     },
@@ -119,8 +88,6 @@ const BuffersOutside functions{
     .tile = [](void *textures, void *image, void *copies, u64 n, void *buffer, u64 offset) {
         Textures(textures).GetTileManager().TileImage(At<Image>(image), {static_cast<vk::BufferImageCopy *>(copies), n}, static_cast<Buffer *>(buffer), offset);
     },
-    .over_budget = [] { Vulkan::NoteOverBudget("buffer"); },
-    .lost = [](void *instance, const char *where) { At<const Vulkan::Instance>(instance).ReportDeviceLost(where); },
     .memory_use = [](void *p, u64 *out) -> u32 {
         const auto &instance = At<const Vulkan::Instance>(p);
         if (!instance.CanReportMemoryUsage()) return 0;
@@ -128,7 +95,6 @@ const BuffersOutside functions{
         out[0] = instance.GetDeviceMemoryUsage();
         return 1;
     },
-    .log = Log,
 };
 } // namespace
 

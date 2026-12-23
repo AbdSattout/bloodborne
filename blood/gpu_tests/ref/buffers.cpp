@@ -444,6 +444,8 @@ REF void ref_buffers_setup(const u64 *s) {
         x.staging = staging;
     }
 }
+// The device's table of the piece before (ground) goes, so that this one can place its own.
+REF void ref_buffers_free(void *table) { VirtualFree(table, 0, MEM_RELEASE); }
 REF void ref_buffers_side(u64 side) { w = &worlds[side]; }
 REF void ref_buffers_quiet(u64 on) { quiet = on; }
 REF u32 *ref_buffers_new() {
@@ -490,7 +492,6 @@ REF const BuffersOutside *ref_buffers_table() {
         .later = [](void *, void (*run)(u64), u64 a) { scheduler.DeferOperation([=] { run(a); }); },
         .queue_copy = [](void *, const u64 *item) { StageCopy::QueueCopy(*(const BbCopy::Item *)item); },
         .start_copy = [](const u64 *p) { StageCopy::Async([item = *(const BbCopy::Item *)p] { item.run(item); }); },
-        .start = [](void (*run)(u64), u64 a) { StageCopy::Async([=] { run(a); }); },
         .parallel = [](u64 n, void (*run)(u64, u64), u64 a) { StageCopy::ParallelFor(n, [=](std::size_t i) { run(a, i); }); },
         .staging = [](void *, u64 *out, u64 size, u32 kind, u64 alignment) { *(StageStagingRef *)out = runtime.pool.Request(size, MemoryType(kind), alignment); },
         .reserve = [](void *s, u64 size, u64 alignment) -> u64 { return *At<StageStreamBuffer>(s).Reserve(size, alignment); },

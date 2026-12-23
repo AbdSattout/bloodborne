@@ -1,0 +1,75 @@
+/// BB_DCB_CHECK=1: whether the game changed a command buffer in its memory between submitting it and the GPU
+/// thread's reading it. From gpu/shim/bbport_command_buffers.h. The other half of that file, the copy a submission
+/// owns, is C++ as long as liverpool.cpp is, which also still compiles its own version of this.
+namespace gpu
+
+const DCB: u64 = V_PAGES + 0x2800
+const DCB_CHECKED: u64 = DCB + 0
+const DCB_CHANGED_START: u64 = DCB + 8
+const DCB_CHANGED_END: u64 = DCB + 16
+const DCB_NESTED: u64 = DCB + 24
+const DCB_REPORTED: u64 = DCB + 32
+const DCB_NOP_REPORTED: u64 = DCB + 40
+/// When the last summary was printed, by the performance counter.
+const DCB_SUMMARY: u64 = DCB + 48
+
+@inline @overflow(wrap) priv fn dcb_hex(v: u64) -> str { if v == 0 { "0" } else { "0x${std.text.fmt_hex_u64(v, 1)}" } }
+/// As C's "%#010x".
+@inline priv fn dcb_word(v: u32) -> str { if v == 0 { "0000000000" } else { "0x${std.text.fmt_hex_u64(v.to_u64(), 8)}" } }
+
+/// As Windows' "%p".
+priv fn dcb_place(v: u64) -> str {
+    let t = ""
+    for i in 0u64..16 { t.push("0123456789ABCDEF"[(v >> (60 - i * 4)) & 15..((v >> (60 - i * 4)) & 15) + 1]) }
+    t
+}
+
+/// Compares the `words` words at `copy`, made at the submission, with the `now_words` in the game's memory at `now`.
+/// `start`: before the GPU thread reads them, else after. `submitted` is the performance counter then, `ahead` the
+/// submissions that were waiting.
+@overflow(wrap) pub fn dcb_compare(copy: u64, words: u64, now: u64, now_words: u64, start: bool, submitted: u64, ahead: u32) needs { guest.Sys } {
+    let time: u64 = 0
+    let clock: u64 = 0
+    let _ = guest.Kernel.counter(mut time)
+    let _ = guest.Kernel.frequency(mut clock)
+    let _ = guest.cas64(DCB_SUMMARY, 0, time)
+    let first = words
+    let differing: u64 = 0
+    for i in 0..std.num.min(words, now_words) {
+        if guest.r32(copy + i * 4) != guest.r32(now + i * 4) {
+            differing += 1
+            if first == words { first = i }
+        }
+    }
+    // The packet, as submitted, with the first difference, and the buffers called.
+    let at: u64 = 0
+    let holder: u32 = 0
+    let holder_at: u64 = 0
+    let found = false
+    while at < words {
+        let h = guest.r32(copy + at * 4)
+        let length = match pm4_type(h) { 3 => ((h >> 16) & 0x3fff).to_u64() + 2, 2 => 1, _ => break }
+        // IndirectBuffer
+        if start && pm4_type(h) == 3 && pm4_opcode(h) == 0x3f { let _ = guest.add64(DCB_NESTED, 1) }
+        if !found && first < at + length {
+            holder = h
+            holder_at = at
+            found = true
+        }
+        at += length
+    }
+    if start { let _ = guest.add64(DCB_CHECKED, 1) }
+    if differing != 0 {
+        // What the GPU itself writes into the body of a NOP, where the game keeps data, is not read as packets.
+        let nop = !start && found && pm4_type(holder) == 3 && pm4_opcode(holder) == OP_NOP
+        if !nop { let _ = guest.add64(if start { DCB_CHANGED_START } else { DCB_CHANGED_END }, 1) }
+        if guest.add64(if nop { DCB_NOP_REPORTED } else { DCB_REPORTED }, 1) < (if nop { 3 } else { 40 }) {
+            let ms = (time - submitted).to_f64() * 1000.0 / clock.to_f64()
+            guest.say("DCB check: buffer ${dcb_place(now)} ($words dw) changed by ${if start { "start" } else { "end" }}, ${hang_fixed(ms, 1)} ms after submit ($ahead queued ahead): $differing dw differ, first at +${dcb_hex(first * 4)} (${dcb_word(guest.r32(copy + first * 4))} submitted, ${dcb_word(guest.r32(now + first * 4))} now) in packet ${dcb_word(holder)} at +${dcb_hex(holder_at * 4)}")
+        }
+    }
+    if start && time - guest.r64(DCB_SUMMARY) > clock * 5 {
+        guest.w64(DCB_SUMMARY, time)
+        guest.say("DCB check: ${guest.r64(DCB_CHECKED)} buffers (${guest.r64(DCB_NESTED)} nested calls), ${guest.r64(DCB_CHANGED_START)} changed before the start, ${guest.r64(DCB_CHANGED_END)} during (outside NOP bodies)")
+    }
+}
