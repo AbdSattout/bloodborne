@@ -1,0 +1,290 @@
+/// Phis that choose between results of the same operation choose between its arguments instead, and phis that say
+/// the same become one (phi_simplification_pass.cpp). Both look at phis that lead to each other as one group.
+namespace shader
+
+/// What the stage keeps from one shader to the next.
+pub struct PhiState {
+    /// By instruction: its number in the search and the lowest one it reaches, both + 1.
+    priv index: Vec<u32> = []
+    priv low: Vec<u32> = []
+    priv on_stack: Vec<bool> = []
+    priv stack: Vec<u32> = []
+    /// The phis under way, and the next argument of each.
+    priv path: Vec<u32> = []
+    priv next_arg: Vec<u32> = []
+    /// Group `g` is `phis[start[g]..start[g + 1]]`.
+    priv phis: Vec<u32> = []
+    priv start: Vec<u32> = []
+    priv queued: Vec<bool> = []
+    priv dead: Vec<bool> = []
+    /// Groups that may be the same: `kin` by group, the groups of each kin in `kin_list` from its `kin_first`.
+    priv hash: Vec<u64> = []
+    priv kin: Vec<u32> = []
+    priv next_kin: Vec<u32> = []
+    priv kin_first: Vec<u32> = []
+    priv kin_last: Vec<u32> = []
+    priv work: Vec<u32> = []
+    priv users: Vec<u32> = []
+    priv operands: Vec<u32> = []
+    priv seen: Vec<u32> = []
+}
+priv fn pop_last(mut v: Vec<u32>) -> u32 { let x = v[v.len() - 1]; v.truncate(v.len() - 1); x }
+
+// The groups (Tarjan's strongly connected components)
+
+priv fn phi_enter(mut s: PhiState, phi: u32, mut count: u32) {
+    count += 1
+    s.index[phi] = count
+    s.low[phi] = count
+    s.on_stack[phi] = true
+    s.stack.push(phi)
+    s.path.push(phi)
+    s.next_arg.push(0)
+}
+priv fn phi_search(mut s: PhiState, mut ir: Ir, root: u32, mut count: u32) {
+    phi_enter(mut s, root, mut count)
+    while s.path.len() > 0 {
+        let top = s.path.len() - 1
+        let phi = s.path[top]
+        let went = false
+        while s.next_arg[top] < ir.num_args(phi) {
+            let a = ir.arg(phi, s.next_arg[top])
+            s.next_arg[top] += 1
+            if ir.op_of(a) != op.Phi { continue }
+            let to = a.inst()
+            if s.index[to] == 0 { phi_enter(mut s, to, mut count); went = true; break }
+            if s.on_stack[to] && s.index[to] < s.low[phi] { s.low[phi] = s.index[to] }
+        }
+        if went { continue }
+        if s.low[phi] == s.index[phi] {
+            let group = s.start.len().to_u32() - 1
+            loop {
+                let w = pop_last(mut s.stack)
+                s.on_stack[w] = false
+                ir.insts[w].scc = group
+                s.phis.push(w)
+                if w == phi { break }
+            }
+            s.start.push(s.phis.len().to_u32())
+        }
+        s.path.truncate(top)
+        s.next_arg.truncate(top)
+        if top > 0 { let above = s.path[top - 1]; if s.low[phi] < s.low[above] { s.low[above] = s.low[phi] } }
+    }
+}
+
+// The same operation
+
+priv fn is_extract(o: u32) -> bool { o == op.CompositeExtractU32x2 || o == op.CompositeExtractU32x3 || o == op.CompositeExtractU32x4 }
+/// The operation, and component, that every value from outside comes from; op.Void when they differ.
+priv fn phi_common(s: PhiState, ir: Ir, g: u32) -> (u32, u32) {
+    let o = op.Void
+    let comp: u32 = 0
+    for k in s.start[g]..s.start[g + 1] {
+        let phi = s.phis[k]
+        for n in 0..ir.num_args(phi) {
+            let a = ir.arg(phi, n)
+            if a.is_imm() { return (op.Void, 0) }
+            let from = a.inst()
+            let its = ir.insts[from].op
+            if its == op.Phi { if ir.insts[from].scc == ir.insts[phi].scc { continue }; return (op.Void, 0) }
+            if o == op.Void {
+                o = its
+                if is_extract(o) { comp = ir.arg(from, 1).u() } else if ir.num_args(from) != 1 || o == op.InverseBallot { return (op.Void, 0) }
+            } else if its != o || is_extract(o) && ir.arg(from, 1).u() != comp { return (op.Void, 0) }
+        }
+    }
+    (o, comp)
+}
+priv fn phi_fold(s: PhiState, mut ir: Ir, g: u32, common: (u32, u32)) {
+    for k in s.start[g]..s.start[g + 1] {
+        let phi = s.phis[k]
+        for n in 0..ir.num_args(phi) {
+            let from = ir.arg(phi, n).inst()
+            if ir.insts[from].op != op.Phi { ir.set_arg(phi, n, ir.arg(from, 0)) }
+        }
+        ir.insts[phi].tag = reg.None
+        ir.insts[phi].tag_index = 0
+        ir.insts[phi].flags = op.ARG_TYPE[common.0][0].to_u64()
+        let new = NIL
+        let slot = ir.insts[phi].uses
+        while slot != NIL {
+            let next = ir.slots[slot].next
+            let user = ir.slots[slot].user
+            if ir.insts[user].op != op.Phi || ir.insts[user].scc != ir.insts[phi].scc {
+                if new == NIL {
+                    let block = ir.insts[phi].block
+                    let at = ir.first_non_phi(block)
+                    new = if is_extract(common.0) { ir.insert(block, at, common.0, [val(phi), imm(common.1)], 0) } else { ir.insert(block, at, common.0, [val(phi)], 0) }
+                }
+                ir.set_arg(user, ir.slots[slot].operand, val(new))
+            }
+            slot = next
+        }
+    }
+}
+priv fn phi_fold_all(mut s: PhiState, mut ir: Ir) {
+    s.work.clear()
+    for g in 0..s.start.len().to_u32() - 1 { s.work.push(g); s.queued[g] = true }
+    while s.work.len() > 0 {
+        let g = pop_last(mut s.work)
+        s.queued[g] = false
+        let common = phi_common(s, ir, g)
+        if common.0 == op.Void { continue }
+        s.users.clear()
+        for k in s.start[g]..s.start[g + 1] {
+            let slot = ir.insts[s.phis[k]].uses
+            while slot != NIL {
+                let user = ir.slots[slot].user
+                if ir.insts[user].op == op.Phi && ir.insts[user].scc != g { s.users.push(ir.insts[user].scc) }
+                slot = ir.slots[slot].next
+            }
+        }
+        while common.0 != op.Void {
+            phi_fold(s, mut ir, g, common)
+            common = phi_common(s, ir, g)
+        }
+        for n in 0..s.users.len() {
+            let other = s.users[n]
+            if !s.queued[other] { s.queued[other] = true; s.work.push(other) }
+        }
+    }
+}
+
+// The same phis
+
+priv fn place_in(s: PhiState, g: u32, phi: u32) -> u32 {
+    for k in s.start[g]..s.start[g + 1] { if s.phis[k] == phi { return k - s.start[g] } }
+    NIL
+}
+@overflow(wrap) priv fn mix(h: u64, x: u64) -> u64 { let y = (h ^ x) * 0x9e37_79b9_7f4a_7c15; y ^ y >> 29 }
+/// Equal for groups that may be the same.
+priv fn phi_hash(s: PhiState, ir: Ir, g: u32) -> u64 {
+    let h = mix(0, (s.start[g + 1] - s.start[g]).to_u64())
+    for k in s.start[g]..s.start[g + 1] {
+        let phi = s.phis[k]
+        h = mix(h, ir.insts[phi].block.to_u64())
+        for n in 0..ir.num_args(phi) {
+            let a = ir.arg(phi, n)
+            if a.is_imm() { h = mix(mix(h, a.ty.to_u64()), a.bits); continue }
+            let inside = ir.op_of(a) == op.Phi && ir.insts[a.inst()].scc == g
+            h = mix(h, if inside { place_in(s, g, a.inst()).to_u64() + 2 } else { 1 })
+        }
+    }
+    h
+}
+priv fn phi_same(s: PhiState, ir: Ir, g: u32, other: u32) -> bool {
+    let count = s.start[g + 1] - s.start[g]
+    if count != s.start[other + 1] - s.start[other] { return false }
+    for k in 0..count {
+        let a = s.phis[s.start[g] + k]
+        let b = s.phis[s.start[other] + k]
+        if ir.insts[a].block != ir.insts[b].block { return false }
+        for n in 0..ir.num_args(a) {
+            let x = ir.arg(a, n)
+            let y = ir.arg(b, n)
+            if x.is_imm() || y.is_imm() { if x != y { return false }; continue }
+            if ir.op_of(x) != ir.op_of(y) { return false }
+            if ir.op_of(x) == op.Phi {
+                if ir.insts[x.inst()].flags & 0xffff_ffff != ir.insts[y.inst()].flags & 0xffff_ffff { return false }
+                let inside = ir.insts[x.inst()].scc == ir.insts[a].scc
+                if inside != (ir.insts[y.inst()].scc == ir.insts[b].scc) { return false }
+                if inside { if place_in(s, g, x.inst()) != place_in(s, other, y.inst()) { return false }; continue }
+            }
+            if x != y { return false }
+        }
+    }
+    true
+}
+/// Everything outside `other` that uses one of its phis uses that of `g`.
+priv fn phi_merge(mut s: PhiState, mut ir: Ir, g: u32, other: u32) {
+    for k in 0..s.start[g + 1] - s.start[g] {
+        let old = s.phis[s.start[other] + k]
+        let new = s.phis[s.start[g] + k]
+        s.users.clear()
+        s.operands.clear()
+        let slot = ir.insts[old].uses
+        while slot != NIL {
+            s.users.push(ir.slots[slot].user)
+            s.operands.push(ir.slots[slot].operand)
+            slot = ir.slots[slot].next
+        }
+        for n in 0..s.users.len() {
+            let user = s.users[n]
+            if ir.insts[user].op == op.Phi {
+                if ir.insts[user].scc == other { continue }
+                let kin = s.kin[ir.insts[user].scc]
+                if !s.queued[kin] { s.queued[kin] = true; s.work.push(kin) }
+            }
+            if ir.insts[user].op == op.Void { continue }
+            ir.set_arg(user, s.operands[n], val(new))
+            ir.local_cse(ir.insts[user].block, mut s.seen)
+        }
+    }
+    s.dead[other] = true
+}
+priv fn phi_merge_all(mut s: PhiState, mut ir: Ir) {
+    s.kin_first.clear()
+    s.kin_last.clear()
+    let groups = s.start.len().to_u32() - 1
+    for g in 0..groups {
+        let h = phi_hash(s, ir, g)
+        s.hash.push(h)
+        s.next_kin.push(NIL)
+        let kin = NIL
+        for k in 0..s.kin_first.len().to_u32() { if s.hash[s.kin_first[k]] == h { kin = k; break } }
+        if kin == NIL {
+            kin = s.kin_first.len().to_u32()
+            s.kin_first.push(g)
+            s.kin_last.push(g)
+        } else {
+            s.next_kin[s.kin_last[kin]] = g
+            s.kin_last[kin] = g
+        }
+        s.kin.push(kin)
+    }
+    s.work.clear()
+    for k in 0..s.kin_first.len().to_u32() {
+        s.queued[k] = s.kin_first[k] != s.kin_last[k]
+        if s.queued[k] { s.work.push(k) }
+    }
+    while s.work.len() > 0 {
+        let kin = pop_last(mut s.work)
+        s.queued[kin] = false
+        let g = s.kin_first[kin]
+        while g != NIL {
+            let other = if s.dead[g] { NIL } else { s.next_kin[g] }
+            while other != NIL {
+                if !s.dead[other] && phi_same(s, ir, g, other) { phi_merge(mut s, mut ir, g, other) }
+                other = s.next_kin[other]
+            }
+            g = s.next_kin[g]
+        }
+    }
+}
+pub fn pass_phi_simplify(mut u: Unit) fails { Missing } {
+    fill(mut u.phi.index, u.ir.insts.len(), 0)
+    fill(mut u.phi.low, u.ir.insts.len(), 0)
+    u.phi.on_stack.clear()
+    for _ in 0..u.ir.insts.len() { u.phi.on_stack.push(false) }
+    u.phi.phis.clear()
+    u.phi.start.clear()
+    u.phi.start.push(0)
+    let count: u32 = 0
+    for k in 0..u.ir.order.len() {
+        let i = u.ir.blocks[u.ir.order[k]].first
+        while i != NIL && u.ir.insts[i].op == op.Phi {
+            if u.phi.index[i] == 0 { phi_search(mut u.phi, mut u.ir, i, mut count) }
+            i = u.ir.insts[i].next
+        }
+    }
+    if count == 0 { return () }
+    u.phi.queued.clear()
+    u.phi.dead.clear()
+    u.phi.hash.clear()
+    u.phi.kin.clear()
+    u.phi.next_kin.clear()
+    for _ in 0..u.phi.start.len() { u.phi.queued.push(false); u.phi.dead.push(false) }
+    phi_fold_all(mut u.phi, mut u.ir)
+    phi_merge_all(mut u.phi, mut u.ir)
+}

@@ -1,0 +1,73 @@
+/// The copy shader of a geometry stage (frontend/copy_shader.cpp): the game's vertex shader that reads what the
+/// geometry shader wrote and exports it. It is not run; it says which output a place in that memory is.
+namespace shader
+
+/// The first word of every one of them: s_mov_b32 vcc_hi, #imm.
+priv const COPY_START: u32 = 0xbeeb_03ff
+
+/// A small constant an instruction names.
+priv fn copy_constant(o: Operand) -> u32 fails { Missing } {
+    if o.field != gcn.field.SignedConstIntPos { fail Missing { what: "copy shader: a constant from a register" } }
+    o.code - 128
+}
+/// To `info.copy_*`; the outputs by their place.
+@overflow(wrap)
+pub fn parse_copy_shader(code: [u32], mut info: Info) fails { Missing } {
+    info.copy_num_attrs = 0
+    info.copy_output_vertices = 0
+    info.copy_num_comps = 0
+    info.copy_attrs.clear()
+    if code.len() == 0 || code[0] != COPY_START { fail Missing { what: "copy shader: an unknown start" } }
+    // Where the value of a vector register was read, and the constant in a scalar one; NIL for neither.
+    let places: [u32; 64] = [NIL; 64]
+    let scalars: [u32; 256] = [NIL; 256]
+    let last = attr.Position0
+    let at: u64 = 0
+    while at < code.len() {
+        let i = decode(code, mut at)?
+        match i.op {
+            gcn.S_LSHL_B32 => { scalars[i.dst[0].code] = copy_constant(i.src[0])? << (copy_constant(i.src[1])? & 31) }
+            gcn.S_MOVK_I32 => { scalars[i.dst[0].code] = i.simm().cast_unsigned() }
+            // The C++ takes the operand's number, not its value.
+            gcn.S_MOV_B32 => { scalars[i.dst[0].code] = i.src[0].code }
+            gcn.S_ADDK_I32 => { scalars[i.dst[0].code] += i.simm().cast_unsigned() }
+            gcn.S_BFM_B32 => { scalars[i.dst[0].code] = (1u32 << (copy_constant(i.src[0])? & 31)) - 1 << (copy_constant(i.src[1])? & 31) }
+            gcn.EXP => {
+                let target = i.ctl(CTL_EXP_TARGET)
+                for n in 0..i.src_count {
+                    if i.ctl(CTL_EXP_EN) >> n & 1 == 0 { continue }
+                    let from = i.src[n].code
+                    if from >= 64 { fail Missing { what: "copy shader: v$from" } }
+                    if places[from] == NIL { continue }
+                    copy_put(mut info.copy_attrs, CopyAttribute { offset: places[from], attribute: target, comp: n })
+                    if target.to_u64() > last { last = target.to_u64() }
+                }
+            }
+            gcn.BUFFER_LOAD_DWORD => {
+                let to = i.src[1].code
+                if to >= 64 { fail Missing { what: "copy shader: v$to" } }
+                places[to] = i.ctl(CTL_BUF_OFFSET)
+                if i.src[3].field != gcn.field.ConstZero {
+                    let base = if i.src[3].code < 256 { scalars[i.src[3].code] } else { NIL }
+                    if base == NIL { fail Missing { what: "copy shader: an unknown offset" } }
+                    places[to] += base
+                }
+                info.copy_num_comps += 1
+            }
+            _ => {}
+        }
+    }
+    if last > attr.Position3 { info.copy_num_attrs = (last - attr.Param0).to_u32() + 1 }
+    // The components of a vertex are apart by the most vertices there are, times 64.
+    if info.copy_attrs.len() > 1 { info.copy_output_vertices = (info.copy_attrs[1].offset - info.copy_attrs[0].offset) / 64 }
+}
+/// A place's last output counts; they stay sorted, places as signed numbers.
+priv fn copy_put(mut all: Vec<CopyAttribute>, a: CopyAttribute) {
+    let k = all.len()
+    while k > 0 && all[k - 1].offset.cast_signed() > a.offset.cast_signed() { k -= 1 }
+    if k > 0 && all[k - 1].offset == a.offset { all[k - 1] = a; return () }
+    all.push(a)
+    let n = all.len() - 1
+    while n > k { all[n] = all[n - 1]; n -= 1 }
+    all[k] = a
+}

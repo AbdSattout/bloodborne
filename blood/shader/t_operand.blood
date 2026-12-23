@@ -1,0 +1,242 @@
+/// What instructions read and write: registers, constants and the modifiers on them (Translator::GetSrc and
+/// SetDst in translate.cpp). `_u` takes the bits, `_f` a float; `_16`, `_mix`, `_64` and `_pk` are the C++'s
+/// GetSrc16, GetSrcMix, GetSrc64 and GetSrcPk.
+namespace shader
+
+/// 1 / (2 pi), as the hardware has it.
+priv const INV_2PI: f32 = 0.15915494
+priv fn float_constant(field: u32) -> Option<f32> {
+    match field {
+        gcn.field.ConstFloatPos_0_5 => .Some(0.5)
+        gcn.field.ConstFloatNeg_0_5 => .Some(-0.5)
+        gcn.field.ConstFloatPos_1_0 => .Some(1.0)
+        gcn.field.ConstFloatNeg_1_0 => .Some(-1.0)
+        gcn.field.ConstFloatPos_2_0 => .Some(2.0)
+        gcn.field.ConstFloatNeg_2_0 => .Some(-2.0)
+        gcn.field.ConstFloatPos_4_0 => .Some(4.0)
+        gcn.field.ConstFloatNeg_4_0 => .Some(-4.0)
+        gcn.field.Inv2Pi => .Some(INV_2PI)
+        _ => .None
+    }
+}
+/// The bits of a constant operand; `none` when it is a register.
+priv fn constant_operand(o: Operand) -> Option<u32> {
+    if float_constant(o.field) is .Some(f) { return .Some(f.to_bits()) }
+    match o.field {
+        gcn.field.ConstZero => .Some(0)
+        gcn.field.SignedConstIntPos => .Some(o.code - 128)
+        gcn.field.SignedConstIntNeg => .Some(192u32.wrapping_sub(o.code))
+        gcn.field.LiteralConst => .Some(o.code)
+        _ => .None
+    }
+}
+@inline priv fn bits_value(bits: u32, float: bool) -> Value { Value { ty: if float { ty.F32 } else { ty.U32 }, bits: bits.to_u64() } }
+@inline pub fn Operand.is(o: Operand, mod: u32) -> bool { o.mods & mod != 0 }
+
+priv fn Unit.exec_half(mut u: Unit, n: u32) -> Value {
+    let mask = u.ir.emit(op.Ballot, [u.ir.emit(op.GetExec, [])])
+    u.ir.extract(u.ir.emit(op.UnpackUint2x32, [mask]), n)
+}
+/// Absolute value, then sign.
+priv fn Unit.modified(mut u: Unit, o: Operand, v: Value, float: bool) -> Value {
+    if float { return u.ir.fabs_neg(v, o.is(MOD_ABS), o.is(MOD_NEG)) }
+    let r = if o.is(MOD_ABS) { u.ir.band(v, imm(0x7fff_ffff)) } else { v }
+    if o.is(MOD_NEG) { u.ir.bxor(r, imm(0x8000_0000)) } else { r }
+}
+priv fn Unit.source(mut u: Unit, o: Operand, float: bool) -> Value {
+    if constant_operand(o) is .Some(bits) { return u.modified(o, bits_value(bits, float), float) }
+    let v = match o.field {
+        gcn.field.ScalarGPR => u.ir.get_sreg(o.code)
+        gcn.field.VectorGPR => u.ir.get_vreg(o.code)
+        gcn.field.VccLo => u.ir.emit(op.GetVccLo, [])
+        gcn.field.VccHi => u.ir.emit(op.GetVccHi, [])
+        gcn.field.M0 => u.ir.emit(op.GetM0, [])
+        gcn.field.Scc => if float { u.ir.miss("operand: SCC as a float"); NONE } else { let c = u.ir.emit(op.GetScc, []); u.ir.b_to_u(c) }
+        gcn.field.ExecLo => u.exec_half(0)
+        gcn.field.ExecHi => u.exec_half(1)
+        _ => { u.ir.miss("operand: field ${o.field}"); NONE }
+    }
+    if v == NONE { return v }
+    u.modified(o, if float { u.ir.u_to_f(v) } else { v }, float)
+}
+pub fn Unit.src_u(mut u: Unit, o: Operand) -> Value { u.source(o, false) }
+pub fn Unit.src_f(mut u: Unit, o: Operand) -> Value { u.source(o, true) }
+
+/// Half a register, as a float, or as an integer with or without its sign.
+priv fn Unit.half(mut u: Unit, o: Operand, bits: Value, upper: bool, float: bool, signed: bool) -> Value {
+    let both = u.ir.unpack_2x16(if float { number_format.Float } else { number_format.Uint }, bits)
+    let v = u.ir.extract(both, bit(upper))
+    if float { return v }
+    u.ir.bit_extract(u.ir.f_to_u(v), imm(0), imm(16), signed)
+}
+priv fn Unit.source_16(mut u: Unit, o: Operand, float: bool, signed: bool) -> Value {
+    if constant_operand(o) is .Some(bits) { return u.modified(o, bits_value(bits, float), float) }
+    // The C++ reads a float and takes its bits again.
+    let bits = match o.field {
+        gcn.field.ScalarGPR => { let v = u.ir.get_sreg(o.code); if float { u.ir.f_to_u(u.ir.u_to_f(v)) } else { v } }
+        gcn.field.VectorGPR => { let v = u.ir.get_vreg(o.code); if float { u.ir.f_to_u(u.ir.u_to_f(v)) } else { v } }
+        gcn.field.VccLo => u.ir.emit(op.GetVccLo, [])
+        _ => { u.ir.miss("operand: field ${o.field} of 16 bits"); return NONE }
+    }
+    let v = u.half(o, bits, o.is(MOD_OP_SEL), float, signed)
+    u.modified(o, v, float)
+}
+pub fn Unit.src_u16(mut u: Unit, o: Operand) -> Value { u.source_16(o, false, false) }
+pub fn Unit.src_s16(mut u: Unit, o: Operand) -> Value { u.source_16(o, false, true) }
+pub fn Unit.src_f16(mut u: Unit, o: Operand) -> Value { u.source_16(o, true, false) }
+
+/// A float, or one of a register's two half floats.
+pub fn Unit.src_mix(mut u: Unit, o: Operand) -> Value {
+    let v = NONE
+    if constant_operand(o) is .Some(bits) { v = bits_value(bits, true) } else {
+        let bits = match o.field {
+            gcn.field.ScalarGPR => u.ir.get_sreg(o.code)
+            gcn.field.VectorGPR => u.ir.get_vreg(o.code)
+            gcn.field.VccLo => u.ir.emit(op.GetVccLo, [])
+            _ => { u.ir.miss("operand: field ${o.field} of a mix"); return NONE }
+        }
+        // The C++ reads a register once more than it uses it.
+        if !o.is(MOD_OP_SEL_HI) { v = u.ir.u_to_f(if o.field == gcn.field.ScalarGPR { u.ir.get_sreg(o.code) } else if o.field == gcn.field.VectorGPR { u.ir.get_vreg(o.code) } else { bits }) }
+        else { v = u.half(o, bits, o.is(MOD_OP_SEL), true, false) }
+    }
+    if o.is(MOD_NEG_HI) { v = u.ir.fabs(v) }
+    if o.is(MOD_NEG) { v = u.ir.fneg(v) }
+    v
+}
+/// Two registers as one number.
+priv fn Unit.source_64(mut u: Unit, o: Operand, float: bool) -> Value {
+    let v = NONE
+    if float_constant(o.field) is .Some(f) {
+        if o.field == gcn.field.Inv2Pi { u.ir.miss("operand: 1/(2 pi) of 64 bits"); return NONE }
+        let bits = f.to_f64().to_bits()
+        v = Value { ty: if float { ty.F64 } else { ty.U64 }, bits: bits }
+    } else if constant_operand(o) is .Some(low) {
+        let bits = match o.field {
+            gcn.field.SignedConstIntNeg => low.to_u64() | 0xffff_ffff_0000_0000
+            gcn.field.LiteralConst => if float { low.to_u64() << 32 } else { low.to_u64() }
+            _ => low.to_u64()
+        }
+        v = Value { ty: if float { ty.F64 } else { ty.U64 }, bits: bits }
+    } else {
+        let pack = if float { op.PackDouble2x32 } else { op.PackUint2x32 }
+        match o.field {
+            gcn.field.ScalarGPR => { let lo = u.ir.get_sreg(o.code); let hi = u.ir.get_sreg(o.code + 1); v = u.ir.emit(pack, [u.ir.construct([lo, hi])]) }
+            gcn.field.VectorGPR => { let lo = u.ir.get_vreg(o.code); let hi = u.ir.get_vreg(o.code + 1); v = u.ir.emit(pack, [u.ir.construct([lo, hi])]) }
+            gcn.field.VccLo => { let lo = u.ir.emit(op.GetVccLo, []); let hi = u.ir.emit(op.GetVccHi, []); v = u.ir.emit(pack, [u.ir.construct([lo, hi])]) }
+            gcn.field.ExecLo => { if float { u.ir.miss("operand: EXEC as a double"); return NONE }; v = u.ir.emit(op.Ballot, [u.ir.emit(op.GetExec, [])]) }
+            _ => { u.ir.miss("operand: field ${o.field} of 64 bits"); return NONE }
+        }
+    }
+    if float { return u.ir.fabs_neg(v, o.is(MOD_ABS), o.is(MOD_NEG)) }
+    // The sign is in the upper half.
+    if o.is(MOD_ABS) { v = u.upper_half(v, op.BitwiseAnd32, 0x7fff_ffff) }
+    if o.is(MOD_NEG) { v = u.upper_half(v, op.BitwiseXor32, 0x8000_0000) }
+    v
+}
+priv fn Unit.upper_half(mut u: Unit, v: Value, o: u32, with: u32) -> Value {
+    let both = u.ir.emit(op.UnpackUint2x32, [v])
+    let lo = u.ir.extract(both, 0)
+    let hi = u.ir.extract(both, 1)
+    let changed = u.ir.emit(o, [hi, imm(with)])
+    u.ir.emit(op.PackUint2x32, [u.ir.construct([lo, changed])])
+}
+pub fn Unit.src_u64(mut u: Unit, o: Operand) -> Value { u.source_64(o, false) }
+pub fn Unit.src_f64(mut u: Unit, o: Operand) -> Value { u.source_64(o, true) }
+
+/// Two numbers of 16 bits, each as a 32-bit value.
+priv fn Unit.source_pk(mut u: Unit, o: Operand, float: bool, signed: bool) -> (Value, Value) {
+    let a = NONE
+    let b = NONE
+    if constant_operand(o) is .Some(bits) {
+        a = bits_value(if o.is(MOD_OP_SEL) { 0 } else { bits }, float)
+        b = bits_value(if o.is(MOD_OP_SEL_HI) { 0 } else { bits }, float)
+    } else {
+        let bits = match o.field {
+            gcn.field.ScalarGPR => u.ir.get_sreg(o.code)
+            gcn.field.VectorGPR => u.ir.get_vreg(o.code)
+            gcn.field.VccLo => u.ir.emit(op.GetVccLo, [])
+            _ => { u.ir.miss("operand: field ${o.field} of two halves"); return (NONE, NONE) }
+        }
+        let both = u.ir.unpack_2x16(if float { number_format.Float } else { number_format.Uint }, bits)
+        a = u.ir.extract(both, bit(o.is(MOD_OP_SEL)))
+        if !float { a = u.ir.bit_extract(u.ir.f_to_u(a), imm(0), imm(16), signed) }
+        b = u.ir.extract(both, bit(o.is(MOD_OP_SEL_HI)))
+        if !float { b = u.ir.bit_extract(u.ir.f_to_u(b), imm(0), imm(16), signed) }
+    }
+    if o.is(MOD_NEG) { a = if float { u.ir.fneg(a) } else { u.ir.ineg(a) } }
+    if o.is(MOD_NEG_HI) { b = if float { u.ir.fneg(b) } else { u.ir.ineg(b) } }
+    (a, b)
+}
+pub fn Unit.src_pk_u(mut u: Unit, o: Operand) -> (Value, Value) { u.source_pk(o, false, false) }
+pub fn Unit.src_pk_s(mut u: Unit, o: Operand) -> (Value, Value) { u.source_pk(o, false, true) }
+pub fn Unit.src_pk_f(mut u: Unit, o: Operand) -> (Value, Value) { u.source_pk(o, true, false) }
+
+/// The factor and clamp a result goes through when it is a float.
+priv fn Unit.result(mut u: Unit, o: Operand, v: Value) -> Value {
+    if v == NONE { return v }
+    let r = v
+    let wide = u.ir.type_of(v) == ty.F64
+    if !wide && u.ir.type_of(v) != ty.F32 { return v }
+    if o.multiplier != 0.0 { r = u.ir.fmul(r, if wide { immf64(o.multiplier.to_f64()) } else { immf(o.multiplier) }) }
+    if o.is(MOD_CLAMP) { r = u.ir.fsaturate(r) }
+    r
+}
+/// A U32 or F32 to where an instruction puts it.
+pub fn Unit.set_dst(mut u: Unit, o: Operand, value: Value) {
+    let v = u.result(o, value)
+    if v == NONE { return () }
+    match o.field {
+        gcn.field.ScalarGPR => { u.ir.set_sreg(o.code, v) }
+        gcn.field.VectorGPR => { u.ir.set_vreg(o.code, v) }
+        gcn.field.VccLo => { let _ = u.ir.emit(op.SetVccLo, [u.ir.bits_of(v)]) }
+        gcn.field.VccHi => { let _ = u.ir.emit(op.SetVccHi, [u.ir.bits_of(v)]) }
+        gcn.field.M0 => { let _ = u.ir.emit(op.SetM0, [u.ir.bits_of(v)]) }
+        _ => { u.ir.miss("operand: a result to field ${o.field}") }
+    }
+}
+/// To one half of a register, whose other half stays.
+priv fn Unit.set_half(mut u: Unit, o: Operand, value: Value, signed: bool) {
+    let v = u.result(o, value)
+    if v == NONE { return () }
+    let float = u.ir.type_of(v) == ty.F32
+    if !float && o.is(MOD_CLAMP) { v = u.clamp_16(v, signed) }
+    let old = match o.field {
+        gcn.field.ScalarGPR => u.ir.get_sreg(o.code)
+        gcn.field.VectorGPR => u.ir.get_vreg(o.code)
+        _ => { u.ir.miss("operand: 16 bits to field ${o.field}"); return () }
+    }
+    if float { v = u.ir.uconvert(32, u.ir.emit(op.BitCastU16F16, [u.ir.fconvert(16, v)])) }
+    let new = u.ir.bit_insert(old, v, imm(if o.is(MOD_OP_SEL) { 16 } else { 0 }), imm(16))
+    if o.field == gcn.field.ScalarGPR { u.ir.set_sreg(o.code, new) } else { u.ir.set_vreg(o.code, new) }
+}
+priv fn Unit.clamp_16(mut u: Unit, v: Value, signed: bool) -> Value {
+    if signed { u.ir.emit(op.SClamp32, [v, imm(0xffff_8000), imm(0x7fff)]) } else { u.ir.emit(op.UMin32, [v, imm(0xffff)]) }
+}
+pub fn Unit.set_dst16(mut u: Unit, o: Operand, v: Value) { u.set_half(o, v, false) }
+pub fn Unit.set_dst_s16(mut u: Unit, o: Operand, v: Value) { u.set_half(o, v, true) }
+/// A U64 or F64 to two registers.
+pub fn Unit.set_dst64(mut u: Unit, o: Operand, value: Value) {
+    let v = u.result(o, value)
+    if v == NONE { return () }
+    if o.field == gcn.field.ExecLo { let _ = u.ir.emit(op.SetExec, [u.ir.emit(op.InverseBallot, [v])]); return () }
+    match o.field { gcn.field.ScalarGPR | gcn.field.VectorGPR | gcn.field.VccLo => {}, _ => { u.ir.miss("operand: 64 bits to field ${o.field}"); return () } }
+    let both = u.ir.emit(if u.ir.type_of(v) == ty.F64 { op.UnpackDouble2x32 } else { op.UnpackUint2x32 }, [v])
+    let lo = u.ir.extract(both, 0)
+    let hi = u.ir.extract(both, 1)
+    match o.field {
+        gcn.field.ScalarGPR => { u.ir.set_sreg(o.code + 1, hi); u.ir.set_sreg(o.code, lo) }
+        gcn.field.VectorGPR => { u.ir.set_vreg(o.code + 1, hi); u.ir.set_vreg(o.code, lo) }
+        _ => { let _ = u.ir.emit(op.SetVccLo, [lo]); let _ = u.ir.emit(op.SetVccHi, [hi]) }
+    }
+}
+/// Two values as the halves of one register: `float` or integers.
+pub fn Unit.set_dst_pk(mut u: Unit, o: Operand, v: (Value, Value), float: bool, signed: bool) {
+    let a = v.0
+    let b = v.1
+    if o.is(MOD_CLAMP) {
+        a = if float { u.ir.fsaturate(a) } else { u.clamp_16(a, signed) }
+        b = if float { u.ir.fsaturate(b) } else { u.clamp_16(b, signed) }
+    }
+    if !float { a = u.ir.u_to_f(a); b = u.ir.u_to_f(b) }
+    u.set_dst(o, u.ir.pack_2x16(if float { number_format.Float } else { number_format.Uint }, u.ir.construct([a, b])))
+}

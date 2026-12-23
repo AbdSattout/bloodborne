@@ -1,0 +1,336 @@
+/// The program as SPIR-V (backend/spirv/emit_spirv.cpp, and the prologue and epilogue of emit_spirv_special.cpp).
+/// Everything reads the `Unit` and writes to its `Spv`, which is taken out of it for that.
+namespace shader
+
+pub fn emit_spirv(mut u: Unit) needs { GuestMemory } fails { Missing } {
+    let s = std.mem.replace(mut u.spv, Spv {})
+    let failed = try { s.module(u)?; "" } catch { Missing { what } => what }
+    if failed.is_empty() {
+        s.assemble(mut u.spirv)
+        u.binding = s.binding
+    }
+    u.spv = s
+    if !failed.is_empty() { fail Missing { what: failed } }
+}
+priv fn Spv.module(mut s: Spv, u: Unit) needs { GuestMemory } fails { Missing } {
+    s.begin(u)?
+    let signature = s.type(spv.OpTypeFunction, [s.void])
+    let main = s.op(spv.OpFunction, s.void, [spv.FunctionControlMaskNone, signature])
+    for b in u.ir.order { s.labels[b] = s.new_label() }
+    s.emit_program(u)?
+    s.act(spv.OpFunctionEnd, [])
+    s.define_entry_point(u, main)?
+    s.define_capabilities(u)?
+    s.define_float_modes(u, main)
+    s.patch_phis(u)
+    s.binding.user_data += u.info.ud_mask.popcount()
+}
+priv fn Spv.emit_program(mut s: Spv, u: Unit) fails { Missing } {
+    let open = false
+    for n in u.ir.syntax {
+        match n.kind {
+            syntax.Block => {
+                let b = n.blocks[0]
+                if open { s.branch(s.labels[b]) }
+                open = true
+                s.place(s.labels[b])
+                let i = u.ir.blocks[b].first
+                while i != NIL {
+                    let id = s.emit(u, i)?
+                    s.ids[i] = id
+                    i = u.ir.insts[i].next
+                }
+                s.last_labels[b] = s.last_label
+                continue
+            }
+            syntax.If => {
+                let (body, merge) = (s.labels[n.blocks[0]], s.labels[n.blocks[1]])
+                s.selection(merge)
+                s.branch_if(s.def(n.cond), body, merge)
+            }
+            syntax.Loop => {
+                s.act(spv.OpLoopMerge, [s.labels[n.blocks[2]], s.labels[n.blocks[1]], spv.LoopControlMaskNone])
+                s.branch(s.labels[n.blocks[0]])
+            }
+            syntax.Break | syntax.Repeat => { s.branch_if(s.def(n.cond), s.labels[n.blocks[0]], s.labels[n.blocks[1]]) }
+            syntax.EndIf => { if open { s.branch(s.labels[n.blocks[0]]) } }
+            syntax.Return => { s.act(spv.OpReturn, []) }
+            _ => { s.act(spv.OpUnreachable, []) }
+        }
+        open = false
+    }
+}
+/// One instruction; the id of its result.
+priv fn Spv.emit(mut s: Spv, u: Unit, i: u32) -> u32 fails { Missing } {
+    let o = u.ir.insts[i].op
+    match o {
+        op.Phi => s.emit_phi(u, i)?
+        op.Void => 0
+        op.ConditionRef | op.GetPcLo => s.def(u.ir.arg(i, 0))
+        op.Prologue => { s.emit_prologue(u); 0 }
+        op.Epilogue => { s.emit_epilogue(u)?; 0 }
+        op.Discard => { s.act(spv.OpDemoteToHelperInvocation, []); 0 }
+        op.DiscardCond => {
+            let condition = s.def(u.ir.arg(i, 0))
+            let kill = s.new_label()
+            let merge = s.new_label()
+            s.selection(merge)
+            s.branch_if(condition, kill, merge)
+            s.place(kill)
+            s.act(spv.OpDemoteToHelperInvocation, [])
+            s.branch(merge)
+            s.place(merge)
+            0
+        }
+        op.ReadConst => s.emit_read_const(u, i)
+        op.ReadConstBuffer => s.emit_read_const_buffer(u, i)
+        op.Barrier | op.WorkgroupMemoryBarrier | op.DeviceMemoryBarrier | op.SubgroupBarrier => { s.emit_barrier(u, o); 0 }
+        op.GetUserData => s.emit_user_data(u, u.ir.arg(i, 0).u())
+        op.GetAttribute => s.emit_get_attribute(u, i)?
+        op.GetAttributeU1 => s.emit_get_attribute_u1(u, i)?
+        op.GetAttributeU32 => s.emit_get_attribute_u32(u, i)?
+        op.SetAttribute => { s.emit_set_attribute(u, i)?; 0 }
+        op.EmitVertex | op.EmitPrimitive => s.emit_stage(u, i)?
+        op.Memtime => if u.profile.supports_shader_subgroup_clock { s.op(spv.OpReadClockKHR, s.u64_, [s.const_u32(spv.ScopeSubgroup)]) } else { s.constant(s.u64_, [1]) }
+        _ => {
+            if o >= op.GetPatch && o <= op.ReadTcsGenericOuputAttribute { s.emit_stage(u, i)? }
+            else if o >= op.LoadBufferU8 && o <= op.LoadBufferF32x4 { s.emit_buffer_load(u, i) }
+            else if o >= op.StoreBufferU8 && o <= op.StoreBufferF32x4 { s.emit_buffer_store(u, i); 0 }
+            else if o >= op.CompositeConstructU32x2 && o <= op.CompositeShuffleF32x4 { s.emit_composite(u, i) }
+            else if o >= op.SelectU1 && o <= op.ConvertS32S16 || o >= op.UndefU1 && o <= op.UndefU64 { s.emit_alu(u, i)? }
+            else if o >= op.ImageHandle && o <= op.ImageWrite { s.emit_image(u, i)? }
+            else if o >= op.LaneId && o <= op.InverseBallot || o == op.GroupAny { s.emit_lanes(u, i)? }
+            else { s.emit_atomic(u, i)? }
+        }
+    }
+}
+
+/// A phi names values that may not have been written yet: their places are filled in by `patch_phis`.
+priv fn Spv.emit_phi(mut s: Spv, u: Unit, i: u32) -> u32 fails { Missing } {
+    let t = match u.ir.inst_type(i) {
+        ty.U1 => s.b[1]
+        ty.U32 => s.u[1]
+        ty.U32x2 => s.u[2]
+        ty.U32x3 => s.u[3]
+        ty.U32x4 => s.u[4]
+        ty.F32 => s.f[1]
+        ty.U64 => s.u64_
+        x => fail Missing { what: "spirv: a phi of type $x" }
+    }
+    let at = s.code.len()
+    s.phis.push(i)
+    s.phis.push(at.to_u32())
+    let id = s.op(spv.OpPhi, t, [])
+    let n = u.ir.num_args(i)
+    s.code[at] += n * 2 << 16
+    for _ in 0..n * 2 { s.code.push(0) }
+    id
+}
+priv fn Spv.patch_phis(mut s: Spv, u: Unit) {
+    let k: u64 = 0
+    while k < s.phis.len() {
+        let i = s.phis[k]
+        let at = s.phis[k + 1] + 3
+        for n in 0..u.ir.num_args(i) {
+            let v = s.def(u.ir.arg(i, n))
+            s.code[at + n * 2] = v
+            s.code[at + n * 2 + 1] = s.last_labels[u.ir.phi_block(i, n)]
+        }
+        k += 2
+    }
+}
+
+priv fn Spv.emit_prologue(mut s: Spv, u: Unit) {
+    if u.info.hw_stage == hw.Fragment && u.profile.supports_amd_shader_explicit_vertex_parameter {
+        for k in 0..u.runtime.fs.num_inputs {
+            let input = u.runtime.fs.inputs[k]
+            if input.is_default && !input.is_flat || u.info.fs_interpolation[k].primary != qualifier.PerVertex { continue }
+            for v in 0..3u32 {
+                let p = s.io.inputs[k]
+                s.io.inputs[k].at_vertex[v] = s.op_amd_vertex(s.f[p.num], [p.id, s.const_u32(v)])
+            }
+            s.io.inputs[k].is_loaded = true
+        }
+    }
+    if u.info.loads_first(attr.WorkgroupIndex) {
+        let w = s.u[1]
+        let at = s.load(s.u[3], s.io.workgroup_id)
+        let x = s.op(spv.OpCompositeExtract, w, [at, 0])
+        let y = s.op(spv.OpCompositeExtract, w, [at, 1])
+        let z = s.op(spv.OpCompositeExtract, w, [at, 2])
+        let count = s.load(s.u[3], s.io.num_workgroups)
+        let nx = s.op(spv.OpCompositeExtract, w, [count, 0])
+        let ny = s.op(spv.OpCompositeExtract, w, [count, 1])
+        let row = s.op(spv.OpIAdd, w, [x, s.op(spv.OpIMul, w, [y, nx])])
+        s.io.workgroup_index = s.name(s.op(spv.OpIAdd, w, [row, s.op(spv.OpIMul, w, [z, s.op(spv.OpIMul, w, [nx, ny])])]), "workgroup_index")
+    }
+    s.define_buffer_offsets(u)
+}
+priv fn Spv.emit_epilogue(mut s: Spv, u: Unit) fails { Missing } {
+    s.motion_epilogue(u)?
+    if u.info.hw_stage != hw.Vertex { return () }
+    let f = s.f[1]
+    if u.runtime.vs.emulate_depth_negative_one_to_one {
+        let p = s.load(s.f[4], s.io.position)
+        let z = s.op(spv.OpCompositeExtract, f, [p, 2])
+        let w = s.op(spv.OpCompositeExtract, f, [p, 3])
+        let depth = s.op(spv.OpFMul, f, [s.op(spv.OpFAdd, f, [z, w]), s.const_f32(0.5)])
+        s.store(s.io.position, s.op(spv.OpCompositeInsert, s.f[4], [depth, p, 2]))
+    }
+    if u.runtime.vs.clip_disable { s.emit_clip_space(u)? }
+    else if s.io.position != 0 {
+        // The jitter of temporal antialiasing, behind the recorded positions of motion vectors.
+        let p = s.load(s.f[4], s.io.position)
+        let w = s.op(spv.OpCompositeExtract, f, [p, 3])
+        let all = p
+        for axis in 0..2u32 {
+            let jitter = s.push_scalar(f, PUSH_XOFFSET + axis)
+            let at = s.op(spv.OpCompositeExtract, f, [p, axis])
+            let moved = s.op(spv.OpFAdd, f, [at, s.op(spv.OpFMul, f, [jitter, w])])
+            all = s.op(spv.OpCompositeInsert, s.f[4], [moved, all, axis])
+        }
+        s.store(s.io.position, all)
+    }
+}
+/// Positions in pixels, from shaders that draw without clipping (ConvertPositionToClipSpace).
+priv fn Spv.emit_clip_space(mut s: Spv, u: Unit) fails { Missing } {
+    if u.info.stores_any(attr.ViewportIndex) { fail Missing { what: "spirv: several viewports without clipping" } }
+    let f = s.f[1]
+    let p = s.load(s.f[4], s.io.position)
+    let c: [u32; 4] = [0; 4]
+    for k in 0..4u32 { c[k] = s.op(spv.OpCompositeExtract, f, [p, k]) }
+    let push: [u32; 4] = [0; 4]
+    for k in 0..4u32 { push[k] = s.push_scalar(f, k) }
+    let size: [u32; 2] = [u.profile.max_viewport_width, u.profile.max_viewport_height]
+    for k in 0..2u32 {
+        let half = s.const_f32((if size[k] / 2 < 8192 { size[k] / 2 } else { 8192 }).to_f32())
+        let window = s.op(spv.OpFAdd, f, [s.op(spv.OpFMul, f, [c[k], push[PUSH_XSCALE + k]]), push[k]])
+        c[k] = s.op(spv.OpFSub, f, [s.op(spv.OpFDiv, f, [window, half]), s.const_f32(1.0)])
+    }
+    s.store(s.io.position, s.op(spv.OpCompositeConstruct, s.f[4], c))
+}
+
+// What the module says about itself
+
+priv fn Spv.define_entry_point(mut s: Spv, u: Unit, main: u32) fails { Missing } {
+    let model = match u.info.sw_stage {
+        sw.Compute => { s.mode(main, spv.ExecutionModeLocalSize, u.runtime.cs.workgroup_size); spv.ExecutionModelGLCompute }
+        sw.Vertex => spv.ExecutionModelVertex
+        sw.Fragment => {
+            s.mode(main, if u.profile.lower_left_origin_mode { spv.ExecutionModeOriginLowerLeft } else { spv.ExecutionModeOriginUpperLeft }, [])
+            if u.info.has_discard { s.capability(spv.CapabilityDemoteToHelperInvocation) }
+            if u.info.stores_any(attr.Depth) { s.mode(main, spv.ExecutionModeDepthReplacing, []) }
+            spv.ExecutionModelFragment
+        }
+        _ => s.stage_modes(u, main)?
+    }
+    let interfaces = std.mem.take(mut s.io.interfaces)
+    s.entry_point(model, main, "main", interfaces)
+    s.io.interfaces = interfaces
+}
+priv fn Spv.define_capabilities(mut s: Spv, u: Unit) fails { Missing } {
+    let p = u.profile
+    let stage = u.info.sw_stage
+    for c in [spv.CapabilityImage1D, spv.CapabilitySampled1D, spv.CapabilityImageQuery, spv.CapabilityInt8, spv.CapabilityInt16, spv.CapabilityInt64,
+        spv.CapabilityStorageBuffer8BitAccess, spv.CapabilityStorageBuffer16BitAccess] { s.capability(c) }
+    if u.info.uses_fp16 { s.capability(spv.CapabilityFloat16) }
+    if u.info.uses_fp64 { s.capability(spv.CapabilityFloat64) }
+    if u.info.has_storage_images {
+        s.capability(spv.CapabilityStorageImageExtendedFormats)
+        s.capability(spv.CapabilityStorageImageReadWithoutFormat)
+        s.capability(spv.CapabilityStorageImageWriteWithoutFormat)
+        if p.supports_image_load_store_lod {
+            s.extension("SPV_AMD_shader_image_load_store_lod")
+            s.capability(spv.CapabilityImageReadWriteLodAMD)
+        }
+    }
+    if u.info.has_image_gather { s.capability(spv.CapabilityImageGatherExtended) }
+    if u.info.uses_image_atomic_float_min_max && p.supports_image_fp32_atomic_min_max || u.info.uses_buffer_atomic_float_min_max && p.supports_buffer_fp32_atomic_min_max {
+        s.extension("SPV_EXT_shader_atomic_float_min_max")
+        s.capability(spv.CapabilityAtomicFloat32MinMaxEXT)
+    }
+    if u.info.uses_lane_id { s.capability(spv.CapabilityGroupNonUniform) }
+    if u.info.uses_group_quad { s.capability(spv.CapabilityGroupNonUniformQuad) }
+    if u.info.uses_group_shuffle { s.capability(spv.CapabilityGroupNonUniformShuffle) }
+    if u.info.uses_group_ballot || u.info.loads_first(attr.SubgroupLtMask) { s.capability(spv.CapabilityGroupNonUniformBallot) }
+    if u.info.uses_shader_clock && p.supports_shader_subgroup_clock {
+        s.extension("SPV_KHR_shader_clock")
+        s.capability(spv.CapabilityShaderClockKHR)
+    }
+    if stage == sw.Vertex {
+        s.extension("SPV_KHR_shader_draw_parameters")
+        s.capability(spv.CapabilityDrawParameters)
+    }
+    if stage == sw.Geometry { s.capability(spv.CapabilityGeometry) }
+    if u.info.hw_stage == hw.Fragment {
+        let amd = p.supports_amd_shader_explicit_vertex_parameter
+        let khr = !amd && p.supports_fragment_shader_barycentric
+        if amd { s.extension("SPV_AMD_shader_explicit_vertex_parameter") }
+        else if khr {
+            s.extension("SPV_KHR_fragment_shader_barycentric")
+            s.capability(spv.CapabilityFragmentBarycentricKHR)
+            s.capability(spv.CapabilityInterpolationFunction)
+        }
+        // Bits 0 and 4: coordinates at the samples, with and without perspective.
+        if u.info.loads_first(attr.SampleIndex) || u.runtime.fs.addr_flags & 0x11 != 0 || khr && u.info.loads_first(attr.BaryCoordSmoothSample) {
+            s.capability(spv.CapabilitySampleRateShading)
+        }
+        if u.info.loads_any(attr.RenderTargetIndex) { s.capability(spv.CapabilityGeometry) }
+        if u.info.stores_first(attr.StencilRef) && p.supports_shader_stencil_export {
+            s.extension("SPV_EXT_shader_stencil_export")
+            s.capability(spv.CapabilityStencilExportEXT)
+        }
+    }
+    let tessellation = stage == sw.TessellationControl || stage == sw.TessellationEval
+    if tessellation { s.capability(spv.CapabilityTessellation) }
+    if stage == sw.Vertex || tessellation {
+        if u.info.stores_any(attr.RenderTargetIndex) { s.capability(spv.CapabilityShaderLayer) }
+        if u.info.stores_any(attr.ViewportIndex) { s.capability(spv.CapabilityShaderViewportIndex) }
+    } else if stage == sw.Geometry && u.info.stores_any(attr.ViewportIndex) { s.capability(spv.CapabilityMultiViewport) }
+    if u.info.uses_dma || u.vertex_motion() {
+        s.capability(spv.CapabilityPhysicalStorageBufferAddresses)
+        s.extension("SPV_KHR_physical_storage_buffer")
+    }
+    if u.info.shared_types.popcount() > 1 && p.supports_workgroup_explicit_memory_layout {
+        s.extension("SPV_KHR_workgroup_memory_explicit_layout")
+        s.capability(spv.CapabilityWorkgroupMemoryExplicitLayoutKHR)
+        s.capability(spv.CapabilityWorkgroupMemoryExplicitLayout16BitAccessKHR)
+    }
+    let (in_buffers, in_shared) = (u.info.uses_buffer_int64_atomics, u.info.uses_shared_int64_atomics)
+    if in_buffers || in_shared {
+        if in_buffers && !p.supports_buffer_int64_atomics || in_shared && !p.supports_shared_int64_atomics { fail Missing { what: "spirv: 64-bit atomics the device has not" } }
+        s.capability(spv.CapabilityInt64Atomics)
+    }
+}
+/// How floats of 32, 16 and 64 bits treat tiny numbers, round, and keep what is no number.
+priv fn Spv.define_float_modes(mut s: Spv, u: Unit, main: u32) {
+    let p = u.profile
+    let (tiny, tiny_other) = (u.runtime.fp_denorm_mode32, u.runtime.fp_denorm_mode16_64)
+    let (round, round_other) = (u.runtime.fp_round_mode32, u.runtime.fp_round_mode16_64)
+    let (h, d) = (u.info.uses_fp16, u.info.uses_fp64)
+    s.extension("SPV_KHR_float_controls")
+    if tiny == denorm_mode.InOutFlush && p.support_fp32_denorm_flush { s.float_mode(main, spv.CapabilityDenormFlushToZero, spv.ExecutionModeDenormFlushToZero, 32) }
+    if (h || d) && (tiny_other == tiny || p.supports_denorm_behavior_independence) {
+        if tiny_other == denorm_mode.InOutFlush {
+            if p.support_fp16_denorm_flush { s.float_mode(main, spv.CapabilityDenormFlushToZero, spv.ExecutionModeDenormFlushToZero, 16) }
+            if p.support_fp64_denorm_flush { s.float_mode(main, spv.CapabilityDenormFlushToZero, spv.ExecutionModeDenormFlushToZero, 64) }
+        } else if tiny_other == denorm_mode.InOutAllow {
+            if p.support_fp16_denorm_preserve { s.float_mode(main, spv.CapabilityDenormPreserve, spv.ExecutionModeDenormPreserve, 16) }
+            if p.support_fp64_denorm_preserve { s.float_mode(main, spv.CapabilityDenormPreserve, spv.ExecutionModeDenormPreserve, 64) }
+        }
+    }
+    if round == round_mode.ToZero && p.support_fp32_round_to_zero { s.float_mode(main, spv.CapabilityRoundingModeRTZ, spv.ExecutionModeRoundingModeRTZ, 32) }
+    if (h || d) && (round_other == round || p.supports_rounding_mode_independence) && round_other == round_mode.ToZero {
+        if h && p.support_fp16_round_to_zero { s.float_mode(main, spv.CapabilityRoundingModeRTZ, spv.ExecutionModeRoundingModeRTZ, 16) }
+        if d && p.support_fp64_round_to_zero { s.float_mode(main, spv.CapabilityRoundingModeRTZ, spv.ExecutionModeRoundingModeRTZ, 64) }
+    }
+    let (keep, keep_h, keep_d) = (p.support_fp32_signed_zero_inf_nan_preserve, p.support_fp16_signed_zero_inf_nan_preserve, p.support_fp64_signed_zero_inf_nan_preserve)
+    if keep || keep_h || keep_d { s.capability(spv.CapabilitySignedZeroInfNanPreserve) }
+    if keep { s.mode(main, spv.ExecutionModeSignedZeroInfNanPreserve, [32]) }
+    if h && keep_h { s.mode(main, spv.ExecutionModeSignedZeroInfNanPreserve, [16]) }
+    if d && keep_d { s.mode(main, spv.ExecutionModeSignedZeroInfNanPreserve, [64]) }
+}
+priv fn Spv.float_mode(mut s: Spv, main: u32, capability: u32, mode: u32, bits: u32) {
+    s.capability(capability)
+    s.mode(main, mode, [bits])
+}

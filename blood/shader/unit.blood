@@ -1,0 +1,185 @@
+/// One translation: what goes in, what every stage leaves for the next, and the order of the stages
+/// (recompiler.cpp). A `Unit` is kept and used again, so that its arrays are allocated once.
+namespace shader
+
+/// A descriptor an instruction uses: what it is made of, before it becomes a number (resource_pass.h).
+@derive(Copy) pub struct Sharp { pub num_dwords: u32 = 0, pub post_op: u32 = 0, pub dwords: [Value; 8] = [Value {}; 8], pub post_data: Value = Value {} }
+@derive(Copy) pub struct Resource { pub user: u32 = NIL, pub sharps: [Sharp; 2] = [Sharp {}, Sharp {}] }
+
+pub struct Unit {
+    // In
+    pub code: Vec<u32> = []
+    pub pgm_base: u64 = 0
+    pub profile: Profile = Profile {}
+    /// Stages change it: some decide how later pipeline stages have to be set up.
+    pub runtime: Runtime = Runtime {}
+    /// The bindings the pipeline's stages before this one took; the emitter counts on.
+    pub binding: Bindings = Bindings {}
+    pub user_data: [u32; 16] = [0; 16]
+    pub memory: Memory = Memory {}
+    /// What the capture has instead of the tables `walker` would go through.
+    pub recorded_flat: Vec<u32> = []
+    /// Direct memory access (emulator settings), motion vectors: storage buffers, positions.
+    pub dma: bool = false
+    pub motion_storage: bool = false
+    pub motion_positions: bool = false
+
+    // Between stages
+    pub insts: Vec<GcnInst> = []
+    pub cfg: Cfg = Cfg {}
+    pub ir: Ir = Ir {}
+    pub info: Info = Info {}
+    /// From Discover to Patch.
+    pub resources: Vec<Resource> = []
+    /// The descriptors' words, from Flatten on.
+    pub flat: Vec<u32> = []
+    /// x86 code that fills `flat` (flatten.blood).
+    pub walker: Vec<u8> = []
+
+    // Each stage's own, in its file
+    pub ssa: SsaState = SsaState {}
+    pub structure: StructureState = StructureState {}
+    pub translate: TranslateState = TranslateState {}
+    pub phi: PhiState = PhiState {}
+    pub ballot: BallotState = BallotState {}
+    pub lane: LaneState = LaneState {}
+    pub flatten: FlattenState = FlattenState {}
+    pub patch: PatchState = PatchState {}
+    pub spv: Spv = Spv {}
+
+    // Out
+    pub spirv: Vec<u32> = []
+}
+/// From the golden file or the C++ side: the sections of bb_shader_capture.cpp.
+pub fn Unit.load(mut u: Unit, s: Sections) {
+    let meta = s.get("meta")
+    u.code.clear()
+    for x in s.get("code") { u.code.push(x) }
+    let at: u64 = 0
+    u.profile = Profile.read(s.get("profile"), mut at)
+    at = 0
+    u.runtime = Runtime.read(s.get("runtime"), mut at)
+    at = 0
+    u.binding = Bindings.read(s.get("binding"), mut at)
+    for i in 0..16u32 { u.user_data[i] = s.get("userdata")[i] }
+    u.memory = Memory.recorded(s.get("memory"))
+    u.recorded_flat.clear()
+    for x in s.get("flat") { u.recorded_flat.push(x) }
+    // A new one, with the lists' memory.
+    let old = std.mem.replace(mut u.info, Info { hw_stage: meta[0], sw_stage: meta[1], pgm_hash: meta[2].to_u64() | meta[3].to_u64() << 32, flattened_bufsize_dw: 16 })
+    old.buffers.clear()
+    old.images.clear()
+    old.samplers.clear()
+    old.fmasks.clear()
+    old.copy_attrs.clear()
+    u.info.buffers = old.buffers
+    u.info.images = old.images
+    u.info.samplers = old.samplers
+    u.info.fmasks = old.fmasks
+    u.info.copy_attrs = old.copy_attrs
+    u.pgm_base = meta[5].to_u64() | meta[6].to_u64() << 32
+    u.dma = meta[7] != 0
+    u.motion_storage = meta[8] != 0
+    u.motion_positions = meta[9] != 0
+}
+/// Everything before the first stage.
+pub fn Unit.decode(mut u: Unit) fails { Missing } {
+    u.ir.clear()
+    u.insts.clear()
+    u.resources.clear()
+    u.flat.clear()
+    u.walker.clear()
+    u.spirv.clear()
+    decode_all(u.code, mut u.insts)?
+    u.cfg.build(u.insts)?
+}
+/// Whether a shader goes through a stage at all.
+pub fn Unit.has_stage(u: Unit, s: u32) -> bool {
+    match s {
+        stage.Fp64 => !u.profile.support_float64
+        stage.InterpInteger => u.info.sw_stage == sw.Fragment && u.profile.needs_integer_interpolation_fix
+        _ => true
+    }
+}
+pub fn Unit.run(mut u: Unit, s: u32) needs { GuestMemory } fails { Missing } {
+    match s {
+        stage.Translate => { pass_translate(mut u)? }
+        stage.ClipDistance => { pass_clip_distance(mut u)? }
+        stage.Fp64 => { pass_fp64(mut u)? }
+        stage.Ssa | stage.SsaAgain => { pass_ssa(mut u)? }
+        stage.ConstProp | stage.ConstPropAgain => { pass_const_prop(mut u)? }
+        stage.Tessellation => { pass_tessellation(mut u)? }
+        stage.Ring => { pass_ring(mut u)? }
+        stage.ReadLane => { pass_read_lane(mut u)? }
+        stage.Discover => { pass_discover(mut u)? }
+        stage.Flatten => { pass_flatten(mut u)? }
+        stage.Patch => { pass_patch(mut u)? }
+        stage.BufferFormat => { pass_buffer_format(mut u)? }
+        stage.SharedSimplify => { pass_shared_simplify(mut u)? }
+        stage.SharedStorage => { pass_shared_storage(mut u)? }
+        stage.ClipPlanes => { pass_clip_planes(mut u)? }
+        stage.PhiSimplify => { pass_phi_simplify(mut u)? }
+        stage.InverseBallot => { pass_inverse_ballot(mut u)? }
+        stage.Intrinsics => { pass_intrinsics(mut u)? }
+        stage.LowerPhis => { pass_lower_phis(mut u)? }
+        stage.Structure => { pass_structure(mut u)? }
+        stage.SsaRepair => { pass_ssa_repair(mut u)? }
+        stage.SharedBarrier => { pass_shared_barrier(mut u)? }
+        stage.DeadCode | stage.DeadCodeAgain => { pass_dead_code(mut u)? }
+        stage.Wave64 => { pass_wave64(mut u)? }
+        stage.InterpInteger => { pass_interp_integer(mut u)? }
+        stage.Collect => { pass_collect(mut u)? }
+        _ => { fail Missing { what: "no such stage" } }
+    }
+    u.ir.check_missing()?
+}
+/// From the game's code to `u.spirv`.
+pub fn Unit.translate_all(mut u: Unit) needs { GuestMemory } fails { Missing } {
+    u.decode()?
+    for s in 0..stage.Collect + 1 { if u.has_stage(s) { u.run(s)? } }
+    emit_spirv(mut u)?
+}
+/// `u.resources` as the golden files have them, and the walker: what two stages leave besides the program.
+pub fn Unit.write_between(u: Unit, s: u32, mut out: Vec<u32>) {
+    out.clear()
+    if s == stage.Flatten {
+        out.push(u.walker.len().to_u32())
+        for i in 0..u.walker.len() {
+            if i % 4 == 0 { out.push(0) }
+            let at = out.len() - 1
+            out[at] |= u.walker[i].to_u32() << (i % 4 * 8).to_u32()
+        }
+        return ()
+    }
+    out.push(u.resources.len().to_u32())
+    for r in u.resources {
+        out.push(r.user)
+        for x in r.sharps {
+            out.push(x.num_dwords)
+            out.push(x.post_op)
+            for d in x.dwords { out.push(d.ty); push_long(mut out, d.bits) }
+            out.push(x.post_data.ty)
+            push_long(mut out, x.post_data.bits)
+        }
+    }
+}
+priv fn unit_value(w: [u32], mut at: u64) -> Value { let t = next_word(w, mut at); Value { ty: t, bits: next_long(w, mut at) } }
+/// What a stage gets besides the program when it is tested alone: `golden` are the stages' files.
+pub fn Unit.read_between(mut u: Unit, s: u32, shader: Sections, golden: Sections) {
+    u.flat.clear()
+    if s > stage.Flatten { for x in shader.get("flat") { u.flat.push(x) } }
+    u.resources.clear()
+    if s != stage.Flatten && s != stage.Patch { return () }
+    let w = golden.get(if s == stage.Flatten { "resources" } else { "resources.9" })
+    let at: u64 = 0
+    for _ in 0..next_word(w, mut at) {
+        let r = Resource { user: next_word(w, mut at) }
+        for k in 0..2u32 {
+            r.sharps[k].num_dwords = next_word(w, mut at)
+            r.sharps[k].post_op = next_word(w, mut at)
+            for n in 0..8u32 { r.sharps[k].dwords[n] = unit_value(w, mut at) }
+            r.sharps[k].post_data = unit_value(w, mut at)
+        }
+        u.resources.push(r)
+    }
+}
