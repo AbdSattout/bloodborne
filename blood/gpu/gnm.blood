@@ -1,0 +1,970 @@
+/// The game's side of the GPU, libSceGnmDriver: it writes the state packets of shaders and markers into the game's
+/// command buffers and hands the buffers to the command processor. The functions this game imports from
+/// core/libraries/gnmdriver/gnmdriver.cpp; the other two thirds of that library are left out.
+namespace gpu
+
+/// One submission at a time.
+const GNM_SUBMIT: u64 = V_GNM
+/// After the end of a frame nothing is submitted until the GPU is idle: GNM_BUSY, its lock and who waits for 0.
+const GNM_IDLE_LOCK: u64 = V_GNM + 8
+const GNM_IDLE: u64 = V_GNM + 16
+const GNM_BUSY: u64 = V_GNM + 24
+/// The game's SDK version, which decides the state that starts a frame, and whether this frame has had it.
+const GNM_SDK: u64 = V_GNM + 28
+const GNM_STARTED: u64 = V_GNM + 32
+/// The functions still in C++ (GnmDoors), as a table of addresses.
+const GNM_DOORS: u64 = V_GNM + 40
+/// How far each compute ring has been handed over, in words.
+const GNM_RINGS: u64 = V_GNM + 64
+/// The packets that start a frame, for the three SDK versions.
+const GNM_START: u64 = V_GNM + 0x400
+const GNM_START_200: u64 = V_GNM + 0x600
+const GNM_START_350: u64 = V_GNM + 0x800
+
+const GNM_COMPUTE_PIPES: u32 = 7
+const GNM_COMPUTE_QUEUES: u32 = 8
+const GNM_COMPUTE_RINGS: u32 = 56
+
+const GNM_WRITE_DATA: u32 = 0x37
+const GNM_WAIT_REG_MEM: u32 = 0x3c
+const GNM_EVENT_WRITE_EOP: u32 = 0x47
+const GNM_ACQUIRE_MEM: u32 = 0x58
+
+// What the first word of a NOP says it is for.
+const GNM_MARK_PUSH: u32 = 0x6875_0001
+const GNM_MARK_POP: u32 = 0x6875_0002
+const GNM_MARK_SET: u32 = 0x6875_0003
+const GNM_MARK_PUSH_COLOR: u32 = 0x6875_000e
+const GNM_FLIP_PATCHED: u32 = 0x6875_0776
+const GNM_FLIP_PREPARED: u32 = 0x6875_0777
+const GNM_FLIP_LABEL: u32 = 0x6875_0778
+const GNM_FLIP_INTERRUPT: u32 = 0x6875_0780
+const GNM_FLIP_INTERRUPT_LABEL: u32 = 0x6875_0781
+
+const GNM_FAILED: u32 = 0xffff_ffff
+const GNM_BAD_SUBMIT: u32 = 0x80d1_1000
+const GNM_QUEUE_FULL: u32 = 0x80d1_1081
+const GNM_NO_VALIDATION: u32 = 0x80d1_3fff
+const GNM_NO_CAPTURE: u32 = 0x80d1_5001
+const GNM_BAD_PIPE: u32 = 0x80d1_7000
+const GNM_BAD_QUEUE: u32 = 0x80d1_7001
+const GNM_BAD_RING_SIZE: u32 = 0x80d1_7002
+const GNM_BAD_RING: u32 = 0x80d1_7003
+const GNM_BAD_READ_PTR: u32 = 0x80d1_7004
+const GNM_CLASS: str = "Lib.GnmDriver"
+
+/// Words of the buffers that set the hardware up, whatever they hold.
+const GNM_SETUP_WORDS: u32 = 0x100
+const GNM_CLEAR_STATE: [u32; 12] = [0xc001_2800, 0x8000_0000, 0x8000_0000, 0xc000_1200, 0, 0xc005_5800, 0x2ec4_7fc0, 0xffff_ffff, 0, 0, 0, 10]
+const GNM_WORDS: [u32; 117] = [
+    0xc000_1200, 0, 0xc001_7600, 0x216, 0xffff_ffff, 0xc001_7600, 0x217, 0xffff_ffff, 0xc001_7600, 0x215, 0,
+    0xc001_6900, 0x2f9, 0x2d, 0xc001_6900, 0x282, 8, 0xc001_6900, 0x280, 0x8_0008, 0xc001_6900, 0x281, 0xffff_0000,
+    0xc001_6900, 0x204, 0, 0xc001_6900, 0x206, 0x43f, 0xc001_6900, 0x83, 0xffff, 0xc001_6900, 0x317, 0x10,
+    0xc001_6900, 0x2fa, 0x3f80_0000, 0xc001_6900, 0x2fc, 0x3f80_0000, 0xc001_6900, 0x2fb, 0x3f80_0000,
+    0xc001_6900, 0x2fd, 0x3f80_0000, 0xc001_6900, 0x202, 0xcc_0010, 0xc001_6900, 0x30e, 0xffff_ffff,
+    0xc001_6900, 0x30f, 0xffff_ffff, 0xc000_2f00, 1, 0xc001_7600, 7, 0x1ff, 0xc001_7600, 0x46, 0x1ff, 0xc001_7600, 0x87, 0x1ff,
+    0xc001_7600, 0xc7, 0x1ff, 0xc001_7600, 0x107, 0, 0xc001_7600, 0x147, 0x1ff, 0xc001_6900, 0x1b1, 2, 0xc001_6900, 0x101, 0,
+    0xc001_6900, 0x100, 0xffff_ffff, 0xc001_6900, 0x103, 0, 0xc001_6900, 0x284, 0, 0xc001_6900, 0x290, 0, 0xc001_6900, 0x2ae, 0,
+    0xc001_6900, 0x292, 0, 0xc001_6900, 0x293, 0x600_0000, 0xc001_6900, 0x2f8, 0, 0xc001_6900, 0x2de, 0x1e9,
+    0xc003_6900, 0x295, 0x100, 0x100, 4, 0xc001_7900, 0x200, 0xe000_0000,
+]
+const GNM_WORDS_200: [u32; 120] = [
+    0xc000_1200, 0, 0xc001_7600, 0x216, 0xffff_ffff, 0xc001_7600, 0x217, 0xffff_ffff, 0xc001_7600, 0x215, 0,
+    0xc001_6900, 0x2f9, 0x2d, 0xc001_6900, 0x282, 8, 0xc001_6900, 0x280, 0x8_0008, 0xc001_6900, 0x281, 0xffff_0000,
+    0xc001_6900, 0x204, 0, 0xc001_6900, 0x206, 0x43f, 0xc001_6900, 0x83, 0xffff, 0xc001_6900, 0x317, 0x10,
+    0xc001_6900, 0x2fa, 0x3f80_0000, 0xc001_6900, 0x2fc, 0x3f80_0000, 0xc001_6900, 0x2fb, 0x3f80_0000,
+    0xc001_6900, 0x2fd, 0x3f80_0000, 0xc001_6900, 0x202, 0xcc_0010, 0xc001_6900, 0x30e, 0xffff_ffff,
+    0xc001_6900, 0x30f, 0xffff_ffff, 0xc000_2f00, 1, 0xc001_7600, 7, 0x17_01ff, 0xc001_7600, 0x46, 0x17_01fd,
+    0xc001_7600, 0x87, 0x17_01ff, 0xc001_7600, 0xc7, 0x17_01fd, 0xc001_7600, 0x107, 0x17, 0xc001_7600, 0x147, 0x17_01fd,
+    0xc001_7600, 0x47, 0x1c, 0xc001_6900, 0x1b1, 2, 0xc001_6900, 0x101, 0, 0xc001_6900, 0x100, 0xffff_ffff,
+    0xc001_6900, 0x103, 0, 0xc001_6900, 0x284, 0, 0xc001_6900, 0x290, 0, 0xc001_6900, 0x2ae, 0, 0xc001_6900, 0x292, 0,
+    0xc001_6900, 0x293, 0x602_0000, 0xc001_6900, 0x2f8, 0, 0xc001_6900, 0x2de, 0x1e9, 0xc003_6900, 0x295, 0x100, 0x100, 4,
+    0xc001_7900, 0x200, 0xe000_0000,
+]
+const GNM_WORDS_350: [u32; 126] = [
+    0xc000_1200, 0, 0xc001_7600, 0x216, 0xffff_ffff, 0xc001_7600, 0x217, 0xffff_ffff, 0xc001_7600, 0x215, 0,
+    0xc001_6900, 0x2f9, 0x2d, 0xc001_6900, 0x282, 8, 0xc001_6900, 0x280, 0x8_0008, 0xc001_6900, 0x281, 0xffff_0000,
+    0xc001_6900, 0x204, 0, 0xc001_6900, 0x206, 0x43f, 0xc001_6900, 0x83, 0xffff, 0xc001_6900, 0x317, 0x10,
+    0xc001_6900, 0x2fa, 0x3f80_0000, 0xc001_6900, 0x2fc, 0x3f80_0000, 0xc001_6900, 0x2fb, 0x3f80_0000,
+    0xc001_6900, 0x2fd, 0x3f80_0000, 0xc001_6900, 0x202, 0xcc_0010, 0xc001_6900, 0x30e, 0xffff_ffff,
+    0xc001_6900, 0x30f, 0xffff_ffff, 0xc000_2f00, 1, 0xc001_7600, 7, 0x17_01ff, 0xc001_7600, 0x46, 0x17_01fd,
+    0xc001_7600, 0x87, 0x17_01ff, 0xc001_7600, 0xc7, 0x17_01fd, 0xc001_7600, 0x107, 0x17, 0xc001_7600, 0x147, 0x17_01fd,
+    0xc001_7600, 0x47, 0x1c, 0xc001_6900, 0x1b1, 2, 0xc001_6900, 0x101, 0, 0xc001_6900, 0x100, 0xffff_ffff,
+    0xc001_6900, 0x103, 0, 0xc001_6900, 0x284, 0, 0xc001_6900, 0x290, 0, 0xc001_6900, 0x2ae, 0, 0xc001_6900, 0x102, 0,
+    0xc001_6900, 0x292, 0, 0xc001_6900, 0x293, 0x602_0000, 0xc001_6900, 0x2f8, 0, 0xc001_6900, 0x2de, 0x1e9,
+    0xc003_6900, 0x295, 0x100, 0x100, 4, 0xc001_7900, 0x200, 0xe000_0000, 0xc001_6900, 0x2aa, 0xff,
+]
+
+/// The command processor, the video output and the interrupts, in C++. `fp` is from the table at GNM_DOORS, in
+/// this order.
+pub shareable extern service GnmDoors {
+    @indirect fn gnm_submit(fp: u64, draw: u64, draw_words: u64, constant: u64, constant_words: u64);
+    @indirect fn gnm_submit_ring(fp: u64, ring: u32, at: u64, words: u64);
+    @indirect fn gnm_submit_done(fp: u64);
+    @indirect fn gnm_is_idle(fp: u64) -> u32;
+    @indirect fn gnm_queue_new(fp: u64, ring: u64, read_ptr: u64, words: u32, pipe: u32) -> u32;
+    @indirect fn gnm_queue_free(fp: u64, queue: u32);
+    /// The queue's ring address, the address the GPU writes its place to, and the ring's words (u32).
+    @indirect fn gnm_queue_at(fp: u64, queue: u32) -> u64;
+    @indirect fn gnm_flip(fp: u64, video_out: u32, buffer: u32, mode: u32, argument: u64) -> u32;
+    @indirect fn gnm_labels(fp: u64, video_out: u32, mut at: u64) -> u32;
+    /// For low latency: 0 before a frame is submitted, 1 after it.
+    @indirect fn gnm_frame(fp: u64, what: u32);
+    /// The queue gets the interrupt's event from now on, or no more.
+    @indirect fn gnm_interrupt(fp: u64, id: u64, equeue: u64, on: u32);
+}
+
+@inline priv fn gnm_door(n: u64) -> u64 needs { std.Unsafe } { guest.r64(guest.r64(GNM_DOORS) + n * 8) }
+
+@cold priv fn gnm_error(at: str, what: str) -> u32 needs { guest.Sys } { log_error(GNM_CLASS, "gnmdriver.cpp:$at", what); GNM_FAILED }
+@cold priv fn gnm_trace(at: str, what: str) needs { guest.Sys } { log(LOG_TRACE, GNM_CLASS, "gnmdriver.cpp:$at", what) }
+@inline priv fn gnm_called(at: str) needs { guest.Sys } {
+    // Without a call when the level is known, as this is in every function.
+    if guest.r32(LOG_LEAST) <= 1 && log_on(LOG_TRACE) { gnm_trace(at, "called") }
+}
+priv fn gnm_stub(at: str) -> u32 needs { guest.Sys } { let _ = gnm_error(at, "(STUBBED) called"); 0 }
+
+/// `sdk` is the game's SDK version, `doors` the table of GnmDoors.
+@target(os: "windows")
+@c_fn("bb_gpu_gnm_open")
+pub fn gnm_open(sdk: i32, doors: u64) {
+    provide { std.Unsafe } { provide { guest.Os } {
+        guest.wi32(GNM_SDK, sdk)
+        guest.w64(GNM_DOORS, doors)
+        for i in 0u64..117 { guest.w32(GNM_START + i * 4, GNM_WORDS[i]) }
+        for i in 0u64..120 { guest.w32(GNM_START_200 + i * 4, GNM_WORDS_200[i]) }
+        for i in 0u64..126 { guest.w32(GNM_START_350 + i * 4, GNM_WORDS_350[i]) }
+    } }
+}
+
+/// The interrupt that the GPU is idle: submissions go on.
+@target(os: "windows")
+@c_fn("bb_gpu_gnm_idle")
+pub fn gnm_idle() {
+    provide { std.Unsafe } { provide { guest.Os } {
+        guest.Kernel.lock(GNM_IDLE_LOCK)
+        guest.store32(GNM_BUSY, 0)
+        guest.Kernel.wake_all(GNM_IDLE)
+        guest.Kernel.unlock(GNM_IDLE_LOCK)
+    } }
+}
+
+priv fn gnm_wait_idle() needs { guest.Sys } {
+    guest.Kernel.lock(GNM_IDLE_LOCK)
+    while guest.load32(GNM_BUSY) != 0 { let _ = guest.Kernel.sleep_on(GNM_IDLE, GNM_IDLE_LOCK, 0xffff_ffff, 0) }
+    guest.Kernel.unlock(GNM_IDLE_LOCK)
+}
+
+// Packets. Each function writes one and returns where the next goes. A packet is one write: every write and read
+// asks whether the address is 0, in a function of the standard library that is a real call when the compiler has
+// put it apart from this file (2 ns).
+
+/// The first word of a packet with `words` words after it.
+@inline @overflow(wrap) priv fn gnm_packet(op: u32, words: u32) -> u32 { 3u32 << 30 | ((words - 1) & 0x3fff) << 16 | op << 8 }
+
+const GNM_SH_1: u32 = 0xc001_7600
+const GNM_SH_2: u32 = 0xc002_7600
+
+@inline @overflow(wrap) priv fn gnm_put1(p: u64, head: u32, reg: u32, a: u32) -> u64 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<[u32; 3]>(p).write([head, reg, a])
+    p + 12
+}
+@inline @overflow(wrap) priv fn gnm_put2(p: u64, head: u32, reg: u32, a: u32, b: u32) -> u64 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<[u32; 4]>(p).write([head, reg, a, b])
+    p + 16
+}
+/// The end of a block: a NOP over the rest, `words` words of which only the first is written.
+@inline @overflow(wrap) priv fn gnm_put_rest(p: u64, words: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<[u32; 2]>(p).write([gnm_packet(OP_NOP, words), 0])
+}
+
+// How a function writes context registers: Set... with the packet for it (GNM_SET), Update... as a NOP with the
+// register's number under a mark (GNM_UPDATE), which the command processor understands.
+const GNM_SET: u32 = 0xc000_6900
+const GNM_UPDATE: u32 = 0xc000_1000
+@inline priv fn gnm_ctx_reg(how: u32, reg: u32) -> u32 { if how == GNM_UPDATE { 0xc01e_0000 | reg } else { reg } }
+@inline @overflow(wrap) priv fn gnm_ctx1(p: u64, how: u32, reg: u32, a: u32) -> u64 needs { std.Unsafe } {
+    gnm_put1(p, how | 0x1_0000, gnm_ctx_reg(how, reg), a)
+}
+@inline @overflow(wrap) priv fn gnm_ctx2(p: u64, how: u32, reg: u32, a: u32, b: u32) -> u64 needs { std.Unsafe } {
+    gnm_put2(p, how | 0x2_0000, gnm_ctx_reg(how, reg), a, b)
+}
+
+@inline @overflow(wrap) priv fn gnm_ps_shader(cmd: u64, size: u32, regs: u64, how: u32, bad: str) -> u32 needs { guest.Sys } {
+    if cmd == 0 || size <= 0x27 { return GNM_FAILED }
+    if regs == 0 {
+        let p = gnm_put2(cmd, GNM_SH_2, 8, 0, 0)
+        p = gnm_ctx1(p, how, 0x203, 0)
+        gnm_put_rest(p, 0x20)
+        return 0
+    }
+    let r = std.ffi.Ptr.from_raw<[u32; 12]>(regs).read()
+    if r[1] != 0 { return gnm_error(bad, "Invalid shader address.") }
+    let p = gnm_put2(cmd, GNM_SH_2, 8, r[0], 0)
+    p = gnm_put2(p, GNM_SH_2, 10, r[2], r[3])
+    p = gnm_ctx2(p, how, 0x1c4, r[4], r[5])
+    p = gnm_ctx2(p, how, 0x1b3, r[6], r[7])
+    p = gnm_ctx1(p, how, 0x1b6, r[8])
+    p = gnm_ctx1(p, how, 0x1b8, r[9])
+    p = gnm_ctx1(p, how, 0x203, r[10])
+    p = gnm_ctx1(p, how, 0x8f, r[11])
+    gnm_put_rest(p, 11)
+    0
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_set_ps")
+pub fn gnm_set_ps(cmd: u64, size: u32, regs: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        gnm_called("1692 sceGnmSetPsShader")
+        gnm_ps_shader(cmd, size, regs, GNM_SET, "1705 sceGnmSetPsShader")
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_update_ps")
+pub fn gnm_update_ps(cmd: u64, size: u32, regs: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        gnm_called("2472 sceGnmUpdatePsShader")
+        gnm_ps_shader(cmd, size, regs, GNM_UPDATE, "2485 sceGnmUpdatePsShader")
+    } }
+}
+
+/// A register with the bits of `mask` kept and the game's `modifier` in the others.
+@inline priv fn gnm_modified(v: u32, mask: u32, modifier: u32) -> u32 { if modifier == 0 { v } else { (v & mask) | modifier } }
+
+const GNM_NO_REGS: str = "Null pointer passed as argument"
+const GNM_BAD_MODIFIER: str = "Invalid modifier mask"
+const GNM_BAD_ADDRESS: str = "Invalid shader address"
+const GNM_MODIFIER: u32 = 0xfcff_fc3f
+
+@inline @overflow(wrap) priv fn gnm_vs_shader(cmd: u64, size: u32, regs: u64, modifier: u32, how: u32, no_regs: str, bad_modifier: str, bad_address: str) -> u32 needs { guest.Sys } {
+    if cmd == 0 || size <= 0x1c { return GNM_FAILED }
+    if regs == 0 { return gnm_error(no_regs, GNM_NO_REGS) }
+    if modifier & GNM_MODIFIER != 0 { return gnm_error(bad_modifier, GNM_BAD_MODIFIER) }
+    let r = std.ffi.Ptr.from_raw<[u32; 7]>(regs).read()
+    if r[1] != 0 { return gnm_error(bad_address, GNM_BAD_ADDRESS) }
+    let p = gnm_put2(cmd, GNM_SH_2, 0x48, r[0], 0)
+    p = gnm_put2(p, GNM_SH_2, 0x4a, gnm_modified(r[2], GNM_MODIFIER, modifier), r[3])
+    p = gnm_ctx1(p, how, 0x207, r[6])
+    p = gnm_ctx1(p, how, 0x1b1, r[4])
+    p = gnm_ctx1(p, how, 0x1c3, r[5])
+    gnm_put_rest(p, 11)
+    0
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_set_vs")
+pub fn gnm_set_vs(cmd: u64, size: u32, regs: u64, modifier: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        gnm_called("1827 sceGnmSetVsShader")
+        gnm_vs_shader(cmd, size, regs, modifier, GNM_SET, "1834 sceGnmSetVsShader", "1839 sceGnmSetVsShader", "1844 sceGnmSetVsShader")
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_update_vs")
+pub fn gnm_update_vs(cmd: u64, size: u32, regs: u64, modifier: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        gnm_called("2561 sceGnmUpdateVsShader")
+        gnm_vs_shader(cmd, size, regs, modifier, GNM_UPDATE, "2568 sceGnmUpdateVsShader", "2573 sceGnmUpdateVsShader", "2578 sceGnmUpdateVsShader")
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_set_es")
+pub fn gnm_set_es(cmd: u64, size: u32, regs: u64, modifier: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        gnm_called("1565 sceGnmSetEsShader")
+        if cmd == 0 || size < 0x14 { return GNM_FAILED }
+        if regs == 0 { return gnm_error("1572 sceGnmSetEsShader", GNM_NO_REGS) }
+        if modifier & GNM_MODIFIER != 0 { return gnm_error("1577 sceGnmSetEsShader", GNM_BAD_MODIFIER) }
+        let r = std.ffi.Ptr.from_raw<[u32; 4]>(regs).read()
+        if r[1] != 0 { return gnm_error("1582 sceGnmSetEsShader", GNM_BAD_ADDRESS) }
+        let value = gnm_modified(r[2], GNM_MODIFIER, modifier)
+        let p = gnm_put2(cmd, GNM_SH_2, 0xc8, r[0], 0)
+        p = gnm_put2(p, GNM_SH_2, 0xca, value, r[3])
+        gnm_put_rest(p, 11)
+        0
+    } }
+}
+
+@inline @overflow(wrap) priv fn gnm_gs_shader(cmd: u64, size: u32, regs: u64, how: u32, no_regs: str, bad_address: str) -> u32 needs { guest.Sys } {
+    if cmd == 0 || size < 0x1d { return GNM_FAILED }
+    if regs == 0 { return gnm_error(no_regs, GNM_NO_REGS) }
+    let r = std.ffi.Ptr.from_raw<[u32; 7]>(regs).read()
+    if r[1] != 0 { return gnm_error(bad_address, GNM_BAD_ADDRESS) }
+    let p = gnm_put2(cmd, GNM_SH_2, 0x88, r[0], 0)
+    p = gnm_put2(p, GNM_SH_2, 0x8a, r[2], r[3])
+    p = gnm_ctx1(p, how, 0x2e5, r[4])
+    p = gnm_ctx1(p, how, 0x29b, r[5])
+    p = gnm_ctx1(p, how, 0x2e4, r[6])
+    gnm_put_rest(p, 11)
+    0
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_set_gs")
+pub fn gnm_set_gs(cmd: u64, size: u32, regs: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        gnm_called("1601 sceGnmSetGsShader")
+        gnm_gs_shader(cmd, size, regs, GNM_SET, "1608 sceGnmSetGsShader", "1613 sceGnmSetGsShader")
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_update_gs")
+pub fn gnm_update_gs(cmd: u64, size: u32, regs: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        gnm_called("2408 sceGnmUpdateGsShader")
+        gnm_gs_shader(cmd, size, regs, GNM_UPDATE, "2415 sceGnmUpdateGsShader", "2420 sceGnmUpdateGsShader")
+    } }
+}
+
+@inline @overflow(wrap) priv fn gnm_hs_shader(cmd: u64, regs: u64, config: u32, how: u32, no_regs: str, bad_address: str) -> u32 needs { guest.Sys } {
+    if regs == 0 { return gnm_error(no_regs, GNM_NO_REGS) }
+    let r = std.ffi.Ptr.from_raw<[u32; 7]>(regs).read()
+    if r[1] != 0 { return gnm_error(bad_address, GNM_BAD_ADDRESS) }
+    let p = gnm_put2(cmd, GNM_SH_2, 0x108, r[0], 0)
+    p = gnm_put2(p, GNM_SH_2, 0x10a, r[2], r[3])
+    p = gnm_ctx2(p, how, 0x286, r[5], r[6])
+    p = gnm_ctx1(p, how, 0x2db, r[4])
+    p = gnm_ctx1(p, how, 0x2d6, config)
+    gnm_put_rest(p, 11)
+    0
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_set_hs")
+pub fn gnm_set_hs(cmd: u64, size: u32, regs: u64, config: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        gnm_called("1629 sceGnmSetHsShader")
+        if cmd == 0 || size < 0x1e { return GNM_FAILED }
+        gnm_hs_shader(cmd, regs, config, GNM_SET, "1635 sceGnmSetHsShader", "1640 sceGnmSetHsShader")
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_update_hs")
+pub fn gnm_update_hs(cmd: u64, size: u32, regs: u64, config: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        gnm_called("2439 sceGnmUpdateHsShader")
+        // The original's limit: a word less than for Set.
+        if cmd == 0 || size <= 0x1c { return GNM_FAILED }
+        gnm_hs_shader(cmd, regs, config, GNM_UPDATE, "2446 sceGnmUpdateHsShader", "2451 sceGnmUpdateHsShader")
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_set_ls")
+pub fn gnm_set_ls(cmd: u64, size: u32, regs: u64, modifier: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        gnm_called("1659 sceGnmSetLsShader")
+        if cmd == 0 || size < 0x17 { return GNM_FAILED }
+        if regs == 0 { return gnm_error("1666 sceGnmSetLsShader", GNM_NO_REGS) }
+        let mask: u32 = if modifier & 0xffff_fc3f == 0 { 0xffff_fc3f } else { GNM_MODIFIER }
+        if modifier & mask != 0 { return gnm_error("1672 sceGnmSetLsShader", GNM_BAD_MODIFIER) }
+        let r = std.ffi.Ptr.from_raw<[u32; 4]>(regs).read()
+        if r[1] != 0 { return gnm_error("1677 sceGnmSetLsShader", GNM_BAD_ADDRESS) }
+        let value = gnm_modified(r[2], mask, modifier)
+        let p = gnm_put2(cmd, GNM_SH_2, 0x148, r[0], 0)
+        p = gnm_put1(p, GNM_SH_1, 0x14b, r[3])
+        p = gnm_put2(p, GNM_SH_2, 0x14a, value, r[3])
+        gnm_put_rest(p, 11)
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_set_cs")
+pub fn gnm_set_cs(cmd: u64, size: u32, regs: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        gnm_called("1384 sceGnmSetCsShader")
+        if cmd == 0 || size <= 0x18 { return GNM_FAILED }
+        if regs == 0 { return gnm_error("1390 sceGnmSetCsShader", "Null pointer in shader registers.") }
+        let r = std.ffi.Ptr.from_raw<[u32; 7]>(regs).read()
+        if r[1] != 0 { return gnm_error("1394 sceGnmSetCsShader", "Invalid shader address.") }
+        let p = gnm_put2(cmd, GNM_SH_2, 0x20c, r[0], 0)
+        p = gnm_put2(p, GNM_SH_2, 0x212, r[2], r[3])
+        std.ffi.MutPtr.from_raw<[u32; 5]>(p).write([gnm_packet(OP_SET_SH_REG, 4), 0x207, r[4], r[5], r[6]])
+        gnm_put_rest(p + 20, 11)
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_draw_init_200")
+pub fn gnm_draw_init_200(cmd: u64, size: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        gnm_called("707 sceGnmDrawInitDefaultHardwareState200")
+        if size < GNM_SETUP_WORDS { return 0 }
+        for i in 0u64..12 { guest.w32(cmd + i * 4, GNM_CLEAR_STATE[i]) }
+        for i in 2u64..120 { guest.w32(cmd + (10 + i) * 4, GNM_WORDS_200[i]) }
+        gnm_put_rest(cmd + 130 * 4, GNM_SETUP_WORDS - 131)
+        GNM_SETUP_WORDS
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_dispatch_init")
+pub fn gnm_dispatch_init(cmd: u64, size: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        gnm_called("423 sceGnmDispatchInitDefaultHardwareState")
+        if size < GNM_SETUP_WORDS { return 0 }
+        // Bit 1 of a packet's first word: for the compute part.
+        let p = gnm_put1(cmd, GNM_SH_1 | 2, 0x216, 0xffff_ffff)
+        p = gnm_put1(p, GNM_SH_1 | 2, 0x217, 0xffff_ffff)
+        p = gnm_put1(p, GNM_SH_1 | 2, 0x215, 0x170)
+        guest.w32(p, gnm_packet(GNM_ACQUIRE_MEM, 6))
+        guest.w32(p + 4, 0x2800_0000)
+        for i in 2u64..6 { guest.w32(p + i * 4, 0) }
+        guest.w32(p + 24, 10)
+        gnm_put_rest(p + 28, 0xef)
+        GNM_SETUP_WORDS
+    } }
+}
+
+/// A NOP that names a place in the commands for debuggers: `text` and zeros. A colour, if it is not negative, comes
+/// 8 bytes behind the text.
+priv fn gnm_marker(cmd: u64, size: u32, mark: u32, text: u64, color: i64) -> u32 needs { guest.Sys } {
+    if cmd == 0 || text == 0 { return GNM_FAILED }
+    let length = guest.Kernel.strlen(text)
+    let more: u64 = if color < 0 { 0 } else { 4 }
+    let words = ((length + 8 + more) >> 2) + ((length + 12 + more) >> 3) * 2
+    if words + 2 != size.to_u64() { return GNM_FAILED }
+    guest.w32(cmd, gnm_packet(OP_NOP, words.to_u32() + 1))
+    guest.w32(cmd + 4, mark)
+    let used = length + 1
+    let _ = guest.Kernel.copy(cmd + 8, text, used)
+    if color >= 0 {
+        guest.w32(cmd + 8 + used + 8, color.to_u32())
+        used += 12
+    }
+    let _ = guest.Kernel.fill(cmd + 8 + used, 0, words * 4 - used)
+    0
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_set_marker")
+pub fn gnm_set_marker(cmd: u64, size: u32, text: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        gnm_called("1127 sceGnmInsertSetMarker")
+        gnm_marker(cmd, size, GNM_MARK_SET, text, -1)
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_push_marker")
+pub fn gnm_push_marker(cmd: u64, size: u32, text: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        gnm_called("1101 sceGnmInsertPushMarker")
+        gnm_marker(cmd, size, GNM_MARK_PUSH, text, -1)
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_push_color_marker")
+pub fn gnm_push_color_marker(cmd: u64, size: u32, text: u64, color: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        gnm_called("1078 sceGnmInsertPushColorMarker")
+        gnm_marker(cmd, size, GNM_MARK_PUSH_COLOR, text, color.to_i64())
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_pop_marker")
+pub fn gnm_pop_marker(cmd: u64, size: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        gnm_called("1066 sceGnmInsertPopMarker")
+        if cmd == 0 || size != 6 { return GNM_FAILED }
+        guest.w32(cmd, gnm_packet(OP_NOP, 5))
+        guest.w32(cmd + 4, GNM_MARK_POP)
+        for i in 2u64..6 { guest.w32(cmd + i * 4, 0) }
+        0
+    } }
+}
+
+/// Where the video output says for each buffer whether it is on the screen.
+priv fn gnm_label_at(video_out: u32, at: str) -> u64 needs { guest.Sys, GnmDoors } {
+    let found: u64 = 0
+    if GnmDoors.gnm_labels(gnm_door(8), video_out, mut found) != 16 {
+        assert_failed("gnmdriver.cpp:$at", "sceVideoOutGetBufferLabelAddress call failed")
+    }
+    found
+}
+
+/// Makes the GPU wait until buffer `buffer` of the video output is off the screen.
+@target(os: "windows")
+@c_fn("bb_gnm_wait_flip_done")
+pub fn gnm_wait_flip_done(cmd: u64, size: u32, video_out: u32, buffer: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, GnmDoors } {
+        gnm_called("1154 sceGnmInsertWaitFlipDone")
+        if size != 7 { return GNM_FAILED }
+        let at = gnm_label_at(video_out, "1162 sceGnmInsertWaitFlipDone") + buffer.to_u64() * 8
+        guest.w32(cmd, gnm_packet(GNM_WAIT_REG_MEM, 6))
+        guest.w32(cmd + 4, 0x13)
+        guest.w32(cmd + 8, (at & 0xffff_fffc).to_u32())
+        guest.w32(cmd + 12, (at >> 32).to_u32())
+        guest.w32(cmd + 16, 0)
+        guest.w32(cmd + 20, 0xffff_ffff)
+        guest.w32(cmd + 24, 10)
+        0
+    } }
+}
+
+/// The last 64 words of a frame's commands are a place for the flip: orders it, and writes there that the buffer is
+/// on the screen, and the label or interrupt the game wants with it.
+@overflow(wrap) priv fn gnm_patch_flip(commands: u64, words: u32, video_out: u32, buffer: u32, mode: u32, argument: u64) -> u32 needs { guest.Sys, GnmDoors } {
+    let cmd = commands + (words - 64).to_u64() * 4
+    if guest.r32(cmd) != 0xc03e_1000 { assert_failed("gnmdriver.cpp:2095 PatchFlipRequest", "Can't find `prepareFlip` packet") }
+    let what = guest.r32(cmd + 4)
+    let low = guest.r32(cmd + 8)
+    let high = guest.r32(cmd + 12)
+    let value = guest.r32(cmd + 16)
+    let event = guest.r32(cmd + 20)
+    let action = guest.r32(cmd + 24)
+    if low & 3 != 0 && what == GNM_FLIP_LABEL { assert_failed("gnmdriver.cpp:2101 PatchFlipRequest", "Invalid flip packet") }
+    if buffer == 0xffff_ffff { assert_failed("gnmdriver.cpp:2102 PatchFlipRequest", "Invalid VO buffer index") }
+    let result = GnmDoors.gnm_flip(gnm_door(7), video_out, buffer, mode, argument)
+    if result == 0x8029_0012 {
+        let _ = gnm_error("2108 PatchFlipRequest", "Flip queue is full")
+        return GNM_QUEUE_FULL
+    }
+    if result != 0 {
+        let _ = gnm_error("2111 PatchFlipRequest", "Flip request failed")
+        return result
+    }
+    let label = gnm_label_at(video_out, "2118 PatchFlipRequest") + buffer.to_u64() * 8
+    guest.w32(cmd, gnm_packet(GNM_WRITE_DATA, 4))
+    guest.w32(cmd + 4, 0x500)
+    guest.w32(cmd + 8, (label & 0xffff_fffc).to_u32())
+    guest.w32(cmd + 12, (label >> 32).to_u32())
+    guest.w32(cmd + 16, 1)
+    let rest: u32 = match what {
+        GNM_FLIP_PREPARED => 0x3a,
+        GNM_FLIP_LABEL => 0x35,
+        GNM_FLIP_INTERRUPT | GNM_FLIP_INTERRUPT_LABEL => 0x34,
+        _ => return 0,
+    }
+    guest.w32(cmd + 20, gnm_packet(OP_NOP, rest))
+    guest.w32(cmd + 24, GNM_FLIP_PATCHED)
+    if what == GNM_FLIP_LABEL {
+        let p = cmd + 0x3b * 4
+        guest.w32(p, gnm_packet(GNM_WRITE_DATA, 4))
+        guest.w32(p + 4, 0x500)
+        guest.w32(p + 8, low & 0xffff_fffc)
+        guest.w32(p + 12, high)
+        guest.w32(p + 16, value)
+    } else if what != GNM_FLIP_PREPARED {
+        let with_label = what == GNM_FLIP_INTERRUPT_LABEL
+        let p = cmd + 0x3a * 4
+        guest.w32(p, gnm_packet(GNM_EVENT_WRITE_EOP, 5))
+        guest.w32(p + 4, (event & 0x3f) + 0x500 + (action & 0x3f) * 0x1000)
+        guest.w32(p + 8, if with_label { low & 0xffff_fffc } else { 0 })
+        guest.w32(p + 12, if with_label { (high & 0xffff) | 0x2200_0000 } else { 0x100_0000 })
+        guest.w32(p + 16, if with_label { value } else { 0 })
+        guest.w32(p + 20, 0)
+    }
+    0
+}
+
+/// Under GNM_SUBMIT.
+priv fn gnm_send(count: u32, draw: u64, draw_bytes: u64, constant: u64, constant_bytes: u64) needs { guest.Sys, GnmDoors } {
+    let fp = gnm_door(0)
+    if guest.r32(GNM_STARTED) == 0 {
+        let sdk = guest.ri32(GNM_SDK)
+        if sdk < 0x200_0000 { GnmDoors.gnm_submit(fp, GNM_START, 117, 0, 0) }
+        else if sdk < 0x400_0000 { GnmDoors.gnm_submit(fp, GNM_START_200, 120, 0, 0) }
+        else { GnmDoors.gnm_submit(fp, GNM_START_350, 126, 0, 0) }
+        guest.w32(GNM_STARTED, 1)
+    }
+    for i in 0..count.to_u64() {
+        let c = if constant == 0 { 0 } else { guest.r64(constant + i * 8) }
+        let c_bytes: u32 = if constant_bytes == 0 { 0 } else { guest.r32(constant_bytes + i * 4) }
+        GnmDoors.gnm_submit(fp, guest.r64(draw + i * 8), (guest.r32(draw_bytes + i * 4) >> 2).to_u64(), c, (c_bytes >> 2).to_u64())
+    }
+}
+
+/// Whether the sizes of `count` pairs of buffers are possible.
+priv fn gnm_sizes_fit(count: u32, draw_bytes: u64, constant_bytes: u64, flip: bool) -> bool needs { guest.Sys } {
+    for i in 0..count.to_u64() {
+        let bytes = guest.r32(draw_bytes + i * 4)
+        if bytes == 0 {
+            let _ = gnm_error(if flip { "2281 $GNM_FLIP_NAME" } else { "2340 $GNM_SUBMIT_NAME" }, "Submitting a null DCB $i")
+            return false
+        }
+        if bytes > 0x3f_fffc {
+            let _ = gnm_error(if flip { "2286 $GNM_FLIP_NAME" } else { "2345 $GNM_SUBMIT_NAME" },
+                "dcbSizesInBytes[$i] ($bytes) is limited to (2*20)-1 DWORDS")
+            return false
+        }
+        if constant_bytes == 0 { continue }
+        let more = guest.r32(constant_bytes + i * 4)
+        if more > 0x3f_fffc {
+            let _ = gnm_error(if flip { "2291 $GNM_FLIP_NAME" } else { "2350 $GNM_SUBMIT_NAME" },
+                "ccbSizesInBytes[$i] ($more) is limited to (2*20)-1 DWORDS")
+            return false
+        }
+    }
+    true
+}
+
+const GNM_FLIP_NAME: str = "sceGnmSubmitAndFlipCommandBuffersForWorkload"
+const GNM_SUBMIT_NAME: str = "sceGnmSubmitCommandBuffersForWorkload"
+
+@target(os: "windows")
+@c_fn("bb_gnm_submit_and_flip")
+@overflow(wrap) pub fn gnm_submit_and_flip(count: u32, draw: u64, draw_bytes: u64, constant: u64, constant_bytes: u64, video_out: u32, buffer: u32, mode: u32, argument: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, GnmDoors } {
+        if log_on(LOG_DEBUG) { log(LOG_DEBUG, GNM_CLASS, "gnmdriver.cpp:2262 $GNM_FLIP_NAME", "called [buf = $buffer]") }
+        if count != 0 {
+            if draw == 0 { let _ = gnm_error("2266 $GNM_FLIP_NAME", "dcbGpuAddrs must not be NULL"); return GNM_BAD_SUBMIT }
+            if draw_bytes == 0 { let _ = gnm_error("2270 $GNM_FLIP_NAME", "dcbSizesInBytes must not be NULL"); return GNM_BAD_SUBMIT }
+            if constant_bytes != 0 && constant == 0 {
+                let _ = gnm_error("2274 $GNM_FLIP_NAME", "ccbGpuAddrs must not be NULL if ccbSizesInBytes is non-NULL")
+                return GNM_BAD_SUBMIT
+            }
+        }
+        if !gnm_sizes_fit(count, draw_bytes, constant_bytes, true) { return GNM_BAD_SUBMIT }
+        let last = (count - 1).to_u64()
+        let commands = guest.r64(draw + last * 8)
+        let words = guest.r32(draw_bytes + last * 4) / 4
+        guest.Kernel.lock(GNM_SUBMIT)
+        gnm_wait_idle()
+        let result = gnm_patch_flip(commands, words, video_out, buffer, mode, argument)
+        if result != 0 { guest.Kernel.unlock(GNM_SUBMIT); return result }
+        // The frame's number is in line before the GPU thread can reach its flip.
+        GnmDoors.gnm_frame(gnm_door(9), 0)
+        gnm_send(count, draw, draw_bytes, constant, constant_bytes)
+        guest.Kernel.unlock(GNM_SUBMIT)
+        // Reflex and Anti-Lag 2 wait here, between the game's frames.
+        GnmDoors.gnm_frame(gnm_door(9), 1)
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_submit")
+pub fn gnm_submit(count: u32, draw: u64, draw_bytes: u64, constant: u64, constant_bytes: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, GnmDoors } {
+        if log_on(LOG_DEBUG) { log(LOG_DEBUG, GNM_CLASS, "gnmdriver.cpp:2331 $GNM_SUBMIT_NAME", "called") }
+        if draw == 0 || draw_bytes == 0 {
+            let _ = gnm_error("2334 $GNM_SUBMIT_NAME", "dcbGpuAddrs and dcbSizesInBytes must not be NULL")
+            return GNM_BAD_SUBMIT
+        }
+        if !gnm_sizes_fit(count, draw_bytes, constant_bytes, false) { return GNM_BAD_SUBMIT }
+        guest.Kernel.lock(GNM_SUBMIT)
+        defer guest.Kernel.unlock(GNM_SUBMIT)
+        gnm_wait_idle()
+        gnm_send(count, draw, draw_bytes, constant, constant_bytes)
+        0
+    } }
+}
+
+/// The end of a frame.
+@target(os: "windows")
+@c_fn("bb_gnm_submit_done")
+pub fn gnm_submit_done() -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, GnmDoors } {
+        if log_on(LOG_DEBUG) { log(LOG_DEBUG, GNM_CLASS, "gnmdriver.cpp:2371 sceGnmSubmitDone", "called") }
+        guest.Kernel.lock(GNM_SUBMIT)
+        defer guest.Kernel.unlock(GNM_SUBMIT)
+        gnm_wait_idle()
+        if GnmDoors.gnm_is_idle(gnm_door(3)) == 0 { guest.store32(GNM_BUSY, 1) }
+        GnmDoors.gnm_submit_done(gnm_door(2))
+        guest.w32(GNM_STARTED, 0)
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_submits_allowed")
+pub fn gnm_submits_allowed() -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        gnm_called("165 sceGnmAreSubmitsAllowed")
+        if guest.load32(GNM_BUSY) == 0 { 1 } else { 0 }
+    } }
+}
+
+/// Hands over a compute ring up to word `next`. Rings count from 1.
+@target(os: "windows")
+@c_fn("bb_gnm_ding_dong")
+@overflow(wrap) pub fn gnm_ding_dong(ring: u32, next: u32) {
+    provide { std.Unsafe } { provide { guest.Os, GnmDoors } {
+        if log_on(LOG_DEBUG) { log(LOG_DEBUG, GNM_CLASS, "gnmdriver.cpp:296 sceGnmDingDong", "vqid $ring, offset_dw $next") }
+        if ring == 0 { return }
+        guest.Kernel.lock(GNM_SUBMIT)
+        defer guest.Kernel.unlock(GNM_SUBMIT)
+        gnm_wait_idle()
+        // Such a ring ends the game with the command processor's message.
+        if ring > GNM_COMPUTE_RINGS { GnmDoors.gnm_submit_ring(gnm_door(1), ring, 0, 0); return }
+        let done = GNM_RINGS + (ring - 1).to_u64() * 4
+        let from = guest.r32(done)
+        if next == from { return }
+        let queue = GnmDoors.gnm_queue_at(gnm_door(6), ring - 1)
+        let base = guest.r64(queue)
+        let size = guest.r32(queue + 16)
+        // Commands that go over the end of the ring: first those up to the end.
+        if next < from && next != 0 {
+            GnmDoors.gnm_submit_ring(gnm_door(1), ring, base + from.to_u64() * 4, (size - from).to_u64())
+            from = 0
+        }
+        guest.w32(done, next)
+        GnmDoors.gnm_submit_ring(gnm_door(1), ring, base + from.to_u64() * 4, ((if next == 0 { size } else { next }) - from).to_u64())
+    } }
+}
+
+priv fn gnm_make_queue(pipe: u32, queue: u32, ring: u64, words: u32, read_ptr: u64) -> u32 needs { guest.Sys, GnmDoors } {
+    gnm_called("1204 sceGnmMapComputeQueue")
+    if pipe >= GNM_COMPUTE_PIPES { return GNM_BAD_PIPE }
+    if queue >= GNM_COMPUTE_QUEUES { return GNM_BAD_QUEUE }
+    if ring % 256 != 0 { return GNM_BAD_RING }
+    if words == 0 || words & (words - 1) != 0 { return GNM_BAD_RING_SIZE }
+    if read_ptr % 4 != 0 { return GNM_BAD_READ_PTR }
+    let index = GnmDoors.gnm_queue_new(gnm_door(4), ring, read_ptr, words, pipe)
+    if log_on(LOG_INFO) {
+        log(LOG_INFO, GNM_CLASS, "gnmdriver.cpp:1231 sceGnmMapComputeQueue", "ASC pipe $pipe queue $queue mapped to vqueue ${index + 1}")
+    }
+    guest.w32(guest.r64(GnmDoors.gnm_queue_at(gnm_door(6), index) + 8), 0)
+    index + 1
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_map_queue")
+pub fn gnm_map_queue(pipe: u32, queue: u32, ring: u64, words: u32, read_ptr: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, GnmDoors } { gnm_make_queue(pipe, queue, ring, words, read_ptr) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_map_queue_priority")
+pub fn gnm_map_queue_priority(pipe: u32, queue: u32, ring: u64, words: u32, read_ptr: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, GnmDoors } {
+        gnm_called("1242 sceGnmMapComputeQueueWithPriority")
+        gnm_make_queue(pipe, queue, ring, words, read_ptr)
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_unmap_queue")
+@overflow(wrap) pub fn gnm_unmap_queue(ring: u32) -> u32 {
+    provide { std.Unsafe } { provide { GnmDoors } { GnmDoors.gnm_queue_free(gnm_door(5), ring - 1); 0 } }
+}
+
+/// From now on the end of GPU work of kind `id` is an event in the game's queue.
+@target(os: "windows")
+@c_fn("bb_gnm_add_event")
+pub fn gnm_add_event(eq: u64, id: u64, udata: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, GnmDoors } {
+        gnm_called("129 sceGnmAddEqEvent")
+        let q = equeue_find(eq)
+        if q == 0 { return EQ_BAD_HANDLE }
+        equeue_add(q, id, EVENTS_GRAPHICS, EVENT_ADD, 0, udata)
+        GnmDoors.gnm_interrupt(gnm_door(10), id, q, 1)
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_delete_event")
+pub fn gnm_delete_event(eq: u64, id: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, GnmDoors } {
+        gnm_called("276 sceGnmDeleteEqEvent")
+        let q = equeue_find(eq)
+        if q == 0 { return EQ_BAD_HANDLE }
+        let _ = equeue_remove(q, id, EVENTS_GRAPHICS)
+        GnmDoors.gnm_interrupt(gnm_door(10), id, q, 0)
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_event_type")
+pub fn gnm_event_type(event: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        gnm_called("930 sceGnmGetEqEventType")
+        guest.r32(event + EV_DATA)
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_tessellation_ring")
+pub fn gnm_tessellation_ring() -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        gnm_called("1034 sceGnmGetTheTessellationFactorRingBufferBaseAddress")
+        // 256 MiB below the end of the system's range.
+        0x7_f000_0000
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gnm_cu_mask")
+pub fn gnm_cu_mask(_unknown: u64, mask: i32) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if log_on(LOG_INFO) {
+            log(LOG_INFO, GNM_CLASS, "gnmdriver.cpp:1193 sceGnmLogicalCuMaskToPhysicalCuMask", "called, logical_cu_mask: $mask")
+        }
+        mask
+    } }
+}
+
+// What retail firmware does not have, or the original only says it lacks.
+
+@target(os: "windows")
+@c_fn("bb_gnm_cu_index")
+pub fn gnm_cu_index() -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { gnm_called("1187 sceGnmLogicalCuIndexToPhysicalCuIndex"); 0 } }
+}
+@target(os: "windows")
+@c_fn("bb_gnm_pa_enabled")
+pub fn gnm_pa_enabled() -> u32 { provide { std.Unsafe } { provide { guest.Os } { gnm_called("1181 sceGnmIsUserPaEnabled"); 0 } } }
+@target(os: "windows")
+@c_fn("bb_gnm_capturing")
+pub fn gnm_capturing() -> u32 { provide { std.Unsafe } { provide { guest.Os } { gnm_called("821 sceGnmDriverCaptureInProgress"); 0 } } }
+@target(os: "windows")
+@c_fn("bb_gnm_capture")
+pub fn gnm_capture() -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { gnm_called("881 sceGnmDriverTriggerCapture"); GNM_NO_CAPTURE } }
+}
+@target(os: "windows")
+@c_fn("bb_gnm_validate")
+pub fn gnm_validate() -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { gnm_called("2598 sceGnmValidateCommandBuffers"); GNM_NO_VALIDATION } }
+}
+@target(os: "windows")
+@c_fn("bb_gnm_flush")
+pub fn gnm_flush() {
+    provide { std.Unsafe } { provide { guest.Os } { if log_on(LOG_TRACE) { gnm_trace("900 sceGnmFlushGarlic", "(STUBBED) called") } } }
+}
+@target(os: "windows")
+@c_fn("bb_gnm_status")
+pub fn gnm_status() -> u32 { provide { std.Unsafe } { provide { guest.Os } { gnm_stub("271 sceGnmDebugHardwareStatus") } } }
+@target(os: "windows")
+@c_fn("bb_gnm_event_time")
+pub fn gnm_event_time() -> u32 { provide { std.Unsafe } { provide { guest.Os } { gnm_stub("935 sceGnmGetEqTimeStamp") } } }
+@target(os: "windows")
+@c_fn("bb_gnm_set_color_marker")
+pub fn gnm_set_color_marker() -> u32 { provide { std.Unsafe } { provide { guest.Os } { gnm_stub("1122 sceGnmInsertSetColorMarker") } } }
+@target(os: "windows")
+@c_fn("bb_gnm_request_flip")
+pub fn gnm_request_flip() -> u32 { provide { std.Unsafe } { provide { guest.Os } { gnm_stub("1304 sceGnmRequestFlipAndSubmitDone") } } }
+@target(os: "windows")
+@c_fn("bb_gnm_gs_ring_sizes")
+pub fn gnm_gs_ring_sizes() -> u32 { provide { std.Unsafe } { provide { guest.Os } { gnm_stub("1596 sceGnmSetGsRingSizes") } } }
+@target(os: "windows")
+@c_fn("bb_gnm_mip_setup")
+pub fn gnm_mip_setup() -> u32 { provide { std.Unsafe } { provide { guest.Os } { gnm_stub("1791 sceGnmSetupMipStatsReport") } } }
+@target(os: "windows")
+@c_fn("bb_gnm_mip_request")
+pub fn gnm_mip_request() -> u32 { provide { std.Unsafe } { provide { guest.Os } { gnm_stub("1314 sceGnmRequestMipStatsReportAndReset") } } }
+@target(os: "windows")
+@c_fn("bb_gnm_mip_stop")
+pub fn gnm_mip_stop() -> u32 { provide { std.Unsafe } { provide { guest.Os } { gnm_stub("373 sceGnmDisableMipStatsReport") } } }
+
+@target(os: "windows")
+pub shareable extern service GnmOwn {
+    @c_symbol("bb_gpu_gnm_open") fn open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_gnm_idle") fn idle() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_set_ps") fn set_ps() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_update_ps") fn update_ps() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_set_vs") fn set_vs() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_update_vs") fn update_vs() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_set_es") fn set_es() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_set_gs") fn set_gs() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_update_gs") fn update_gs() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_set_hs") fn set_hs() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_update_hs") fn update_hs() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_set_ls") fn set_ls() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_set_cs") fn set_cs() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_draw_init_200") fn draw_init_200() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_dispatch_init") fn dispatch_init() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_set_marker") fn set_marker() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_push_marker") fn push_marker() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_push_color_marker") fn push_color_marker() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_pop_marker") fn pop_marker() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_wait_flip_done") fn wait_flip_done() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_submit_and_flip") fn submit_and_flip() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_submit") fn submit() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_submit_done") fn submit_done() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_submits_allowed") fn submits_allowed() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_ding_dong") fn ding_dong() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_map_queue") fn map_queue() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_map_queue_priority") fn map_queue_priority() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_unmap_queue") fn unmap_queue() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_add_event") fn add_event() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_delete_event") fn delete_event() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_event_type") fn event_type() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_tessellation_ring") fn tessellation_ring() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_cu_mask") fn cu_mask() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_cu_index") fn cu_index() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_pa_enabled") fn pa_enabled() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_capturing") fn capturing() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_capture") fn capture() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_validate") fn validate() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_flush") fn flush() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_status") fn status() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_event_time") fn event_time() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_set_color_marker") fn set_color_marker() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_request_flip") fn request_flip() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_gs_ring_sizes") fn gs_ring_sizes() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_mip_setup") fn mip_setup() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_mip_request") fn mip_request() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gnm_mip_stop") fn mip_stop() -> std.ffi.CFn<u64>;
+}
+
+pub fn gnm_imports() -> Vec<guest.Import> needs { GnmOwn } {
+    [
+        guest.Import { name: "bQVd5YzCal0#B#C", sig: "iii", at: GnmOwn.set_ps().raw() }
+        guest.Import { name: "4MgRw-bVNQU#B#C", sig: "iii", at: GnmOwn.update_ps().raw() }
+        guest.Import { name: "gAhCn6UiU4Y#B#C", sig: "iiii", at: GnmOwn.set_vs().raw() }
+        guest.Import { name: "V31V01UiScY#B#C", sig: "iiii", at: GnmOwn.update_vs().raw() }
+        guest.Import { name: "FUHG8sQ3R58#B#C", sig: "iiii", at: GnmOwn.set_es().raw() }
+        guest.Import { name: "UJwNuMBcUAk#B#C", sig: "iii", at: GnmOwn.set_gs().raw() }
+        guest.Import { name: "nLM2i2+65hA#B#C", sig: "iii", at: GnmOwn.update_gs().raw() }
+        guest.Import { name: "VJNjFtqiF5w#B#C", sig: "iiii", at: GnmOwn.set_hs().raw() }
+        guest.Import { name: "GNlx+y7xPdE#B#C", sig: "iiii", at: GnmOwn.update_hs().raw() }
+        guest.Import { name: "vckdzbQ46SI#B#C", sig: "iiii", at: GnmOwn.set_ls().raw() }
+        guest.Import { name: "KXltnCwEJHQ#B#C", sig: "iii", at: GnmOwn.set_cs().raw() }
+        guest.Import { name: "0H2vBYbTLHI#B#C", sig: "ii", at: GnmOwn.draw_init_200().raw() }
+        guest.Import { name: "nF6bFRUBRAU#B#C", sig: "ii", at: GnmOwn.dispatch_init().raw() }
+        guest.Import { name: "jiItzS6+22g#B#C", sig: "iii", at: GnmOwn.set_marker().raw() }
+        guest.Import { name: "W1Etj-jlW7Y#B#C", sig: "iii", at: GnmOwn.push_marker().raw() }
+        guest.Import { name: "aPIZJTXC+cU#B#C", sig: "iiii", at: GnmOwn.push_color_marker().raw() }
+        guest.Import { name: "7qZVNgEu+SY#B#C", sig: "ii", at: GnmOwn.pop_marker().raw() }
+        guest.Import { name: "1qXLHIpROPE#B#C", sig: "iiii", at: GnmOwn.wait_flip_done().raw() }
+        guest.Import { name: "xbxNatawohc#B#C", sig: "iiiiiiiii", at: GnmOwn.submit_and_flip().raw() }
+        guest.Import { name: "zwY0YV91TTI#B#C", sig: "iiiii", at: GnmOwn.submit().raw() }
+        guest.Import { name: "yvZ73uQUqrk#B#C", sig: "", at: GnmOwn.submit_done().raw() }
+        guest.Import { name: "b08AgtPlHPg#B#C", sig: "", at: GnmOwn.submits_allowed().raw() }
+        guest.Import { name: "bX5IbRvECXk#B#C", sig: "ii", at: GnmOwn.ding_dong().raw() }
+        guest.Import { name: "29oKvKXzEZo#B#C", sig: "iiiii", at: GnmOwn.map_queue().raw() }
+        // The sixth, the pipe's priority, is not used.
+        guest.Import { name: "A+uGq+3KFtQ#B#C", sig: "iiiii", at: GnmOwn.map_queue_priority().raw() }
+        guest.Import { name: "ArSg-TGinhk#B#C", sig: "i", at: GnmOwn.unmap_queue().raw() }
+        guest.Import { name: "b0xyllnVY-I#B#C", sig: "iii", at: GnmOwn.add_event().raw() }
+        guest.Import { name: "PVT+fuoS9gU#B#C", sig: "ii", at: GnmOwn.delete_event().raw() }
+        guest.Import { name: "UoYY0DWMC0U#B#C", sig: "i", at: GnmOwn.event_type().raw() }
+        guest.Import { name: "ln33zjBrfjk#B#C", sig: "", at: GnmOwn.tessellation_ring().raw() }
+        guest.Import { name: "RU74kek-N0c#B#C", sig: "ii", at: GnmOwn.cu_mask().raw() }
+        guest.Import { name: "26PM5Mzl8zc#B#C", sig: "", at: GnmOwn.cu_index().raw() }
+        guest.Import { name: "jg33rEKLfVs#B#C", sig: "", at: GnmOwn.pa_enabled().raw() }
+        guest.Import { name: "TLV4mswiZ4A#B#C", sig: "", at: GnmOwn.capturing().raw() }
+        guest.Import { name: "d88anrgNoKY#B#C", sig: "", at: GnmOwn.capture().raw() }
+        guest.Import { name: "iCO804ZgzdA#B#C", sig: "", at: GnmOwn.validate().raw() }
+        guest.Import { name: "iBt3Oe00Kvc#B#C", sig: "", at: GnmOwn.flush().raw() }
+        guest.Import { name: "qpGITzPE+Zc#B#C", sig: "", at: GnmOwn.status().raw() }
+        guest.Import { name: "H7-fgvEutM0#B#C", sig: "", at: GnmOwn.event_time().raw() }
+        guest.Import { name: "aj3L-iaFmyk#B#C", sig: "", at: GnmOwn.set_color_marker().raw() }
+        guest.Import { name: "gObODli-OH8#B#C", sig: "", at: GnmOwn.request_flip().raw() }
+        guest.Import { name: "jtkqXpAOY6w#B#C", sig: "", at: GnmOwn.gs_ring_sizes().raw() }
+        guest.Import { name: "+xuDhxlWRPg#B#C", sig: "", at: GnmOwn.mip_setup().raw() }
+        guest.Import { name: "f85orjx7qts#B#C", sig: "", at: GnmOwn.mip_request().raw() }
+        guest.Import { name: "HHo1BAljZO8#B#C", sig: "", at: GnmOwn.mip_stop().raw() }
+    ]
+}
+
+pub fn gnm_ports() -> Vec<guest.Port> needs { GnmOwn } {
+    [
+        guest.Port { name: "gpu_gnm_open", at: GnmOwn.open().raw() }
+        guest.Port { name: "gpu_gnm_idle", at: GnmOwn.idle().raw() }
+    ]
+}
