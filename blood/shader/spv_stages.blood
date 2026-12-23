@@ -8,18 +8,253 @@ pub struct SpvStages {
     pub tess_coord: u32 = 0
     pub tess_outer: u32 = 0
     pub tess_inner: u32 = 0
+    /// The control points' attributes: [point, attribute, component]; of a vertex shader without the point.
     pub in_attrs: u32 = 0
     pub out_attrs: u32 = 0
+    /// Vectors of the patch, by patch.Component0 on.
     pub patches: [u32; 30] = [0; 30]
 }
+/// How many times a hull shader runs for a patch.
+priv fn SwTessControl.output_points(t: SwTessControl) -> u32 { if t.passes_through() { t.num_input_control_points } else { t.num_threads } }
+
+// Inputs
+
 /// DefineInputs of TessellationControl, TessellationEval, Geometry.
-pub fn Spv.define_stage_inputs(mut s: Spv, u: Unit) fails { Missing } { let _ = s.bound; fail Missing { what: "spirv: stage ${u.info.sw_stage}" } }
+pub fn Spv.define_stage_inputs(mut s: Spv, u: Unit) fails { Missing } {
+    s.stages = SpvStages {}
+    let w = s.u[1]
+    match u.info.sw_stage {
+        sw.TessellationControl => {
+            s.stages.invocation_id = s.builtin_in(w, spv.BuiltInInvocationId)
+            s.stages.patch_vertices = s.builtin_in(w, spv.BuiltInPatchVertices)
+            s.io.primitive_id = s.builtin_in(w, spv.BuiltInPrimitiveId)
+            s.define_point_inputs(vectors_of(u.runtime.sw_tcs.ls_stride))
+        }
+        sw.TessellationEval => {
+            s.stages.tess_coord = s.builtin_in(s.f[3], spv.BuiltInTessCoord)
+            s.io.primitive_id = s.builtin_in(w, spv.BuiltInPrimitiveId)
+            let n = vectors_of(u.runtime.sw_tes.hs_output_cp_stride)
+            s.define_point_inputs(n)
+            for k in 0..30u32 {
+                if u.info.uses_patches >> k & 1 == 0 { continue }
+                let id = s.input(s.f[4], n + k)
+                s.decorate(id, spv.DecorationPatch, [])
+                s.stages.patches[k] = s.name(id, "patch_in$k")
+            }
+        }
+        sw.Geometry => { s.define_geometry_inputs(u)? }
+        stage => { fail Missing { what: "spirv: stage $stage" } }
+    }
+}
+/// How many points a patch has is only known when it is drawn: 32 is the most.
+priv fn Spv.define_point_inputs(mut s: Spv, n: u32) {
+    if n == 0 { return () }
+    let point = s.array(s.f[4], s.const_u32(n))
+    let id = s.input(s.array(point, s.const_u32(32)), 0)
+    s.stages.in_attrs = s.name(id, "in_attrs")
+}
+priv fn Spv.define_geometry_inputs(mut s: Spv, u: Unit) fails { Missing } {
+    s.io.primitive_id = s.builtin_in(s.u[1], spv.BuiltInPrimitiveId)
+    let distances = s.array(s.f[1], s.one)
+    let vertex = s.name(s.type(spv.OpTypeStruct, [s.f[4], s.f[1], distances]), "gl_PerVertex")
+    s.member_name(vertex, 0, "gl_Position")
+    s.member_name(vertex, 1, "gl_PointSize")
+    s.member_name(vertex, 2, "gl_ClipDistance")
+    s.decorate_member(vertex, 0, spv.DecorationBuiltIn, [spv.BuiltInPosition])
+    s.decorate_member(vertex, 1, spv.DecorationBuiltIn, [spv.BuiltInPointSize])
+    s.decorate_member(vertex, 2, spv.DecorationBuiltIn, [spv.BuiltInClipDistance])
+    s.decorate(vertex, spv.DecorationBlock, [])
+    let vertices = match u.runtime.gs.in_primitive {
+        primitive.PointList => s.const_u32(1)
+        primitive.LineList | primitive.LineStrip => s.const_u32(2)
+        primitive.TriangleList | primitive.TriangleStrip | primitive.RectList => s.const_u32(3)
+        primitive.AdjLineList => s.const_u32(4)
+        primitive.AdjTriangleList => s.const_u32(6)
+        p => fail Missing { what: "spirv: a geometry shader of primitive $p" }
+    }
+    let id = s.interface(s.array(vertex, vertices), spv.StorageClassInput, NIL, 0)
+    s.stages.gl_in = s.name(id, "gl_in")
+    // The size is in words; the first four are the position.
+    let vectors = u.runtime.gs.in_vertex_data_size / 4
+    if vectors == 0 || vectors > 33 { fail Missing { what: "spirv: a geometry shader reads $vectors vectors" } }
+    for k in 0..vectors - 1 {
+        let input = s.input(s.array(s.f[4], vertices), k)
+        let _ = s.name(input, "gs_in_attr$k")
+        s.io.inputs[k] = s.attribute(number_class.Float, input, 4, false)
+        s.io.inputs[k].is_array = true
+    }
+}
+
+// Outputs
+
 /// DefineOutputs of those, and of vertex shaders before tessellation.
-pub fn Spv.define_stage_outputs(mut s: Spv, u: Unit) fails { Missing } { let _ = s.bound; fail Missing { what: "spirv: stage ${u.info.sw_stage}" } }
+pub fn Spv.define_stage_outputs(mut s: Spv, u: Unit) fails { Missing } {
+    match u.info.sw_stage {
+        sw.Vertex => {
+            s.stages = SpvStages {}
+            s.define_vertex_block(u)
+            let n = vectors_of(u.runtime.ls_stride)
+            if n > 0 {
+                let id = s.output(s.array(s.f[4], s.const_u32(n)), 0)
+                s.stages.out_attrs = s.name(id, "out_attrs")
+            }
+        }
+        sw.TessellationControl => {
+            if u.info.stores_tess_level_outer {
+                s.stages.tess_outer = s.builtin_out(s.array(s.f[1], s.const_u32(4)), spv.BuiltInTessLevelOuter)
+                s.decorate(s.stages.tess_outer, spv.DecorationPatch, [])
+            }
+            if u.info.stores_tess_level_inner {
+                s.stages.tess_inner = s.builtin_out(s.array(s.f[1], s.const_u32(2)), spv.BuiltInTessLevelInner)
+                s.decorate(s.stages.tess_inner, spv.DecorationPatch, [])
+            }
+            let n = vectors_of(u.runtime.sw_tcs.hs_output_cp_stride)
+            if n > 0 {
+                let point = s.array(s.f[4], s.const_u32(n))
+                let id = s.output(s.array(point, s.const_u32(u.runtime.sw_tcs.output_points())), 0)
+                s.stages.out_attrs = s.name(id, "out_attrs")
+            }
+            for k in 0..30u32 {
+                if u.info.uses_patches >> k & 1 == 0 { continue }
+                let id = s.output(s.f[4], n + k)
+                s.decorate(id, spv.DecorationPatch, [])
+                s.stages.patches[k] = s.name(id, "patch_out$k")
+            }
+        }
+        sw.TessellationEval => { s.define_vertex_block(u); let _ = s.define_params(u, 0) }
+        sw.Geometry => {
+            s.define_vertex_block(u)
+            if u.info.copy_num_attrs > 32 { fail Missing { what: "spirv: ${u.info.copy_num_attrs} outputs" } }
+            for k in 0..u.info.copy_num_attrs {
+                let id = s.name(s.output(s.f[4], k), "out_attr$k")
+                s.io.outputs[k] = s.attribute(number_class.Float, id, 4, true)
+            }
+        }
+        stage => { fail Missing { what: "spirv: stage $stage" } }
+    }
+}
 /// The execution model, and the modes, of those (DefineEntryPoint).
-pub fn Spv.stage_modes(mut s: Spv, u: Unit, _main: u32) -> u32 fails { Missing } { let _ = s.bound; fail Missing { what: "spirv: stage ${u.info.sw_stage}" } }
+pub fn Spv.stage_modes(mut s: Spv, u: Unit, main: u32) -> u32 fails { Missing } {
+    match u.info.sw_stage {
+        sw.TessellationControl => {
+            s.capability(spv.CapabilityTessellation)
+            s.mode(main, spv.ExecutionModeOutputVertices, [u.runtime.sw_tcs.output_points()])
+            spv.ExecutionModelTessellationControl
+        }
+        sw.TessellationEval => {
+            let t = u.runtime.sw_tes
+            s.mode(main, match t.tess_type {
+                tess_type.Isoline => spv.ExecutionModeIsolines
+                tess_type.Triangle => spv.ExecutionModeTriangles
+                tess_type.Quad => spv.ExecutionModeQuads
+                k => fail Missing { what: "spirv: tessellation of type $k" }
+            }, [])
+            s.mode(main, match t.tess_partitioning {
+                tess_partitioning.Integer | tess_partitioning.Pow2 => spv.ExecutionModeSpacingEqual
+                tess_partitioning.FracOdd => spv.ExecutionModeSpacingFractionalOdd
+                tess_partitioning.FracEven => spv.ExecutionModeSpacingFractionalEven
+                k => fail Missing { what: "spirv: tessellation with spacing $k" }
+            }, [])
+            s.mode(main, if t.tess_topology == tess_topology.TriangleCcw { spv.ExecutionModeVertexOrderCcw } else { spv.ExecutionModeVertexOrderCw }, [])
+            spv.ExecutionModelTessellationEvaluation
+        }
+        sw.Geometry => {
+            s.mode(main, match u.runtime.gs.in_primitive {
+                primitive.PointList => spv.ExecutionModeInputPoints
+                primitive.LineList | primitive.LineStrip => spv.ExecutionModeInputLines
+                primitive.TriangleList | primitive.TriangleStrip | primitive.RectList => spv.ExecutionModeTriangles
+                primitive.AdjTriangleList => spv.ExecutionModeInputTrianglesAdjacency
+                primitive.AdjLineList => spv.ExecutionModeInputLinesAdjacency
+                p => fail Missing { what: "spirv: a geometry shader of primitive $p" }
+            }, [])
+            s.mode(main, match u.runtime.gs.out_primitive[0] {
+                // As the C++ has it; OutputPoints would be right.
+                gs_primitive.PointList => spv.ExecutionModeOutputVertices
+                gs_primitive.LineStrip => spv.ExecutionModeOutputLineStrip
+                gs_primitive.TriangleStrip => spv.ExecutionModeOutputTriangleStrip
+                p => fail Missing { what: "spirv: a geometry shader to primitive $p" }
+            }, [])
+            s.mode(main, spv.ExecutionModeOutputVertices, [u.runtime.gs.output_vertices])
+            s.mode(main, spv.ExecutionModeInvocations, [u.runtime.gs.num_invocations])
+            spv.ExecutionModelGeometry
+        }
+        stage => fail Missing { what: "spirv: stage $stage" }
+    }
+}
+
+// Instructions
 
 /// Ops EmitVertex, EmitPrimitive, GetPatch .. ReadTcsGenericOuputAttribute, and SetAttribute of hw.Local.
-pub fn Spv.emit_stage(mut s: Spv, u: Unit, i: u32) -> u32 fails { Missing } { let _ = s.bound; fail Missing { what: "spirv: ${op.NAME[u.ir.insts[i].op]}" } }
+pub fn Spv.emit_stage(mut s: Spv, u: Unit, i: u32) -> u32 fails { Missing } {
+    let f = s.f[1]
+    match u.ir.insts[i].op {
+        op.EmitVertex => { s.act(spv.OpEmitVertex, []); 0 }
+        op.EmitPrimitive => { s.act(spv.OpEndPrimitive, []); 0 }
+        op.GetTessGenericAttribute | op.ReadTcsGenericOuputAttribute => {
+            let input = u.ir.insts[i].op == op.GetTessGenericAttribute
+            let point = s.def(u.ir.arg(i, 0))
+            let index = s.def(u.ir.arg(i, 1))
+            let n = s.def(u.ir.arg(i, 2))
+            s.load(f, s.op(spv.OpAccessChain, if input { s.in_f32 } else { s.out_f32 }, [if input { s.stages.in_attrs } else { s.stages.out_attrs }, point, index, n]))
+        }
+        op.SetTcsGenericAttribute => {
+            let v = s.def(u.ir.arg(i, 0))
+            let index = s.def(u.ir.arg(i, 1))
+            let n = s.def(u.ir.arg(i, 2))
+            // A run writes only its own point.
+            let point = s.load(s.u[1], s.stages.invocation_id)
+            s.store(s.op(spv.OpAccessChain, s.out_f32, [s.stages.out_attrs, point, index, n]), v)
+            0
+        }
+        op.GetPatch => {
+            let p = u.ir.arg(i, 0).bits
+            if p < patch.Component0 { fail Missing { what: "spirv: reads factor $p" } }
+            let at = s.patch_component(p, if u.info.sw_stage == sw.TessellationControl { s.out_f32 } else { s.in_f32 })
+            s.load(f, at)
+        }
+        op.SetPatch => {
+            let p = u.ir.arg(i, 0).bits
+            let v = s.def(u.ir.arg(i, 1))
+            let at = if p >= patch.Component0 { s.patch_component(p, s.out_f32) }
+                else if p <= patch.TessellationLodBottom { s.op(spv.OpAccessChain, s.out_f32, [s.stages.tess_outer, s.const_u32(p.to_u32())]) }
+                else { s.op(spv.OpAccessChain, s.out_f32, [s.stages.tess_inner, if p == patch.TessellationLodInteriorU { s.zero } else { s.one }]) }
+            s.store(at, v)
+            0
+        }
+        op.SetAttribute => {
+            let v = s.def(u.ir.arg(i, 1))
+            let index = s.const_u32((u.ir.arg(i, 0).bits - attr.Param0).to_u32())
+            let n = s.def(u.ir.arg(i, 2))
+            s.store(s.op(spv.OpAccessChain, s.out_f32, [s.stages.out_attrs, index, n]), v)
+            0
+        }
+        o => fail Missing { what: "spirv: ${op.NAME[o]}" }
+    }
+}
+priv fn Spv.patch_component(mut s: Spv, p: u64, pointer: u32) -> u32 {
+    let n = (p - patch.Component0).to_u32()
+    s.op(spv.OpAccessChain, pointer, [s.stages.patches[n / 4], s.const_u32(n % 4)])
+}
 /// GetAttribute of attributes only these have (EmitGetAttribute, EmitGetAttributeU32).
-pub fn Spv.stage_attribute(mut s: Spv, u: Unit, i: u32) -> u32 fails { Missing } { let _ = s.bound; fail Missing { what: "spirv: attribute ${u.ir.arg(i, 0).bits}" } }
+pub fn Spv.stage_attribute(mut s: Spv, u: Unit, i: u32) -> u32 fails { Missing } {
+    let f = s.f[1]
+    let w = s.u[1]
+    let control = u.info.sw_stage == sw.TessellationControl
+    match u.ir.arg(i, 0).bits {
+        attr.Position0 if u.info.sw_stage == sw.Geometry => {
+            let vertex = s.const_u32(u.ir.arg(i, 2).u())
+            s.load(f, s.op(spv.OpAccessChain, s.in_f32, [s.stages.gl_in, vertex, s.zero, s.const_u32(u.ir.arg(i, 1).u())]))
+        }
+        attr.TessellationEvaluationPointU if u.info.sw_stage == sw.TessellationEval => s.load(f, s.op(spv.OpAccessChain, s.in_f32, [s.stages.tess_coord, s.zero]))
+        attr.TessellationEvaluationPointV if u.info.sw_stage == sw.TessellationEval => s.load(f, s.op(spv.OpAccessChain, s.in_f32, [s.stages.tess_coord, s.one]))
+        // The C++ names a geometry shader's too, but never declares it.
+        attr.InvocationId if control => s.load(w, s.stages.invocation_id)
+        attr.PatchVertices if control => s.load(w, s.stages.patch_vertices)
+        attr.PackedHullInvocationInfo if control => {
+            // A game's shader that runs once is run for every point here, each as the first.
+            if u.runtime.sw_tcs.passes_through() { return s.zero }
+            s.op(spv.OpShiftLeftLogical, w, [s.load(w, s.stages.invocation_id), s.const_u32(8)])
+        }
+        a => fail Missing { what: "spirv: attribute $a" }
+    }
+}
