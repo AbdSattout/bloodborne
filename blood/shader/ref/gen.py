@@ -125,7 +125,7 @@ sources = [
     ("patch", f("ir/patch.h"), "Patch", "u64"), ("cond", f("ir/condition.h"), "Condition", "u32"),
     ("float_class", f("ir/reg.h"), "FloatClassFunc", "u32"), ("syntax", f("ir/abstract_syntax_list.h"), "Type", "u32"),
     ("qualifier", f("info.h"), "Qualifier", "u32"), ("read_const", f("info.h"), "ReadConstType", "u32"),
-    ("stage", f("recompiler.h"), "Stage", "u32"), ("post_op", f("resource.h"), "SharpFetchPostOp", "u32"),
+    ("stage", text(root / "blood/shader/ref/stages.h"), "Stage", "u32"), ("post_op", f("resource.h"), "SharpFetchPostOp", "u32"),
     ("buffer_type", f("resource.h"), "BufferType", "u32"), ("mip_fallback", f("resource.h"), "MipStorageFallbackMode", "u32"),
     ("hw", f("runtime_info.h"), "HwStage", "u32"), ("sw", f("runtime_info.h"), "SwStage", "u32"),
     ("output", f("runtime_info.h"), "Output", "u32"), ("mrt_swizzle", f("runtime_info.h"), "MrtSwizzle", "u32"),
@@ -196,7 +196,7 @@ def record(name, spec, doc, eq=False):
         else: s += f"    {put(ty, f'r.{n}')}\n"
     return s + "}\n"
 num_attrs = dict(enum(f("ir/attribute.h"), "Attribute"))["Max"]
-s = HEAD + "/// What goes in and out of a translation, in the order of gpu/shim/bb_shader_words.h.\nnamespace shader\n"
+s = HEAD + "/// What goes in and out of a translation, in the order of host/ported_gpu/bb_shader_words.h.\nnamespace shader\n"
 s += record("Profile", """max_viewport_width max_viewport_height max_shared_memory_size supported_spirv subgroup_size sparse_page_shift
  support_int8? support_int16? support_int64? support_float16? support_float64? supports_denorm_behavior_independence?
  supports_rounding_mode_independence? support_fp16_denorm_preserve? support_fp16_denorm_flush? support_fp16_round_to_zero?
