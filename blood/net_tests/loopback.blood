@@ -1,0 +1,85 @@
+/// Servers for the tests. They listen on 127.0.0.1 only, so no firewall asks and nobody else reaches them, on a port
+/// that Windows picks.
+namespace net_tests
+
+@target(os: "windows")
+pub shareable extern service LoopbackOwn {
+    @c_symbol("bb_net_test_serve") fn serve() -> std.ffi.CFn<u64>;
+}
+
+/// What a server does with one connection: it sends `bytes` in parts of `part` with a short pause between them, then
+/// ends the connection, or with `stay` leaves that to the other side.
+pub struct Script { pub bytes: Vec<u8>, pub part: u64 = 0x7fff_ffff, pub stay: bool = false }
+
+pub struct Server { priv socket: u64, priv thread: u64, priv job: u64, pub port: u16 }
+
+const J_SOCKET: u64 = 0
+const J_COUNT: u64 = 8
+const J_SCRIPTS: u64 = 16
+/// A script: bytes, their number, part, stay.
+const J_SCRIPT_BYTES: u64 = 32
+
+/// A socket on 127.0.0.1 with a port of its own. Without `listen` nobody can connect to it.
+pub fn loopback(kind: i32) -> (u64, u16) needs { Os, std.Unsafe } {
+    net.sock_start()
+    let s = net.Sock.socket(net.AF_INET, kind, 0)
+    let a = net.address([127, 0, 0, 1], 0)
+    let n: i32 = 16
+    if s == net.NO_SOCKET || net.Sock.bind(s, a[0..16], 16) != 0 || net.Sock.name(s, mut a[0..16], mut n) != 0 { guest.halt("no port on 127.0.0.1") }
+    (s, net.port_of(a))
+}
+
+/// Serves a connection for each script, one after the other, on a thread of its own.
+pub fn serve(scripts: [Script]) -> Server needs { Os, std.Unsafe } {
+    let (s, port) = loopback(net.SOCK_STREAM)
+    if net.Sock.listen(s, 8) != 0 { guest.halt("cannot listen on 127.0.0.1") }
+    let job = guest.Kernel.calloc(1, J_SCRIPTS + scripts.len() * J_SCRIPT_BYTES)
+    guest.w64(job + J_SOCKET, s)
+    guest.w64(job + J_COUNT, scripts.len())
+    for i in 0..scripts.len() {
+        let at = job + J_SCRIPTS + i * J_SCRIPT_BYTES
+        let bytes = guest.Kernel.calloc(1, scripts[i].bytes.len() + 1)
+        guest.put_bytes(bytes, scripts[i].bytes)
+        guest.w64(at, bytes)
+        guest.w64(at + 8, scripts[i].bytes.len())
+        guest.w64(at + 16, scripts[i].part)
+        guest.w64(at + 24, if scripts[i].stay { 1 } else { 0 })
+    }
+    Server { socket: s, thread: Ref.thread(0, 0, LoopbackOwn.serve(), job, 0, 0), job: job, port: port }
+}
+
+/// After all its connections.
+pub fn Server.end(s: Server) needs { Os, std.Unsafe } {
+    if guest.Kernel.wait(s.thread, 20_000) != 0 { guest.halt("a server of the tests still waits for a connection") }
+    let _ = guest.Kernel.close(s.thread)
+    let _ = net.Sock.close(s.socket)
+    for i in 0..guest.r64(s.job + J_COUNT) { guest.Kernel.free(guest.r64(s.job + J_SCRIPTS + i * J_SCRIPT_BYTES)) }
+    guest.Kernel.free(s.job)
+}
+
+@target(os: "windows")
+@c_fn("bb_net_test_serve")
+pub fn serve_thread(job: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, net.Sock } {
+        for i in 0..guest.r64(job + J_COUNT) {
+            let at = job + J_SCRIPTS + i * J_SCRIPT_BYTES
+            let c = net.Sock.accept(guest.r64(job + J_SOCKET), 0, 0)
+            if c == net.NO_SOCKET { return 1 }
+            let b = guest.bytes(guest.r64(at), guest.r64(at + 8))
+            let part = guest.r64(at + 16)
+            let sent: u64 = 0
+            while sent < b.len() {
+                let n = std.num.min(part, b.len() - sent)
+                if !net.sock_write(c, b[sent..sent + n]) { break }
+                sent += n
+                if sent < b.len() { guest.Kernel.sleep(1) }
+            }
+            // The rest of what the other side says is read, so that closing does not throw away what was sent.
+            if guest.r64(at + 24) == 0 { let _ = net.Sock.shutdown(c, 1) }
+            let rest: [u8; 256] = [0u8; 256]
+            while net.Sock.recv(c, mut rest[0..256], 256, 0) > 0 {}
+            let _ = net.Sock.close(c)
+        }
+        0
+    } }
+}

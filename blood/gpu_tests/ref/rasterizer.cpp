@@ -499,7 +499,7 @@ struct World {
         }
         if (plain) return b;
         if (r.Once(25)) b.num_records = 0;
-        else if (r.Once(30)) b.base_address = 0;
+        else if (r.Once(30)) b.base_address = 0, b.num_records = 4096; // of the camera's size the original would read it
         else if (r.Once(30)) b.base_address = guest + HoleAt - r(8) * 256;
         else if (r.Once(60)) b.type = 1;
         else if (r.Once(10) && !is_written) b.num_records = 864, b.stride = 0; // the size of the camera's constants
@@ -804,9 +804,9 @@ World *world;
 void State(World &w, u32 step) {
     if (quiet) return;
     auto &r = *w.r;
-    // Not texture_set_why: which other set was at a set's place depends on the hash of the key, and Blood has its own.
-    Say("after {}: memo {} {} sets {} {} barrier {} dirty {} bias {} scale {} {} started {} motion {} {:x} gbuffer {} loop {} jitter {} {} serial {}", step, r.begin_memo_hits, r.begin_memo_misses,
-        r.texture_set_hits, r.texture_set_misses, r.needs_barrier, r.fault_process_pending, r.sampler_lod_bias, r.target_scale[0],
+    // How many of the sets were found is not said: two at the same place is up to the hash of the key, and Blood has its own.
+    Say("after {}: memo {} {} sets {} barrier {} dirty {} bias {} scale {} {} started {} motion {} {:x} gbuffer {} loop {} jitter {} {} serial {}", step, r.begin_memo_hits, r.begin_memo_misses,
+        r.texture_set_hits + r.texture_set_misses, r.needs_barrier, r.fault_process_pending, r.sampler_lod_bias, r.target_scale[0],
         r.target_scale[1], r.scene_started, r.motion_draw, r.motion_geometry, r.gbuffer_draw, r.attachment_feedback_loop, r.draw_jitter[0], r.draw_jitter[1], r.helper_serial);
     Say("  bound {} {} {} {} ids {} {} {} push {:x} images {}", r.bound_images.size(), r.bound_buffers.size(), r.image_infos.size(), r.buffer_infos.size(), r.cb_descs[0].first.index, r.cb_descs[1].first.index,
         r.db_desc.first.index, Hash(&r.push_data, sizeof(r.push_data)), r.texture_cache.RegistryGeneration());

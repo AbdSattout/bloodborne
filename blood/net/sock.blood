@@ -1,0 +1,122 @@
+/// Windows' sockets, for every piece. Sockets are handles in a `u64`, addresses are 16 bytes of `sockaddr_in` as
+/// Windows wants them (`Address`), and what failed is `Sock.last_error()`.
+namespace net
+
+@target(os: "windows")
+pub shareable extern service Sock {
+    fn startup(version: u16, data: u64) -> i32 = "WSAStartup";
+    fn last_error() -> i32 = "WSAGetLastError";
+    fn socket(family: i32, kind: i32, protocol: i32) -> u64 = "socket";
+    fn close(s: u64) -> i32 = "closesocket";
+    fn bind(s: u64, @ptr address: [u8], n: i32) -> i32 = "bind";
+    fn listen(s: u64, waiting: i32) -> i32 = "listen";
+    fn accept(s: u64, address: u64, n: u64) -> u64 = "accept";
+    fn connect(s: u64, @ptr address: [u8], n: i32) -> i32 = "connect";
+    fn name(s: u64, @ptr mut address: [u8], mut n: i32) -> i32 = "getsockname";
+    fn shutdown(s: u64, how: i32) -> i32 = "shutdown";
+    fn control(s: u64, command: u32, mut value: u32) -> i32 = "ioctlsocket";
+    fn option(s: u64, level: i32, name: i32, mut value: u32, mut n: i32) -> i32 = "getsockopt";
+    fn set_option(s: u64, level: i32, name: i32, @ptr value: [u32], n: i32) -> i32 = "setsockopt";
+    fn send(s: u64, @ptr from: [u8], n: i32, flags: i32) -> i32 = "send";
+    fn recv(s: u64, @ptr mut to: [u8], n: i32, flags: i32) -> i32 = "recv";
+    /// `list` is `WSAPOLLFD`s: the handle, then what to wait for and what is there, 16 bits each.
+    fn poll(@ptr mut list: [u64], n: u32, ms: i32) -> i32 = "WSAPoll";
+    fn lookup(node: u64, service: u64, @ptr hints: [u64], mut found: u64) -> i32 = "getaddrinfo";
+    fn lookup_free(found: u64) = "freeaddrinfo";
+}
+
+pub bundle SockSys = { Sock, guest.Sys }
+
+pub const NO_SOCKET: u64 = 0xffff_ffff_ffff_ffff
+pub const AF_INET: i32 = 2
+pub const SOCK_STREAM: i32 = 1
+pub const SOCK_DGRAM: i32 = 2
+const SOL_SOCKET: i32 = 0xffff
+const SO_ERROR: i32 = 0x1007
+const SO_RCVTIMEO: i32 = 0x1006
+const FIONBIO: u32 = 0x8004_667e
+const POLL_OUT: u64 = 0x10
+
+const SOCK_STARTED: u64 = V_COMMON + 4
+
+/// `sockaddr_in`. The numbers are written out: `net.address([127, 0, 0, 1], 31313)`.
+pub fn address(ip: [u8; 4], port: u16) -> [u8; 16] {
+    let a: [u8; 16] = [0u8; 16]
+    a[0] = 2
+    a[2] = (port >> 8).to_u8()
+    a[3] = (port & 255).to_u8()
+    for i in 0..4 { a[4 + i] = ip[i] }
+    a
+}
+pub fn port_of(a: [u8; 16]) -> u16 { (a[2].to_u16() << 8) | a[3].to_u16() }
+
+/// Starts Winsock; more than once does no harm.
+pub fn sock_start() needs { SockSys } {
+    if guest.r32(SOCK_STARTED) != 0 { return }
+    let data = guest.Kernel.calloc(1, 1024)
+    let _ = Sock.startup(0x202, data)
+    guest.Kernel.free(data)
+    guest.w32(SOCK_STARTED, 1)
+}
+
+/// The first IPv4 address of a host, with this port.
+pub fn sock_lookup(host: str, port: u16) -> Option<[u8; 16]> needs { SockSys } {
+    let node = guest.cstr(host)
+    let service = guest.cstr("$port")
+    // addrinfo: flags and family, type and protocol, then lengths and pointers.
+    let hints: [u64; 6] = [0u64; 6]
+    hints[0] = AF_INET.to_u64() << 32
+    hints[1] = SOCK_STREAM.to_u64()
+    let found: u64 = 0
+    let failed = Sock.lookup(node, service, hints[0..6], mut found)
+    guest.Kernel.free(node)
+    guest.Kernel.free(service)
+    if failed != 0 || found == 0 { return .None }
+    let b = guest.bytes(guest.r64(found + 32), 16)
+    Sock.lookup_free(found)
+    let a: [u8; 16] = [0u8; 16]
+    for i in 0..16 { a[i] = b[i] }
+    .Some(a)
+}
+
+/// Connects within `ms`. The socket is a blocking one afterwards.
+pub fn sock_connect(s: u64, to: [u8; 16], ms: u32) -> bool needs { SockSys } {
+    let on: u32 = 1
+    let _ = Sock.control(s, FIONBIO, mut on)
+    if Sock.connect(s, to[0..16], 16) != 0 {
+        if Sock.last_error() != 10035 { return false }
+        let list: [u64; 2] = [s, POLL_OUT]
+        if Sock.poll(mut list[0..2], 1, ms.to_i32()) <= 0 { return false }
+        let error: u32 = 0
+        let n: i32 = 4
+        if Sock.option(s, SOL_SOCKET, SO_ERROR, mut error, mut n) != 0 || error != 0 { return false }
+    }
+    let off: u32 = 0
+    Sock.control(s, FIONBIO, mut off) == 0
+}
+
+/// How long a `recv` waits.
+pub fn sock_patience(s: u64, ms: u32) needs { SockSys } { let _ = Sock.set_option(s, SOL_SOCKET, SO_RCVTIMEO, [ms], 4) }
+
+/// Exactly `n` bytes, or nothing when the other side ends or `sock_patience` does.
+pub fn sock_read(s: u64, n: u64) -> Option<Vec<u8>> needs { SockSys } {
+    let b: Vec<u8> = Vec.zeroed_u8(n)
+    let got: u64 = 0
+    while got < n {
+        let r = Sock.recv(s, mut b[got..n], (n - got).to_i32(), 0)
+        if r <= 0 { return .None }
+        got += r.to_u64()
+    }
+    .Some(move b)
+}
+
+/// All of it, or false.
+pub fn sock_write(s: u64, b: [u8]) -> bool needs { SockSys } {
+    let sent: u64 = 0
+    while sent < b.len() {
+        let r = Sock.send(s, b[sent..b.len()], (b.len() - sent).to_i32(), 0)
+        if r <= 0 { return false }
+        sent += r.to_u64()
+    }
+    true
+}

@@ -1,0 +1,76 @@
+/// Whether a shadNet server is there and speaks our version, asked once at the start of an online launch: from
+/// shadnet/server_probe.cpp. The server speaks first, so nothing is sent.
+namespace net
+
+/// As the original's `ProbeResult`.
+pub const PROBE_OK: u32 = 0
+pub const PROBE_UNREACHABLE: u32 = 1
+pub const PROBE_OTHER_VERSION: u32 = 2
+pub const PROBE_NO_SENSE: u32 = 3
+
+@target(os: "windows")
+pub shareable extern service ProbeOwn {
+    @c_symbol("bb_net_probe") fn probe() -> std.ffi.CFn<u64>;
+}
+pub fn probe_ports() -> Vec<guest.Port> needs { ProbeOwn } { [guest.Port { name: "net_probe", at: ProbeOwn.probe().raw() }] }
+
+/// The result, and above it the server's version (0 when it is not known).
+@target(os: "windows")
+@c_fn("bb_net_probe")
+pub fn probe_c(host: u64, port: u16, ms: u32) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, Sock } {
+        let r = probe(guest.text(host), port, ms)
+        (r.version.to_u64() << 32) | r.result.to_u64()
+    } }
+}
+
+@derive(Copy)
+pub struct Probe { pub result: u32, pub version: u32 }
+
+priv fn probe_info(line: u32, message: str) needs { guest.Sys } { log(LOG_INFO, "ShadNet", "server_probe.cpp:$line ProbeServer", message) }
+priv fn probe_warn(line: u32, message: str) needs { guest.Sys } { log(LOG_WARNING, "ShadNet", "server_probe.cpp:$line ProbeServer", message) }
+
+pub fn probe(host: str, port: u16, ms: u32) -> Probe needs { SockSys } {
+    let gone = Probe { result: PROBE_UNREACHABLE, version: 0 }
+    if host == "" { probe_warn(48, "probe skipped: empty shadNet host"); return gone }
+    sock_start()
+    if sock_lookup(host, port) is .Some(to) {
+        let s = Sock.socket(AF_INET, SOCK_STREAM, 6)
+        if s == NO_SOCKET { return gone }
+        defer { let _ = Sock.close(s) }
+        // The original's select() sits out the whole time when a server refuses; this answers at once.
+        if !sock_connect(s, to, ms) { probe_warn(109, "probe: server $host:$port is unreachable (timeout $ms ms)"); return gone }
+        sock_patience(s, ms)
+        return probe_greeting(s, "$host:$port")
+    }
+    probe_warn(60, "probe: DNS resolution failed for '$host'")
+    gone
+}
+
+/// Reads the ServerInfo packet: its body starts with the version.
+priv fn probe_greeting(s: u64, name: str) -> Probe needs { SockSys } {
+    let none = Probe { result: PROBE_NO_SENSE, version: 0 }
+    let header = sock_read(s, PACKET_HEADER) ?? []
+    if header.is_empty() { probe_warn(138, "probe: $name reachable but no ServerInfo header received"); return none }
+    let p = Packet.read(header)
+    if p.kind != PACKET_SERVER_INFO {
+        probe_warn(144, "probe: $name sent packet type ${std.text.fmt_hex_u64(p.kind.to_u64(), 2)} instead of ServerInfo")
+        return none
+    }
+    if !p.sound() { probe_warn(152, "probe: $name sent corrupt ServerInfo (total_sz=${p.size})"); return none }
+    if sock_read(s, p.size.to_u64() - PACKET_HEADER) is .Some(body) {
+        if body.len() < 4 {
+            probe_info(167, "probe: server $name is reachable (no version field in ServerInfo)")
+            return Probe { result: PROBE_OK, version: 0 }
+        }
+        let version = std.bytes.load_u32_le(body, 0)
+        if version != PROTOCOL_VERSION {
+            probe_warn(175, "probe: server $name protocol version mismatch (server v$version, ours v$PROTOCOL_VERSION)")
+            return Probe { result: PROBE_OTHER_VERSION, version: version }
+        }
+        probe_info(181, "probe: server $name is reachable (protocol v$version)")
+        return Probe { result: PROBE_OK, version: version }
+    }
+    probe_warn(159, "probe: $name ServerInfo payload read failed")
+    none
+}

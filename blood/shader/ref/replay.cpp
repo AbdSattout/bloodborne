@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// The C++ recompiler on golden shaders (gpu/shim/bb_shader_capture.h), without the game: checks that
+// The C++ recompiler on golden shaders (BB_SHADER_CAPTURE), without the game: checks that
 // it makes the recorded SPIR-V again and writes what every stage of the translation left behind, so
 // that each stage in Blood can be tested alone. The formats are described in blood/SHADER.md.
 //   bb-shader-ref FOLDER [--stages FOLDER] [--only TEXT] [--dump]
@@ -20,6 +20,7 @@
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/motion_varyings.h"
 #include "shader_recompiler/recompiler.h"
+#include "stages.h"
 
 using namespace Shader;
 using namespace BbShader;
