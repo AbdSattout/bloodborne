@@ -25,6 +25,7 @@ same time; only their last step, dropping the C++ objects, has an order.
 | `gpu/overlay*.blood` | whole file moved: `shim/bbport_overlay.cpp`. ImGui and its Vulkan backend stay C++, called by the `bb_gpu_ui_...` functions of `host/ported_gpu/overlay.cpp` |
 | `gpu/upscaler*.blood` | whole file moved: `renderer_vulkan/vk_temporal_upscaler.cpp`. FSR 3.1, FSR 4, DLSS and frame generation stay C++, called through `host/ported_gpu/upscaler_doors.h`. Its test runs by itself: `./gpu-tests.exe ../ref/bbgpuref.dll upscaler` |
 | `gpu/buffers.blood`, `gpu/arena.blood`, `gpu/dirty.blood`, `gpu/ranges.blood`, `gpu/copies.blood`, `gpu/faults.blood` | whole files moved: `buffer_cache/`: `buffer_cache.cpp`, `fault_manager.cpp`, and what C++ had in the headers `memory_tracker.h`, `region_manager.h`, `range_set.h`. The object and its stream, GDS, page table and fault buffers are still made by the glue; `gpu/buffers_outside.blood` is what it calls in C++ |
+| `gpu/rast_state.blood`, `gpu/rast_pipe.blood`, `gpu/rast_memory.blood`, `gpu/rast_clears.blood`, `gpu/indirect_guard.blood` | whole file moved: `vk_indirect_guard.cpp`. From `vk_rasterizer.cpp` (piece 22b): the dynamic state of a draw, the draw pipe's packets, drains and pending writes, submissions, fills and copies, faults and mapped memory, clears, resolves and copies by themselves, markers. Not seen in the scripted game, only tested or read: resolves, copies between depth buffers, fills by the GPU, GDS. `BB_PIPE_VERIFY=1` checks the registers of the packets in the game |
 | `gpu_tests/` | Blood and C++ on the same input in one process, compared and timed |
 | `tools/cut.py`, `tools/layout.py` | leave functions out of a C++ file; where the fields of a C++ class are |
 
@@ -94,7 +95,7 @@ direct; whoever is second does it.
     # in blood/, after the exports of PORTING.md
     (cd .. && $MAIN/.local/toolchain/sh.sh "BB_BUILT=$BB bash blood/host/quick.sh")          # out/bin/bbhost.dll
     (cd .. && $MAIN/.local/toolchain/sh.sh "BB_BUILT=$BB bash blood/host/quick.sh gpuref")   # out/ref/bbgpuref.dll
-    blood build gpu_tests.main -o out/bin/gpu-tests.exe --release
+    blood build gpu_tests.main -o out/bin/gpu-tests.exe --release    # for times add: --lto thin
     (cd out/bin && ./gpu-tests.exe ../ref/bbgpuref.dll x)
 
 ## Vulkan
