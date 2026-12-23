@@ -1,0 +1,980 @@
+/// Chalice Glyphs without a server (docs/LOCAL_CHALICE.md). While the game is offline, the altar's "Search
+/// by Chalice Glyph" and "Chalice Dungeon Search" work from a local catalog, in the game's own menus:
+/// - both items are enabled, and the glyph box no longer refuses;
+/// - after its confirmation, the continuation that would search the network is replaced: the dungeon's
+///   record goes to the current altar, which reloads it with the game's own Resume request;
+/// - "Chalice Dungeon Search" opens pages that the game's altar-page builder makes of our items;
+/// - after a placement the game's OK box says so, and the altar's pages close.
+/// Only offline branches change. Replaces src/local_chalice.cpp and src/lc_platform.cpp.
+namespace runtime
+
+// Offsets in the 1.09 image.
+const LC_IMAGE_BYTES: u64 = 0x553_e9f0
+const LC_NET_MAN: u64 = 0x553_b120
+const LC_FLAG_MAN: u64 = 0x553_b100
+const LC_HOLYGRAIL: u64 = 0x553_e9e8
+const LC_GET_FLAG: u64 = 0x13c_fd80
+const LC_SET_FLAG: u64 = 0x13d_0060
+/// The altar helper's idle step (CSDungeonRitualHelper::STEP_Wait_forRequest), and its Resume request, which
+/// needs status 0, as during a load.
+const LC_IDLE: u64 = 0x1aa_64c0
+const LC_RESUME: u64 = 0x1aa_40e0
+/// The time object the game's requesters pass to Update.
+const LC_TIME_VTABLE: u64 = 0x52e_fd40
+/// text(out, table, id) makes a text object of 0x40 bytes: a view at +0, which goes before the string at +8
+/// (its data +0x10, capacity +0x28, allocator +0x30).
+const LC_TEXT: u64 = 0x1ae_8cc0
+/// box(out, menu context, text): the OK message box.
+const LC_OK_BOX: u64 = 0x1c1_f500
+/// What follows the glyph box's confirmation: starts the search.
+const LC_CONTINUATION: u64 = 0x1b7_0da0
+/// The altar menu's page widget, and its menu context at +0x48.
+const LC_WIDGET_VPTR: u64 = 0x539_b560
+const LC_CONTEXT_VPTR: u64 = 0x539_b5e0
+/// The update of a page's step. Its widget is at +0xd0; the page ends when the widget has 2 or more at +0x1c0.
+const LC_PAGE_UPDATE: u64 = 0x1c1_d420
+const LC_ADD_ITEM: u64 = 0x1b7_6150
+const LC_SEARCH: u64 = 0x1b6_8200
+const LC_ALTAR_PAGE: u64 = 0x1b6_6470
+/// A std::function of a plain function: its vtable, and the call in it.
+const LC_FN_VTABLE: u64 = 0x533_d120
+const LC_FN_CALL: u64 = 0x1b6_ee10
+/// lookup(repository, 0, table, id): the game's text, or null.
+const LC_LOOKUP: u64 = 0xf6_f340
+const LC_REPOSITORY: u64 = 0x554_0300
+/// Branches of the page builder that grey the two items, and of the glyph item's handler.
+const LC_ENABLE: u64 = 0x1b6_678b
+const LC_ENABLE2: u64 = 0x1b6_664d
+const LC_HANDLER: u64 = 0x1b6_884b
+
+// The starts of the functions we replace: they are copied into the way to the original.
+const LC_IDLE_HEAD: [u8; 19] = b"\x55\x48\x89\xe5\x53\x50\x48\x89\xfb\xc7\x83\x64\x02\0\0\0\0\0\0"
+const LC_CONTINUATION_HEAD: [u8; 16] = b"\x55\x48\x89\xe5\x41\x57\x41\x56\x53\x48\x83\xec\x48\x49\x89\xfe"
+const LC_PAGE_UPDATE_HEAD: [u8; 20] = b"\x55\x48\x89\xe5\x41\x57\x41\x56\x41\x55\x41\x54\x53\x48\x81\xec\xd8\0\0\0"
+const LC_ADD_ITEM_HEAD: [u8; 20] = b"\x55\x48\x89\xe5\x41\x57\x41\x56\x41\x55\x41\x54\x53\x48\x81\xec\x88\x01\0\0"
+const LC_SEARCH_HEAD: [u8; 20] = b"\x55\x48\x89\xe5\x41\x57\x41\x56\x41\x55\x41\x54\x53\x48\x81\xec\x48\x01\0\0"
+
+const LC: u64 = guest.V_CHALICE
+/// The game's image.
+const LC_BASE: u64 = LC
+/// The catalog file in memory, and where in it things are.
+const LC_DATA: u64 = LC + 8
+const LC_COUNT: u64 = LC + 16
+const LC_ITEMS: u64 = LC + 24
+const LC_PROBES: u64 = LC + 32
+const LC_PROBE_COUNT: u64 = LC + 40
+const LC_LANGUAGES: u64 = LC + 48
+/// The game's language, plus 1; 0 until its text is loaded.
+const LC_LANGUAGE: u64 = LC + 56
+const LC_GROUPS: u64 = LC + 64
+const LC_GROUP_COUNT: u64 = LC + 72
+const LC_GROUP_MENU: u64 = LC + 80
+const LC_GLYPH_MENU: u64 = LC + 88
+/// The help line of a glyph that has not been described yet.
+const LC_NO_HELP: u64 = LC + 96
+const LC_GROUPS_DONE: u64 = LC + 104
+/// The page being built: its items, and how often the builder has asked.
+const LC_PAGE: u64 = LC + 112
+const LC_PAGE_COUNT: u64 = LC + 120
+const LC_PAGE_CALLS: u64 = LC + 128
+/// The menu contexts of the pages the glyph list was opened from.
+const LC_ALTAR_CONTEXT: u64 = LC + 136
+const LC_GROUP_CONTEXT: u64 = LC + 144
+/// The altar helper that is reloading, and whether it has come to its idle step.
+const LC_WATCHED: u64 = LC + 152
+const LC_SEEN_IDLE: u64 = LC + 160
+/// The glyph placed last, plus 1, and when.
+const LC_LAST: u64 = LC + 168
+const LC_LAST_TIME: u64 = LC + 176
+const LC_HOST_LOG: u64 = LC + 184
+const LC_HOST_WRITE: u64 = LC + 192
+/// 1 when this is the process's only copy of the mod, 2 when it is not.
+const LC_CLAIMED: u64 = LC + 200
+/// The replaced functions' originals, 64 bytes each.
+const LC_ORIGINALS: u64 = LC + 208
+// A page to close. State: 0 none, 1 waits for the OK box to go, 2 to be told, 3 told.
+const LC_CLOSE_STATE: u64 = LC + 216
+const LC_CLOSE_WIDGET: u64 = LC + 224
+const LC_CLOSE_STEP: u64 = LC + 232
+const LC_CLOSE_BOX: u64 = LC + 240
+const LC_CLOSE_HELD: u64 = LC + 248
+const LC_CLOSE_TRIES: u64 = LC + 256
+const LC_CLOSE_LINES: u64 = LC + 264
+const LC_CLOSE_LAST: u64 = LC + 272
+/// The pages to close after it, at most 2.
+const LC_CLOSE_QUEUED: u64 = LC + 280
+const LC_CLOSE_QUEUE: u64 = LC + 288
+const LC_TIME: u64 = LC + 304
+/// Offset in the file and size of each language, up to 64.
+const LC_LANGUAGE_AT: u64 = LC + 512
+/// The message box's text, 512 units.
+const LC_MESSAGE: u64 = LC + 2048
+
+// A dungeon in the catalog, sorted by glyph.
+const LC_E_GLYPH: u64 = 0
+const LC_E_CHANNEL: u64 = 8
+const LC_E_FORM: u64 = 16
+const LC_E_NAME: u64 = 140
+const LC_E_FIRST: u64 = 156
+const LC_E_ITEMS: u64 = 160
+const LC_E_BYTES: u64 = 164
+// The glyphs with one first character.
+const LC_G_FIRST: u64 = 0
+const LC_G_BEGIN: u64 = 8
+const LC_G_COUNT: u64 = 16
+const LC_G_BYTES: u64 = 24
+// A menu item: label, help line and handler. The game keeps pointing to the texts.
+const LC_M_LABEL: u64 = 0
+const LC_M_HELP: u64 = 8
+const LC_M_HANDLER: u64 = 16
+const LC_M_BYTES: u64 = 24
+
+// The catalog's sentences, and "not in the catalog", which is the game's own.
+const LC_GROUP_HELP: u64 = 0
+const LC_NOT_READY: u64 = 1
+const LC_NO_ALTAR: u64 = 2
+const LC_OCCUPIED: u64 = 3
+const LC_BUSY: u64 = 4
+const LC_WRITE_FAILED: u64 = 5
+const LC_NOT_PLACED: u64 = 6
+const LC_PLACED: u64 = 7
+const LC_SAVED_RELOAD: u64 = 8
+const LC_INVALID: u64 = 9
+const LC_SENTENCES: u64 = 10
+const LC_NOT_FOUND: u64 = 100
+
+@target(os: "windows")
+pub shareable extern service LcWin {
+    fn process() -> u64 = "GetCurrentProcess";
+    fn process_id() -> u32 = "GetCurrentProcessId";
+    fn read_memory(process: u64, at: u64, mut out: u64, bytes: u64, mut got: u64) -> i32 = "ReadProcessMemory";
+    fn flush_code(process: u64, at: u64, bytes: u64) -> i32 = "FlushInstructionCache";
+    fn module_file(module: u64, @ptr mut out: [u16], n: u32) -> u32 = "GetModuleFileNameW";
+    fn mutex(sec: u64, owned: i32, @ptr name: [u16]) -> u64 = "CreateMutexW";
+    @indirect fn host_log(fp: u64, line: u64);
+    @indirect fn host_write(fp: u64, at: u64, @ptr bytes: [u8], n: u64) -> u8;
+}
+
+pub bundle LcSys = { LcWin, LcOwn, bridge.Win }
+
+/// Up to 8 bytes at `at + offset`, or nothing if any of them is not readable.
+priv fn lc_peek(at: u64, offset: u64, bytes: u64) -> Option<u64> needs { LcSys } {
+    let from = at.wrapping_add(offset)
+    let v: u64 = 0
+    let got: u64 = 0
+    if from >= 65536 && LcWin.read_memory(LcWin.process(), from, mut v, bytes, mut got) != 0 && got == bytes { .Some(v) } else { .None }
+}
+/// The pointer there, 0 if there is none.
+priv fn lc_pointer(at: u64, offset: u64) -> u64 needs { LcSys } { lc_peek(at, offset, 8) ?? 0 }
+
+priv fn lc_log(line: str) needs { guest.Sys, LcSys } {
+    if guest.r64(LC_HOST_LOG) == 0 { guest.say("LocalChalice offline: $line"); return }
+    let text = guest.cstr(line)
+    LcWin.host_log(guest.r64(LC_HOST_LOG), text)
+    guest.Kernel.free(text)
+}
+priv fn lc_hex(v: u64) -> str { std.text.fmt_hex_u64(v, 1) }
+
+/// Writes into the game's code, whatever its protection.
+priv fn lc_write_code(at: u64, bytes: [u8]) -> bool needs { guest.Sys, LcSys } {
+    if guest.r64(LC_HOST_WRITE) != 0 { return LcWin.host_write(guest.r64(LC_HOST_WRITE), at, bytes, bytes.len()) != 0 }
+    let old: u32 = 0
+    if guest.Kernel.protect(at, bytes.len(), 0x40, mut old) == 0 { return false }
+    guest.put_bytes(at, bytes)
+    let now: u32 = 0
+    let _ = guest.Kernel.protect(at, bytes.len(), old, mut now)
+    let _ = LcWin.flush_code(LcWin.process(), at, bytes.len())
+    true
+}
+
+/// Makes memory executable, and no longer writable.
+priv fn lc_seal(at: u64, bytes: u64) -> bool needs { guest.Sys, LcSys } {
+    let old: u32 = 0
+    if guest.Kernel.protect(at, bytes, 0x20, mut old) == 0 { return false }
+    let _ = LcWin.flush_code(LcWin.process(), at, bytes)
+    true
+}
+
+/// The game has no session with FROM's servers: what its own checks read.
+priv fn lc_offline() -> bool needs { guest.Sys, LcSys } {
+    let net = lc_pointer(guest.r64(LC_BASE), LC_NET_MAN)
+    net != 0 && (lc_peek(net, 8, 1) ?? 1) == 0
+}
+
+/// The address of the game's text, 0 when it has none, or has not loaded its texts.
+priv fn lc_game_text(table: u32, id: u32) -> u64 needs { guest.Sys, LcSys } {
+    let repository = lc_pointer(guest.r64(LC_BASE), LC_REPOSITORY)
+    if repository == 0 { 0 } else { guest.enter(guest.r64(LC_BASE) + LC_LOOKUP, [repository, 0, table.to_u64(), id.to_u64()]) }
+}
+
+/// UTF-16 with its end, kept for the game.
+priv fn lc_keep(s: [u16]) -> u64 needs { guest.Sys } {
+    let at = guest.Kernel.calloc(s.len() + 1, 2)
+    for i in 0..s.len() { guest.w16(at + i * 2, s[i]) }
+    at
+}
+
+/// Bytes of a glyph as C++ widens them: with their sign.
+priv fn lc_widen(b: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in b { out.push(if c >= 0x80 { 0xff00 + c.to_u16() } else { c.to_u16() }) }
+    out
+}
+
+/// Puts `with` in the places of "{letter}". What was put in is not searched again: a glyph typed as "{g}"
+/// made the original loop forever.
+priv fn lc_fill(s: [u16], letter: u16, with: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if i + 2 < s.len() && s[i] == '{' && s[i + 1] == letter && s[i + 2] == '}' { lc_add(mut out, with); i += 3 }
+        else { out.push(s[i]); i += 1 }
+    }
+    out
+}
+priv fn lc_with_glyph(s: [u16], glyph: [u8]) -> Vec<u16> {
+    lc_fill(lc_fill(s, 'g', lc_widen(glyph)), 'c', [0u16])
+}
+priv fn lc_group_help(l: LcLanguage, first: u8) -> Vec<u16> {
+    lc_fill(lc_fill(l.messages[LC_GROUP_HELP], 'g', []), 'c', lc_widen([first]))
+}
+
+/// The game's language, recognised by the hash (FNV-1a) of a few of its texts; else the first, English.
+priv fn lc_language() -> u64 needs { guest.Sys, LcSys } {
+    if guest.r64(LC_LANGUAGE) != 0 { return guest.r64(LC_LANGUAGE) - 1 }
+    if lc_pointer(guest.r64(LC_BASE), LC_REPOSITORY) == 0 { return 0 }
+    let hash: u32 = 0x811c_9dc5
+    for i in 0..guest.r64(LC_PROBE_COUNT) {
+        let p = guest.r64(LC_PROBES) + i * 8
+        for c in lc_text(guest.r32(p), guest.r32(p + 4)) { hash = (hash ^ c.to_u32()).wrapping_mul(0x0100_0193) }
+    }
+    let found: u64 = 0
+    let known = for i in 0..guest.r64(LC_LANGUAGES) { if lc_words(i).probe == hash { found = i; break true } } else { false }
+    let code: Vec<u8> = []
+    for c in lc_words(found).code { code.push((c & 255).to_u8()) }
+    lc_log("texts in the game's language (${lc_c_text(code)}${if known { "" } else { ", not recognised: English" }})")
+    guest.w64(LC_LANGUAGE, found + 1)
+    found
+}
+
+/// A sentence in language `l`; the log's are in language 0.
+priv fn lc_sentence(l: u64, id: u64, glyph: [u8]) -> Vec<u16> needs { guest.Sys, LcSys } {
+    if id != LC_NOT_FOUND { return lc_with_glyph(lc_words(l).messages[id], glyph) }
+    // "No dungeons found using the given Chalice Glyph."
+    let t: Vec<u16> = if l == 0 { [] } else { lc_text(204, 4603) }
+    if t.len() != 0 { t } else { lc_with_glyph(lc_wide("Chalice Glyph {g} is not in the local catalog."), glyph) }
+}
+
+/// Bytes for the log, up to a zero.
+priv fn lc_c_text(b: [u8]) -> str {
+    let n: u64 = 0
+    while n < b.len() && b[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(b[0..n])
+}
+/// A sentence for the log.
+priv fn lc_ascii(s: [u16]) -> str {
+    let out: Vec<u8> = []
+    for c in s {
+        if c == 0 { break }
+        out.push(if c == 10 { ' ' } else if c < 0x80 { c.to_u8() } else { '?' })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn lc_entry(i: u64) -> u64 needs { std.Unsafe } { guest.r64(LC_DATA) + 12 + i * LC_E_BYTES }
+
+/// The catalog's entry of a glyph of 8 characters, 0 if there is none.
+priv fn lc_find(glyph: [u8]) -> u64 needs { guest.Sys } {
+    let first: u64 = 0
+    let left = guest.r64(LC_COUNT)
+    while left > 0 {
+        let half = left / 2
+        if std.bytes.cmp(guest.bytes(lc_entry(first + half), 8), glyph) == .Less { first += half + 1; left -= half + 1 } else { left = half }
+    }
+    if first < guest.r64(LC_COUNT) && guest.bytes(lc_entry(first), 8)[..].eq(glyph) { lc_entry(first) } else { 0 }
+}
+
+/// The altar record the game itself writes when it joins this dungeon online.
+priv fn lc_build(e: u64) -> Vec<u64> needs { std.Unsafe } {
+    let r: Vec<u64> = [0u64 for _ in 0..LC_WORDS]
+    r[0] = guest.r32(e + LC_E_FORM + 8).to_u64()
+    for i in 0..2 { r[1 + i] = guest.r32(e + LC_E_CHANNEL + i * 4).to_u64() }
+    // Words 23 to 26 are the creator's online name.
+    for i in 0..24 { r[3 + i] = guest.r32(e + LC_E_FORM + 8 + i * 4).to_u64() }
+    // The creator's character. Without a name the game would show the player's own, so: "Unknown".
+    for i in 0..4 { r[27 + i] = guest.r32(e + LC_E_NAME + i * 4).to_u64() }
+    if r[27] == 0 && r[28] == 0 && r[29] == 0 && r[30] == 0 { r[27] = 0x6e6b_6e55; r[28] = 0x006e_776f }
+    r[31] = 0x0200_3000
+    r[32] = 5
+    for i in 0..2 { r[33 + i] = guest.r32(e + LC_E_GLYPH + i * 4).to_u64() }
+    r[39] = 1
+    r[40] = 1
+    r[41] = 0x1_17ea
+    r[42] = 0x1_17ea
+    r
+}
+
+/// The ritual helper of altar `slot`, 0 if there is none.
+priv fn lc_helper(slot: u64) -> u64 needs { guest.Sys, LcSys } {
+    let grail = lc_pointer(guest.r64(LC_BASE), LC_HOLYGRAIL)
+    let altars = if grail == 0 { 0 } else { lc_pointer(grail, 8) }
+    let altar = if altars == 0 { 0 } else { lc_pointer(altars, slot * 8) }
+    if altar != 0 && (lc_peek(altar, 0x1d0, 4) ?? 0) == slot { altar + 0x108 } else { 0 }
+}
+
+/// Puts the dungeon on the current altar, on the game's thread. Returns the sentence that says how it went.
+priv fn lc_place(glyph: [u8]) -> u64 needs { guest.Sys, LcSys } {
+    let e = lc_find(glyph)
+    if e == 0 { return LC_NOT_FOUND }
+    let base = guest.r64(LC_BASE)
+    let man = lc_pointer(base, LC_FLAG_MAN)
+    if man == 0 || (lc_peek(man, 0x80, 4) ?? 1) != 0 { return LC_NOT_READY }
+    // Seven flags, one for each altar; the slot as the game's own Join finds it.
+    let bits = lc_get_flag(man, 9020, 7)
+    let slot: i64 = 7
+    let v = bits
+    while v != 0 { slot -= 1; v >>= 1 }
+    let helper = if slot >= 1 && slot <= 6 { lc_helper(slot.to_u64()) } else { 0 }
+    let (.Some(status), .Some(request), .Some(busy)) = (lc_peek(helper, 0x25c, 4), lc_peek(helper, 0x260, 4), lc_peek(helper, 0x264, 4)) else {
+        lc_log("no altar for slot bits ${std.text.fmt_hex_u64(bits, 2)} (slot $slot)")
+        return LC_NO_ALTAR
+    }
+    if status != 1 { return LC_OCCUPIED }
+    if request != 0 || busy != 0 { return LC_BUSY }
+
+    let result = lc_put(man, slot.to_u64(), lc_build(e))
+    lc_log("glyph ${lc_c_text(glyph)} -> slot $slot: result $result")
+    if result == LC_UNRESTORED { return LC_WRITE_FAILED }
+    if result != LC_INSTALLED { return LC_NOT_PLACED }
+
+    // Reload the altar from its record, as loading a character does: status 0, the Resume request, then
+    // updates until the helper is idle again.
+    guest.w32(helper + 0x25c, 0)
+    guest.w64(LC_TIME, base + LC_TIME_VTABLE)
+    guest.wf32(LC_TIME + 8, 1.0f32 / 30.0f32)
+    let update = guest.r64(guest.r64(helper) + 0xd0)
+    guest.store64(LC_WATCHED, helper)
+    let resumed = guest.enter(base + LC_RESUME, [helper]) & 0xff != 0
+    guest.store64(LC_SEEN_IDLE, 0)
+    let steps: u64 = 0
+    while resumed && steps < 600 && guest.load64(LC_SEEN_IDLE) == 0 { let _ = guest.enter(update, [helper, LC_TIME]); steps += 1 }
+    guest.store64(LC_WATCHED, 0)
+    let after = lc_peek(helper, 0x25c, 4) ?? 1
+    lc_log("slot $slot refresh: resume ${if resumed { 1u64 } else { 0 }}, $steps update(s), idle ${guest.load64(LC_SEEN_IDLE)}, status $after")
+    if after == 5 { LC_PLACED } else { LC_SAVED_RELOAD }
+}
+
+/// The glyph in the state of the game's glyph box, whose text object is at +8. Lower case, without spaces.
+priv fn lc_typed(state: u64) -> Option<Vec<u8>> needs { LcSys } {
+    let data = lc_peek(state, 8, 8)?
+    if data == 0 { data = if lc_peek(state, 0x30, 8)? >= 8 { lc_peek(state, 0x18, 8)? } else { state.wrapping_add(0x18) } }
+    let glyph: Vec<u8> = []
+    for i in 0..32 {
+        let c = lc_peek(data, i * 2, 2)?
+        if c == 0 { break }
+        if c >= 0x80 { glyph.push('?'); continue }
+        if c == ' ' || (c >= 9 && c <= 13) { continue }
+        glyph.push((if c >= 'A' && c <= 'Z' { c + 32 } else { c }).to_u8())
+    }
+    .Some(glyph)
+}
+
+/// Frees the string of a text object as the game does.
+priv fn lc_free_text(at: u64) needs { guest.Sys } {
+    let allocator = guest.r64(at + 0x30)
+    if guest.r64(at + 0x28) >= 8 && allocator != 0 { let _ = guest.enter(guest.r64(guest.r64(allocator) + 0x70), [allocator, guest.r64(at + 0x10)]) }
+}
+
+/// The game's OK box with our text: one of its text objects, whose view is ours.
+priv fn lc_box(out: u64, context: u64, text: [u16]) -> u64 needs { guest.Sys } {
+    let n = std.num.min(text.len(), 511)
+    for i in 0..n { guest.w16(LC_MESSAGE + i * 2, text[i]) }
+    guest.w16(LC_MESSAGE + n * 2, 0)
+    let object = guest.Kernel.calloc(1, 0x40)
+    let _ = guest.enter(guest.r64(LC_BASE) + LC_TEXT, [object, 204, 262002])
+    guest.w64(object, LC_MESSAGE)
+    let result = guest.enter(guest.r64(LC_BASE) + LC_OK_BOX, [out, context, object])
+    lc_free_text(object)
+    guest.Kernel.free(object)
+    result
+}
+
+/// Gives up a reference to one of the game's actions: the count is at +8, the first virtual function ends it.
+priv fn lc_release(action: u64) needs { guest.Sys } {
+    if action != 0 && guest.add32(action + 8, 0xffff_ffff) == 1 { let _ = guest.enter(guest.r64(guest.r64(action)), [action]) }
+}
+
+/// "<OK box>, then close the menu": the next visit then opens the page of an occupied altar. `parents` are
+/// further pages to close, innermost first. In a menu we do not know, only the box.
+priv fn lc_box_then_close(out: u64, context: u64, text: [u16], parents: [u64]) -> u64 needs { guest.Sys, LcSys } {
+    let base = guest.r64(LC_BASE)
+    let widget = context.wrapping_sub(0x48)
+    let vptr = lc_pointer(context, 0)
+    let widget_vptr = lc_pointer(widget, 0)
+    let known = vptr == base + LC_CONTEXT_VPTR && widget_vptr == base + LC_WIDGET_VPTR
+    let queued: u64 = 0
+    for p in parents {
+        let page = p.wrapping_sub(0x48)
+        if !known || p == 0 || lc_pointer(p, 0) != base + LC_CONTEXT_VPTR || lc_pointer(page, 0) != base + LC_WIDGET_VPTR { continue }
+        guest.w64(LC_CLOSE_QUEUE + queued * 8, page)
+        queued += 1
+    }
+    guest.w64(LC_CLOSE_QUEUED, queued)
+    lc_log("menu context vtable +${lc_hex(vptr.wrapping_sub(base))}, widget vtable +${lc_hex(widget_vptr.wrapping_sub(base))}: ${if known { "closing the altar menu" } else { "unknown, message only" }}")
+    let _ = lc_box(out, context, text)
+    let action = if known { guest.r64(out) } else { 0 }
+    if action == 0 { return out }
+    // A step after the OK box would never run. So we keep a reference to the box: when ours is the last, the
+    // player has closed it, and the page's own update ends the page.
+    let _ = guest.add32(action + 8, 1)
+    lc_drop_box()
+    guest.w64(LC_CLOSE_BOX, action)
+    guest.w64(LC_CLOSE_WIDGET, widget)
+    guest.w64(LC_CLOSE_STEP, 0)
+    guest.w64(LC_CLOSE_HELD, 0)
+    guest.w64(LC_CLOSE_STATE, 1)
+    guest.w64(LC_CLOSE_LINES, 0)
+    guest.w64(LC_CLOSE_TRIES, 0)
+    guest.w64(LC_CLOSE_LAST, 0xffff_ffff_ffff_ffff)
+    out
+}
+
+priv fn lc_drop_box() needs { guest.Sys } {
+    lc_release(guest.r64(LC_CLOSE_BOX))
+    guest.w64(LC_CLOSE_BOX, 0)
+}
+
+/// A page's update.
+@target(os: "windows")
+@c_fn("bb_lc_page_update")
+pub fn lc_page_update(step: u64, dt: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, LcSys } {
+        // The widget is read before the update: a page that ends clears it.
+        let widget = if guest.r64(LC_CLOSE_STATE) == 0 { 0 } else { lc_pointer(step, 0xd0) }
+        let asked = guest.r64(LC_CLOSE_STEP)
+        let ours = widget != 0 && widget == guest.r64(LC_CLOSE_WIDGET) && (asked == 0 || asked == step)
+        let result = guest.enter(guest.r64(LC_ORIGINALS) + 128, [step, dt, c, d, e, f])
+        if ours { lc_close(step, widget, result) }
+        result
+    } }
+}
+
+/// Ends the altar's pages with code 3, as the game's own way to close them does. After each update of the
+/// page to close.
+priv fn lc_close(step: u64, widget: u64, result: u64) needs { guest.Sys, LcSys } {
+    guest.w64(LC_CLOSE_STEP, step)
+    let state = guest.r64(LC_CLOSE_STATE)
+    let ended = result & 0xffff_ffff >= 2
+    let there = !ended && lc_pointer(step, 0xd0) == widget
+    let value = if there { lc_pointer(widget, 0x1c0) } else { 0 }
+    let action = guest.r64(LC_CLOSE_BOX)
+    let count = if action == 0 { 0xffff_ffff } else { lc_peek(action, 8, 4) ?? 0xffff_ffff }
+    let refs = if count >= 0x8000_0000 { count.to_i64() - 0x1_0000_0000 } else { count.to_i64() }
+    let seen = (value << 8) ^ (result & 0xff) ^ ((count & 0xff) << 4) ^ state
+    if seen != guest.r64(LC_CLOSE_LAST) && guest.r64(LC_CLOSE_LINES) < 40 {
+        lc_log("page close: state $state, step result ${lc_hex(result)}, page result ${lc_hex(value)}, box refs $refs")
+        guest.w64(LC_CLOSE_LINES, guest.r64(LC_CLOSE_LINES) + 1)
+        guest.w64(LC_CLOSE_LAST, seen)
+    }
+    if ended || state == 3 {
+        lc_drop_box()
+        guest.w64(LC_CLOSE_STEP, 0)
+        let queued = guest.r64(LC_CLOSE_QUEUED)
+        if queued == 0 {
+            lc_log("page close: altar page finished (step result ${lc_hex(result)}); request cleared")
+            guest.w64(LC_CLOSE_STATE, 0)
+            guest.w64(LC_CLOSE_WIDGET, 0)
+            return
+        }
+        // Its parent is next, when that updates again.
+        guest.w64(LC_CLOSE_WIDGET, guest.r64(LC_CLOSE_QUEUE))
+        guest.w64(LC_CLOSE_QUEUE, guest.r64(LC_CLOSE_QUEUE + 8))
+        guest.w64(LC_CLOSE_QUEUED, queued - 1)
+        guest.w64(LC_CLOSE_STATE, 2)
+        lc_log("page close: page finished (step result ${lc_hex(result)}); closing its parent page")
+        return
+    }
+    if state == 1 {
+        if refs >= 2 { guest.w64(LC_CLOSE_HELD, 1) }
+        if refs == 1 && guest.r64(LC_CLOSE_HELD) != 0 {
+            lc_drop_box()
+            state = 2
+            lc_log("page close: OK box closed, closing the altar page")
+        } else {
+            // About 10 minutes at 60 frames per second.
+            guest.w64(LC_CLOSE_TRIES, guest.r64(LC_CLOSE_TRIES) + 1)
+            if guest.r64(LC_CLOSE_TRIES) > 36000 {
+                lc_log("page close: OK box still held; giving up")
+                lc_drop_box()
+                guest.w64(LC_CLOSE_STATE, 0)
+                guest.w64(LC_CLOSE_WIDGET, 0)
+                guest.w64(LC_CLOSE_QUEUED, 0)
+                return
+            }
+        }
+    }
+    if state == 2 {
+        // Once: the page's next update clears the request, whatever happens, so it never reaches another page.
+        if there { guest.w64(widget + 0x1c0, 3) }
+        state = 3
+    }
+    guest.w64(LC_CLOSE_STATE, state)
+}
+
+/// One item through the game's add-item: name and help texts whose views are ours, and a std::function of
+/// the item's handler.
+priv fn lc_add_one(list: u64, item: u64) -> u64 needs { guest.Sys } {
+    let base = guest.r64(LC_BASE)
+    let texts = guest.Kernel.calloc(1, 0xb0)
+    let help = texts + 0x40
+    let function = texts + 0x80
+    let _ = guest.enter(base + LC_TEXT, [texts, 200, 262002])
+    let _ = guest.enter(base + LC_TEXT, [help, 201, 262002])
+    guest.w64(texts, guest.r64(item + LC_M_LABEL))
+    guest.w64(help, guest.r64(item + LC_M_HELP))
+    guest.w64(function, base + LC_FN_VTABLE)
+    guest.w64(function + 8, guest.r64(item + LC_M_HANDLER))
+    guest.w64(function + 32, function)
+    let after = guest.enter(guest.r64(LC_ORIGINALS) + 192, [list, texts, function, 0, 0, 0])
+    let held = guest.r64(function + 32)
+    let _ = guest.enter(guest.r64(guest.r64(held) + 0x20), [held, if held != function { 1 } else { 0 }])
+    lc_free_text(texts)
+    lc_free_text(help)
+    guest.Kernel.free(texts)
+    after
+}
+
+/// The altar-page builder adds its three items here. While it builds one of our pages, the first call adds
+/// ours and the others nothing; its flags for greyed items then land on our last one.
+@target(os: "windows")
+@c_fn("bb_lc_add_item")
+pub fn lc_add_item(list: u64, texts: u64, function: u64, d: u64, e: u64, f: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let page = guest.r64(LC_PAGE)
+        if page == 0 { return guest.enter(guest.r64(LC_ORIGINALS) + 192, [list, texts, function, d, e, f]) }
+        let calls = guest.r64(LC_PAGE_CALLS)
+        guest.w64(LC_PAGE_CALLS, calls + 1)
+        let at = list
+        if calls == 0 { for i in 0..guest.r64(LC_PAGE_COUNT) { at = lc_add_one(at, page + i * LC_M_BYTES) } }
+        at
+    } }
+}
+
+/// A page of `n` items, made by the game's builder.
+priv fn lc_page(out: u64, context: u64, items: u64, n: u64) -> u64 needs { guest.Sys } {
+    guest.w64(LC_PAGE, items)
+    guest.w64(LC_PAGE_COUNT, n)
+    guest.w64(LC_PAGE_CALLS, 0)
+    let _ = guest.enter(guest.r64(LC_BASE) + LC_ALTAR_PAGE, [out, context])
+    guest.w64(LC_PAGE, 0)
+    out
+}
+
+/// "Chalice Dungeon Search": offline, a page of the first characters of the catalog's glyphs.
+@target(os: "windows")
+@c_fn("bb_lc_search")
+pub fn lc_search(out: u64, context: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, LcSys } {
+        if !lc_offline() { return guest.enter(guest.r64(LC_ORIGINALS) + 256, [out, context, c, d, e, f]) }
+        guest.w64(LC_ALTAR_CONTEXT, context)
+        lc_log("glyph list opened")
+        let n = guest.r64(LC_GROUP_COUNT)
+        // Texts change only before the first page that shows them.
+        if guest.r64(LC_GROUPS_DONE) == 0 && lc_pointer(guest.r64(LC_BASE), LC_REPOSITORY) != 0 {
+            let l = lc_words(lc_language())
+            for i in 0..n {
+                let first = guest.r8(guest.r64(LC_GROUPS) + i * LC_G_BYTES + LC_G_FIRST)
+                guest.w64(guest.r64(LC_GROUP_MENU) + i * LC_M_BYTES + LC_M_HELP, lc_keep(lc_group_help(l, first)))
+            }
+            guest.w64(LC_GROUPS_DONE, 1)
+        }
+        lc_page(out, context, guest.r64(LC_GROUP_MENU), n)
+    } }
+}
+
+/// A first character: its glyphs, described when they are first shown.
+@target(os: "windows")
+@c_fn("bb_lc_group")
+pub fn lc_group(out: u64, context: u64, index: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, LcSys } {
+        if index >= guest.r64(LC_GROUP_COUNT) { return out }
+        guest.w64(LC_GROUP_CONTEXT, context)
+        let g = guest.r64(LC_GROUPS) + index * LC_G_BYTES
+        let begin = guest.r64(g + LC_G_BEGIN)
+        let n = guest.r64(g + LC_G_COUNT)
+        let menu = guest.r64(LC_GLYPH_MENU) + begin * LC_M_BYTES
+        if lc_pointer(guest.r64(LC_BASE), LC_REPOSITORY) != 0 {
+            let l = lc_words(lc_language())
+            for i in 0..n {
+                let help = menu + i * LC_M_BYTES + LC_M_HELP
+                if guest.r64(help) != guest.r64(LC_NO_HELP) { continue }
+                let e = lc_entry(begin + i)
+                let first = guest.r64(LC_ITEMS) + guest.r32(e + LC_E_FIRST).to_u64() * LC_ITEM_BYTES
+                guest.w64(help, lc_keep(lc_compose(first, guest.r32(e + LC_E_ITEMS).to_u64(), l)))
+            }
+        }
+        lc_page(out, context, menu, n)
+    } }
+}
+
+/// A glyph of the list. Its page, the list and the altar's page close after the OK box.
+@target(os: "windows")
+@c_fn("bb_lc_glyph")
+pub fn lc_glyph(out: u64, context: u64, index: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, LcSys } {
+        if index >= guest.r64(LC_COUNT) { return out }
+        let glyph = guest.bytes(lc_entry(index), 8)
+        let now = now_ns()
+        // The game calls an item's handler twice in a row. The second call would find the altar occupied, so
+        // it gets the first one's answer.
+        if guest.r64(LC_LAST) == index + 1 && now - guest.r64(LC_LAST_TIME) < 3_000_000_000 {
+            lc_log("the same glyph again at once: answered with the placement's message")
+            return lc_box(out, context, lc_sentence(lc_language(), LC_PLACED, glyph))
+        }
+        let id = lc_place(glyph)
+        lc_log(lc_ascii(lc_sentence(0, id, glyph)))
+        let text = lc_sentence(lc_language(), id, glyph)
+        guest.w64(LC_LAST, if id == LC_PLACED { index + 1 } else { 0 })
+        guest.w64(LC_LAST_TIME, now)
+        if id != LC_PLACED { return lc_box(out, context, text) }
+        lc_box_then_close(out, context, text, [guest.r64(LC_GROUP_CONTEXT), guest.r64(LC_ALTAR_CONTEXT)])
+    } }
+}
+
+/// The altar helper's idle step: tells lc_place that the reload is over.
+@target(os: "windows")
+@c_fn("bb_lc_idle")
+pub fn lc_idle(helper: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, LcSys } {
+        if helper == guest.load64(LC_WATCHED) && (lc_peek(helper, 0x260, 4) ?? 1) == 0 { guest.store64(LC_SEEN_IDLE, 1) }
+        guest.enter(guest.r64(LC_ORIGINALS), [helper])
+    } }
+}
+
+/// The player has confirmed a typed glyph. `lambda` has the glyph box's state at +8.
+@target(os: "windows")
+@c_fn("bb_lc_continuation")
+pub fn lc_continuation(out: u64, lambda: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, LcSys } {
+        let state = if lc_offline() { lc_pointer(lambda, 8) } else { 0 }
+        let context = if state == 0 { 0 } else { lc_pointer(state, 0) }
+        let typed: Option<Vec<u8>> = if context == 0 { .None } else { lc_typed(state) }
+        let .Some(glyph) = typed else { return guest.enter(guest.r64(LC_ORIGINALS) + 64, [out, lambda, c, d, e, f]) }
+        let valid = glyph.len() == 8
+        for x in glyph { if !((x >= '0' && x <= '9') || (x >= 'a' && x <= 'z')) { valid = false } }
+        let id = if valid { lc_place(glyph) } else { LC_INVALID }
+        lc_log(lc_ascii(lc_sentence(0, id, glyph)))
+        let text = lc_sentence(lc_language(), id, glyph)
+        if id == LC_PLACED { lc_box_then_close(out, context, text, []) } else { lc_box(out, context, text) }
+    } }
+}
+
+/// On unless switched off, or in a launch that starts online or shares its world.
+priv fn lc_wanted() -> bool needs { guest.Sys, LcSys } {
+    let flag = guest.env("BB_LOCAL_CHALICE_NATIVE") ?? ""
+    if flag == "0" { lc_log("off (BB_LOCAL_CHALICE_NATIVE=0)"); return false }
+    if (guest.env("BB_ONLINE") ?? "") == "1" { lc_log("off in an online launch (BB_ONLINE=1)"); return false }
+    if guest.env("BBSC_EMULATOR").is_some() { lc_log("off under BBSC"); return false }
+    let party = std.text.ascii_lower_str(guest.env("BB_PARTY") ?? "")
+    if party != "" && party != "0" && party != "off" && party != "false" && party != "no" && flag != "1" {
+        lc_log("off in a party co-op launch (BB_PARTY; BB_LOCAL_CHALICE_NATIVE=1 allows it)")
+        return false
+    }
+    true
+}
+
+/// `BB_LOCAL_CHALICE_CATALOG`, or LocalChalice\catalog.bin beside this program. Empty if there is none.
+priv fn lc_catalog_file() -> Vec<u8> needs { guest.Sys, LcSys, std.sys.Fs } {
+    let path = ""
+    if guest.env("BB_LOCAL_CHALICE_CATALOG") is .Some(p) { path = p.clone() }
+    else {
+        let own: [u16; 260] = [0u16; 260]
+        let n = LcWin.module_file(0, mut own[0..260], 260).to_u64()
+        if n == 0 || n >= 260 { return [] }
+        while n > 0 && own[n - 1] != 0x5c { n -= 1 }
+        path = "${guest.narrow(own[0..n])}LocalChalice\\catalog.bin"
+    }
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
+}
+
+priv fn lc_u32(d: [u8], mut at: u64) -> Option<u32> {
+    if at + 4 > d.len() { return .None }
+    at += 4
+    .Some(std.bytes.load_u32_le(d, at - 4))
+}
+priv fn lc_u16(d: [u8], mut at: u64) -> Option<u64> {
+    if at + 2 > d.len() { return .None }
+    at += 2
+    .Some(d[at - 2].to_u64() | (d[at - 1].to_u64() << 8))
+}
+priv fn lc_string(d: [u8], mut at: u64) -> Option<Vec<u16>> {
+    let n = lc_u16(d, mut at)?
+    if at + n > d.len() { return .None }
+    at += n
+    .Some(lc_utf16(d[at - n..at]))
+}
+
+/// The language at `at`: its probe, its code and five words, then its sentences.
+priv fn lc_read_language(d: [u8], mut at: u64) -> Option<LcLanguage> {
+    let probe = lc_u32(d, mut at)?
+    let code = lc_string(d, mut at)?
+    let comma = lc_string(d, mut at)?
+    let farm = lc_string(d, mut at)?
+    let rare = lc_string(d, mut at)?
+    let glitch = lc_string(d, mut at)?
+    let false_depth = lc_string(d, mut at)?
+    let messages: Vec<Vec<u16>> = []
+    for _ in 0..lc_u16(d, mut at)? { messages.push(lc_string(d, mut at)?) }
+    if messages.len() < LC_SENTENCES { return .None }
+    .Some(LcLanguage { probe, code, comma, farm, rare, glitch, false_depth, messages })
+}
+
+/// The catalog's words in language `i`.
+priv fn lc_words(i: u64) -> LcLanguage needs { guest.Sys } {
+    let at = LC_LANGUAGE_AT + i * 16
+    let d = guest.bytes(guest.r64(LC_DATA) + guest.r64(at), guest.r64(at + 8))
+    let from: u64 = 0
+    // It has been read before, so there is one.
+    lc_read_language(d, mut from) ?? LcLanguage { messages: [[] for _ in 0..LC_SENTENCES] }
+}
+
+/// Checks the catalog (tools/local_chalice/make_catalog_v4.py) and notes where its parts are: sorted
+/// dungeons, description items, the texts that tell the language, and the languages.
+priv fn lc_read_catalog(d: [u8]) -> Option<u64> needs { guest.Sys } {
+    if d.len() < 12 || !d[0..8].eq(b"LCCAT005") { return .None }
+    let at: u64 = 8
+    let count = lc_u32(d, mut at)?.to_u64()
+    if count == 0 || count >= 100_000 || at + count * LC_E_BYTES > d.len() { return .None }
+    at += count * LC_E_BYTES
+    let items = lc_u32(d, mut at)?.to_u64()
+    if items >= 1_000_000 || at + items * LC_ITEM_BYTES > d.len() { return .None }
+    guest.w64(LC_ITEMS, at)
+    at += items * LC_ITEM_BYTES
+    for i in 0..count {
+        let e = 12 + i * LC_E_BYTES
+        let form = e + LC_E_FORM
+        // FormData version 4 of 124 bytes, a chalice dungeon map.
+        if std.bytes.load_u32_le(d, form) != 4 || std.bytes.load_u32_le(d, form + 4) != 0x7c || d[form + 11] != 0x1d { return .None }
+        let n = std.bytes.load_u32_le(d, e + LC_E_ITEMS).to_u64()
+        if n > 64 || std.bytes.load_u32_le(d, e + LC_E_FIRST).to_u64() + n > items { return .None }
+    }
+    let probes = lc_u32(d, mut at)?.to_u64()
+    if probes > 16 || at + probes * 8 > d.len() { return .None }
+    guest.w64(LC_PROBES, at)
+    at += probes * 8
+    let languages = lc_u32(d, mut at)?.to_u64()
+    if languages == 0 || languages > 64 { return .None }
+    for i in 0..languages {
+        let from = at
+        let _ = lc_read_language(d, mut at)?
+        guest.w64(LC_LANGUAGE_AT + i * 16, from)
+        guest.w64(LC_LANGUAGE_AT + i * 16 + 8, at - from)
+    }
+    guest.w64(LC_PROBE_COUNT, probes)
+    guest.w64(LC_LANGUAGES, languages)
+    .Some(count)
+}
+
+/// Loads the catalog. It stays in memory, for the game.
+priv fn lc_load_catalog() -> bool needs { guest.Sys, LcSys, std.sys.Fs } {
+    let d = lc_catalog_file()
+    // The original stops reading here.
+    if d.len() > 0x400_0000 { d.truncate(0x400_0000) }
+    let .Some(count) = lc_read_catalog(d) else { return false }
+    let data = guest.Kernel.malloc(d.len())
+    guest.put_bytes(data, d)
+    guest.w64(LC_DATA, data)
+    guest.w64(LC_COUNT, count)
+    guest.w64(LC_ITEMS, data + guest.r64(LC_ITEMS))
+    guest.w64(LC_PROBES, data + guest.r64(LC_PROBES))
+    guest.w64(LC_LANGUAGE, 0)
+    guest.w64(LC_NO_HELP, lc_keep(lc_wide("—")))
+    let groups = guest.Kernel.calloc(count, LC_G_BYTES)
+    let n: u64 = 0
+    for i in 0..count {
+        let first = guest.r8(lc_entry(i))
+        if n == 0 || guest.r8(groups + (n - 1) * LC_G_BYTES + LC_G_FIRST) != first {
+            guest.w8(groups + n * LC_G_BYTES + LC_G_FIRST, first)
+            guest.w64(groups + n * LC_G_BYTES + LC_G_BEGIN, i)
+            n += 1
+        }
+        let total = groups + (n - 1) * LC_G_BYTES + LC_G_COUNT
+        guest.w64(total, guest.r64(total) + 1)
+    }
+    guest.w64(LC_GROUPS, groups)
+    guest.w64(LC_GROUP_COUNT, n)
+    true
+}
+
+/// The menus' items. An item's handler puts its index in `rdx` and goes on to the one of all groups or glyphs.
+priv fn lc_make_menus(group: u64, glyph: u64) -> bool needs { guest.Sys, LcSys } {
+    let groups = guest.r64(LC_GROUP_COUNT)
+    let n = groups + guest.r64(LC_COUNT)
+    let code = guest.Kernel.alloc(0, n * 32, 0x3000, 4)
+    if code == 0 { return false }
+    let menu = guest.Kernel.calloc(n, LC_M_BYTES)
+    let english = lc_words(0)
+    let stubs: Vec<u8> = Vec.with_capacity(n * 32)
+    for i in 0..n {
+        let item = menu + i * LC_M_BYTES
+        let label: Vec<u16> = []
+        if i < groups {
+            let g = guest.r64(LC_GROUPS) + i * LC_G_BYTES
+            let first = guest.r8(g + LC_G_FIRST)
+            label = lc_widen([first])
+            lc_add(mut label, lc_wide("    (${guest.r64(g + LC_G_COUNT)})"))
+            // In English until the game's language is known.
+            guest.w64(item + LC_M_HELP, lc_keep(lc_group_help(english, first)))
+        } else {
+            label = lc_widen(guest.bytes(lc_entry(i - groups), 8))
+            guest.w64(item + LC_M_HELP, guest.r64(LC_NO_HELP))
+        }
+        guest.w64(item + LC_M_LABEL, lc_keep(label))
+        guest.w64(item + LC_M_HANDLER, code + i * 32)
+        // mov rdx, index; mov rax, handler; jmp rax
+        lc_code(mut stubs, b"\x48\xba", if i < groups { i } else { i - groups })
+        lc_code(mut stubs, b"\x48\xb8", if i < groups { group } else { glyph })
+        for b in b"\xff\xe0" { stubs.push(b) }
+        while stubs.len() % 32 != 0 { stubs.push(0xcc) }
+    }
+    guest.put_bytes(code, stubs)
+    guest.w64(LC_GROUP_MENU, menu)
+    guest.w64(LC_GLYPH_MENU, menu + groups * LC_M_BYTES)
+    lc_seal(code, n * 32)
+}
+
+/// An instruction and its 64-bit operand.
+priv fn lc_code(mut c: Vec<u8>, op: [u8], operand: u64) {
+    for b in op { c.push(b) }
+    for k in 0..8 { c.push(((operand >> (k * 8)) & 255).to_u8()) }
+}
+/// jmp [rip], then the target: changes no registers and no flags.
+priv fn lc_jump(target: u64) -> Vec<u8> {
+    let c: Vec<u8> = []
+    lc_code(mut c, b"\xff\x25\0\0\0\0", target)
+    c
+}
+
+priv fn lc_has(at: u64, bytes: [u8]) -> bool needs { guest.Sys } { guest.bytes(at, bytes.len())[..].eq(bytes) }
+
+/// Whether the image is 1.09 where we rely on it. A function we only call is known by 16 bytes from +0x18,
+/// so something else may replace its start; one we replace, and every byte we change, must be exact.
+priv fn lc_known(img: u64, size: u64) -> bool needs { guest.Sys } {
+    size >= LC_IMAGE_BYTES &&
+        lc_has(img + LC_IDLE, LC_IDLE_HEAD) && lc_has(img + LC_CONTINUATION, LC_CONTINUATION_HEAD) &&
+        lc_has(img + LC_PAGE_UPDATE, LC_PAGE_UPDATE_HEAD) && lc_has(img + LC_ADD_ITEM, LC_ADD_ITEM_HEAD) &&
+        lc_has(img + LC_SEARCH, LC_SEARCH_HEAD) &&
+        lc_has(img + LC_GET_FLAG + 0x18, b"\xaf\xc1\x29\xc6\x42\x8d\x04\x06\x4c\x8b\x7f\x38\x49\x8d\x5f\x08") &&
+        lc_has(img + LC_SET_FLAG + 0x18, b"\xc1\x41\x0f\xaf\xca\x29\xce\x42\x8d\x14\x0e\x48\x8b\x4f\x38\x48") &&
+        lc_has(img + LC_RESUME + 0x18, b"\x48\x89\x45\xe8\x83\xbb\x64\x02\0\0\0\x74\x04\x31\xc0\xeb") &&
+        lc_has(img + LC_TEXT + 0x18, b"\xfe\x4c\x8b\x2d\0\xaf\x8f\x03\x49\x8b\x45\0\x48\x89\x45\xd0") &&
+        lc_has(img + LC_LOOKUP + 0x18, b"\x8b\x04\xc6\x31\xc0\x4d\x85\xc0\x74\x79\x45\x31\xdb\x41\x39\x48") &&
+        // The text function takes our repository to our lookup.
+        lc_has(img + LC_TEXT + 0x31, b"\x4c\x8d\x3d") &&
+        guest.r32(img + LC_TEXT + 0x34).to_u64() == LC_REPOSITORY - (LC_TEXT + 0x38) &&
+        guest.r8(img + LC_TEXT + 0x6b) == 0xe8 &&
+        guest.r32(img + LC_TEXT + 0x6c).to_u64() == LC_LOOKUP + 0x1_0000_0000 - (LC_TEXT + 0x70) &&
+        lc_has(img + LC_OK_BOX + 0x18, b"\xc4\x46\x7c\x03\x49\x8b\x04\x24\x48\x89\x45\xd8\xc7\x85\xa0\xed") &&
+        lc_has(img + LC_ALTAR_PAGE + 0x18, b"\x89\xbd\xb0\xeb\xff\xff\x48\x8b\x05\x4b\xd7\x87\x03\x48\x8b\0") &&
+        lc_has(img + LC_ENABLE, b"\x80\x78\x08\0\xb1\x01\x74\x1c\x80\xb8\xf8\x09\0\0\0\x75\x13") &&
+        lc_has(img + 0x1b6_67ac, b"\x0f\x95\xc1\x88\x8d\xa8\xeb\xff\xff") &&
+        lc_has(img + LC_ENABLE2, b"\x80\x78\x08\0\x41\xb6\x01\x74\x1d\x80\xb8\xf8\x09\0\0\0\x75\x14") &&
+        lc_has(img + 0x1b6_666f, b"\x41\x0f\x95\xc6") &&
+        lc_has(img + LC_HANDLER, b"\x80\x78\x08\0\x74\x1b\x80\xb8\xf8\x09\0\0\0\x75\x12") &&
+        guest.r64(img + LC_FN_VTABLE + 0x10) == img + LC_FN_CALL
+}
+
+/// Checks the image, loads the catalog, and changes the game's code. True when all of it worked.
+priv fn lc_change(img: u64, size: u64) -> bool needs { guest.Sys, LcSys, std.sys.Fs } {
+    if !lc_wanted() { return false }
+    if !lc_known(img, size) { lc_log("game code does not match 1.09 (or another mod changed it); disabled"); return false }
+    guest.w64(LC_BASE, img)
+    if !lc_load_catalog() { lc_log("catalog missing or invalid (LocalChalice\\catalog.bin next to the mod); disabled"); return false }
+    // The ways to the originals: the start of each function, and a jump to the rest.
+    let page = guest.Kernel.alloc(0, 0x1000, 0x3000, 4)
+    if page == 0 { return false }
+    guest.w64(LC_ORIGINALS, page)
+    let sites = [LC_IDLE, LC_CONTINUATION, LC_PAGE_UPDATE, LC_ADD_ITEM, LC_SEARCH]
+    let heads: Vec<Vec<u8>> = [LC_IDLE_HEAD[..].to_vec(), LC_CONTINUATION_HEAD[..].to_vec(), LC_PAGE_UPDATE_HEAD[..].to_vec(), LC_ADD_ITEM_HEAD[..].to_vec(), LC_SEARCH_HEAD[..].to_vec()]
+    for i in 0..5 {
+        let n = heads[i].len()
+        guest.put_bytes(page + i * 64, heads[i])
+        guest.put_bytes(page + i * 64 + n, lc_jump(img + sites[i] + n))
+    }
+    // Then the ways to ours.
+    let at = page + 5 * 64
+    let ours = [
+        bridge.put(mut at, bridge.guest_to_host("i", LcOwn.idle().raw()))
+        bridge.put(mut at, bridge.guest_to_host("iiiiii", LcOwn.continuation().raw()))
+        bridge.put(mut at, bridge.guest_to_host("iiiiii", LcOwn.page_update().raw()))
+        bridge.put(mut at, bridge.guest_to_host("iiiiii", LcOwn.add_item().raw()))
+        bridge.put(mut at, bridge.guest_to_host("iiiiii", LcOwn.search().raw()))
+    ]
+    let group = bridge.put(mut at, bridge.guest_to_host("iii", LcOwn.group().raw()))
+    let glyph = bridge.put(mut at, bridge.guest_to_host("iii", LcOwn.glyph().raw()))
+    if !lc_seal(page, 0x1000) || !lc_make_menus(group, glyph) { lc_log("could not prepare the glyph list; disabled"); return false }
+    let ok = true
+    for i in 0..5 { ok = ok && lc_write_code(img + sites[i], lc_jump(ours[i])) }
+    // The menu's items come last: if a write fails, they stay greyed. The handler's jump to the "offline"
+    // notice goes, and the builder's two jumps to "greyed" go to the instruction that says no.
+    ok = ok && lc_write_code(img + LC_HANDLER + 4, b"\x90\x90") && lc_write_code(img + LC_ENABLE + 7, b"\x19") && lc_write_code(img + LC_ENABLE2 + 8, b"\x19")
+    let n = guest.r64(LC_COUNT)
+    lc_log(if ok { "Search by Chalice Glyph enabled offline ($n glyphs)" } else { "could not write the game's code; partially installed ($n glyphs)" })
+    ok
+}
+
+/// lc_prepare without the mutex, for tests.
+@target(os: "windows")
+@c_fn("bb_lc_install")
+pub fn lc_install(img: u64, size: u64) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os, LcSys, std.sys.Host } { if lc_change(img, size) { 1 } else { 0 } } }
+}
+
+/// For a host with its own log and its own way to write code: lines go to `log`, code through `write`.
+@target(os: "windows")
+@c_fn("bb_lc_set_host")
+pub fn lc_set_host(log: u64, write: u64) {
+    provide { std.Unsafe } { guest.w64(LC_HOST_LOG, log); guest.w64(LC_HOST_WRITE, write) }
+}
+
+/// The loader calls it when the image is loaded and patched, before the game runs. A named mutex keeps
+/// another copy of this mod in the process from installing it too.
+@target(os: "windows")
+@c_fn("bb_lc_prepare")
+pub fn lc_prepare(img: u64, size: u64) {
+    provide { std.Unsafe } { provide { guest.Os, LcSys, std.sys.Host } {
+        if guest.r64(LC_CLAIMED) == 0 {
+            guest.Kernel.set_last_error(0)
+            let m = LcWin.mutex(0, 1, guest.wide("Local\\LocalChalice.${LcWin.process_id()}"))
+            let ours = m != 0 && guest.Kernel.last_error() != 183
+            if m != 0 && !ours { let _ = guest.Kernel.close(m) }
+            guest.w64(LC_CLAIMED, if ours { 1 } else { 2 })
+        }
+        if guest.r64(LC_CLAIMED) == 2 { lc_log("another LocalChalice loader of this process has it"); return }
+        let _ = lc_change(img, size)
+    } }
+}
+
+@target(os: "windows")
+pub shareable extern service LcOwn {
+    @c_symbol("bb_lc_prepare") fn prepare() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_lc_install") fn install() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_lc_set_host") fn set_host() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_lc_idle") fn idle() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_lc_continuation") fn continuation() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_lc_page_update") fn page_update() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_lc_add_item") fn add_item() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_lc_search") fn search() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_lc_group") fn group() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_lc_glyph") fn glyph() -> std.ffi.CFn<u64>;
+}
+
+/// The game finds nothing here by name: lc_change writes our functions into its code. C calls only
+/// lc_prepare; the others are for tests.
+pub fn lc_ports() -> Vec<guest.Port> needs { LcOwn } {
+    [
+        guest.Port { name: "lc_prepare", at: LcOwn.prepare().raw() }
+        guest.Port { name: "lc_install", at: LcOwn.install().raw() }
+        guest.Port { name: "lc_set_host", at: LcOwn.set_host().raw() }
+    ]
+}
