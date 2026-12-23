@@ -4,7 +4,7 @@
 /// What an instruction needs and nobody ported is `u.unknown(i)`.
 namespace shader
 
-/// Registers with no vertex, or patches, that a stage before this one made up.
+/// Scratch memory at `offset` is register `vgpr`.
 @derive(Copy) pub struct ScratchReg { pub offset: u32 = 0, pub vgpr: u32 = 0 }
 pub struct TranslateState {
     /// Bytes from the start of the code to the end of the current instruction.
@@ -16,10 +16,24 @@ pub struct TranslateState {
     pub scratch: Vec<ScratchReg> = []
     pub has_fetch: bool = false
     pub fetch: FetchShader = FetchShader {}
+    pub lender: Lender = Lender {}
+}
+/// For tests: the C++'s translation, to put in for instructions nobody ported yet, so that a shader with one of
+/// those still tests all its others. Not in the game: `lengths` is empty.
+pub struct Lender {
+    pub ir: Ir = Ir {}
+    /// How many instructions the prologue and each GCN instruction became.
+    pub lengths: Vec<u32> = []
+    /// The opcodes it was needed for.
+    pub used: Vec<u32> = []
+    /// The current instruction, and where its translation starts in `ir`.
+    priv inst: u32 = 0
+    priv at: u32 = 0
 }
 
 pub fn pass_translate(mut u: Unit) needs { GuestMemory } fails { Missing } {
     u.translate.scratch.clear()
+    u.translate.lender.used.clear()
     u.translate.has_fetch = false
     u.translate.interp = [0; 16]
     u.translate.next_vgpr = u.runtime.num_allocated_vgprs
@@ -31,10 +45,14 @@ pub fn pass_translate(mut u: Unit) needs { GuestMemory } fails { Missing } {
         u.ir.order.push(block)
         u.ir.at(block, NIL)
         u.translate.pc = c.begin
+        let lends = u.translate.lender.lengths.len() > 0
+        if lends { u.translate.lender.at = u.translate.lender.ir.blocks[n].first + if n == 0 { u.translate.lender.lengths[0] } else { 0 } }
         for k in c.first..c.last + 1 {
             let i = u.insts[k]
             u.translate.pc += i.length
+            u.translate.lender.inst = k
             if i.op == gcn.S_SWAPPC_B64 { u.t_fetch(i)? } else { u.t_instruction(i) }
+            if lends { u.translate.lender.at += u.translate.lender.lengths[k + 1] }
         }
         if c.cond != cond.True && c.cond != cond.False {
             let v = u.ir.condition(c.cond)
@@ -52,8 +70,24 @@ pub fn pass_translate(mut u: Unit) needs { GuestMemory } fails { Missing } {
     }
     u.ir.find_post_order(first)
 }
-/// Nobody ported this instruction, or the C++ has none for it either.
-pub fn Unit.unknown(mut u: Unit, i: GcnInst) { u.ir.miss("${gcn.NAME[i.op]}") }
+/// Nobody ported this instruction, or the C++ has none for it either. To be called before anything is emitted for it.
+pub fn Unit.unknown(mut u: Unit, i: GcnInst) {
+    if u.translate.lender.lengths.len() == 0 { u.ir.miss(gcn.NAME[i.op]); return () }
+    if !u.translate.lender.used.contains(i.op) { u.translate.lender.used.push(i.op) }
+    let from = u.translate.lender.at
+    let to = u.ir.insts.len().to_u32()
+    for n in 0..u.translate.lender.lengths[u.translate.lender.inst + 1] {
+        let args: [Value; 6] = [NONE; 6]
+        let count = u.translate.lender.ir.num_args(from + n)
+        for k in 0..count {
+            args[k] = u.translate.lender.ir.arg(from + n, k)
+            // Values stay inside one instruction; between two they go through registers.
+            if args[k].is_inst() { args[k] = val(args[k].inst() - from + to) }
+        }
+        let _ = u.ir.emit(u.translate.lender.ir.insts[from + n].op, args[0..count.to_u64()])
+        u.ir.insts[to + n].flags = u.translate.lender.ir.insts[from + n].flags
+    }
+}
 
 priv fn Unit.t_instruction(mut u: Unit, i: GcnInst) {
     match i.category {

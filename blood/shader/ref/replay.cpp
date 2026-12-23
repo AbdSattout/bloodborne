@@ -16,6 +16,7 @@
 #include "core/emulator_settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/frontend/control_flow_graph.h"
+#include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/motion_varyings.h"
 #include "shader_recompiler/recompiler.h"
@@ -287,11 +288,41 @@ Words InfoWords(const Info& info) {
     return words;
 }
 
+const Profile* current_profile;
+/// How many IR instructions the prologue and each GCN instruction became. With it a test puts the
+/// C++'s translation in place of an instruction Blood does not have yet, and still compares the rest.
+Words Lengths(const StageView& view) {
+    static Pools pools;
+    pools.ReleaseContents();
+    Info info = view.program.info;
+    Gcn::Translator translator{info, view.runtime_info, *current_profile};
+    const auto fresh = [&] { return pools.block_pool.Create(pools.inst_pool); };
+    const auto count = [](const IR::Block* block) {
+        return u32(std::distance(block->begin(), block->end()));
+    };
+    Words w(1 + view.program.ins_list.size());
+    for (const auto& block : view.cfg) {
+        u32 pc = block.begin;
+        for (u32 i = block.begin_index; i <= block.end_index; ++i) {
+            const std::span one{&view.program.ins_list[i], 1};
+            auto* made = fresh();
+            translator.Translate(made, pc, IR::Condition::True, one);
+            pc += one[0].length;
+            w[1 + i] = count(made);
+        }
+    }
+    auto* prologue = fresh();
+    translator.EmitPrologue(prologue);
+    w[0] = count(prologue);
+    return w;
+}
+
 void OnStage(const StageView& view) {
     const u32 stage = u32(view.stage);
     if (view.stage == Stage::Translate) {
         out->file.Add("decode", Decoded(view.program));
         out->file.Add("cfg", Graph(view.cfg));
+        out->file.Add("lengths", Lengths(view));
     }
     if (view.stage == Stage::Discover) {
         out->file.Add("resources", Resources(view.program, *view.resources));
@@ -455,6 +486,7 @@ int main(int argc, char** argv) {
             Info info(HwStage(meta[0]), SwStage(meta[1]),
                       ShaderParams{golden.sections["userdata"].first<16>(), code, meta[2] | u64(meta[3]) << 32});
             info.pgm_base = meta[5] | u64(meta[6]) << 32;
+            current_profile = &profile;
             stage_hook = observed ? OnStage : nullptr;
             pools.ReleaseContents();
             const double start = Now();

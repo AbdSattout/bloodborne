@@ -13,6 +13,7 @@ const NAMES: [str; 29] = ["translate", "clip_distance", "fp64", "ssa", "const_pr
 const SPIRV: u32 = 29
 const DECODE: u32 = 30
 const CFG: u32 = 31
+const AUX: u32 = 32
 
 priv fn say(line: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out("$line\n")? } catch { _ => {} } }
 
@@ -34,7 +35,7 @@ priv fn Bench.group(mut b: Bench, what: str, example: str) {
     for i in 0..b.groups.len() { if b.groups[i].what == what { b.groups[i].count += 1; return () } }
     b.groups.push(Group { what: what.clone(), count: 1, example: example.clone() })
 }
-priv fn stage_name(s: u32) -> str { match s { SPIRV => "spirv", DECODE => "decode", CFG => "cfg", _ => NAMES[s].clone() } }
+priv fn stage_name(s: u32) -> str { match s { SPIRV => "spirv", DECODE => "decode", CFG => "cfg", AUX => "aux", _ => NAMES[s].clone() } }
 
 /// Where two differ first; NIL when nowhere.
 priv fn first_difference(a: [u32], b: [u32]) -> u32 {
@@ -158,6 +159,18 @@ priv fn Bench.front(mut b: Bench, name: str, g: shader.Sections) -> bool needs {
     }
     true
 }
+/// Lets the C++'s translation stand in for instructions nobody ported.
+priv fn Bench.lend(mut b: Bench, g: shader.Sections, r: Recorded) {
+    b.unit.translate.lender.ir.read_image(g.nth(r.ir))
+    b.unit.translate.lender.lengths.clear()
+    for x in g.get("lengths") { b.unit.translate.lender.lengths.push(x) }
+}
+/// A translation with some of the C++'s: the rest has to be right, and every opcode missing is listed.
+priv fn Bench.lent(mut b: Bench, name: str, g: shader.Sections, r: Recorded) needs { std.sys.Stdio } {
+    if !b.same_program(g.nth(r.ir)) { b.note(shader.stage.Translate, name, false); return () }
+    b.tallies[shader.stage.Translate].missing += 1
+    for n in 0..b.unit.translate.lender.used.len() { b.group("translate: ${shader.gcn.NAME[b.unit.translate.lender.used[n]]}", name) }
+}
 /// Each stage on what the C++ left before it.
 priv fn Bench.alone(mut b: Bench, name: str, s: shader.Sections, g: shader.Sections) needs { std.sys.Stdio, shader.GuestMemory } {
     let before: Option<Recorded> = .None
@@ -174,9 +187,11 @@ priv fn Bench.alone(mut b: Bench, name: str, s: shader.Sections, g: shader.Secti
             b.unit.read_between(k, s, g)
             let start = std.perf.now_ns()
             let ran = true
+            if k == shader.stage.Translate { b.lend(g, after) }
             try { b.unit.run(k)? } catch { shader.Missing { what } => { ran = false; b.missed(k, name, what) } }
             b.tallies[k].ns += std.perf.now_ns() - start
-            if ran {
+            if ran && k == shader.stage.Translate && b.unit.translate.lender.used.len() > 0 { b.lent(name, g, after) }
+            else if ran {
                 let ok = b.compare_stage(g, after) && b.compare_between(k, s, g)
                 b.note(k, name, ok)
             }
@@ -213,11 +228,20 @@ priv fn Bench.through(mut b: Bench, name: str, s: shader.Sections, g: shader.Sec
     b.note(SPIRV, name, ok)
     if !ok { b.group("spirv: differs", name) }
 }
+/// The small shaders the pipelines add have no stages.
+priv fn Bench.auxiliary(mut b: Bench, name: str, s: shader.Sections) needs { std.sys.Stdio } {
+    let at: u64 = 0
+    b.unit.runtime = shader.Runtime.read(s.get("runtime"), mut at)
+    let start = std.perf.now_ns()
+    try { shader.emit_auxiliary(mut b.unit, s.get("aux")[0])? } catch { shader.Missing { what } => { b.missed(AUX, name, what); return () } }
+    b.tallies[AUX].ns += std.perf.now_ns() - start
+    b.note(AUX, name, b.same("spirv", b.unit.spirv, s.get("out.spirv")))
+}
 priv fn read_sections(path: str) -> shader.Sections needs { std.sys.Fs } {
     try { shader.Sections.from_words(shader.words_of(std.sys.Fs.read(path)?)) } catch { _ => shader.Sections {} }
 }
 priv fn run(folder: str, only: str, times: u32, mut b: Bench) needs { std.sys.Fs, std.sys.Stdio, shader.GuestMemory } {
-    for _ in 0..32 { b.tallies.push(Tally {}) }
+    for _ in 0..33 { b.tallies.push(Tally {}) }
     let names: Vec<str> = []
     let entries = try { std.sys.Fs.list("$folder/shaders")? } catch { _ => { say("$folder/shaders cannot be read"); return () } }
     for e in entries {
@@ -231,8 +255,8 @@ priv fn run(folder: str, only: str, times: u32, mut b: Bench) needs { std.sys.Fs
     let timed: u32 = 0
     for name in names {
         let s = read_sections("$folder/shaders/$name.shader")
-        // The two small kinds of extra shader have no stages.
-        if s.has("aux") || !s.has("code") { continue }
+        if s.has("aux") { if times == 0 && b.wants(AUX) { b.auxiliary(name, s) }; continue }
+        if !s.has("code") { continue }
         count += 1
         let g = read_sections("$folder/stages/$name.stages")
         b.unit.load(s)
@@ -252,8 +276,8 @@ priv fn run(folder: str, only: str, times: u32, mut b: Bench) needs { std.sys.Fs
     }
     if times > 0 { say("$timed of $count shaders: ${ns / 1000} us, $allocs allocations"); return () }
     say("$count shaders\nstage               equal   differs  missing     no-op       us")
-    for n in 0..32u32 {
-        let k = match n { 0 => DECODE, 1 => CFG, _ => n - 2 }
+    for n in 0..33u32 {
+        let k = match n { 0 => DECODE, 1 => CFG, AUX => AUX, _ => n - 2 }
         let t = b.tallies[k]
         if t.equal + t.different + t.missing == 0 { continue }
         let line = stage_name(k)
