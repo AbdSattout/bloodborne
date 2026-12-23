@@ -11,11 +11,13 @@ example), `guest/*.blood`, `host/port.h`.
 
 1. `runtime/x.blood`: the module. Functions the game or C calls are `@c_fn("bb_x_...")`, each opening
    `provide { std.Unsafe } { provide { guest.Os } { ... } }`. `XOwn` gives their addresses, `x_imports()` lists
-   what the game imports, `x_ports()` what C and C++ still call.
+   what the game imports, `x_ports()` what C and C++ still call. A variable the game imports is an
+   `Import` of `kind: .Data`, machine code it may call as it is one of `kind: .Native`.
 2. `host/ported/runtime_x.c`: a `PORT` line for each function other C code calls, and `PORT_RESOLVE`.
    Its presence takes `src/runtime_x.c` out of the build. Thread-local variables that C still reads
    stay here.
-3. `runtime/all.blood`: add the module to `Own`, `imports()` and `ports()`.
+3. `runtime/all.blood`: add the module to `Own`, `imports()` and `ports()`. What it must do before
+   anything else runs goes into `open()` in `runtime/runtime.blood`.
 4. `tests/x.blood` and its two lines in `tests/main.blood`: a series of calls whose results must be the
    same in Blood and in the original's C.
    What a process can have only once runs each side in a program of its own (`alone` there, `tests/memory.blood`).
@@ -32,6 +34,8 @@ and people look for. Statistics nobody reads may go.
 - Addresses are `u64`. Structures in raw memory are offset constants with `guest.r32(at + F)`.
 - `guest.Os` = Win32 and C functions; put new ones into the module's own `extern service`, or into
   `guest/kernel.blood` if others need them too. Extern services must be `shareable`.
+- `errno_at()` is the address of the thread's guest errno (`*runtime_errno()` in C), `report()` is
+  `runtime_report`, `guest.symbol(nid)` is `runtime_symbol`.
 - `guest.enter(fn, args)` calls the game's code (System V convention) from Blood.
 - A `Vec` or `str` is freed at the end of its scope; memory that outlives a call is `guest.Kernel.calloc`.
 - Hot paths must not allocate: build strings only when they are printed.

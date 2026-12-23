@@ -1,0 +1,179 @@
+/// Exit handlers, guards of statics, module TLS, the variables the game imports, import names, and memory.
+namespace tests
+
+/// What callbacks need to know, at a fixed address as in the loader.
+pub const ROOM: u64 = 0x6_0000_0000
+/// How many values callbacks have noted, then the values.
+const R_COUNT: u64 = ROOM + 0x4000
+const R_VALUES: u64 = ROOM + 0x4008
+
+/// Memory for the callbacks' variables and for guest code. Clears the variables when it is there already.
+pub fn room() needs { Os, std.Unsafe } {
+    let old: u32 = 0
+    if guest.Kernel.alloc(ROOM, 0x2_0000, 0x3000, 0x40) != ROOM && guest.Kernel.protect(ROOM, 0x2_0000, 0x40, mut old) == 0 { guest.halt("no room for the tests") }
+    let _ = guest.Kernel.fill(ROOM, 0, 0x1_0000)
+}
+/// Puts guest code at the `slot`-th place. Returns its address.
+pub fn put_code(slot: u64, code: [u8]) -> u64 needs { Os, std.Unsafe } {
+    let at = ROOM + 0x1_0000 + slot * 256
+    guest.put_bytes(at, code)
+    at
+}
+/// A `@c_fn` with one argument as guest code.
+pub fn as_guest(slot: u64, f: std.ffi.CFn<u64>) -> u64 needs { Os, std.Unsafe } { put_code(slot, bridge.guest_to_host("i", f.raw()).bytes) }
+
+pub fn note_value(v: u64) needs { Os, std.Unsafe } { guest.w64(R_VALUES + guest.add64(R_COUNT, 1) * 8, v) }
+/// The values noted since the last call.
+pub fn noted() -> str needs { Os, std.Unsafe } {
+    let t = ""
+    for i in 0..guest.r64(R_COUNT) { t = "$t ${hex(guest.r64(R_VALUES + i * 8))}" }
+    guest.w64(R_COUNT, 0)
+    t
+}
+
+/// An exit handler: notes its argument. 7 adds another handler.
+@target(os: "windows")
+@c_fn("bb_test_handler")
+pub fn test_handler(v: u64) -> u64 {
+    provide { std.Unsafe } { provide { Os } {
+        note_value(v)
+        if v == 7 { note_value(guest.enter(guest.r64(ROOM), [guest.r64(ROOM + 8), 70, 0])) }
+        0
+    } }
+}
+
+/// Four of these make one static: whoever acquires the guard at `at` counts, slowly.
+@target(os: "windows")
+@c_fn("bb_test_static")
+pub fn test_static(at: u64) -> u64 {
+    provide { std.Unsafe } { provide { Os } {
+        if guest.enter(guest.r64(ROOM + 16), [at]) == 0 { return guest.r64(at + 8) }
+        guest.Kernel.sleep(20)
+        guest.w64(at + 8, guest.r64(at + 8) + 1)
+        let _ = guest.enter(guest.r64(ROOM + 24), [at])
+        guest.r64(at + 8)
+    } }
+}
+
+/// Notes the thread's copy of a module's variable, and changes it.
+@target(os: "windows")
+@c_fn("bb_test_tls")
+pub fn test_tls(index: u64) -> u64 {
+    provide { std.Unsafe } { provide { Os } {
+        let v = guest.enter(guest.r64(ROOM + 32), [index])
+        note_value(guest.r64(v))
+        guest.w64(v, 5)
+        note_value(guest.r64(guest.enter(guest.r64(ROOM + 32), [index])))
+        0
+    } }
+}
+
+@target(os: "windows")
+pub shareable extern service TestOwn {
+    @c_symbol("bb_test_handler") fn handler() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_test_static") fn make_static() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_test_tls") fn tls() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_test_thread") fn thread() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_test_destructor") fn destructor() -> std.ffi.CFn<u64>;
+}
+
+/// Runs guest code on another thread and waits for it.
+fn beside(mut s: Side, code: u64, argument: u64) -> u64 needs { Os, std.Unsafe } {
+    let out = guest.Kernel.calloc(2, 8)
+    let _ = s.call("6UgtwV+0zb4#p#J", [out, 0, code, argument, 0])
+    let _ = s.call("onNY9Byn-W8#p#J", [guest.r64(out), out + 8])
+    guest.r64(out + 8)
+}
+
+pub fn libc(mut s: Side) needs { Os, std.Unsafe } {
+    room()
+    let canary = guest.r64(s.find_data("f7uOxY9mM1U#p#J"))
+    s.note("canary low byte ${canary & 255}, random ${canary != 0}")
+    s.note("marker ${guest.r32(s.find_data("ZT4ODD2Ts9o#libSceLibcInternal"))}, other ${s.find_data("8G2LB+A3rzg#q#q")}")
+    let _ = s.call("bzQExy189ZI#q#q", [])
+
+    // Exit handlers: newest first, by library, and those a handler adds.
+    let handler = as_guest(0, TestOwn.handler())
+    let cxa = s.find("tsvEmnenz48#q#q")
+    guest.w64(ROOM, cxa)
+    guest.w64(ROOM + 8, handler)
+    s.note("atexit none ${hex(s.call("8G2LB+A3rzg#q#q", [0]) & 0xffff_ffff)}, cxa none ${hex(s.call("tsvEmnenz48#q#q", [0, 1, 2]) & 0xffff_ffff)}")
+    for i in 1..200 { if s.call_at(cxa, [handler, i, 100 + i % 3]) & 0xffff_ffff != 0 { s.note("cxa $i failed") } }
+    let _ = s.call("H2e8t5ScQGc#q#q", [101])
+    s.note("finalize 101:${noted()}")
+    let _ = s.call("H2e8t5ScQGc#q#q", [101])
+    s.note("again:${noted()}")
+    let _ = s.call("H2e8t5ScQGc#q#q", [0])
+    s.note("all:${noted()}")
+    // atexit's handler has no argument: this one notes that it ran.
+    let plain: Vec<u8> = []
+    // mov edi, 0xab; mov rax, handler; jmp rax
+    for b in b"\xbf\xab\x00\x00\x00\x48\xb8" { plain.push(b) }
+    for i in 0..8 { plain.push(((handler >> (i * 8)) & 255).to_u8()) }
+    for b in b"\xff\xe0" { plain.push(b) }
+    s.note("atexit ${s.call("8G2LB+A3rzg#q#q", [put_code(1, plain)]) & 0xffff_ffff}")
+    let _ = s.call("H2e8t5ScQGc#q#q", [0])
+    s.note("plain:${noted()}")
+
+    // Guards.
+    let g = guest.Kernel.calloc(4, 8)
+    let acquire = s.find("3GPpjQdAMTw#q#q")
+    s.note("acquire ${s.call_at(acquire, [g]) & 0xffff_ffff}, byte ${guest.r8(g)}, held ${guest.r32(g + 4) != 0}")
+    let _ = s.call("2emaaluWzUw#q#q", [g])
+    s.note("aborted ${guest.r64(g)}, acquire ${s.call_at(acquire, [g]) & 0xffff_ffff}")
+    let _ = s.call("9rAeANT2tyE#q#q", [g])
+    s.note("released ${guest.r64(g)}, acquire ${s.call_at(acquire, [g]) & 0xffff_ffff}")
+    guest.w64(ROOM + 16, acquire)
+    guest.w64(ROOM + 24, s.find("9rAeANT2tyE#q#q"))
+    let make = as_guest(2, TestOwn.make_static())
+    let threads = guest.Kernel.calloc(8, 8)
+    for i in 0..4 { let _ = s.call("6UgtwV+0zb4#p#J", [threads + i * 8, 0, make, g + 16, 0]) }
+    for i in 0..4 {
+        let _ = s.call("onNY9Byn-W8#p#J", [guest.r64(threads + i * 8), threads + 32])
+        s.note("static made ${guest.r64(threads + 32)}")
+    }
+
+    // TLS of a linked module: its bytes, then zeros, for each thread its own.
+    let data = guest.Kernel.calloc(4, 8)
+    guest.w64(data, 0x1122_3344_5566_7788)
+    guest.w64(data + 8, 0x99)
+    if s.blood { runtime.set_module_tls(3, data, 9, 64) } else { let _ = s.host("runtime_set_module_tls", [3, data, 9, 64]) }
+    let index = guest.Kernel.calloc(2, 8)
+    guest.w64(index, 3)
+    guest.w64(ROOM + 32, s.find("vNe1w4diLCs#p#J"))
+    let tls = as_guest(3, TestOwn.tls())
+    for offset in [0u64, 8, 56] {
+        guest.w64(index + 8, offset)
+        let _ = s.call_at(tls, [index])
+        let _ = beside(mut s, tls, index)
+        let _ = s.call_at(tls, [index])
+        s.note("tls $offset:${noted()}")
+    }
+
+    if s.blood { runtime.set_procparam(0x1234) } else { let _ = s.host("runtime_set_procparam", [0x1234]) }
+    s.note("procparam ${hex(s.call("959qrazPIrg#p#J", []))}")
+    let _ = s.call("p5EcQeEeJAE#p#J", [data])
+
+    // Memory.
+    let a = guest.Kernel.calloc(1, 64)
+    let b = guest.Kernel.calloc(1, 64)
+    s.note("memset ${s.call("8zTFvBIAIN8#q#q", [a, 0x141, 5]) == a} ${guest.text(a)}")
+    s.note("strlen ${s.call("j4ViWNHEgww#q#q", [a])}")
+    guest.put_bytes(a, b"0123456789\0")
+    s.note("memcpy ${s.call("Q3VBxCXhUHs#q#q", [b, a, 11]) == b} ${guest.text(b)}")
+    s.note("memmove ${s.call("+P6FRGH4LfA#q#q", [b + 2, b, 8]) == b + 2} ${guest.text(b)}")
+    for n in 0..5 { s.note("memcmp ${hex(s.call("DfivPArhucg#q#q", [a, b, n]) & 0xffff_ffff)} ${hex(s.call("DfivPArhucg#q#q", [b, a, n]) & 0xffff_ffff)}") }
+
+    // Import names, and the C modules' tables.
+    for nid in ["bzQExy189ZI#q#q", "188x57JYp0g#p#J", "aI+OeCz8xrQ#p#J", "ZT4ODD2Ts9o#libSceLibcInternal", "bzQExy189ZI", "", "none#q#q"] {
+        let at = s.host("runtime_symbol", [guest.cstr(nid)])
+        s.note("symbol $nid: ${if at == 0 { "none" } else { guest.text(at) }}")
+    }
+    let table = guest.Kernel.calloc(4, 8)
+    guest.w64(table, guest.cstr("atexit"))
+    guest.w64(table + 8, 11)
+    guest.w64(table + 16, guest.cstr("_init_env"))
+    guest.w64(table + 24, 22)
+    for n in 0..3 { s.note("lookup $n ${s.host("runtime_lookup", [table, n, guest.cstr("bzQExy189ZI#q#q")])}") }
+    s.note("lookup none ${s.host("runtime_lookup", [table, 2, guest.cstr("none#q#q")])}")
+}

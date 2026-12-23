@@ -1,0 +1,711 @@
+/// Guest threads on host threads, their attributes, the guest's errno, and what each thread has of its own.
+/// Each guest thread owns a FreeBSD-style thread control block (TCB) with its static TLS below it. The game
+/// finds it with `mov rax, gs:[tcb_offset()]`, which the loader patches into its code. Priorities and
+/// affinities are recorded; of the priorities only FMOD's change something. A thread's record is never
+/// freed, so its handle stays valid to ask about.
+/// Replaces src/runtime_thread.c.
+namespace runtime
+
+const THREAD: u64 = guest.V_THREAD
+/// Guards the two lists, and who joins or detaches.
+const THREAD_LOCK: u64 = THREAD
+const THREAD_ATTRS: u64 = THREAD + 8
+const THREAD_ALL: u64 = THREAD + 16
+/// The eboot's TLS segment.
+const TLS_DATA: u64 = THREAD + 24
+const TLS_FILESZ: u64 = THREAD + 32
+const TLS_MEMSZ: u64 = THREAD + 40
+const TLS_ALIGN: u64 = THREAD + 48
+/// Offsets from `gs` of two of the thread's TLS slots: the guest's TCB, and what `me` returns.
+const TCB_SLOT: u64 = THREAD + 56
+const ME_SLOT: u64 = THREAD + 64
+/// Machine code, see `bridge.run`.
+const THREAD_RUN: u64 = THREAD + 72
+const THREAD_EXIT: u64 = THREAD + 80
+const THREAD_EXIT_HOST: u64 = THREAD + 88
+const THREAD_CREATED: u64 = THREAD + 96
+const THREAD_EXITED: u64 = THREAD + 104
+const THREAD_JOINED: u64 = THREAD + 112
+const THREAD_PRIORITY: u64 = THREAD + 120
+/// The dynamic thread vector of a program with static TLS only: three zero words.
+const THREAD_DTV: u64 = THREAD + 128
+/// "posix": the name of a thread that got none.
+const POSIX_NAME: u64 = THREAD + 152
+
+const MIN_STACK: u64 = 0x1_0000
+const DEFAULT_STACK: u64 = 0x10_0000
+/// For the host functions a guest thread calls.
+const STACK_MARGIN: u64 = 0x4_0000
+
+// Attributes.
+const A_DETACHED: u64 = 0
+const A_POLICY: u64 = 4
+const A_PRIO: u64 = 8
+const A_INHERIT: u64 = 12
+const A_STACK: u64 = 16
+const A_GUARD: u64 = 24
+const A_AFFINITY: u64 = 32
+const A_NEXT: u64 = 40
+const A_BYTES: u64 = 48
+// A thread; its address is the guest's handle. Its attributes come first.
+const T_TCB: u64 = 48
+const T_HANDLE: u64 = 56
+const T_ENTRY: u64 = 64
+const T_ARGUMENT: u64 = 72
+const T_RESULT: u64 = 80
+const T_NAME: u64 = 88
+const T_NAME_BYTES: u64 = 32
+const T_JOINED: u64 = 120
+/// The host started it: the guest can neither join nor end it.
+const T_HOST: u64 = 124
+/// The stack address to leave to, and whether the thread left that way.
+const T_FRAME: u64 = 128
+const T_LEFT: u64 = 136
+const T_NEXT: u64 = 144
+const T_BYTES: u64 = 152
+// What a thread has of its own, from the first time it asks. Never freed, like its TLS blocks.
+const M_THREAD: u64 = 0
+const M_ERRNO: u64 = 8
+/// Module TLS blocks by module id, see `tls_get_addr`.
+const M_BLOCKS: u64 = 16
+const M_BYTES: u64 = 16 + TLS_MODULES * 8
+
+@target(os: "windows")
+pub shareable extern service ThreadOs {
+    fn create(sec: u64, stack: u64, start: u64, argument: u64, flags: u32, id: u64) -> u64 = "CreateThread";
+    fn resume(thread: u64) -> u32 = "ResumeThread";
+    fn describe(thread: u64, @ptr name: [u16]) -> i32 = "SetThreadDescription";
+    fn set_priority(thread: u64, priority: i32) -> i32 = "SetThreadPriority";
+    fn aligned_malloc(bytes: u64, align: u64) -> u64 = "_aligned_malloc";
+    @c_symbol("runtime_thread_keys_cleanup") fn keys_cleanup() -> std.ffi.CFn<u64>;
+    @indirect fn run(fp: u64, entry: u64, argument: u64, frame: u64) -> u64;
+}
+const THIS_THREAD: u64 = 0xffff_ffff_ffff_fffe
+
+/// Once, before any thread of the guest's or the C side's.
+priv fn thread_open() needs { guest.Sys, ThreadOwn } {
+    for at in [TCB_SLOT, ME_SLOT] {
+        let slot = guest.Kernel.tls_new()
+        // Slots from 64 on are not in the thread information block.
+        if slot >= 64 { guest.halt("no TEB TLS slot below 64 (got $slot)") }
+        guest.w64(at, 0x1480 + slot.to_u64() * 8)
+    }
+    guest.w64(TLS_ALIGN, 16)
+    guest.put_bytes(POSIX_NAME, b"posix\0")
+    let off = match guest.env("BB_THREAD_PRIORITY") { .Some(v) => v.starts_with("0"), .None => false }
+    guest.w64(THREAD_PRIORITY, if off { 0 } else { 1 })
+    let run = bridge.run(ThreadOwn.leave().raw())
+    let at = guest.Kernel.alloc(0, 0x1000, 0x3000, 4)
+    guest.put_bytes(at, run.code.bytes)
+    let old: u32 = 0
+    if guest.Kernel.protect(at, 0x1000, 0x20, mut old) == 0 { guest.halt("cannot place the threads' code") }
+    guest.w64(THREAD_RUN, at)
+    guest.w64(THREAD_EXIT, at + run.leave_guest)
+    guest.w64(THREAD_EXIT_HOST, at + run.leave_host)
+}
+
+/// Where the guest's code finds its TCB, from `gs`.
+pub fn tcb_offset() -> u64 needs { std.Unsafe } { guest.r64(TCB_SLOT) }
+
+pub fn set_main_tls(data: u64, filesz: u64, memsz: u64, align: u64) needs { std.Unsafe } {
+    guest.w64(TLS_DATA, data)
+    guest.w64(TLS_FILESZ, filesz)
+    guest.w64(TLS_MEMSZ, memsz)
+    guest.w64(TLS_ALIGN, if align == 0 { 16 } else { align })
+}
+
+/// The calling thread's own variables (`M_...`).
+priv fn me() -> u64 needs { guest.Sys } {
+    let at = guest.gs(guest.r64(ME_SLOT))
+    if at != 0 { return at }
+    at = guest.Kernel.calloc(1, M_BYTES)
+    if at == 0 { guest.halt("cannot allocate a thread's variables") }
+    guest.set_gs(guest.r64(ME_SLOT), at)
+    at
+}
+
+/// The address of the calling thread's guest errno, an i32 with FreeBSD's values.
+pub fn errno_at() -> u64 needs { guest.Sys } { me() + M_ERRNO }
+
+/// Builds the calling thread's TCB and static TLS.
+priv fn attach(t: u64) needs { guest.Sys, ThreadOs } {
+    let align = guest.r64(TLS_ALIGN)
+    let below = (guest.r64(TLS_MEMSZ) + align - 1) / align * align
+    let block = ThreadOs.aligned_malloc((below + 256 + 63) / 64 * 64, 64)
+    if block == 0 { guest.halt("cannot allocate guest TLS") }
+    let _ = guest.Kernel.fill(block, 0, below + 256)
+    let _ = guest.Kernel.copy(block, guest.r64(TLS_DATA), guest.r64(TLS_FILESZ))
+    let tcb = block + below
+    guest.w64(tcb, tcb)
+    guest.w64(tcb + 8, THREAD_DTV)
+    guest.w64(tcb + 16, t)
+    guest.w64(t + T_TCB, tcb)
+    guest.w64(me() + M_THREAD, t)
+    guest.set_gs(guest.r64(TCB_SLOT), tcb)
+}
+
+priv fn thread_new() -> u64 needs { guest.Sys } {
+    let t = guest.Kernel.calloc(1, T_BYTES)
+    if t == 0 { return 0 }
+    guest.w32(t + A_POLICY, 1)
+    guest.w32(t + A_PRIO, 700)
+    guest.w64(t + A_STACK, DEFAULT_STACK)
+    guest.w64(t + A_AFFINITY, 0x7f)
+    t
+}
+
+/// Under the lock.
+priv fn thread_publish(t: u64) needs { std.Unsafe } {
+    guest.w64(t + T_NEXT, guest.r64(THREAD_ALL))
+    guest.w64(THREAD_ALL, t)
+}
+
+priv fn set_name(t: u64, name: u64) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i + 1 < T_NAME_BYTES && guest.r8(name + i) != 0 { guest.w8(t + T_NAME + i, guest.r8(name + i)); i += 1 }
+    guest.w8(t + T_NAME + i, 0)
+}
+
+/// The calling thread's record. A host thread that calls guest code (the main thread, HLE decoders) gets
+/// one, and a TCB, on first use.
+priv fn current() -> u64 needs { guest.Sys, ThreadOs } {
+    let known = guest.r64(me() + M_THREAD)
+    if known != 0 { return known }
+    let t = thread_new()
+    if t == 0 { guest.halt("cannot allocate guest thread") }
+    guest.w32(t + T_HOST, 1)
+    guest.put_bytes(t + T_NAME, b"host\0")
+    attach(t)
+    guest.Kernel.lock(THREAD_LOCK)
+    thread_publish(t)
+    guest.Kernel.unlock(THREAD_LOCK)
+    t
+}
+
+pub fn attach_main() needs { guest.Sys, ThreadOs } { guest.put_bytes(current() + T_NAME, b"main\0") }
+
+@target(os: "windows")
+@c_fn("bb_thread_attach_host")
+pub fn thread_attach_host(name: u64) {
+    provide { std.Unsafe } { provide { guest.Os, ThreadOs } {
+        let t = current()
+        if name != 0 { set_name(t, name) }
+    } }
+}
+
+/// Whether the guest's handle is one. Under the lock.
+priv fn thread_known(handle: u64) -> bool needs { std.Unsafe } {
+    let t = guest.r64(THREAD_ALL)
+    while t != 0 && t != handle { t = guest.r64(t + T_NEXT) }
+    t != 0
+}
+
+/// The attributes at `*slot`, or 0.
+priv fn attr_of(slot: u64) -> u64 needs { guest.Sys } {
+    if slot == 0 { return 0 }
+    let wanted = guest.r64(slot)
+    guest.Kernel.lock(THREAD_LOCK)
+    let a = guest.r64(THREAD_ATTRS)
+    while a != 0 && a != wanted { a = guest.r64(a + A_NEXT) }
+    guest.Kernel.unlock(THREAD_LOCK)
+    a
+}
+
+@target(os: "windows")
+@c_fn("bb_thread_self")
+pub fn thread_self() -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, ThreadOs } { current() } }
+}
+
+@target(os: "windows")
+@c_fn("bb_errno")
+pub fn thread_errno() -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } { errno_at() } }
+}
+
+priv fn thread_attr_new(out: u64) -> u32 needs { guest.Sys } {
+    if out == 0 { return kernel_error(22) }
+    let a = guest.Kernel.calloc(1, A_BYTES)
+    if a == 0 { return kernel_error(12) }
+    guest.w32(a + A_POLICY, 1)
+    guest.w32(a + A_PRIO, 700)
+    guest.w32(a + A_INHERIT, 4)
+    guest.w64(a + A_STACK, DEFAULT_STACK)
+    guest.w64(a + A_GUARD, 4096)
+    guest.w64(a + A_AFFINITY, 0x7f)
+    guest.Kernel.lock(THREAD_LOCK)
+    guest.w64(a + A_NEXT, guest.r64(THREAD_ATTRS))
+    guest.w64(THREAD_ATTRS, a)
+    guest.Kernel.unlock(THREAD_LOCK)
+    guest.w64(out, a)
+    0
+}
+
+@target(os: "windows")
+@c_fn("bb_attr_init")
+pub fn attr_init(out: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { thread_attr_new(out) } } }
+
+@target(os: "windows")
+@c_fn("bb_posix_attr_init")
+pub fn posix_attr_init(out: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { posix(thread_attr_new(out)) } } }
+
+priv fn attr_free(slot: u64) -> u32 needs { guest.Sys } {
+    if slot == 0 { return kernel_error(22) }
+    let a = guest.r64(slot)
+    guest.Kernel.lock(THREAD_LOCK)
+    let link = THREAD_ATTRS
+    while guest.r64(link) != 0 && guest.r64(link) != a { link = guest.r64(link) + A_NEXT }
+    let known = guest.r64(link) != 0
+    if known { guest.w64(link, guest.r64(a + A_NEXT)) }
+    guest.Kernel.unlock(THREAD_LOCK)
+    if !known { return kernel_error(22) }
+    guest.Kernel.free(a)
+    guest.w64(slot, 0)
+    0
+}
+
+@target(os: "windows")
+@c_fn("bb_attr_destroy")
+pub fn attr_destroy(slot: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { attr_free(slot) } } }
+
+@target(os: "windows")
+@c_fn("bb_posix_attr_destroy")
+pub fn posix_attr_destroy(slot: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { posix(attr_free(slot)) } } }
+
+/// Copies a thread's attributes.
+@target(os: "windows")
+@c_fn("bb_attr_get")
+pub fn attr_get(thread: u64, slot: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let a = attr_of(slot)
+        if a == 0 || thread == 0 { return kernel_error(22) }
+        thread_take(thread, 0, a, A_NEXT)
+    } }
+}
+
+/// Writes a 32-bit attribute if its value is `good`.
+priv fn attr_put(slot: u64, field: u64, value: u32, good: bool) -> u32 needs { guest.Sys } {
+    let a = attr_of(slot)
+    if a == 0 || !good { return kernel_error(22) }
+    guest.w32(a + field, value)
+    0
+}
+
+priv fn attr_put_wide(slot: u64, field: u64, value: u64, good: bool) -> u32 needs { guest.Sys } {
+    let a = attr_of(slot)
+    if a == 0 || !good { return kernel_error(22) }
+    guest.w64(a + field, value)
+    0
+}
+
+priv fn attr_take(slot: u64, field: u64, out: u64, bytes: u64) -> u32 needs { guest.Sys } {
+    let a = attr_of(slot)
+    if a == 0 || out == 0 { return kernel_error(22) }
+    let _ = guest.Kernel.copy(out, a + field, bytes)
+    0
+}
+
+priv fn attr_param(slot: u64, param: u64) -> u32 needs { guest.Sys } {
+    attr_put(slot, A_PRIO, if param == 0 { 0 } else { guest.r32(param) }, param != 0)
+}
+
+@target(os: "windows")
+@c_fn("bb_attr_set_stack")
+pub fn attr_set_stack(slot: u64, size: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { attr_put_wide(slot, A_STACK, size, size >= 16384) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_posix_attr_set_stack")
+pub fn posix_attr_set_stack(slot: u64, size: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { posix(attr_put_wide(slot, A_STACK, size, size >= 16384)) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_attr_get_stack")
+pub fn attr_get_stack(slot: u64, out: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { attr_take(slot, A_STACK, out, 8) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_attr_set_detach")
+pub fn attr_set_detach(slot: u64, state: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { attr_put(slot, A_DETACHED, state, state <= 1) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_posix_attr_set_detach")
+pub fn posix_attr_set_detach(slot: u64, state: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { posix(attr_put(slot, A_DETACHED, state, state <= 1)) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_attr_get_detach")
+pub fn attr_get_detach(slot: u64, out: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { attr_take(slot, A_DETACHED, out, 4) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_attr_set_policy")
+pub fn attr_set_policy(slot: u64, policy: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { attr_put(slot, A_POLICY, policy, policy >= 1 && policy <= 3) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_attr_set_inherit")
+pub fn attr_set_inherit(slot: u64, inherit: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { attr_put(slot, A_INHERIT, inherit, inherit == 0 || inherit == 4) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_attr_set_param")
+pub fn attr_set_param(slot: u64, param: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { attr_param(slot, param) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_posix_attr_set_param")
+pub fn posix_attr_set_param(slot: u64, param: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { posix(attr_param(slot, param)) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_attr_get_param")
+pub fn attr_get_param(slot: u64, param: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { attr_take(slot, A_PRIO, param, 4) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_attr_set_affinity")
+pub fn attr_set_affinity(slot: u64, mask: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { attr_put_wide(slot, A_AFFINITY, mask, true) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_attr_get_affinity")
+pub fn attr_get_affinity(slot: u64, mask: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { attr_take(slot, A_AFFINITY, mask, 8) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_attr_set_guard")
+pub fn attr_set_guard(slot: u64, size: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { attr_put_wide(slot, A_GUARD, size, true) } }
+}
+
+/// Names this host thread for debuggers and the hang report: the first 15 bytes, as in the original.
+priv fn show_name(t: u64) needs { guest.Sys, ThreadOs } {
+    let n = std.num.min(guest.Kernel.strlen(t + T_NAME), 15)
+    let _ = ThreadOs.describe(THIS_THREAD, guest.wide(std.text.from_utf8_lossy(guest.bytes(t + T_NAME, n).view_of())))
+}
+
+/// Guest priorities run from 256, the highest, to 767. The game's are 700 except FMOD's (256 to 265), whose
+/// mixer and output threads crackle when other threads delay them. BB_THREAD_PRIORITY=0 turns it off.
+priv fn show_priority(prio: i32) needs { guest.Sys, ThreadOs } {
+    if prio < 400 && guest.r64(THREAD_PRIORITY) != 0 { let _ = ThreadOs.set_priority(THIS_THREAD, 2) }
+}
+
+@target(os: "windows")
+@c_fn("bb_thread_start")
+pub fn thread_start(t: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, ThreadOs } {
+        attach(t)
+        show_name(t)
+        show_priority(guest.ri32(t + A_PRIO))
+        let code = guest.r64(THREAD_RUN)
+        let result = ThreadOs.run(code, guest.r64(t + T_ENTRY), guest.r64(t + T_ARGUMENT), t + T_FRAME)
+        if guest.r32(t + T_LEFT) == 0 { guest.w64(t + T_RESULT, result) }
+        // The keys' destructors are guest code and may leave too; the others still run then.
+        while true {
+            guest.w32(t + T_LEFT, 0)
+            let _ = ThreadOs.run(code, ThreadOs.keys_cleanup().raw(), 0, t + T_FRAME)
+            if guest.r32(t + T_LEFT) == 0 { break }
+        }
+        let _ = guest.add64(THREAD_EXITED, 1)
+    } }
+    0
+}
+
+/// `bridge.run`'s `leave`: notes the thread's result and says where to go.
+@target(os: "windows")
+@c_fn("bb_thread_leave")
+pub fn thread_leave(value: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, ThreadOs } {
+        let t = current()
+        if guest.r32(t + T_HOST) != 0 { guest.halt("pthread_exit on host-owned/main thread") }
+        guest.w64(t + T_RESULT, value)
+        guest.w32(t + T_LEFT, 1)
+        guest.r64(t + T_FRAME)
+    } }
+}
+
+priv fn thread_make(out: u64, slot: u64, entry: u64, argument: u64, name: u64) -> u32 needs { guest.Sys, ThreadOs, ThreadOwn } {
+    if out == 0 || entry == 0 { return kernel_error(22) }
+    let a = attr_of(slot)
+    if slot != 0 && a == 0 { return kernel_error(22) }
+    let t = thread_new()
+    if t == 0 { return kernel_error(12) }
+    if a != 0 { let _ = guest.Kernel.copy(t, a, A_NEXT) }
+    guest.w64(t + T_ENTRY, entry)
+    guest.w64(t + T_ARGUMENT, argument)
+    if name != 0 { set_name(t, name) } else { guest.put_bytes(t + T_NAME, b"guest\0") }
+    // Windows places the stack, low because the loader turned high-entropy ASLR off, and commits all of
+    // it: guest code has no stack probes and would step over the guard page.
+    let stack = std.num.max(guest.r64(t + A_STACK), MIN_STACK)
+    let handle = ThreadOs.create(0, stack.wrapping_add(STACK_MARGIN), ThreadOwn.start().raw(), t, 4, 0)
+    if handle == 0 { guest.halt("cannot create a thread: error ${guest.Kernel.last_error()}") }
+    guest.w64(t + T_HANDLE, handle)
+    guest.say("Runtime: guest thread '${guest.text(t + T_NAME)}' created (stack=$stack, prio=${guest.ri32(t + A_PRIO)})")
+    // It starts once everybody can know it, and nobody joins or detaches it before that.
+    guest.Kernel.lock(THREAD_LOCK)
+    defer guest.Kernel.unlock(THREAD_LOCK)
+    thread_publish(t)
+    bump(THREAD_CREATED)
+    guest.w64(out, t)
+    let _ = ThreadOs.resume(handle)
+    if guest.r32(t + A_DETACHED) != 0 { let _ = guest.Kernel.close(handle) }
+    0
+}
+
+@target(os: "windows")
+@c_fn("bb_thread_create")
+pub fn thread_create(out: u64, slot: u64, entry: u64, argument: u64, name: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, ThreadOs, ThreadOwn } { thread_make(out, slot, entry, argument, name) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_posix_thread_create_name")
+pub fn posix_thread_create_name(out: u64, slot: u64, entry: u64, argument: u64, name: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, ThreadOs, ThreadOwn } { posix(thread_make(out, slot, entry, argument, name)) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_posix_thread_create")
+pub fn posix_thread_create(out: u64, slot: u64, entry: u64, argument: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, ThreadOs, ThreadOwn } { posix(thread_make(out, slot, entry, argument, POSIX_NAME)) } }
+}
+
+/// Guest threads for host libraries: the network's threads call the game's callbacks.
+@target(os: "windows")
+@c_fn("bb_thread_spawn")
+pub fn thread_spawn(out: u64, entry: u64, argument: u64, stack: u64, name: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, ThreadOs, ThreadOwn } {
+        let slot = guest.Kernel.calloc(1, 8)
+        let r = thread_attr_new(slot)
+        if r == 0 && stack != 0 { r = attr_put_wide(slot, A_STACK, stack, stack >= 16384) }
+        if r == 0 { r = thread_make(out, slot, entry, argument, name) }
+        let _ = attr_free(slot)
+        guest.Kernel.free(slot)
+        posix(r)
+    } }
+}
+
+/// Makes the calling thread the one that joins `t`.
+priv fn thread_claim(t: u64) -> u32 needs { guest.Sys } {
+    guest.Kernel.lock(THREAD_LOCK)
+    defer guest.Kernel.unlock(THREAD_LOCK)
+    if !thread_known(t) || guest.r32(t + T_HOST) != 0 { return kernel_error(3) }
+    if t == guest.r64(me() + M_THREAD) { return kernel_error(11) }
+    if guest.r32(t + A_DETACHED) != 0 || guest.r32(t + T_JOINED) != 0 { return kernel_error(22) }
+    guest.w32(t + T_JOINED, 1)
+    0
+}
+
+priv fn thread_wait(t: u64, result: u64) -> u32 needs { guest.Sys } {
+    let r = thread_claim(t)
+    if r != 0 { return r }
+    let handle = guest.r64(t + T_HANDLE)
+    if guest.Kernel.wait(handle, 0xffff_ffff) != 0 { guest.halt("cannot join a thread: error ${guest.Kernel.last_error()}") }
+    let _ = guest.Kernel.close(handle)
+    if result != 0 { guest.w64(result, guest.r64(t + T_RESULT)) }
+    let _ = guest.add64(THREAD_JOINED, 1)
+    0
+}
+
+@target(os: "windows")
+@c_fn("bb_thread_join")
+pub fn thread_join(t: u64, result: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { thread_wait(t, result) } } }
+
+@target(os: "windows")
+@c_fn("bb_posix_thread_join")
+pub fn posix_thread_join(t: u64, result: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { posix(thread_wait(t, result)) } } }
+
+@target(os: "windows")
+@c_fn("bb_thread_detach")
+pub fn thread_detach(t: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        guest.Kernel.lock(THREAD_LOCK)
+        defer guest.Kernel.unlock(THREAD_LOCK)
+        if !thread_known(t) { return kernel_error(3) }
+        if guest.r32(t + A_DETACHED) != 0 { return kernel_error(22) }
+        guest.w32(t + A_DETACHED, 1)
+        // The thread that joins it closes the handle.
+        if guest.r32(t + T_HOST) == 0 && guest.r32(t + T_JOINED) == 0 { let _ = guest.Kernel.close(guest.r64(t + T_HANDLE)) }
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_thread_yield")
+pub fn thread_yield() -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { guest.Kernel.sleep(0) } }
+    0
+}
+
+/// Copies `bytes` of a thread's record to `out`.
+priv fn thread_take(t: u64, field: u64, out: u64, bytes: u64) -> u32 needs { guest.Sys } {
+    guest.Kernel.lock(THREAD_LOCK)
+    defer guest.Kernel.unlock(THREAD_LOCK)
+    if !thread_known(t) { return kernel_error(3) }
+    if out == 0 { return kernel_error(22) }
+    let _ = guest.Kernel.copy(out, t + field, bytes)
+    0
+}
+
+@target(os: "windows")
+@c_fn("bb_thread_get_prio")
+pub fn thread_get_prio(t: u64, prio: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { thread_take(t, A_PRIO, prio, 4) } } }
+
+@target(os: "windows")
+@c_fn("bb_thread_get_affinity")
+pub fn thread_get_affinity(t: u64, mask: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { thread_take(t, A_AFFINITY, mask, 8) } } }
+
+@target(os: "windows")
+@c_fn("bb_thread_set_prio")
+pub fn thread_set_prio(t: u64, prio: i32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, ThreadOs } {
+        guest.Kernel.lock(THREAD_LOCK)
+        defer guest.Kernel.unlock(THREAD_LOCK)
+        if !thread_known(t) { return kernel_error(3) }
+        guest.wi32(t + A_PRIO, prio)
+        if t == guest.r64(me() + M_THREAD) { show_priority(prio) }
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_thread_set_affinity")
+pub fn thread_set_affinity(t: u64, mask: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        guest.Kernel.lock(THREAD_LOCK)
+        defer guest.Kernel.unlock(THREAD_LOCK)
+        if !thread_known(t) { return kernel_error(3) }
+        guest.w64(t + A_AFFINITY, mask)
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_thread_rename")
+pub fn thread_rename(t: u64, name: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, ThreadOs } {
+        guest.Kernel.lock(THREAD_LOCK)
+        defer guest.Kernel.unlock(THREAD_LOCK)
+        if !thread_known(t) { return kernel_error(3) }
+        if name == 0 { return kernel_error(22) }
+        set_name(t, name)
+        if t == guest.r64(me() + M_THREAD) { show_name(t) }
+        0
+    } }
+}
+
+@c_fn("bb_thread_equal")
+pub fn thread_equal(a: u64, b: u64) -> u32 { if a == b { 1 } else { 0 } }
+
+priv fn thread_report() needs { guest.Sys } {
+    guest.say("Runtime: guest threads created=${guest.r64(THREAD_CREATED)}, exited=${guest.r64(THREAD_EXITED)}, joined=${guest.r64(THREAD_JOINED)}")
+}
+
+@target(os: "windows")
+pub shareable extern service ThreadOwn {
+    @c_symbol("bb_thread_start") fn start() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_thread_leave") fn leave() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_thread_attach_host") fn attach_host() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_thread_spawn") fn spawn() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_thread_self") fn this() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_errno") fn errno() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_attr_init") fn attr_init() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_attr_destroy") fn attr_destroy() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_attr_get") fn attr_get() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_attr_set_stack") fn attr_set_stack() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_attr_get_stack") fn attr_get_stack() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_attr_set_detach") fn attr_set_detach() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_attr_get_detach") fn attr_get_detach() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_attr_set_policy") fn attr_set_policy() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_attr_set_inherit") fn attr_set_inherit() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_attr_set_param") fn attr_set_param() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_attr_get_param") fn attr_get_param() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_attr_set_affinity") fn attr_set_affinity() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_attr_get_affinity") fn attr_get_affinity() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_attr_set_guard") fn attr_set_guard() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_attr_init") fn posix_attr_init() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_attr_destroy") fn posix_attr_destroy() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_attr_set_stack") fn posix_attr_set_stack() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_attr_set_detach") fn posix_attr_set_detach() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_attr_set_param") fn posix_attr_set_param() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_thread_create") fn create() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_thread_join") fn join() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_thread_detach") fn detach() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_thread_yield") fn yield() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_thread_get_prio") fn get_prio() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_thread_set_prio") fn set_prio() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_thread_get_affinity") fn get_affinity() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_thread_set_affinity") fn set_affinity() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_thread_rename") fn rename() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_thread_equal") fn equal() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_thread_create") fn posix_create() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_thread_create_name") fn posix_create_name() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_thread_join") fn posix_join() -> std.ffi.CFn<u64>;
+}
+
+pub fn thread_imports() -> Vec<guest.Import> needs { ThreadOwn, std.Unsafe } {
+    [
+        guest.Import { name: "aI+OeCz8xrQ#p#J", sig: "", at: ThreadOwn.this().raw() }
+        guest.Import { name: "EotR8a3ASf4#I#J", sig: "", at: ThreadOwn.this().raw() }
+        guest.Import { name: "9BcDykPmo1I#p#J", sig: "", at: ThreadOwn.errno().raw() }
+        guest.Import { name: "nsYoNRywwNg#p#J", sig: "i", at: ThreadOwn.attr_init().raw() }
+        guest.Import { name: "62KCwEMmzcM#p#J", sig: "i", at: ThreadOwn.attr_destroy().raw() }
+        guest.Import { name: "x1X76arYMxU#p#J", sig: "ii", at: ThreadOwn.attr_get().raw() }
+        guest.Import { name: "UTXzJbWhhTE#p#J", sig: "ii", at: ThreadOwn.attr_set_stack().raw() }
+        guest.Import { name: "-fA+7ZlGDQs#p#J", sig: "ii", at: ThreadOwn.attr_get_stack().raw() }
+        guest.Import { name: "-Wreprtu0Qs#p#J", sig: "ii", at: ThreadOwn.attr_set_detach().raw() }
+        guest.Import { name: "JaRMy+QcpeU#p#J", sig: "ii", at: ThreadOwn.attr_get_detach().raw() }
+        guest.Import { name: "4+h9EzwKF4I#p#J", sig: "ii", at: ThreadOwn.attr_set_policy().raw() }
+        guest.Import { name: "eXbUSpEaTsA#p#J", sig: "ii", at: ThreadOwn.attr_set_inherit().raw() }
+        guest.Import { name: "DzES9hQF4f4#p#J", sig: "ii", at: ThreadOwn.attr_set_param().raw() }
+        guest.Import { name: "FXPWHNk8Of0#p#J", sig: "ii", at: ThreadOwn.attr_get_param().raw() }
+        guest.Import { name: "3qxgM4ezETA#p#J", sig: "ii", at: ThreadOwn.attr_set_affinity().raw() }
+        guest.Import { name: "8+s5BzZjxSg#p#J", sig: "ii", at: ThreadOwn.attr_get_affinity().raw() }
+        guest.Import { name: "El+cQ20DynU#p#J", sig: "ii", at: ThreadOwn.attr_set_guard().raw() }
+        guest.Import { name: "6UgtwV+0zb4#p#J", sig: "iiiii", at: ThreadOwn.create().raw() }
+        guest.Import { name: "onNY9Byn-W8#p#J", sig: "ii", at: ThreadOwn.join().raw() }
+        guest.Import { name: "4qGrR6eoP9Y#p#J", sig: "i", at: ThreadOwn.detach().raw() }
+        guest.Import { name: "3kg7rT0NQIs#p#J", at: guest.r64(THREAD_EXIT), kind: .Native }
+        guest.Import { name: "T72hz6ffq08#p#J", sig: "", at: ThreadOwn.yield().raw() }
+        guest.Import { name: "1tKyG7RlMJo#p#J", sig: "ii", at: ThreadOwn.get_prio().raw() }
+        guest.Import { name: "W0Hpm2X0uPE#p#J", sig: "ii", at: ThreadOwn.set_prio().raw() }
+        guest.Import { name: "rcrVFJsQWRY#p#J", sig: "ii", at: ThreadOwn.get_affinity().raw() }
+        guest.Import { name: "bt3CTBKmGyI#p#J", sig: "ii", at: ThreadOwn.set_affinity().raw() }
+        guest.Import { name: "GBUY7ywdULE#p#J", sig: "ii", at: ThreadOwn.rename().raw() }
+        guest.Import { name: "3PtV6p3QNX4#p#J", sig: "ii", at: ThreadOwn.equal().raw() }
+        guest.Import { name: "wtkt-teR1so#I#J", sig: "i", at: ThreadOwn.posix_attr_init().raw() }
+        guest.Import { name: "zHchY8ft5pk#I#J", sig: "i", at: ThreadOwn.posix_attr_destroy().raw() }
+        guest.Import { name: "E+tyo3lp5Lw#I#J", sig: "ii", at: ThreadOwn.posix_attr_set_detach().raw() }
+        guest.Import { name: "2Q0z6rnBrTE#I#J", sig: "ii", at: ThreadOwn.posix_attr_set_stack().raw() }
+        guest.Import { name: "euKRgm0Vn2M#I#J", sig: "ii", at: ThreadOwn.posix_attr_set_param().raw() }
+        guest.Import { name: "OxhIB8LB-PQ#I#J", sig: "iiii", at: ThreadOwn.posix_create().raw() }
+        guest.Import { name: "Jmi+9w9u0E4#I#J", sig: "iiiii", at: ThreadOwn.posix_create_name().raw() }
+        guest.Import { name: "h9CcP3J0oVM#I#J", sig: "ii", at: ThreadOwn.posix_join().raw() }
+        guest.Import { name: "FJrT5LuUBAU#I#J", at: guest.r64(THREAD_EXIT), kind: .Native }
+    ]
+}
+
+pub fn thread_ports() -> Vec<guest.Port> needs { ThreadOwn, std.Unsafe } {
+    [
+        guest.Port { name: "runtime_errno", at: ThreadOwn.errno().raw() }
+        guest.Port { name: "runtime_thread_attach_host", at: ThreadOwn.attach_host().raw() }
+        guest.Port { name: "runtime_thread_spawn", at: ThreadOwn.spawn().raw() }
+        guest.Port { name: "runtime_thread_join_spawned", at: ThreadOwn.posix_join().raw() }
+        guest.Port { name: "runtime_thread_exit", at: guest.r64(THREAD_EXIT_HOST) }
+    ]
+}

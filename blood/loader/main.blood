@@ -17,6 +17,8 @@ pub fn main() -> u8 {
         }
         if bridge.Win.alloc(STATE, PAGE, 0x3000, 4) != STATE { stop("cannot place the loader's state") }
         if !guest.open() { stop("cannot place the runtime's variables") }
+        // It takes slots of the thread information block, before the graphics drivers take them all.
+        runtime.open()
         let _ = bridge.Win.wait(bridge.Win.thread(0, MAIN_STACK, Own.main_thread(), 0, 0, 0), 0xffff_ffff)
         1
     } }
@@ -73,7 +75,6 @@ fn run() needs { Os, std.sys.Host, std.Unsafe } {
     guest.check_ports()
     let o = options()
     Host.memory_reserve()
-    let tcb_offset = Host.tcb_offset()
     Host.set_restart(Own.restart())
 
     if o.content != "" {
@@ -98,7 +99,6 @@ fn run() needs { Os, std.sys.Host, std.Unsafe } {
 
     let file = read_file(o.boot, "boot file; run prepare.py first")
     let boot = parse(file, o.strict) catch { BadBoot { why } => { stop(why); return } }
-    Host.start(if o.strict { 0 } else { boot.capabilities })
 
     // The image, below the PS4 range so that the game's 40-bit pointers reach it.
     let image = Host.low_map(round_page(boot.size), 3)
@@ -126,7 +126,7 @@ fn run() needs { Os, std.sys.Host, std.Unsafe } {
     let enter = bridge.put(mut at, bridge.host_to_guest())
     let guest_exit = bridge.put(mut at, bridge.guest_to_host("", Own.guest_exit().raw()))
     let unresolved = bridge.put(mut at, bridge.guest_to_host_variadic(Own.unresolved().raw()))
-    let linked = link(boot, file, image, unresolved)
+    let linked = link(boot, image, unresolved)
     protect(code, 0x1_0000, 5)
 
     // The hang check reads the game's code before the patches change it.
@@ -137,18 +137,18 @@ fn run() needs { Os, std.sys.Host, std.Unsafe } {
     Host.gpu_frame_rate(image, boot.size)
     Host.gpu_menu_prepare(image)
     Host.chalice_prepare(image, boot.size)
-    say("Guest TCB loads redirected to the TEB TLS slot: ${redirect_tcb(boot, image, tcb_offset.to_u64())}")
+    say("Guest TCB loads redirected to the TEB TLS slot: ${redirect_tcb(boot, image, runtime.tcb_offset())}")
     protect_image(boot, image)
     say("Mapped ${boot.size} bytes, ${boot.segments.len()} segments; applied ${boot.relocs.len()} relocations; ${linked} imports found")
 
     if boot.linked {
         for m in boot.modules {
-            if m.tls_module != 0 { Host.module_tls(m.tls_module, image + m.tls_address, m.tls_filesz, m.tls_memsz) }
+            if m.tls_module != 0 { runtime.set_module_tls(m.tls_module, image + m.tls_address, m.tls_filesz, m.tls_memsz) }
         }
         let t = boot.main_tls
-        Host.main_tls(image + t.address, t.filesz, t.memsz, t.align)
-        Host.attach_main()
-        Host.procparam(image + boot.procparam)
+        runtime.set_main_tls(image + t.address, t.filesz, t.memsz, t.align)
+        runtime.attach_main()
+        runtime.set_procparam(image + boot.procparam)
         // Dependencies start in link order, libc first, as the PS4's dynamic linker does.
         for i in 0..boot.modules.len() {
             let init = boot.modules[i].init
@@ -198,7 +198,7 @@ fn protect(at: u64, bytes: u64, flags: u64) needs { Os, std.sys.Host } {
 
 /// Fills in every relocation. An import comes from the host side first, then from the linked modules,
 /// and otherwise from a trap that names it. Returns how many imports the host side provides.
-fn link(boot: Boot, file: Vec<u8>, image: u64, unresolved: u64) -> u64 needs { Os, std.sys.Host, std.Unsafe } {
+fn link(boot: Boot, image: u64, unresolved: u64) -> u64 needs { Os, std.sys.Host, std.Unsafe } {
     let n = boot.bindings.len()
     let traps = Host.low_map(round_page((n + 1) * 32), 3)
     let data_traps = Host.low_map((n + 1) * PAGE, 3)
@@ -231,10 +231,11 @@ fn link(boot: Boot, file: Vec<u8>, image: u64, unresolved: u64) -> u64 needs { O
             let slot = r.value * 2 + r.kind - 1
             if !asked[slot] {
                 asked[slot] = true
-                let name = boot.names_at + r.value * NAME_BYTES
-                if r.kind == 1 { found[slot] = table.find(state(S_NAMES) + r.value * NAME_BYTES) }
+                let name = state(S_NAMES) + r.value * NAME_BYTES
+                // With --strict-imports the host side has nothing.
+                if boot.linked { found[slot] = if r.kind == 1 { table.find(name) } else { table.find_data(name) } }
                 if found[slot] != 0 { ours += 1 }
-                else { found[slot] = Host.resolve(file[name..name + NAME_BYTES], if r.kind == 2 { 1 } else { 0 }) }
+                else if boot.linked && r.kind == 1 { found[slot] = guest.Still.resolve(name, 0) }
                 if found[slot] != 0 { provided += 1 }
             }
             let b = boot.bindings[r.value]
@@ -331,13 +332,13 @@ pub fn unresolved(frame: u64) -> u64 {
         if index >= state(S_IMPORTS) { stop("bad import trap index") }
         let name = state(S_NAMES) + index * NAME_BYTES
         say("STOP: first unsupported PS4 import: ${text_at(name)} (index $index)")
-        say("API: ${text_at(Host.import_name(name))}")
+        say("API: ${runtime.import_name(name)}")
         say("Caller return offset: 0x${hex(caller)}; first argument: 0x${hex(argument)}")
         for m in 0..state(S_MODULES) {
             let base = state(S_MODULES + 1 + m * 2)
             if caller >= base && caller - base < state(S_MODULES + 2 + m * 2) { say("Caller in linked module $m: +0x${hex(caller - base)}") }
         }
-        Host.report()
+        runtime.report()
         say(if state(S_ENTERED) != 0 { "Original guest entry instructions executed; game initialization is incomplete." } else { "Native libc initialization is incomplete; game entry has not run." })
         let _ = Host.flush(0)
         // No destructors: GPU, audio and guest threads are still running.
