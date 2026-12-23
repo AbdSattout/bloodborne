@@ -1,0 +1,208 @@
+/// The texture cache against the original, without a graphics card (ref/textures.h): the same random steps on both,
+/// and after each one the same calls to the rest of the graphics, the same log and the same state. Then the times.
+namespace gpu_tests
+
+pub shareable extern service TexTest {
+    @indirect fn begin(fp: u64, seed: u64, room: u64);
+    @indirect fn step(fp: u64, seed: u64) -> u32;
+    @indirect fn act(fp: u64);
+    @indirect fn lines(fp: u64, mut n: u64) -> u64;
+    @indirect fn object(fp: u64) -> u64;
+    @indirect fn page(fp: u64, page: u64, out: u64, most: u32) -> u32;
+    @indirect fn by_use(fp: u64, out: u64, most: u32) -> u32;
+    @indirect fn lru(fp: u64, what: u32, a: u64, tick: u64, out: u64) -> u32;
+    @indirect fn give(fp: u64, name: u64, at: u64);
+    @indirect fn prepare(fp: u64, n: u32);
+    @indirect fn repeat(fp: u64, what: u32, n: u32, times: u32) -> u64;
+}
+
+/// One of the two caches.
+struct TexSide { name: str, step: u64, lines: u64, clear: u64, state: u64, begin: u64, finish: u64 }
+
+priv fn tex_side(t: Test, name: str) -> TexSide needs { Os, std.Unsafe } {
+    TexSide {
+        name: name.clone(), step: t.original("tex_${name}_step"), lines: t.original("tex_${name}_lines"), clear: t.original("tex_${name}_clear"),
+        state: t.original("tex_${name}_state"), begin: t.original("tex_${name}_begin"), finish: t.original("tex_${name}_finish"),
+    }
+}
+
+const TEX_ROOM_AT: u64 = 0x10_0000_0000
+const TEX_ROOM: u64 = 32 << 20
+
+pub fn textures(mut t: Test) needs { Os, std.Unsafe } {
+    tex_lru(mut t)
+    if guest.Kernel.alloc(TEX_ROOM_AT, TEX_ROOM, 0x3000, 4) != TEX_ROOM_AT { guest.halt("no memory for the game") }
+    let give = t.original("tex_blood_give")
+    for p in gpu.textures_ports() { TexTest.give(give, guest.cstr(p.name), p.at) }
+    let blood = tex_side(t, "blood")
+    let original = tex_side(t, "original")
+    let seeds = tex_number("TEX_SEEDS", 60)
+    let first = tex_number("TEX_FIRST", 1)
+    let steps: u64 = 0
+    let stops: u64 = 0
+    for seed in first..first + seeds {
+        let r = Random.new(seed * 0x1234_5678_9abd)
+        for i in 0..TEX_ROOM / 65536 { guest.w64(TEX_ROOM_AT + i * 65536, r.next().to_u64()) }
+        TexTest.begin(blood.begin, seed, TEX_ROOM_AT)
+        TexTest.begin(original.begin, seed, TEX_ROOM_AT)
+        if !tex_same(mut t, blood, original, "seed $seed, the start") { return }
+        let stopped = false
+        for i in 0u64..3000 {
+            // What the game writes changes the memory too, sometimes.
+            if r.below(3) == 0 { guest.w32(TEX_ROOM_AT + r.below((TEX_ROOM / 4).to_u32()).to_u64() * 4, r.next()) }
+            let s = r.next().to_u64() << 32 | r.next().to_u64()
+            let a = TexTest.step(blood.step, s)
+            let b = TexTest.step(original.step, s)
+            steps += 1
+            t.same("seed $seed step $i, the end of the step", a.to_u64(), b.to_u64())
+            if !tex_same(mut t, blood, original, "seed $seed step $i") { return }
+            if a != 0 || b != 0 { stopped = true; stops += 1; break }
+            if i % 16 == 0 || i > 2980 {
+                TexTest.act(blood.state)
+                TexTest.act(original.state)
+                if !tex_same(mut t, blood, original, "seed $seed step $i, the state") { return }
+                if !tex_lists(mut t, "seed $seed step $i") { return }
+            }
+        }
+        if !stopped {
+            TexTest.act(blood.finish)
+            TexTest.act(original.finish)
+            if !tex_same(mut t, blood, original, "seed $seed, the end") { return }
+        }
+    }
+    guest.say("  $steps steps, $stops ended by an assertion")
+    tex_times(t)
+}
+
+priv fn tex_number(name: str, normal: u64) -> u64 needs { Os, std.Unsafe } {
+    if guest.env(name) is .Some(v) { std.num.parse_u64(v) catch { _ => normal } } else { normal }
+}
+
+/// Compares what both have written, and empties it.
+priv fn tex_same(mut t: Test, blood: TexSide, original: TexSide, at: str) -> bool needs { Os, std.Unsafe } {
+    let n: u64 = 0
+    let m: u64 = 0
+    let a = TexTest.lines(blood.lines, mut n)
+    let b = TexTest.lines(original.lines, mut m)
+    t.checks += 1
+    if n == m && guest.Kernel.compare(a, b, n) == 0 {
+        TexTest.act(blood.clear)
+        TexTest.act(original.clear)
+        return true
+    }
+    t.bad += 1
+    // The first line that differs, with the two before it.
+    let x = std.text.from_utf8_lossy(guest.bytes(a, n).view_of())
+    let y = std.text.from_utf8_lossy(guest.bytes(b, m).view_of())
+    let p = x.split("\n")
+    let q = y.split("\n")
+    let i: u64 = 0
+    while i < p.len() && i < q.len() && p[i] == q[i] { i += 1 }
+    guest.say("  $at, line $i differs:")
+    for k in std.u64.saturating_sub(i, 4)..i { guest.say("    both:  ${p[k]}") }
+    for k in i..i + 4 {
+        guest.say("    Blood: ${if k < p.len() { p[k].clone() } else { "(end)" }}")
+        guest.say("    C++:   ${if k < q.len() { q[k].clone() } else { "(end)" }}")
+    }
+    false
+}
+
+/// The images on each page, and all by use, in their order.
+priv fn tex_lists(mut t: Test, at: str) -> bool needs { Os, std.Unsafe } {
+    let page = t.original("tex_original_page")
+    let out = tex_scratch()
+    let bad = t.bad
+    for i in 0..TEX_ROOM >> 20 {
+        let place = gpu.tex_page(gpu.TEXV_TABLE, (TEX_ROOM_AT >> 20) + i)
+        let n = TexTest.page(page, (TEX_ROOM_AT >> 20) + i, out, 0x1000)
+        t.same("$at: images on page $i", if place == 0 { 0 } else { guest.r32(place).to_u64() }, n.to_u64())
+        if t.bad != bad { return false }
+        for k in 0..n.to_u64() { t.same("$at: image $k on page $i", guest.r32(gpu.tex_page_ids(place) + k * 4).to_u64(), guest.r32(out + k * 4).to_u64()) }
+    }
+    let n = TexTest.by_use(t.original("tex_original_by_use"), out, 0x4000)
+    let item = gpu.lru_first(gpu.TEXV_IMAGE_LRU)
+    for k in 0..n.to_u64() {
+        t.same("$at: image $k by use", if item == 0 { 0xffff_ffff_ffff } else { gpu.lru_object(gpu.TEXV_IMAGE_LRU, item) }, guest.r32(out + k * 4).to_u64())
+        if item == 0 || t.bad != bad { return false }
+        item = gpu.lru_next(gpu.TEXV_IMAGE_LRU, item)
+    }
+    t.same("$at: images by use", item.to_u64(), 0)
+    t.bad == bad
+}
+
+const TEX_SCRATCH: u64 = gpu.V_TEXTURES + 0x8000
+priv fn tex_scratch() -> u64 needs { Os, std.Unsafe } {
+    if guest.r64(TEX_SCRATCH) == 0 { guest.w64(TEX_SCRATCH, room(0x20000)) }
+    guest.r64(TEX_SCRATCH)
+}
+
+/// The list by last use alone, against common/lru_cache.h.
+priv fn tex_lru(mut t: Test) needs { Os, std.Unsafe } {
+    let f = t.original("tex_original_lru")
+    let l = room(4096)
+    let out = room(0x10000)
+    let r = Random.new(77)
+    let ours: Vec<u32> = []
+    let theirs: Vec<u32> = []
+    let tick: u64 = 0
+    let next: u64 = 1
+    let _ = TexTest.lru(f, 0, 0, 0, 0)
+    for step in 0u64..200_000 {
+        let what = r.below(10)
+        if what < 3 && ours.len() < 500 || ours.len() == 0 {
+            ours.push(gpu.lru_insert(l, next, tick))
+            theirs.push(TexTest.lru(f, 1, next, tick, 0))
+            next += 1
+        } else if what < 7 {
+            let k = r.below(ours.len().to_u32()).to_u64()
+            let at = if r.below(20) == 0 { tick / 2 } else { tick }
+            gpu.lru_touch(l, ours[k], at)
+            let _ = TexTest.lru(f, 2, theirs[k].to_u64(), at, 0)
+        } else if what < 9 {
+            let k = r.below(ours.len().to_u32()).to_u64()
+            gpu.lru_free(l, ours.swap_remove(k) ?? 0)
+            let _ = TexTest.lru(f, 3, (theirs.swap_remove(k) ?? 0).to_u64(), 0, 0)
+        } else {
+            tick += r.below(4).to_u64()
+        }
+        if step % 50 != 0 { continue }
+        let until = if r.below(2) == 0 { tick } else { std.u64.saturating_sub(tick, r.below(50).to_u64()) }
+        let n = TexTest.lru(f, 4, 0, until, out).to_u64()
+        let item = gpu.lru_first(l)
+        let i: u64 = 0
+        while gpu.lru_old(l, item, until) {
+            t.same("step $step: item $i by use", gpu.lru_object(l, item), if i < n { guest.r64(out + i * 8) } else { 0 })
+            i += 1
+            item = gpu.lru_next(l, item)
+        }
+        t.same("step $step: items up to $until", i, n)
+    }
+}
+
+const TEX_TIMED: [str; 7] = ["FindTexture with a memo", "FindTexture", "FindImage", "GetSampler", "a write where no image is", "UpdateImage", "GetImage"]
+
+/// Nanoseconds a call, both called from C++ as in the game: the best of some rounds.
+priv fn tex_times(t: Test) needs { Os, std.Unsafe } {
+    let names = ["blood", "original"]
+    for name in names {
+        TexTest.begin(t.original("tex_${name}_begin"), 4, TEX_ROOM_AT)
+        TexTest.prepare(t.original("tex_${name}_prepare"), 64)
+    }
+    let clock: u64 = 0
+    let _ = guest.Kernel.frequency(mut clock)
+    for what in 0u32..7 {
+        let best = [0xffff_ffff_ffffu64, 0xffff_ffff_ffff]
+        for _ in 0..12 {
+            for side in 0u64..2 {
+                let f = t.original("tex_${names[side]}_repeat")
+                let from: u64 = 0
+                let to: u64 = 0
+                let _ = guest.Kernel.counter(mut from)
+                let _ = TexTest.repeat(f, what, 64, 4000)
+                let _ = guest.Kernel.counter(mut to)
+                best[side] = std.num.min(best[side], (to - from) * 1_000_000_000 / clock)
+            }
+        }
+        guest.say("  ${TEX_TIMED[what.to_u64()]}: Blood ${tenths(best[0], 256_000)} ns, C++ ${tenths(best[1], 256_000)} ns")
+    }
+}
