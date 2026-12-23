@@ -1,0 +1,151 @@
+/// Programs that nobody would write: each ends in SPIR-V or in a refusal, never in a trap, which would end the game.
+/// Also what the captured shaders do not have. All of it is made up here (`blood test shader/refusal_tests.blood`);
+/// shader/ref/all does the same with the game's shaders, against the C++.
+namespace shader
+
+priv const END: u32 = 0xbf81_0000
+
+/// The refusal of a program with user data of zeros; empty when there is SPIR-V.
+priv fn refusal(mut u: Unit, hw_stage: u32, sw_stage: u32, code: [u32]) -> str needs { GuestMemory } {
+    u.code.clear()
+    for w in code { u.code.push(w) }
+    u.profile = Profile { supported_spirv: 0x1_0600, subgroup_size: 32, max_viewport_width: 16384, max_viewport_height: 16384, max_shared_memory_size: 32768,
+        support_int8: true, support_int16: true }
+    u.runtime.hw_stage = hw_stage
+    u.runtime.sw_stage = sw_stage
+    u.begin(hw_stage, sw_stage, 0x1234_5678)
+    try { u.translate_all()?; "" } catch { Missing { what } => what }
+}
+priv fn has_word(w: [u32], x: u32) -> bool { for y in w { if x == y { return true } }; false }
+
+test "code without an end" {
+    provide { GuestMemory } {
+        let u = Unit {}
+        assert refusal(mut u, hw.Compute, sw.Compute, []) != ""
+        // s_mov_b32 s0, s1; the same with half a literal.
+        assert refusal(mut u, hw.Compute, sw.Compute, [0xbe80_0301]) != ""
+        assert refusal(mut u, hw.Compute, sw.Compute, [0xbe80_03ff]) != ""
+        // A branch out of the code, to itself, and a loop that nothing enters.
+        assert refusal(mut u, hw.Compute, sw.Compute, [0xbf82_0100, END]) != ""
+        assert refusal(mut u, hw.Compute, sw.Compute, [0xbf82_8000, END]) != ""
+        let _ = refusal(mut u, hw.Compute, sw.Compute, [0xbf82_ffff, END])
+        let _ = refusal(mut u, hw.Compute, sw.Compute, [END, 0xbe80_0301, 0xbf82_fffe, END])
+        assert refusal(mut u, hw.Compute, sw.Compute, [END]) == ""
+    }
+}
+test "loops from the first instruction on" {
+    provide { GuestMemory } {
+        // s_mov_b32 s0, s1; s_branch to it: the block is the only way to itself, and what s1 is cannot be found out.
+        let u = Unit {}
+        assert refusal(mut u, hw.Compute, sw.Compute, [0xbe80_0301, 0xbf82_fffe, END]) == "ssa: a loop from the first instruction on"
+        // One behind the end, which nothing enters.
+        assert refusal(mut u, hw.Compute, sw.Compute, [END, 0xbe80_0301, 0xbf82_0000, 0xbe82_0303, 0xbf82_fffc, END]) != ""
+    }
+}
+test "what another stage has" {
+    provide { GuestMemory } {
+        let u = Unit {}
+        // v_interp_p2_f32 v0, v0, attr0.x
+        assert refusal(mut u, hw.Compute, sw.Compute, [0xc801_0000, END]) != ""
+        // A register that says there are 63 inputs.
+        u.runtime.fs.num_inputs = 63
+        assert refusal(mut u, hw.Fragment, sw.Fragment, [END]) != ""
+        u.runtime.fs.num_inputs = 0
+        assert refusal(mut u, hw.Fragment, sw.Fragment, [END]) == ""
+        u.runtime.ls_stride = 0xffff_fff1
+        assert refusal(mut u, hw.Local, sw.Vertex, [END]) != ""
+    }
+}
+test "a fetch shader that is not there" {
+    provide { GuestMemory } {
+        let u = Unit {}
+        // s_swappc_b64 s[0:1], s[0:1]: null, then behind the user data.
+        assert refusal(mut u, hw.Vertex, sw.Vertex, [0xbe80_2100, END]) != ""
+        assert refusal(mut u, hw.Vertex, sw.Vertex, [0xbe80_213c, END]) != ""
+        u.memory.live = true
+        assert refusal(mut u, hw.Vertex, sw.Vertex, [0xbe80_2100, END]) != ""
+        // Nothing but v_nop in it.
+        let nops: Vec<u32> = [1, 0x4000, 0, 4096]
+        for _ in 0..4096u32 { nops.push(0x7e00_0000) }
+        u.memory = Memory.recorded(nops)
+        u.user_data[0] = 0x4000
+        assert refusal(mut u, hw.Vertex, sw.Vertex, [0xbe80_2100, END]) == "fetch shader: no end"
+        // An attribute by a register that no load filled, s[124:127].
+        u.memory = Memory.recorded([1, 0x4000, 0, 3, 0xe000_2000, 0x801f_0000, 0xbe80_2000])
+        assert refusal(mut u, hw.Vertex, sw.Vertex, [0xbe80_2100, END]) == "fetch shader: an attribute without its buffer"
+    }
+}
+/// exp pos0 v0, v1, v2, v3 done
+priv const POSITION: [u32; 2] = [0xf800_08cf, 0x0302_0100]
+test "the game's clip planes" {
+    provide { GuestMemory } {
+        let u = Unit {}
+        for (mask, planes) in [(0u32, 0u64), (0b10_0101, 3), (0b11_1111, 6)] {
+            u.runtime.vs.user_clip_plane_mask = mask
+            u.runtime.vs.num_outputs = 0
+            assert refusal(mut u, hw.Vertex, sw.Vertex, [POSITION[0], POSITION[1], END]) == ""
+            let n: u64 = 0
+            for k in 0..u.ir.insts.len().to_u32() {
+                if u.ir.insts[k].op != op.SetAttribute || u.ir.arg(k, 0).bits != attr.ClipDistance { continue }
+                assert mask >> u.ir.arg(k, 2).u() & 1 == 1
+                n += 1
+            }
+            assert n == planes
+            assert u.info.stores[attr.ClipDistance] == mask
+        }
+        // A shader with distances of its own keeps those.
+        u.runtime.vs.num_outputs = 1
+        u.runtime.vs.outputs[2] = output.ClipDist3
+        assert refusal(mut u, hw.Vertex, sw.Vertex, [POSITION[0], POSITION[1], END]) == ""
+        assert u.info.stores[attr.ClipDistance] == 0
+    }
+}
+test "an instruction that does nothing leaves its constant" {
+    provide { GuestMemory } {
+        let u = Unit {}
+        // v_writelane_b32 v0, -1.0, 0
+        assert refusal(mut u, hw.Vertex, sw.Vertex, [0x0401_00f3, POSITION[0], POSITION[1], END]) == ""
+        assert has_word(u.spirv, 0xbf80_0000)
+    }
+}
+test "ids that are nothing" {
+    let s = Spv {}
+    s.code = [2 << 16 | spv.OpLabel, 5, 3 << 16 | spv.OpStore, 6, 7, 1 << 16 | spv.OpReturn]
+    assert s.has_all_ids()
+    s.code[3] = 0
+    assert !s.has_all_ids()
+    // A number may be 0.
+    s.code = [5 << 16 | spv.OpCompositeExtract, 5, 6, 7, 0]
+    assert s.has_all_ids()
+}
+/// Instructions of every encoding with random bits, a few thousand programs in every stage.
+priv const ENCODINGS: [(u32, u32); 17] = [(0x8000_0000, 0x3fff_ffff), (0xb000_0000, 0x0fff_ffff), (0xbe80_0000, 0x007f_3fff), (0xbf00_0000, 0x007f_ffff), (0xbf80_0000, 0x001f_0007),
+    (0xc000_0000, 0x07ff_ffff), (0x0000_0000, 0x7dff_ffff), (0x7e00_0000, 0x01ff_ffff), (0x7c00_0000, 0x01ff_ffff), (0xc800_0000, 0x03ff_ffff), (0xd000_0000, 0x03ff_ffff),
+    (0xd800_0000, 0x03ff_ffff), (0xe000_0000, 0x03ff_ffff), (0xe800_0000, 0x03ff_ffff), (0xf000_0000, 0x03ff_ffff), (0xf800_0000, 0x0000_1fff), (0xd200_0000, 0x01ff_ffff)]
+priv const STAGES: [(u32, u32); 8] = [(hw.Compute, sw.Compute), (hw.Fragment, sw.Fragment), (hw.Vertex, sw.Vertex), (hw.Export, sw.Vertex), (hw.Local, sw.Vertex),
+    (hw.Hull, sw.TessellationControl), (hw.Vertex, sw.TessellationEval), (hw.Geometry, sw.Geometry)]
+@overflow(wrap) priv fn next_random(mut x: u64) -> u32 { x = x * 0x5851_f42d_4c95_7f2d + 0x1405_7b7e_f767_814f; (x >> 33).to_u32() ^ (x >> 20 & 0xffff_ffff).to_u32() }
+test "random instructions" {
+    provide { GuestMemory } {
+        let u = Unit {}
+        let x: u64 = 1
+        let code: Vec<u32> = []
+        let made: u32 = 0
+        for n in 0..24000u32 {
+            code.clear()
+            for _ in 0..next_random(mut x) % 6 + 1 {
+                let e = ENCODINGS[(next_random(mut x) % 17).to_u64()]
+                code.push(e.0 | next_random(mut x) & e.1)
+                if e.0 == 0xd000_0000 || e.0 == 0xd200_0000 || e.0 >= 0xd800_0000 { code.push(next_random(mut x)) }
+            }
+            code.push(END)
+            for k in 0..16u32 { u.user_data[k] = next_random(mut x) & 0x3fff_ffff }
+            let s = STAGES[(n % 8).to_u64()]
+            u.runtime.num_allocated_vgprs = 64
+            u.runtime.fs.num_inputs = next_random(mut x) % 33
+            if refusal(mut u, s.0, s.1, code) == "" { made += 1 }
+        }
+        // Most are no programs; some are.
+        assert made > 300
+    }
+}
