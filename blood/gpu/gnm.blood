@@ -155,7 +155,9 @@ priv fn gnm_wait_idle() needs { guest.Sys } {
     guest.Kernel.unlock(GNM_IDLE_LOCK)
 }
 
-// Packets. Each function writes one and returns where the next goes.
+// Packets. Each function writes one and returns where the next goes. A packet is one write: every write and read
+// asks whether the address is 0, in a function of the standard library that is a real call when the compiler has
+// put it apart from this file (2 ns).
 
 /// The first word of a packet with `words` words after it.
 @inline @overflow(wrap) priv fn gnm_packet(op: u32, words: u32) -> u32 { 3u32 << 30 | ((words - 1) & 0x3fff) << 16 | op << 8 }
@@ -164,22 +166,16 @@ const GNM_SH_1: u32 = 0xc001_7600
 const GNM_SH_2: u32 = 0xc002_7600
 
 @inline @overflow(wrap) priv fn gnm_put1(p: u64, head: u32, reg: u32, a: u32) -> u64 needs { std.Unsafe } {
-    guest.w32(p, head)
-    guest.w32(p + 4, reg)
-    guest.w32(p + 8, a)
+    std.ffi.MutPtr.from_raw<[u32; 3]>(p).write([head, reg, a])
     p + 12
 }
 @inline @overflow(wrap) priv fn gnm_put2(p: u64, head: u32, reg: u32, a: u32, b: u32) -> u64 needs { std.Unsafe } {
-    guest.w32(p, head)
-    guest.w32(p + 4, reg)
-    guest.w32(p + 8, a)
-    guest.w32(p + 12, b)
+    std.ffi.MutPtr.from_raw<[u32; 4]>(p).write([head, reg, a, b])
     p + 16
 }
 /// The end of a block: a NOP over the rest, `words` words of which only the first is written.
 @inline @overflow(wrap) priv fn gnm_put_rest(p: u64, words: u32) needs { std.Unsafe } {
-    guest.w32(p, gnm_packet(OP_NOP, words))
-    guest.w32(p + 4, 0)
+    std.ffi.MutPtr.from_raw<[u32; 2]>(p).write([gnm_packet(OP_NOP, words), 0])
 }
 
 // How a function writes context registers: Set... with the packet for it (GNM_SET), Update... as a NOP with the
@@ -194,8 +190,6 @@ const GNM_UPDATE: u32 = 0xc000_1000
     gnm_put2(p, how | 0x2_0000, gnm_ctx_reg(how, reg), a, b)
 }
 
-@inline @overflow(wrap) priv fn gnm_reg(regs: u64, i: u64) -> u32 needs { std.Unsafe } { guest.r32(regs + i * 4) }
-
 @inline @overflow(wrap) priv fn gnm_ps_shader(cmd: u64, size: u32, regs: u64, how: u32, bad: str) -> u32 needs { guest.Sys } {
     if cmd == 0 || size <= 0x27 { return GNM_FAILED }
     if regs == 0 {
@@ -204,15 +198,16 @@ const GNM_UPDATE: u32 = 0xc000_1000
         gnm_put_rest(p, 0x20)
         return 0
     }
-    if gnm_reg(regs, 1) != 0 { return gnm_error(bad, "Invalid shader address.") }
-    let p = gnm_put2(cmd, GNM_SH_2, 8, gnm_reg(regs, 0), 0)
-    p = gnm_put2(p, GNM_SH_2, 10, gnm_reg(regs, 2), gnm_reg(regs, 3))
-    p = gnm_ctx2(p, how, 0x1c4, gnm_reg(regs, 4), gnm_reg(regs, 5))
-    p = gnm_ctx2(p, how, 0x1b3, gnm_reg(regs, 6), gnm_reg(regs, 7))
-    p = gnm_ctx1(p, how, 0x1b6, gnm_reg(regs, 8))
-    p = gnm_ctx1(p, how, 0x1b8, gnm_reg(regs, 9))
-    p = gnm_ctx1(p, how, 0x203, gnm_reg(regs, 10))
-    p = gnm_ctx1(p, how, 0x8f, gnm_reg(regs, 11))
+    let r = std.ffi.Ptr.from_raw<[u32; 12]>(regs).read()
+    if r[1] != 0 { return gnm_error(bad, "Invalid shader address.") }
+    let p = gnm_put2(cmd, GNM_SH_2, 8, r[0], 0)
+    p = gnm_put2(p, GNM_SH_2, 10, r[2], r[3])
+    p = gnm_ctx2(p, how, 0x1c4, r[4], r[5])
+    p = gnm_ctx2(p, how, 0x1b3, r[6], r[7])
+    p = gnm_ctx1(p, how, 0x1b6, r[8])
+    p = gnm_ctx1(p, how, 0x1b8, r[9])
+    p = gnm_ctx1(p, how, 0x203, r[10])
+    p = gnm_ctx1(p, how, 0x8f, r[11])
     gnm_put_rest(p, 11)
     0
 }
@@ -247,12 +242,13 @@ const GNM_MODIFIER: u32 = 0xfcff_fc3f
     if cmd == 0 || size <= 0x1c { return GNM_FAILED }
     if regs == 0 { return gnm_error(no_regs, GNM_NO_REGS) }
     if modifier & GNM_MODIFIER != 0 { return gnm_error(bad_modifier, GNM_BAD_MODIFIER) }
-    if gnm_reg(regs, 1) != 0 { return gnm_error(bad_address, GNM_BAD_ADDRESS) }
-    let p = gnm_put2(cmd, GNM_SH_2, 0x48, gnm_reg(regs, 0), 0)
-    p = gnm_put2(p, GNM_SH_2, 0x4a, gnm_modified(gnm_reg(regs, 2), GNM_MODIFIER, modifier), gnm_reg(regs, 3))
-    p = gnm_ctx1(p, how, 0x207, gnm_reg(regs, 6))
-    p = gnm_ctx1(p, how, 0x1b1, gnm_reg(regs, 4))
-    p = gnm_ctx1(p, how, 0x1c3, gnm_reg(regs, 5))
+    let r = std.ffi.Ptr.from_raw<[u32; 7]>(regs).read()
+    if r[1] != 0 { return gnm_error(bad_address, GNM_BAD_ADDRESS) }
+    let p = gnm_put2(cmd, GNM_SH_2, 0x48, r[0], 0)
+    p = gnm_put2(p, GNM_SH_2, 0x4a, gnm_modified(r[2], GNM_MODIFIER, modifier), r[3])
+    p = gnm_ctx1(p, how, 0x207, r[6])
+    p = gnm_ctx1(p, how, 0x1b1, r[4])
+    p = gnm_ctx1(p, how, 0x1c3, r[5])
     gnm_put_rest(p, 11)
     0
 }
@@ -283,10 +279,11 @@ pub fn gnm_set_es(cmd: u64, size: u32, regs: u64, modifier: u32) -> u32 {
         if cmd == 0 || size < 0x14 { return GNM_FAILED }
         if regs == 0 { return gnm_error("1572 sceGnmSetEsShader", GNM_NO_REGS) }
         if modifier & GNM_MODIFIER != 0 { return gnm_error("1577 sceGnmSetEsShader", GNM_BAD_MODIFIER) }
-        if gnm_reg(regs, 1) != 0 { return gnm_error("1582 sceGnmSetEsShader", GNM_BAD_ADDRESS) }
-        let value = gnm_modified(gnm_reg(regs, 2), GNM_MODIFIER, modifier)
-        let p = gnm_put2(cmd, GNM_SH_2, 0xc8, gnm_reg(regs, 0), 0)
-        p = gnm_put2(p, GNM_SH_2, 0xca, value, gnm_reg(regs, 3))
+        let r = std.ffi.Ptr.from_raw<[u32; 4]>(regs).read()
+        if r[1] != 0 { return gnm_error("1582 sceGnmSetEsShader", GNM_BAD_ADDRESS) }
+        let value = gnm_modified(r[2], GNM_MODIFIER, modifier)
+        let p = gnm_put2(cmd, GNM_SH_2, 0xc8, r[0], 0)
+        p = gnm_put2(p, GNM_SH_2, 0xca, value, r[3])
         gnm_put_rest(p, 11)
         0
     } }
@@ -295,12 +292,13 @@ pub fn gnm_set_es(cmd: u64, size: u32, regs: u64, modifier: u32) -> u32 {
 @inline @overflow(wrap) priv fn gnm_gs_shader(cmd: u64, size: u32, regs: u64, how: u32, no_regs: str, bad_address: str) -> u32 needs { guest.Sys } {
     if cmd == 0 || size < 0x1d { return GNM_FAILED }
     if regs == 0 { return gnm_error(no_regs, GNM_NO_REGS) }
-    if gnm_reg(regs, 1) != 0 { return gnm_error(bad_address, GNM_BAD_ADDRESS) }
-    let p = gnm_put2(cmd, GNM_SH_2, 0x88, gnm_reg(regs, 0), 0)
-    p = gnm_put2(p, GNM_SH_2, 0x8a, gnm_reg(regs, 2), gnm_reg(regs, 3))
-    p = gnm_ctx1(p, how, 0x2e5, gnm_reg(regs, 4))
-    p = gnm_ctx1(p, how, 0x29b, gnm_reg(regs, 5))
-    p = gnm_ctx1(p, how, 0x2e4, gnm_reg(regs, 6))
+    let r = std.ffi.Ptr.from_raw<[u32; 7]>(regs).read()
+    if r[1] != 0 { return gnm_error(bad_address, GNM_BAD_ADDRESS) }
+    let p = gnm_put2(cmd, GNM_SH_2, 0x88, r[0], 0)
+    p = gnm_put2(p, GNM_SH_2, 0x8a, r[2], r[3])
+    p = gnm_ctx1(p, how, 0x2e5, r[4])
+    p = gnm_ctx1(p, how, 0x29b, r[5])
+    p = gnm_ctx1(p, how, 0x2e4, r[6])
     gnm_put_rest(p, 11)
     0
 }
@@ -325,11 +323,12 @@ pub fn gnm_update_gs(cmd: u64, size: u32, regs: u64) -> u32 {
 
 @inline @overflow(wrap) priv fn gnm_hs_shader(cmd: u64, regs: u64, config: u32, how: u32, no_regs: str, bad_address: str) -> u32 needs { guest.Sys } {
     if regs == 0 { return gnm_error(no_regs, GNM_NO_REGS) }
-    if gnm_reg(regs, 1) != 0 { return gnm_error(bad_address, GNM_BAD_ADDRESS) }
-    let p = gnm_put2(cmd, GNM_SH_2, 0x108, gnm_reg(regs, 0), 0)
-    p = gnm_put2(p, GNM_SH_2, 0x10a, gnm_reg(regs, 2), gnm_reg(regs, 3))
-    p = gnm_ctx2(p, how, 0x286, gnm_reg(regs, 5), gnm_reg(regs, 6))
-    p = gnm_ctx1(p, how, 0x2db, gnm_reg(regs, 4))
+    let r = std.ffi.Ptr.from_raw<[u32; 7]>(regs).read()
+    if r[1] != 0 { return gnm_error(bad_address, GNM_BAD_ADDRESS) }
+    let p = gnm_put2(cmd, GNM_SH_2, 0x108, r[0], 0)
+    p = gnm_put2(p, GNM_SH_2, 0x10a, r[2], r[3])
+    p = gnm_ctx2(p, how, 0x286, r[5], r[6])
+    p = gnm_ctx1(p, how, 0x2db, r[4])
     p = gnm_ctx1(p, how, 0x2d6, config)
     gnm_put_rest(p, 11)
     0
@@ -365,11 +364,12 @@ pub fn gnm_set_ls(cmd: u64, size: u32, regs: u64, modifier: u32) -> u32 {
         if regs == 0 { return gnm_error("1666 sceGnmSetLsShader", GNM_NO_REGS) }
         let mask: u32 = if modifier & 0xffff_fc3f == 0 { 0xffff_fc3f } else { GNM_MODIFIER }
         if modifier & mask != 0 { return gnm_error("1672 sceGnmSetLsShader", GNM_BAD_MODIFIER) }
-        if gnm_reg(regs, 1) != 0 { return gnm_error("1677 sceGnmSetLsShader", GNM_BAD_ADDRESS) }
-        let value = gnm_modified(gnm_reg(regs, 2), mask, modifier)
-        let p = gnm_put2(cmd, GNM_SH_2, 0x148, gnm_reg(regs, 0), 0)
-        p = gnm_put1(p, GNM_SH_1, 0x14b, gnm_reg(regs, 3))
-        p = gnm_put2(p, GNM_SH_2, 0x14a, value, gnm_reg(regs, 3))
+        let r = std.ffi.Ptr.from_raw<[u32; 4]>(regs).read()
+        if r[1] != 0 { return gnm_error("1677 sceGnmSetLsShader", GNM_BAD_ADDRESS) }
+        let value = gnm_modified(r[2], mask, modifier)
+        let p = gnm_put2(cmd, GNM_SH_2, 0x148, r[0], 0)
+        p = gnm_put1(p, GNM_SH_1, 0x14b, r[3])
+        p = gnm_put2(p, GNM_SH_2, 0x14a, value, r[3])
         gnm_put_rest(p, 11)
         0
     } }
@@ -382,14 +382,11 @@ pub fn gnm_set_cs(cmd: u64, size: u32, regs: u64) -> u32 {
         gnm_called("1384 sceGnmSetCsShader")
         if cmd == 0 || size <= 0x18 { return GNM_FAILED }
         if regs == 0 { return gnm_error("1390 sceGnmSetCsShader", "Null pointer in shader registers.") }
-        if gnm_reg(regs, 1) != 0 { return gnm_error("1394 sceGnmSetCsShader", "Invalid shader address.") }
-        let p = gnm_put2(cmd, GNM_SH_2, 0x20c, gnm_reg(regs, 0), 0)
-        p = gnm_put2(p, GNM_SH_2, 0x212, gnm_reg(regs, 2), gnm_reg(regs, 3))
-        guest.w32(p, gnm_packet(OP_SET_SH_REG, 4))
-        guest.w32(p + 4, 0x207)
-        guest.w32(p + 8, gnm_reg(regs, 4))
-        guest.w32(p + 12, gnm_reg(regs, 5))
-        guest.w32(p + 16, gnm_reg(regs, 6))
+        let r = std.ffi.Ptr.from_raw<[u32; 7]>(regs).read()
+        if r[1] != 0 { return gnm_error("1394 sceGnmSetCsShader", "Invalid shader address.") }
+        let p = gnm_put2(cmd, GNM_SH_2, 0x20c, r[0], 0)
+        p = gnm_put2(p, GNM_SH_2, 0x212, r[2], r[3])
+        std.ffi.MutPtr.from_raw<[u32; 5]>(p).write([gnm_packet(OP_SET_SH_REG, 4), 0x207, r[4], r[5], r[6]])
         gnm_put_rest(p + 20, 11)
         0
     } }
