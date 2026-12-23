@@ -17,7 +17,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
-extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
+extern AmdGpu::Liverpool *liverpool;
 namespace Vulkan {
 extern std::atomic<u64> g_bb_compile_ns;
 extern std::atomic<u32> g_bb_compiles;
@@ -30,6 +30,7 @@ namespace Libraries::VideoOut {
 namespace {
 BLOOD(void, gpu_vo_open, (VideoOutWorld *world, u32 threads))
 BLOOD(void, gpu_vo_stop, ())
+BLOOD(void, gpu_commands_send, (void *queues, void (*run)(u64, u64, u64, u64), u64 a, u64 b, u64 c, u64 d, u32 wait))
 BLOOD(void, gpu_vo_submit_now, (void *port, s32 index, s64 arg, u32 eop))
 BLOOD(void, gpu_vo_irq, (void *port, u32 buffer, s64 arg))
 BLOOD(void, gpu_vo_attribute, (void *attribute, u32 format, u32 tiling, u32 aspect, u32 width, u32 height, u32 pitch))
@@ -62,7 +63,7 @@ VideoOutWorld world = {
     .flip_limit = []() noexcept { return u64(&BbSettings::Get().frame_gen_flip_limit); },
     .set_port = [](void *port) noexcept { liverpool->SetVoPort(static_cast<VideoOutPort *>(port)); },
     .send_flip = [](void *port, s64 index, s64 arg) noexcept {
-        liverpool->SendCommand([=] { gpu_vo_submit_now(port, s32(index), arg, 0); });
+        gpu_commands_send(liverpool, [](u64 port, u64 index, u64 arg, u64) { gpu_vo_submit_now(reinterpret_cast<void *>(port), s32(index), arg, 0); }, u64(port), index, arg, 0, 0);
     },
     .on_flip_irq = [](void *port, u64 buffer, s64 arg) noexcept {
         Platform::IrqC::Instance()->RegisterOnce(Platform::InterruptId::GfxFlip,

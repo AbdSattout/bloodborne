@@ -38,6 +38,7 @@ BLOOD(void, gpu_buffers_submit, (void *info))
 BLOOD(void, gpu_buffers_collect, ())
 BLOOD(void, gpu_faults_open, (void *bits, void *lists, const void *code, u64 bytes))
 BLOOD(void, gpu_faults_process, ())
+BLOOD(void, gpu_commands_send, (void *queues, const void *run, u64 a, u64 b, u64 c, u64 d, u32 wait))
 
 namespace VideoCore {
 class MemoryTracker {};
@@ -70,7 +71,7 @@ const BuffersOutside functions{
     .fill = [](void *runtime, void *buffer, u64 offset, u64 size, u32 value) { At<Vulkan::Runtime>(runtime).FillBuffer(static_cast<Buffer *>(buffer), offset, size, value); },
     .read_game = [](void *memory, u64 address, void *to, u64 size) { At<Core::MemoryManager>(memory).CopySparseMemory(address, static_cast<u8 *>(to), size); },
     .write_game = [](void *memory, u64 address, const void *from, u64 size) { At<Core::MemoryManager>(memory).TryWriteBacking(reinterpret_cast<u8 *>(address), from, size); },
-    .on_gpu_thread = [](void *liverpool, void (*run)(u64, u64, u64), u64 a, u64 b, u64 c) { At<AmdGpu::Liverpool>(liverpool).SendCommand<true>([=] { run(a, b, c); }); },
+    .on_gpu_thread = [](void *liverpool, void (*run)(u64, u64, u64), u64 a, u64 b, u64 c) { gpu_commands_send(liverpool, reinterpret_cast<const void *>(run), a, b, c, 0, 1); },
     .is_meta = [](void *textures, u64 address) -> u32 {
         const auto type = Textures(textures).IsMeta(address);
         return type ? 1 + u32(*type) : 0;

@@ -1,0 +1,332 @@
+/// What the command queues have the renderer do, in one place. The tests give a table of functions instead
+/// (`commands_open`), whose notes are compared with the original's.
+namespace gpu
+
+const CPV_WORLD: u64 = CPV + 0xc00
+
+// The table (gpu_tests/glue/command_world.h), by place.
+const CPX_COMMANDS: u64 = 0
+const CPX_DRAIN: u64 = 1
+const CPX_WAIT_SIGNALS: u64 = 2
+const CPX_WAIT_COPIES: u64 = 3
+const CPX_DRAW: u64 = 4
+const CPX_DRAW_INDIRECT: u64 = 5
+const CPX_DISPATCH: u64 = 6
+const CPX_DISPATCH_INDIRECT: u64 = 7
+const CPX_FILL: u64 = 8
+const CPX_COPY: u64 = 9
+const CPX_READ_GDS: u64 = 10
+const CPX_IN_ORDER: u64 = 11
+const CPX_PIPE_HEAD: u64 = 12
+const CPX_PIPE_REACHED: u64 = 13
+const CPX_PIPE_IDLE: u64 = 14
+const CPX_PENDING_WRITE: u64 = 15
+const CPX_DOWNLOADS: u64 = 16
+const CPX_FINISH: u64 = 17
+const CPX_FRAME_END: u64 = 18
+const CPX_RETIRE: u64 = 19
+const CPX_FENCE: u64 = 20
+const CPX_AFTER_COPIES: u64 = 21
+const CPX_IRQ: u64 = 22
+const CPX_MARKER: u64 = 23
+const CPX_RECORDING: u64 = 24
+const CPX_CLOCK: u64 = 25
+const CPX_PREP: u64 = 26
+// Not functions: a flag, then addresses. Without a table, `commands_open` puts the emulator's here.
+const CPX_COUNT: u64 = 27
+const CPX_PACKETS: u64 = 28
+const CPX_SUBMISSIONS: u64 = 29
+const CPX_IDLE_NS: u64 = 30
+const CPX_TOGGLES: u64 = 31
+const CPX_COPY_BUFFERS: u64 = 32
+const CPX_ALL: u64 = 33
+
+@target(os: "windows")
+pub shareable extern service CpOs {
+    @indirect fn c1(fp: u64, a: u64) -> u64;
+    @indirect fn c2(fp: u64, a: u64, b: u64) -> u64;
+    @indirect fn c3(fp: u64, a: u64, b: u64, c: u64) -> u64;
+    @indirect fn c4(fp: u64, a: u64, b: u64, c: u64, d: u64) -> u64;
+    @indirect fn c5(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64;
+    /// `Platform::IrqC::Signal`
+    fn irq(id: u64) = "bb_gpu_irq";
+    @c_symbol("bb_gpu_run_eop") fn eop() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_run_eos") fn eos() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_run_dma") fn dma() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_run_flip") fn flip() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_run_write") fn write() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_run_zpass") fn zpass() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_eop_signal") fn signal() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_command_thread") fn thread() -> std.ffi.CFn<u64>;
+}
+pub bundle CpSys = { AllSys }
+
+@inline priv fn cpx(i: u64) -> u64 needs { std.Unsafe } { guest.r64(CPV_WORLD + i * 8) }
+
+// `DrawPipe::Reason`, besides the opcodes.
+const DRAIN_CONSTANTS: u64 = 256
+const DRAIN_COMMANDS: u64 = 257
+const DRAIN_COMPUTE: u64 = 258
+const DRAIN_END: u64 = 259
+
+/// Waits until the draw recording thread has run everything it was given. `line`: of liverpool.cpp, for BB_FRAME_STATS.
+@inline priv fn cp_drain(r: u64, reason: u64, line: u32) needs { CpSys } {
+    let f = cpx(CPX_DRAIN)
+    if f == 0 { rest_drain(r, reason, line, REST_SITE_COMMANDS) } else { let _ = CpOs.c3(f, r, reason, line.to_u64()) }
+}
+/// Until the fences left to the Vulkan recording thread are written.
+priv fn cp_wait_signals(r: u64) needs { CpSys } {
+    let f = cpx(CPX_WAIT_SIGNALS)
+    if f == 0 { sched_wait_signals(guest.r64(r + RAS_SCHEDULER)) } else { let _ = CpOs.c1(f, r) }
+}
+/// Until the copies of the game's memory for the draws so far are done.
+priv fn cp_wait_copies(r: u64) needs { CpSys } {
+    let f = cpx(CPX_WAIT_COPIES)
+    if f != 0 { let _ = CpOs.c1(f, r); return }
+    rast_drain(r, PIPE_REASON_RASTERIZER, 96)
+    sched_wait_host_copies(guest.r64(r + RAS_SCHEDULER))
+}
+priv fn cp_irq(id: u64) needs { CpSys } {
+    let f = cpx(CPX_IRQ)
+    if f == 0 { CpOs.irq(id) } else { let _ = CpOs.c1(f, id) }
+}
+/// Whether an optimization of bbport_toggles.h is switched off.
+@inline priv fn cp_off(bit: u64) -> bool needs { std.Unsafe } { guest.r64(cpx(CPX_TOGGLES)) & bit != 0 }
+
+// ---- names in captures (BB_VK_MARKERS)
+
+/// Whether what the emulator does is named. `cp_named_end` is to follow.
+@inline priv fn cp_named(r: u64) -> bool needs { std.Unsafe } { guest.r8(r + RAS_HOST_MARKERS_ENABLED) != 0 }
+/// `queue`: a compute queue, or NO_SEQ for graphics.
+@cold priv fn cp_name(r: u64, queue: u64, packet: u64, what: str) needs { CpSys } {
+    rest_name_pass(r, "${if queue == NO_SEQ { "gfx" } else { "asc[$queue]" }}:${pm4_place(packet)}:$what")
+}
+/// The game's own. `what`: 0 begins one, 1 is a single one with a color, 2 ends one.
+@cold priv fn cp_marker(r: u64, what: u64, text: u64, bytes: u64, color: u32) needs { CpSys } {
+    let f = cpx(CPX_MARKER)
+    if f != 0 { let _ = CpOs.c5(f, r, what, text, bytes, color.to_u64()); return }
+    if what == 2 { rast_marker_end(r, true); return }
+    // The packet's text need not end with a 0.
+    let label = guest.Kernel.calloc(bytes + 1, 1)
+    let _ = guest.Kernel.copy(label, text, bytes)
+    if what == 0 { rast_marker_begin(r, label, true) } else { rast_marker(r, label, color, true, 3692) }
+    guest.Kernel.free(label)
+}
+
+// ---- draws and dispatches
+
+/// `what`: bit 0 for one with indices, bit 1 for DrawIndexOffset2.
+@inline priv fn cp_draw(r: u64, what: u64, first: u64, prepared: u64, packet: u64) needs { CpSys } {
+    let f = cpx(CPX_DRAW)
+    if f != 0 { let _ = CpOs.c5(f, r, what, first, prepared, packet); return }
+    let named = cp_named(r)
+    if named { cp_name(r, NO_SEQ, packet, if what & 2 != 0 { "DrawIndexOffset2" } else if what & 1 != 0 { "DrawIndex2" } else { "DrawIndexAuto" }) }
+    ras_draw(ras_here(r), what & 1 != 0, first.to_u32(), prepared)
+    if named { rast_marker_end(r, false) }
+}
+const INDIRECT_NAMES: [str; 5] = ["DrawIndirect", "DrawIndirectMulti", "DrawIndexIndirect", "DrawIndexIndirectMulti", "DrawIndexIndirectCountMulti"]
+/// `which` of the five opcodes; `sgprs`: where the shader wants the first vertex, and from bit 32 on the first instance.
+@overflow(wrap) priv fn cp_draw_indirect(r: u64, which: u64, packet: u64, indexed: bool, args: u64, offset: u64, stride: u32, most: u32, count: u64, sgprs: u64) needs { CpSys } {
+    let f = cpx(CPX_DRAW_INDIRECT)
+    if f != 0 {
+        // `struct CpIndirect` in command_world.h
+        let all = [which, packet, if indexed { 1 } else { 0 }, args, offset, stride.to_u64(), most.to_u64(), count, sgprs & 0xffff, sgprs >> 32]
+        for i in 0u64..10 { guest.w64(CPV_ARGS + i * 8, all[i]) }
+        let _ = CpOs.c2(f, r, CPV_ARGS)
+        return
+    }
+    let named = cp_named(r)
+    if named { cp_name(r, NO_SEQ, packet, INDIRECT_NAMES[which]) }
+    ras_draw_indirect(ras_here(r), indexed, args + (offset & 0xffff_ffff), count, stride, most, sgprs)
+    if named { rast_marker_end(r, false) }
+}
+/// `queue`: the compute queue, or NO_SEQ for graphics.
+priv fn cp_dispatch(r: u64, queue: u64, packet: u64) needs { CpSys } {
+    let f = cpx(CPX_DISPATCH)
+    if f != 0 { let _ = CpOs.c3(f, r, queue, packet); return }
+    let named = cp_named(r)
+    if named { cp_name(r, queue, packet, "DispatchDirect") }
+    ras_dispatch(ras_here_compute(r))
+    if named { rast_marker_end(r, false) }
+}
+/// Also UNMARKED for one without a name.
+@overflow(wrap) priv fn cp_dispatch_indirect(r: u64, address: u64, offset: u64, queue: u64, packet: u64) needs { CpSys } {
+    let f = cpx(CPX_DISPATCH_INDIRECT)
+    if f != 0 { let _ = CpOs.c5(f, r, address, offset, queue, packet); return }
+    let named = queue != UNMARKED && cp_named(r)
+    if named { cp_name(r, queue, packet, "DispatchIndirect") }
+    ras_dispatch_indirect(ras_here_compute(r), address + (offset & 0xffff_ffff), 12)
+    if named { rast_marker_end(r, false) }
+}
+
+// ---- memory
+
+priv fn cp_fill(r: u64, to: u64, bytes: u64, value: u32, gds: bool) needs { CpSys } {
+    let f = cpx(CPX_FILL)
+    if f == 0 { rast_fill(r, to, bytes.to_u32(), value, gds) } else { let _ = CpOs.c5(f, r, to, bytes, value.to_u64(), if gds { 1 } else { 0 }) }
+}
+/// `gds`: 1 to the GPU's own memory, 2 from there.
+priv fn cp_copy(r: u64, to: u64, from: u64, bytes: u64, gds: u64) needs { CpSys } {
+    let f = cpx(CPX_COPY)
+    if f == 0 { rast_copy(r, to, from, bytes.to_u32(), gds & 1 != 0, gds & 2 != 0) } else { let _ = CpOs.c5(f, r, to, from, bytes, gds) }
+}
+priv fn cp_read_gds(r: u64, offset: u32) -> u32 needs { CpSys } {
+    let f = cpx(CPX_READ_GDS)
+    if f == 0 { rast_read_gds(r, offset) } else { (CpOs.c2(f, r, offset.to_u64()) & 0xffff_ffff).to_u32() }
+}
+/// Stage B is going to write there.
+priv fn cp_pending_write(r: u64, address: u64, bytes: u64) needs { CpSys } {
+    let f = cpx(CPX_PENDING_WRITE)
+    if f == 0 { rast_pending_note(r, address, bytes) } else { let _ = CpOs.c3(f, r, address, bytes) }
+}
+/// Images the game reads go back to its memory.
+priv fn cp_downloads(r: u64) needs { CpSys } {
+    let f = cpx(CPX_DOWNLOADS)
+    if f == 0 { rast_downloads(r) } else { let _ = CpOs.c1(f, r) }
+}
+/// Until the GPU has done everything.
+priv fn cp_finish(r: u64) needs { CpSys } {
+    let f = cpx(CPX_FINISH)
+    if f == 0 { rast_finish(r, 0) } else { let _ = CpOs.c1(f, r) }
+}
+/// Writes a fence of 4 or 8 bytes. It may lie in a page that is protected against writes. Fences are written one at a
+/// time, on whichever thread.
+priv fn cp_fence(address: u64, value: u64, bytes: u64) needs { CpSys } {
+    let f = cpx(CPX_FENCE)
+    if f != 0 { let _ = CpOs.c3(f, address, value, bytes); return }
+    let at = CPV_LATER + 32
+    guest.w64(at, value)
+    write_note(1, address, at, bytes, NOTE_FENCE)
+    if !game_write_backing(address, at, bytes) { if bytes == 8 { guest.w64(address, value) } else { guest.w32(address, (value & 0xffff_ffff).to_u32()) } }
+}
+
+// ---- the draw recording thread
+
+/// Runs `task(rasterizer, bytes at data)` in order with the draws: now, or later on the draw recording thread, with a
+/// copy of the bytes. True when it is later.
+priv fn in_order(r: u64, task: u64, data: u64, bytes: u64, off: u64) -> bool needs { CpSys } {
+    let f = cpx(CPX_IN_ORDER)
+    if f == 0 { rast_in_order(r, task, data, bytes.to_u32(), off) } else { CpOs.c5(f, r, task, data, bytes, off) != 0 }
+}
+/// The draw pipe's place behind everything handed over so far.
+@inline priv fn fence_pipe_head(r: u64) -> u64 needs { CpSys } {
+    let f = cpx(CPX_PIPE_HEAD)
+    if f != 0 { return CpOs.c1(f, r) }
+    let p = rest_pipe(r)
+    if p == 0 { 0 } else { pipe_head(p) }
+}
+@inline priv fn fence_pipe_reached(r: u64, place: u64) -> bool needs { CpSys } {
+    let f = cpx(CPX_PIPE_REACHED)
+    if f != 0 { return CpOs.c2(f, r, place) != 0 }
+    let p = rest_pipe(r)
+    p == 0 || pipe_reached(p, place)
+}
+@inline priv fn fence_pipe_idle(r: u64) -> bool needs { CpSys } {
+    let f = cpx(CPX_PIPE_IDLE)
+    if f != 0 { return CpOs.c1(f, r) != 0 }
+    let p = rest_pipe(r)
+    p == 0 || pipe_idle(p)
+}
+/// Whether this is that thread.
+priv fn cp_recording() -> bool needs { CpSys } {
+    let f = cpx(CPX_RECORDING)
+    if f == 0 { guest.Kernel.thread_id() == guest.r32(REST_B_TID) } else { CpOs.c1(f, 0) != 0 }
+}
+
+/// Where the packet of a fence lies that is written after copies. The thread that runs the fences.
+const CPV_LATER: u64 = CPV + 0xe00
+/// Writes the fence of the EventWriteEop at `at` once the copies so far are done: those of the copy threads, or with
+/// `recorder` also those left to the Vulkan recording thread.
+priv fn cp_after_copies(r: u64, recorder: bool, at: u64) needs { CpSys } {
+    let f = cpx(CPX_AFTER_COPIES)
+    if f != 0 { let _ = CpOs.c3(f, r, if recorder { 1 } else { 0 }, at); return }
+    let _ = guest.Kernel.copy(CPV_LATER, at, 24)
+    if recorder { sched_signal_after(guest.r64(r + RAS_SCHEDULER), CpOs.signal().raw(), CPV_LATER, 24) }
+    else if !copy_after(CpOs.signal().raw(), 0, CPV_LATER) { eop_signal(at) }
+}
+
+/// The game's submissions so far are read.
+priv fn cp_frame_end(r: u64) needs { CpSys } {
+    let f = cpx(CPX_FRAME_END)
+    if f != 0 { let _ = CpOs.c1(f, r); return }
+    rast_on_submit(r)
+    let _ = rast_flush(r)
+}
+/// The prepared draws of the submission live until the recording thread is past them.
+priv fn cp_retire(r: u64) needs { CpSys } {
+    let f = cpx(CPX_RETIRE)
+    if f == 0 { rast_retire(r) } else { let _ = CpOs.c1(f, r) }
+}
+/// The draw preparation, 0 when there is none.
+@inline priv fn cp_prep(r: u64) -> u64 needs { CpSys } {
+    let f = cpx(CPX_PREP)
+    if f == 0 { guest.r64(r + RAS_DRAW_PREP) } else { CpOs.c1(f, r) }
+}
+
+/// The GPU's clocks: nanoseconds, or its performance counter, of which the console's does 800 million a second.
+@overflow(wrap) priv fn cp_clock(counter: bool) -> u64 needs { CpSys } {
+    let f = cpx(CPX_CLOCK)
+    if f != 0 { return CpOs.c1(f, if counter { 1 } else { 0 }) }
+    if !counter { return cp_ns() }
+    let hz = runtime.tsc_hz()
+    let now = guest.tsc()
+    now / hz * 800_000_000 + now % hz * 800_000_000 / hz
+}
+
+// ---- what other threads want done on the command thread
+
+// An entry: a C function, its four arguments, and whether somebody waits for it.
+const CPC_CALL: u64 = 0
+const CPC_ARGUMENTS: u64 = 8
+const CPC_WAITED: u64 = 40
+const CPC_BYTES: u64 = 48
+/// A ring of them, how many were sent and how many of those have run. Under the submit lock.
+const CPV_CALLS: u64 = CPV + 0x120
+const CPV_CALLS_SENT: u64 = CPV + 0x140
+const CPV_CALLS_RUN: u64 = CPV + 0x148
+/// Who waits sleeps here.
+const CPV_CALLS_DONE: u64 = CPV + 0x150
+
+/// Has the command thread call the C function `call(a, b, c, d)`; `wait`: returns when it has.
+@overflow(wrap) pub fn commands_send(cp: u64, call: u64, a: u64, b: u64, c: u64, d: u64, wait: bool) needs { guest.Sys } {
+    guest.Kernel.lock(cp + CP_SUBMIT_MUTEX)
+    let e = ring_push(CPV_CALLS, CPC_BYTES)
+    guest.w64(e + CPC_CALL, call)
+    guest.w64(e + CPC_ARGUMENTS, a)
+    guest.w64(e + CPC_ARGUMENTS + 8, b)
+    guest.w64(e + CPC_ARGUMENTS + 16, c)
+    guest.w64(e + CPC_ARGUMENTS + 24, d)
+    guest.w64(e + CPC_WAITED, if wait { 1 } else { 0 })
+    let place = guest.r64(CPV_CALLS_SENT) + 1
+    guest.w64(CPV_CALLS_SENT, place)
+    let _ = guest.add32(cp + CP_NUM_COMMANDS, 1)
+    submit_wake_one(cp)
+    if wait { while guest.r64(CPV_CALLS_RUN) < place { let _ = guest.Kernel.sleep_on(CPV_CALLS_DONE, cp + CP_SUBMIT_MUTEX, 0xffff_ffff, 0) } }
+    guest.Kernel.unlock(cp + CP_SUBMIT_MUTEX)
+}
+
+@inline priv fn cp_commands(cp: u64) needs { CpSys } { if guest.r32(cp + CP_NUM_COMMANDS) != 0 { cp_commands_run(cp) } }
+@overflow(wrap) priv fn cp_commands_run(cp: u64) needs { CpSys } {
+    let f = cpx(CPX_COMMANDS)
+    if f != 0 { let _ = CpOs.c1(f, cp); return }
+    // They touch the caches and the scheduler. None may run before the drain: one queued by a thread of the game after a
+    // check that saw none would run beside the draw recording thread.
+    let r = guest.r64(cp + CP_RASTERIZER)
+    if r != 0 { rest_drain(r, DRAIN_COMMANDS, 97, REST_SITE_COMMANDS) }
+    while guest.load32(cp + CP_NUM_COMMANDS) != 0 {
+        guest.Kernel.lock(cp + CP_SUBMIT_MUTEX)
+        let e = ring_at(CPV_CALLS, 0, CPC_BYTES)
+        let call = guest.r64(e + CPC_CALL)
+        let a = [guest.r64(e + CPC_ARGUMENTS), guest.r64(e + CPC_ARGUMENTS + 8), guest.r64(e + CPC_ARGUMENTS + 16), guest.r64(e + CPC_ARGUMENTS + 24)]
+        let waited = guest.r64(e + CPC_WAITED) != 0
+        ring_pop(CPV_CALLS)
+        let _ = guest.add32(cp + CP_NUM_COMMANDS, 0xffff_ffff)
+        guest.Kernel.unlock(cp + CP_SUBMIT_MUTEX)
+        if cpx(CPX_COUNT) != 0 { let _ = guest.add64(counter(N_COMMANDS), 1) }
+        let _ = CpOs.c4(call, a[0], a[1], a[2], a[3])
+        guest.Kernel.lock(cp + CP_SUBMIT_MUTEX)
+        guest.w64(CPV_CALLS_RUN, guest.r64(CPV_CALLS_RUN) + 1)
+        guest.Kernel.unlock(cp + CP_SUBMIT_MUTEX)
+        if waited { guest.Kernel.wake_all(CPV_CALLS_DONE) }
+    }
+}

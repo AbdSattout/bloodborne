@@ -457,8 +457,8 @@ static bool copies = true;
 #include "video_core/amdgpu/liverpool.cpp"
 #include "video_core/renderer_vulkan/vk_draw_prep.cpp"
 #else
-#include "../../host/ported_gpu/liverpool.cpp"
-#include "../../host/ported_gpu/vk_draw_prep.cpp"
+#include "../glue/liverpool.cpp"
+#include "../glue/vk_draw_prep.cpp"
 #endif
 
 namespace {
