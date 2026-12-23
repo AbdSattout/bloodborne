@@ -93,7 +93,7 @@ fn ras_prepared(x: Ras, info: u64) -> u64 needs { RasSys } {
 
 /// `BindResources`: false when a compute shader's work was done otherwise.
 fn ras_bind_resources(x: Ras, pipeline: u64, compute: bool) -> bool needs { RasSys } {
-    if compute && ras_yes(RASD_COMPUTE_COPY, x.r, pipeline) { return false }
+    if compute && (rast_clears_meta(x.r, pipeline) || rast_copies_image(x.r, pipeline) || rast_clears_image(x.r, pipeline)) { return false }
     let r = x.r
     guest.w32(r + RAS_SET_WRITE_INDEX, 0)
     guest.w64(r + RAS_BUFFER_INFOS + RAS_BUFFER_INFO_ROOM, 0)
@@ -103,7 +103,7 @@ fn ras_bind_resources(x: Ras, pipeline: u64, compute: bool) -> bool needs { RasS
     ras_first_push(x)
     let dma = if ras_helper_fits(x, pipeline, compute) { ras_bind_with_help(x, pipeline) } else { ras_bind_alone(x, pipeline) }
     if dma {
-        let _ = ras_call(RASD_DMA, r + RAS_BUFFER_CACHE)
+        buffers_synchronize_all()
         ras_set(x, RAS_FAULT_PROCESS_PENDING, true)
     }
     true
@@ -388,7 +388,7 @@ priv fn ras_bind_special(x: Ras, s: RasStage, kind: u8, binding: u32) needs { Ra
 }
 /// Puts `bytes` into the stream buffer and binds them.
 priv fn ras_bind_copy(x: Ras, from: u64, bytes: u64) needs { RasSys } {
-    let stream = ras_own_buffer(x, RAS_BUFFER_STREAM)
+    let stream = ras_stream()
     let offset = stream_map(stream, bytes, ras_door(RASD_STORAGE_ALIGN), true)
     let _ = guest.Kernel.copy(buffer_mapped(stream) + offset, from, bytes)
     stream_commit(stream)
@@ -396,7 +396,7 @@ priv fn ras_bind_copy(x: Ras, from: u64, bytes: u64) needs { RasSys } {
 }
 /// The groups' shared memory, for shaders that use more than Vulkan has.
 @overflow(wrap) priv fn ras_bind_shared(x: Ras) needs { RasSys } {
-    let stream = ras_own_buffer(x, RAS_BUFFER_STREAM)
+    let stream = ras_stream()
     let each = ((guest.r32(x.cs + 76) >> 15) & 511) * 512
     let bytes = (each * (guest.r32(x.cs + 4) * guest.r32(x.cs + 8) * guest.r32(x.cs + 12))).to_u64()
     let offset = stream_map(stream, bytes, ras_door(RASD_STORAGE_ALIGN), true)
@@ -572,7 +572,7 @@ priv fn ras_find_texture(x: Ras, s: RasStage, i: u64, binds: u64, descs: u64, pr
     let c = ras_textures(x)
     let res = ras_image_res(s.info, i)
     let sharp = ras_image_sharp(x, s, res, i)
-    if guest.r8(RASV_WARN_META) != 0 && ras_yes(RASD_META, c, ras_sharp_address(sharp), 0, 2) { ras_log(RASL_META) }
+    if guest.r8(RASV_WARN_META) != 0 && RestCpp.meta(c, RAS_META_IS, ras_sharp_address(sharp), 0) != 0 { ras_log(RASL_META) }
     let at = ras_door(RASD_ROOM) + RAS_BINDS + binds * RAS_BIND_BYTES
     if binds >= RAS_BINDS_MOST { ras_list_full() }
     if ras_sharp_address(sharp) == 0 || ras_no_format(sharp) || !ras_mapped(ras_sharp_address(sharp)) || !ras_known_format(sharp) {
@@ -1019,8 +1019,7 @@ priv fn ras_bind_with_help(x: Ras, pipeline: u64) -> bool needs { RasSys } {
 
 /// `RunTextureTask`, on the helper: `given` is the draw's context.
 fn ras_help(given: u64) needs { RasSys } {
-    let x = ras_here(given)
-    x.room = RAS_ROOMS + RAS_LANE_HELPER * RAS_ROOM_BYTES
+    let x = ras_given(given)
     let task = x.r + RAS_TEXTURE_TASK
     let n = guest.r32(task + TEXTASK_COUNT).to_u64()
     let i: u64 = 0
@@ -1032,6 +1031,12 @@ fn ras_help(given: u64) needs { RasSys } {
         i += 1
         guest.w32(task + TEXTASK_COMPLETED, i.to_u32())
     }
+}
+/// `SceneTargets::Tracks`: whether the image has a smaller one that may have to be copied back.
+priv fn ras_tracked(scene: u64, image: u64) -> bool needs { std.Unsafe } {
+    if guest.r8(image + IMAGE_SCENE_PROXY) == 0 || guest.r8(scene + SCENE_COPYING) != 0 { return false }
+    for level in 0u32..16 { if scene_find(scene, scene_key(guest.r64(image + IMAGE_IMAGE_UID), level)) != 0 { return true } }
+    false
 }
 /// `TexturesBindableOnHelper`: every image is known and up to date, so nothing is to be recorded.
 priv fn ras_helper_can(x: Ras, s: RasStage) -> bool needs { RasSys } {
@@ -1051,7 +1056,7 @@ priv fn ras_helper_can(x: Ras, s: RasStage) -> bool needs { RasSys } {
                 id = depth
                 image = tex_image(c, id)
             }
-            if guest.r32(image + IMAGE_BINDING) & TEX_NEEDS_REBIND != 0 || !ras_up_to_date(c, image) || ras_yes(RASD_TRACKS, ras_scene(x), guest.r64(image + IMAGE_IMAGE_UID)) ||
+            if guest.r32(image + IMAGE_BINDING) & TEX_NEEDS_REBIND != 0 || !ras_up_to_date(c, image) || ras_tracked(ras_scene(x), image) ||
                 ras_shows_upscaled(ras_upscaler(x), id) { return false }
         }
         i += 1
@@ -1407,5 +1412,5 @@ fn ras_reset(x: Ras, compute: bool) needs { RasSys } {
     guest.w64(images + RAS_BOUND_IMAGE_ROOM, 0)
     guest.w64(x.r + RAS_BOUND_BUFFERS + RAS_BOUND_BUFFER_ROOM, 0)
     ras_set(x, RAS_NEEDS_BARRIER, false)
-    ras_close_writes(x)
+    buffers_close_writes()
 }

@@ -3,6 +3,7 @@
 #include "textures.h"
 #define TEXTURES_WATCH \
     [](PageManager *t, u64 at, u64 size, u64 track) { track ? t->UpdatePageWatchers<true>(at, size) : t->UpdatePageWatchers<false>(at, size); }
+#define TEXTURES_GPU_MODIFIED [](BufferCache *b, u64 at, u64 size) -> u64 { return b->IsRegionGpuModified(at, size); }
 #define host_port_add tex_blood_port_add
 #include "../../host/ported_gpu/texture_cache.cpp"
 #include "textures_steps.h"

@@ -9,18 +9,17 @@ namespace gpu
 
 /// `Draw`
 fn ras_draw(x: Ras, indexed: bool, first: u32, prepared: u64) needs { RasSys } {
-    let _ = ras_call(RASD_SUBMIT_EARLY, x.r)
+    rast_maybe_submit(x.r)
     ras_count(RASD_S_DRAWS)
-    let piped = ras_yes(RASD_USE_PIPE, x.r)
-    let passes = piped && ras_yes(RASD_PASSES, x.r)
+    let piped = rast_uses_pipe(x.r)
+    let passes = piped && rast_filter_passes(x.regs)
     if piped && !passes && !ras_off(RAS_OFF_MEMORY_WRITES) {
         // What is no draw (a clear, a copy) is done in order with the draws, by the recording thread.
         ras_post(x, 0, 0, false, 0, 0, 0)
         return
     }
     if !passes {
-        let _ = ras_call(RASD_DRAIN, x.r, RAS_DRAIN_DRAW)
-        let _ = ras_call(RASD_POLL)
+        rast_drain(x.r, RAS_DRAIN_DRAW, 954)
         sched_pop(ras_scheduler(x))
         if !ras_is_draw(x) { return }
     }
@@ -31,7 +30,6 @@ fn ras_draw(x: Ras, indexed: bool, first: u32, prepared: u64) needs { RasSys } {
     if passes { ras_post(x, pipeline, used, indexed, first, 0, 0) } else { ras_record_draw(x, pipeline, used, indexed, first) }
 }
 const RAS_DRAIN_DRAW: u64 = 260
-const RAS_DRAIN_OTHER: u64 = 261
 
 /// `DrawPreparation::Count`: whether the worker's preparation was in time and right.
 @inline priv fn ras_count_prepared(x: Ras, pipeline: u64, prepared: u64) needs { RasSys } {
@@ -43,10 +41,10 @@ const RAS_DRAIN_OTHER: u64 = 261
 
 /// `DrawIndirect`. `sgprs`: where the shader has the first vertex and instance.
 fn ras_draw_indirect(x: Ras, indexed: bool, args: u64, count: u64, stride: u32, most: u32, sgprs: u64) needs { RasSys } {
-    let _ = ras_call(RASD_SUBMIT_EARLY, x.r)
-    let piped = ras_yes(RASD_USE_PIPE, x.r) && ras_yes(RASD_PASSES, x.r) && !ras_off(RAS_OFF_INDIRECT)
+    rast_maybe_submit(x.r)
+    let piped = rast_uses_pipe(x.r) && rast_filter_passes(x.regs) && !ras_off(RAS_OFF_INDIRECT)
     if !piped {
-        let _ = ras_call(RASD_DRAIN, x.r, RAS_DRAIN_OTHER)
+        rast_drain(x.r, PIPE_REASON_RASTERIZER, 1201)
         sched_pop(ras_scheduler(x))
         if !ras_is_draw(x) { return }
     }
@@ -73,16 +71,16 @@ const RAS_ARGS_BYTES: u64 = 24
 /// `DispatchDirect`
 fn ras_dispatch(x: Ras) needs { RasSys } {
     ras_count(RASD_S_DISPATCHES)
-    let piped = ras_yes(RASD_USE_PIPE, x.r) && !ras_off(RAS_OFF_DISPATCH)
-    if !piped { let _ = ras_call(RASD_DRAIN, x.r, RAS_DRAIN_OTHER) }
+    let piped = rast_uses_pipe(x.r) && !ras_off(RAS_OFF_DISPATCH)
+    if !piped { rast_drain(x.r, PIPE_REASON_RASTERIZER, 1331) }
     let pipeline = ras_call(RASD_COMPUTE, x.r + RAS_PIPELINE_CACHE)
     if pipeline == 0 { return }
     if piped { ras_post(x, pipeline, 0, false, 0, x.cs, 0) } else { ras_record_dispatch(x, pipeline) }
 }
 /// `DispatchIndirect`
 fn ras_dispatch_indirect(x: Ras, address: u64, size: u32) needs { RasSys } {
-    let piped = ras_yes(RASD_USE_PIPE, x.r) && !ras_off(RAS_OFF_INDIRECT)
-    if !piped { let _ = ras_call(RASD_DRAIN, x.r, RAS_DRAIN_OTHER) }
+    let piped = rast_uses_pipe(x.r) && !ras_off(RAS_OFF_INDIRECT)
+    if !piped { rast_drain(x.r, PIPE_REASON_RASTERIZER, 1404) }
     let pipeline = ras_call(RASD_COMPUTE, x.r + RAS_PIPELINE_CACHE)
     if pipeline == 0 { return }
     if piped { ras_post(x, pipeline, 0, false, 0, x.cs, ras_arguments(x, address, 0, size, 1)) } else { ras_record_dispatch_indirect(x, pipeline, address, size) }
@@ -91,29 +89,28 @@ fn ras_dispatch_indirect(x: Ras, address: u64, size: u32) needs { RasSys } {
 /// `FilterDraw`: false when the registers mean something else than a draw, which is done then.
 fn ras_is_draw(x: Ras) -> bool needs { RasSys } {
     match ras_color_mode(x) {
-        2 => { let _ = ras_call(RASD_FILTERED, x.r, RAS_IS_CLEAR); return false }
-        5 => { let _ = ras_call(RASD_MARKER, x.r, RAS_MARK_FMASK); return false }
-        3 => { let _ = ras_call(RASD_FILTERED, x.r, RAS_IS_RESOLVE); return false }
+        2 => { rast_end_fast_clear(x.r); return false }
+        5 => { ras_name(x, "FmaskDecompress"); return false }
+        3 => { rast_resolve(x.r); return false }
         _ => {}
     }
     if ras_reg(x, RR_PRIMITIVE) == 0 {
-        let _ = ras_call(RASD_MARKER, x.r, RAS_MARK_NO_PRIMITIVE)
+        ras_name(x, "PrimitiveTypeNone")
         return false
     }
     if ras_color_mode(x) != 0 { return true }
     // Without colors and with the depth or stencil forced to be read and written: a copy of it, without a pixel shader.
-    let force = ras_reg(x, RR_DEPTH_OVERRIDE)
-    let depth = force & 0x2800_0000 == 0x2800_0000 && ras_depth_valid(x) && ras_reg(x, RR_DEPTH_WRITE) != 0 && ras_reg(x, RR_DEPTH_READ) != ras_reg(x, RR_DEPTH_WRITE)
-    let stencil = force & 0x5000_0000 == 0x5000_0000 && ras_stencil_valid(x) && ras_reg(x, RR_STENCIL_WRITE) != 0 && ras_reg(x, RR_STENCIL_READ) != ras_reg(x, RR_STENCIL_WRITE)
-    if !depth && !stencil { return true }
-    let _ = ras_call(RASD_FILTERED, x.r, RAS_IS_DEPTH_COPY, if depth { 1 } else { 0 }, if stencil { 1 } else { 0 })
+    if !rast_copies_depth(x.regs) && !rast_copies_stencil(x.regs) { return true }
+    rast_copy_depth(x.r)
     false
 }
-const RAS_IS_CLEAR: u64 = 0
-const RAS_IS_RESOLVE: u64 = 1
-const RAS_IS_DEPTH_COPY: u64 = 2
-const RAS_MARK_FMASK: u64 = 0
-const RAS_MARK_NO_PRIMITIVE: u64 = 1
+/// For captures, where a draw is left out.
+@inline priv fn ras_name(x: Ras, text: str) needs { RasSys } {
+    if !ras_flag(x, RAS_HOST_MARKERS_ENABLED) { return }
+    let label = guest.cstr(text)
+    rast_marker(x.r, label, 0, false, 3679)
+    guest.Kernel.free(label)
+}
 
 // ---- Handing over
 
@@ -145,9 +142,9 @@ const RAS_BLOCK_BYTES: u64 = 128
 const RAS_BLOCK_WORDS: u64 = 26
 const RAS_REGS_BYTES: u64 = 0xd000 * 4
 /// The compute registers of a dispatch, as a packet has them.
-const RAS_CS_BYTES: u64 = CSREGS_BYTES
+const RAS_CS_BYTES: u64 = CS_BYTES
 /// What each shader of the draw has in the constant ring, while its packet is made.
-const RAS_RINGS: u64 = V_RASTERIZER + 0x7200
+const RAS_RINGS: u64 = V_RASTERIZER + 0xc000
 const RAS_RING_LIST_BYTES: u64 = 40 * RING_BINDING_BYTES
 
 /// `PostDraw`: the draw goes to the recording thread, with the registers that changed since the last one. Without a
@@ -187,7 +184,7 @@ fn ras_post(x: Ras, pipeline: u64, prepared: u64, indexed: bool, first: u32, cs:
     guest.w64(packet + RASP_DEPTH_EXTENT, guest.r32(liverpool + CP_LAST_DB_EXTENT).to_u64())
     let ring = guest.r64(x.r + RAS_CONSTANT_RING)
     guest.w64(packet + RASP_RING_END, if ring != 0 { ring_position(ring) } else { 0 })
-    guest.wi32(packet + RASP_QUEUE, x.queue)
+    guest.w32(packet + RASP_QUEUE, guest.r32(liverpool + CP_CURR_QID))
     let out = ras_put_blocks(packet + RASP_BYTES, dirty, liverpool + CP_REGS, blocks)
     if stages != 0 { out = ras_put_stages(out, pipeline) }
     if cs != 0 {
@@ -204,7 +201,7 @@ fn ras_post(x: Ras, pipeline: u64, prepared: u64, indexed: bool, first: u32, cs:
     }
     ras_clean(liverpool)
     pipe_commit(pipe, (out - packet).to_u32())
-    let _ = ras_call(RASD_PIPE_STATS, x.r)
+    rast_pipe_stats(x.r)
 }
 @inline priv fn ras_round(bytes: u64) -> u64 { (bytes + 7) & 0xffff_fff8 }
 /// `RegDirty::Clear`
@@ -307,8 +304,8 @@ priv fn ras_collect_constants(x: Ras, info: u64, prepared: u64, list: u64) needs
             if address != 0 && bytes != 0 {
                 let size = ras_clamp(address, bytes.to_u64())
                 if guest.r8(res + BUFFER_RES_IS_WRITTEN) != 0 {
-                    let _ = ras_call(RASD_NOTE_WRITE, x.r, address, size)
-                } else if size != 0 && size <= RAS_STREAM_MOST && !ras_yes(RASD_GPU_MODIFIED, x.r + RAS_BUFFER_CACHE, address, size) && !ras_yes(RASD_WRITE_OVERLAPS, x.r, address, size) {
+                    rast_pending_note(x.r, address, size)
+                } else if size != 0 && size <= RAS_STREAM_MOST && !dirty_by_gpu(address, size) && !rast_pending_overlaps(x.r, address, size) {
                     ras_keep_constants(x, list, i, 0, address, size)
                 }
             }
@@ -348,7 +345,6 @@ priv fn ras_keep_constants(x: Ras, list: u64, index: u64, source: u64, address: 
 fn ras_record_draw(x: Ras, pipeline: u64, prepared: u64, indexed: bool, first: u32) needs { RasSys } {
     ras_ready()
     if x.recording {
-        let _ = ras_call(RASD_POLL)
         sched_pop(ras_scheduler(x))
     }
     if ras_camera_on(ras_camera(x)) && ras_color_buffer(x.regs + RR_COLOR_BUFFERS) && ras_yes(RASD_IS_DISPLAY, ras_color_address(x)) { ras_new_frame(x) }
@@ -358,7 +354,7 @@ fn ras_record_draw(x: Ras, pipeline: u64, prepared: u64, indexed: bool, first: u
     ras_set(x, RAS_MOTION_DRAW, motion)
     guest.w64(r + RAS_MOTION_GEOMETRY, 0)
     ras_prepare_targets(x, pipeline)
-    if ras_yes(RASD_SKIP, r, pipeline) {
+    if rast_skips(r, pipeline) {
         guest.w64(r + RAS_BIND_PREPARED, 0)
         ras_reset(x, false)
         return
@@ -417,7 +413,8 @@ priv fn ras_new_frame(x: Ras) needs { RasSys } {
     guest.w64(camera + CAM_JITTER, ras_jitter_now(u))
     object_frame(objects, ras_door(RASD_STATS) != 0)
     let _ = ras_call(RASD_MOTION_FRAME, x.r + RAS_PIPELINE_CACHE)
-    let _ = ras_call(RASD_FRAME_START, x.r)
+    rast_note_frame(x.r)
+    if guest.r8(RASV_SCENE_DEBUG) != 0 { let _ = ras_call(RASD_SCENE_FRAME, x.r) }
 }
 /// `TemporalUpscaler::Jitter`: two floats.
 @inline priv fn ras_jitter_now(u: u64) -> u64 needs { std.Unsafe } { if guest.r8(u + TU_DONE_THIS_FRAME) != 0 { 0 } else { guest.r64(u + TU_JITTER) } }
@@ -461,8 +458,8 @@ priv fn ras_new_frame(x: Ras) needs { RasSys } {
 @inline priv fn ras_begin_pass(x: Ras, pipeline: u64, state: u64, motion: bool, indexed: bool) needs { RasSys } {
     ras_bind_pipeline(x, pipeline, false)
     if motion && guest.r64(ras_objects(x) + OBJECT_PARAMS_SET) != 0 { object_bind(ras_objects(x), ras_pipeline_layout(pipeline)) }
-    let _ = ras_call(RASD_STATE, x.r, pipeline, if indexed { 1 } else { 0 })
-    let _ = ras_call(RASD_MARK_PASS, x.r, pipeline, state)
+    rast_update_state(x.r, x.regs, pipeline, indexed)
+    rast_mark_pass(x.r, pipeline, state)
     sched_begin_rendering(ras_scheduler(x), state)
 }
 
@@ -606,7 +603,6 @@ priv fn ras_palette(x: Ras, info: u64) -> (bool, u64) needs { RasSys } {
     let r = x.r
     let s = ras_scheduler(x)
     if x.recording {
-        let _ = ras_call(RASD_POLL)
         sched_pop(s)
     }
     let args = guest.r64(arguments)
@@ -617,7 +613,7 @@ priv fn ras_palette(x: Ras, info: u64) -> (bool, u64) needs { RasSys } {
     ras_set(x, RAS_MOTION_DRAW, false)
     guest.w64(r + RAS_MOTION_GEOMETRY, 0)
     ras_prepare_targets(x, pipeline)
-    if ras_yes(RASD_SKIP, r, pipeline) {
+    if rast_skips(r, pipeline) {
         ras_reset(x, false)
         return
     }
@@ -684,19 +680,18 @@ fn ras_run_indirect(c: u64, cmdbuf: u64) needs { guest.Os, vk.Sys } {
 @overflow(wrap) fn ras_record_dispatch(x: Ras, pipeline: u64) needs { RasSys } {
     ras_ready()
     let s = ras_scheduler(x)
-    let _ = ras_call(RASD_POLL)
     ras_set(x, RAS_GBUFFER_DRAW, false)
     sched_pop(s)
     let info = ras_stage(pipeline, RAS_STAGE_COMPUTE)
     let hash = guest.r64(info + SHADER_PGM_HASH)
     if ras_upscaling(ras_upscaler(x)) { upscaler_dispatch(ras_upscaler(x), hash) }
     // Some shaders the emulator does by other means.
-    if ras_yes(RASD_HLE, x.r, info) { return }
+    if ras_yes(RASD_HLE, x.r, info, x.regs, x.cs) { return }
     if !ras_bind_resources(x, pipeline, true) { return }
     if ras_flag(x, RAS_NEEDS_BARRIER) { runtime_flush_barriers(ras_runtime(x)) }
     sched_end_rendering(s)
     // After the binding: its uploads and downloads have marks of their own.
-    let _ = ras_call(RASD_MARK_DISPATCH, x.r, hash)
+    if guest.r64(PROF_OBJECT) != 0 { ras_mark_dispatch(x, hash) }
     ras_bind_pipeline(x, pipeline, true)
     let a = guest.r32(x.cs + 4)
     let b = guest.r32(x.cs + 8)
@@ -727,12 +722,11 @@ fn ras_record_dispatch_indirect(x: Ras, pipeline: u64, address: u64, size: u32) 
     // The group counts are looked at first: nonsense left by a shader of the game's (billions of groups) hung the GPU. This
     // comes before the dispatch's own descriptors, which it would disturb.
     if size >= 12 && offset & 3 == 0 && !ras_off(RAS_OFF_DISPATCH_CHECK) {
-        let checked = x.room + RAS_TARGET
-        guest.w64(checked, buffer)
-        guest.w64(checked + 8, offset)
-        let _ = ras_call(RASD_GUARD, x.r, checked, hash, address)
-        buffer = guest.r64(checked)
-        offset = guest.r64(checked + 8)
+        let guard = guest.r64(x.r + RAS_INDIRECT_GUARD)
+        if guest.r8(guard + GUARD_ENABLED) != 0 {
+            offset = ras_check_groups(s, guard, buffer, offset, hash, address)
+            buffer = guard_slots(guard)
+        }
     }
     ras_bind_pipeline(x, pipeline, true)
     let note = ras_note(RAS_NOTE_DISPATCH_INDIRECT, hash, 0, 0)
@@ -746,6 +740,62 @@ fn ras_record_dispatch_indirect(x: Ras, pipeline: u64, address: u64, size: u32) 
     ras_reset(x, true)
     sched_kick(s, false)
 }
+/// Records the check of a dispatch's counts. Returns where the dispatch has them from then, in the check's own buffer.
+priv fn ras_check_groups(s: u64, guard: u64, buffer: u64, offset: u64, hash: u64, address: u64) -> u64 needs { RasSys } {
+    guard_poll(guard)
+    let c = ras_later(s, RasCpp.run_guard().raw(), RASG_BYTES)
+    let place = guard_prepare(guard, buffer, offset, hash, address, c + RASG_BUFFERS, c + RASG_PUSH)
+    guest.w64(c + RASG_PIPELINE, guest.r64(guard + GUARD_OBJECTS_PIPELINE + UNIQUE_HANDLE))
+    guest.w64(c + RASG_LAYOUT, guest.r64(guard + GUARD_OBJECTS_LAYOUT + UNIQUE_HANDLE))
+    ras_now(s, c)
+    place
+}
+const RASG_PIPELINE: u64 = 0
+const RASG_LAYOUT: u64 = 8
+const RASG_BUFFERS: u64 = 16 // 3 VkDescriptorBufferInfo
+const RASG_PUSH: u64 = 88
+const RASG_WRITES: u64 = 120 // 3 VkWriteDescriptorSet
+const RASG_BARRIER: u64 = 312 // VkMemoryBarrier2, VkDependencyInfo
+const RASG_BYTES: u64 = 424
+/// `IndirectGuard::Record`: the check, and a barrier for the dispatch that reads what it leaves.
+fn ras_run_guard(c: u64, cmdbuf: u64) needs { guest.Os, vk.Sys } {
+    let layout = guest.r64(c + RASG_LAYOUT)
+    let _ = guest.Kernel.fill(c + RASG_WRITES, 0, RASG_BYTES - RASG_WRITES)
+    let i: u64 = 0
+    while i < 3 {
+        let w = c + RASG_WRITES + i * 64
+        guest.w32(w, 35)
+        guest.w32(w + 24, i.to_u32())
+        guest.w32(w + 32, 1)
+        guest.w32(w + 36, vk.DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        guest.w64(w + 48, c + RASG_BUFFERS + i * 24)
+        i += 1
+    }
+    vk.cmd_bind_pipeline(cmdbuf, vk.PIPELINE_BIND_POINT_COMPUTE, guest.r64(c + RASG_PIPELINE))
+    vk.cmd_push_descriptor_set(cmdbuf, vk.PIPELINE_BIND_POINT_COMPUTE, layout, 0, 3, c + RASG_WRITES)
+    vk.cmd_push_constants(cmdbuf, layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, 32, c + RASG_PUSH)
+    vk.cmd_dispatch(cmdbuf, 1, 1, 1)
+    let b = c + RASG_BARRIER
+    guest.w32(b, 1000314000)
+    guest.w64(b + 16, 0x800) // compute shader
+    guest.w64(b + 24, 0x40) // writes
+    guest.w64(b + 32, 0x2) // indirect draws
+    guest.w64(b + 40, 0x1) // read their arguments
+    guest.w32(b + 48, 1000314003)
+    guest.w32(b + 48 + 20, 1)
+    guest.w64(b + 48 + 24, b)
+    vk.cmd_pipeline_barrier2(cmdbuf, b + 48)
+}
+/// With BB_GPU_PROFILE: from here on the time is this shader's.
+@cold priv fn ras_mark_dispatch(x: Ras, hash: u64) needs { RasSys } {
+    let profiler = guest.r64(PROF_OBJECT)
+    let key = hash ^ 0xd15a
+    if RestCpp.label(profiler, key, b"", 0) == 0 {
+        let line = "dispatch cs ${std.text.fmt_hex_u64(hash, 16)} (${guest.r32(x.cs + 4)}x${guest.r32(x.cs + 8)}x${guest.r32(x.cs + 12)} groups)"
+        let _ = RestCpp.label(profiler, key, std.bytes.of_str(line), line.len())
+    }
+    prof_write(profiler, key)
+}
 /// The recorded command of both.
 fn ras_run_dispatch(c: u64, cmdbuf: u64) needs { guest.Os, vk.Sys } {
     let note = guest.r32(c + RASX_CHECKPOINT)
@@ -756,42 +806,42 @@ fn ras_run_dispatch(c: u64, cmdbuf: u64) needs { guest.Os, vk.Sys } {
     if note != 0 { checks_mark(cmdbuf, note, true) }
 }
 
-// ---- What C++ calls; the first parameter is a RasterContext
+// ---- What C++ calls; `r` is a Vulkan::Rasterizer
 
 @target(os: "windows")
 @c_fn("bb_gpu_ras_open")
 pub fn ras_open_c(doors: u64) { provide { std.Unsafe } { provide { guest.Os } { ras_open(doors) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_ras_draw")
-pub fn ras_draw_c(at: u64, indexed: u32, first: u32, prepared: u64) { provide { std.Unsafe } { provide { RasOs } { ras_draw(ras_here(at), indexed != 0, first, prepared) } } }
+pub fn ras_draw_c(r: u64, indexed: u32, first: u32, prepared: u64) { provide { std.Unsafe } { provide { RasOs } { ras_draw(ras_here(r), indexed != 0, first, prepared) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_ras_draw_indirect")
-pub fn ras_draw_indirect_c(at: u64, indexed: u32, args: u64, count: u64, stride: u32, most: u32, sgprs: u64) {
-    provide { std.Unsafe } { provide { RasOs } { ras_draw_indirect(ras_here(at), indexed != 0, args, count, stride, most, sgprs) } }
+pub fn ras_draw_indirect_c(r: u64, indexed: u32, args: u64, count: u64, stride: u32, most: u32, sgprs: u64) {
+    provide { std.Unsafe } { provide { RasOs } { ras_draw_indirect(ras_here(r), indexed != 0, args, count, stride, most, sgprs) } }
 }
 @target(os: "windows")
 @c_fn("bb_gpu_ras_dispatch")
-pub fn ras_dispatch_c(at: u64) { provide { std.Unsafe } { provide { RasOs } { ras_dispatch(ras_here(at)) } } }
+pub fn ras_dispatch_c(r: u64) { provide { std.Unsafe } { provide { RasOs } { ras_dispatch(ras_here_compute(r)) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_ras_dispatch_indirect")
-pub fn ras_dispatch_indirect_c(at: u64, address: u64, size: u32) { provide { std.Unsafe } { provide { RasOs } { ras_dispatch_indirect(ras_here(at), address, size) } } }
+pub fn ras_dispatch_indirect_c(r: u64, address: u64, size: u32) { provide { std.Unsafe } { provide { RasOs } { ras_dispatch_indirect(ras_here_compute(r), address, size) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_ras_record_draw")
-pub fn ras_record_draw_c(at: u64, pipeline: u64, prepared: u64, indexed: u32, first: u32) { provide { std.Unsafe } { provide { RasOs } { ras_record_draw(ras_here(at), pipeline, prepared, indexed != 0, first) } } }
+pub fn ras_record_draw_c(r: u64, pipeline: u64, prepared: u64, indexed: u32, first: u32) { provide { std.Unsafe } { provide { RasOs } { ras_record_draw(ras_here(r), pipeline, prepared, indexed != 0, first) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_ras_record_indirect")
-pub fn ras_record_indirect_c(at: u64, pipeline: u64, indexed: u32, arguments: u64) { provide { std.Unsafe } { provide { RasOs } { ras_record_indirect(ras_here(at), pipeline, indexed != 0, arguments) } } }
+pub fn ras_record_indirect_c(r: u64, pipeline: u64, indexed: u32, arguments: u64) { provide { std.Unsafe } { provide { RasOs } { ras_record_indirect(ras_here(r), pipeline, indexed != 0, arguments) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_ras_record_dispatch")
-pub fn ras_record_dispatch_c(at: u64, pipeline: u64) { provide { std.Unsafe } { provide { RasOs } { ras_record_dispatch(ras_here(at), pipeline) } } }
+pub fn ras_record_dispatch_c(r: u64, pipeline: u64) { provide { std.Unsafe } { provide { RasOs } { ras_record_dispatch(ras_here_compute(r), pipeline) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_ras_record_dispatch_indirect")
-pub fn ras_record_dispatch_indirect_c(at: u64, pipeline: u64, address: u64, size: u32) {
-    provide { std.Unsafe } { provide { RasOs } { ras_record_dispatch_indirect(ras_here(at), pipeline, address, size) } }
+pub fn ras_record_dispatch_indirect_c(r: u64, pipeline: u64, address: u64, size: u32) {
+    provide { std.Unsafe } { provide { RasOs } { ras_record_dispatch_indirect(ras_here_compute(r), pipeline, address, size) } }
 }
 @target(os: "windows")
 @c_fn("bb_gpu_ras_is_draw")
-pub fn ras_is_draw_c(at: u64) -> u32 { provide { std.Unsafe } { provide { RasOs } { if ras_is_draw(ras_here(at)) { 1 } else { 0 } } } }
+pub fn ras_is_draw_c(r: u64) -> u32 { provide { std.Unsafe } { provide { RasOs } { if ras_is_draw(ras_here(r)) { 1 } else { 0 } } } }
 
 @target(os: "windows")
 @c_fn("bb_gpu_ras_run_draw")
@@ -808,6 +858,9 @@ pub fn ras_run_inputs_c(c: u64, cmdbuf: u64) { provide { std.Unsafe } { provide 
 @target(os: "windows")
 @c_fn("bb_gpu_ras_run_bind")
 pub fn ras_run_bind_c(c: u64, cmdbuf: u64) { provide { std.Unsafe } { provide { vk.Os } { ras_run_bind(c, cmdbuf) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_ras_run_guard")
+pub fn ras_run_guard_c(c: u64, cmdbuf: u64) { provide { std.Unsafe } { provide { vk.Os } { ras_run_guard(c, cmdbuf) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_ras_help")
 pub fn ras_help_c(given: u64) { provide { std.Unsafe } { provide { RasOs } { ras_help(given) } } }

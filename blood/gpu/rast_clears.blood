@@ -1,0 +1,372 @@
+/// Draws and dispatches that are something simpler: the end of a fast clear, resolves, copies between depth buffers,
+/// compute shaders that clear or copy an image; draws nothing sees; and the names in captures and profiles (the C++
+/// original: parts of vk_rasterizer.cpp).
+namespace gpu
+
+// Bytes of a render target's registers and of what the renderer keeps for one: its image's number, a description.
+const REST_COLOR_BYTES: u64 = 60
+const REST_TARGET_BYTES: u64 = 448
+// `SwStage`
+const REST_FRAGMENT: u64 = 0
+const REST_VERTEX: u64 = 3
+const REST_COMPUTE: u64 = 5
+// `BindingType`
+const REST_AS_COLOR: u32 = 2
+const REST_AS_DEPTH: u32 = 3
+
+/// Descriptions of images: an empty one, and two for the pass at hand. Then a colour or a range.
+const REST_EMPTY: u64 = V_REST + 0x1000
+const REST_DESC: u64 = V_REST + 0x1200
+const REST_DESC_2: u64 = V_REST + 0x1400
+const REST_WORDS: u64 = V_REST + 0x1600
+const REST_HAS_EMPTY: u64 = V_REST + 0x3d0
+/// `ImageInfo` knows the PS4 Pro's tiling when the emulator is one.
+const REST_NEO: u64 = V_REST + 0x3d4
+/// Two descriptors of buffers.
+const REST_SHARPS: u64 = V_REST + 0x1640
+
+priv fn rest_description(to: u64) needs { RestSys } {
+    if guest.r32(REST_HAS_EMPTY) == 0 {
+        guest.w32(REST_NEO, RestCpp.description(REST_EMPTY))
+        guest.w32(REST_HAS_EMPTY, 1)
+    }
+    let _ = guest.Kernel.copy(to, REST_EMPTY, DESC_BYTES)
+}
+/// `ImageDesc` of a render target.
+priv fn rest_color_description(to: u64, target: u64, hint: u32) needs { RestSys } {
+    rest_description(to)
+    image_info_color(to + DESC_INFO, target, hint, guest.r32(REST_NEO) != 0)
+    image_view_color(to + DESC_VIEW_INFO, target)
+    guest.w32(to + DESC_TYPE, REST_AS_COLOR)
+}
+/// `ImageDesc` of the depth buffer, where it is read from or where it is written.
+priv fn rest_depth_description(to: u64, regs: u64, hint: u32, written: bool) needs { RestSys } {
+    rest_description(to)
+    let slices = guest.r32(regs + REG_DEPTH_VIEW)
+    image_info_depth(to + DESC_INFO, regs + REG_DEPTH_BUFFER, ((slices >> 13) & 0x7ff) + 1, guest.r32(regs + REG_DEPTH_HTILE_DATA_BASE).to_u64() << 8, hint, written)
+    image_view_depth(to + DESC_VIEW_INFO, regs + REG_DEPTH_BUFFER, slices, guest.r32(regs + REG_DEPTH_CONTROL) & 4 != 0)
+    guest.w32(to + DESC_TYPE, REST_AS_DEPTH)
+}
+@inline priv fn rest_hex(v: u64) -> str { "0x${std.text.fmt_hex_u64(v, 1)}" }
+@inline priv fn rest_address(at: u64) -> u64 needs { std.Unsafe } { guest.r32(at).to_u64() << 8 }
+
+// ---- passes of their own
+
+/// The first render target is to be readable: if only its description says that it is clear, it is cleared now.
+pub fn rast_end_fast_clear(r: u64) needs { RestSys } {
+    let regs = rast_regs(r)
+    let target = regs + REG_COLOR_BUFFERS
+    let raw = guest.r32(target + 16)
+    // No address or format; no fast clear.
+    if guest.r32(target) == 0 || (raw >> 2) & 31 == 0 || raw & 0x2000 == 0 { return }
+    let c = r + RAS_TEXTURE_CACHE
+    rest_color_description(REST_DESC, target, guest.r32(rest_color_extents(r, regs)))
+    let id = textures_find(c, REST_DESC, false)
+    let _ = textures_color_target(c, id, REST_DESC)
+    let cmask = rest_address(target + 28)
+    let first = guest.r32(target + 12) & 0x7ff
+    let last = (guest.r32(target + 12) >> 13) & 0x7ff
+    if RestCpp.meta(c, REST_META_IS_CLEARED, cmask, first) == 0 { return }
+    let slice = first
+    while slice <= last {
+        let _ = RestCpp.meta(c, REST_META_USED, cmask, slice)
+        slice += 1
+    }
+    color_clear_value(target, REST_WORDS)
+    let named = rest_marked(r)
+    if named { rest_name_pass(r, "EliminateFastClear:MRT=${rest_hex(rest_address(target))}:M=${rest_hex(cmask)}") }
+    runtime_clear(guest.r64(r + RAS_RUNTIME), tex_image(c, id), REST_DESC + DESC_VIEW_INFO_RANGE, REST_WORDS)
+    if named { rast_marker_end(r, false) }
+}
+
+/// The first render target, of several samples, goes into the second.
+pub fn rast_resolve(r: u64) needs { RestSys } {
+    let regs = rast_regs(r)
+    let c = r + RAS_TEXTURE_CACHE
+    let extents = rest_color_extents(r, regs)
+    let from = regs + REG_COLOR_BUFFERS
+    rest_color_description(REST_DESC, from, guest.r32(extents))
+    rest_color_description(REST_DESC_2, from + REST_COLOR_BYTES, guest.r32(extents + 4))
+    let src = textures_find(c, REST_DESC, true)
+    let dst = textures_find(c, REST_DESC_2, true)
+    let named = rest_marked(r)
+    if named { rest_name_pass(r, "Resolve:MRT0=${rest_hex(rest_address(from))}:MRT1=${rest_hex(rest_address(from + REST_COLOR_BYTES))}") }
+    runtime_resolve(guest.r64(r + RAS_RUNTIME), tex_image(c, src), tex_image(c, dst), REST_DESC + DESC_VIEW_INFO_RANGE, REST_DESC_2 + DESC_VIEW_INFO_RANGE)
+    if named { rast_marker_end(r, false) }
+}
+
+@inline pub fn rast_copies_depth(regs: u64) -> bool needs { std.Unsafe } { rest_copies(regs, 0, 5 << 27) }
+@inline pub fn rast_copies_stencil(regs: u64) -> bool needs { std.Unsafe } { rest_copies(regs, 4, 5 << 28) }
+/// Whether depth or stencil is to be copied: forced dirty and valid, and written to another place than it is read from.
+@inline priv fn rest_copies(regs: u64, plane: u64, forced: u32) -> bool needs { std.Unsafe } {
+    guest.r32(regs + REG_DEPTH_RENDER_OVERRIDE) & forced == forced && rest_plane(regs, plane, 0) && rest_plane(regs, plane, 8)
+        && guest.r32(regs + REG_DEPTH_BUFFER_Z_READ_BASE + plane) != guest.r32(regs + REG_DEPTH_BUFFER_Z_WRITE_BASE + plane)
+}
+/// The depth buffer goes from where it is read to where it is written.
+@overflow(wrap) pub fn rast_copy_depth(r: u64) needs { RestSys } {
+    let regs = rast_regs(r)
+    let c = r + RAS_TEXTURE_CACHE
+    let hint = rest_depth_extent(r, regs)
+    rest_depth_description(REST_DESC, regs, hint, false)
+    rest_depth_description(REST_DESC_2, regs, hint, true)
+    let src = textures_find(c, REST_DESC, false)
+    let dst = textures_find(c, REST_DESC_2, false)
+    let slices = guest.r32(regs + REG_DEPTH_VIEW)
+    let first = slices & 0x7ff
+    guest.w32(REST_WORDS, 0)
+    guest.w32(REST_WORDS + 4, first)
+    guest.w32(REST_WORDS + 8, 1)
+    guest.w32(REST_WORDS + 12, ((slices >> 13) & 0x7ff) + 1 - first)
+    let named = rest_marked(r)
+    if named {
+        let at = regs + REG_DEPTH_BUFFER_Z_READ_BASE
+        rest_name_pass(r, "DepthStencilCopy:DR=${rest_hex(rest_address(at))}:SR=${rest_hex(rest_address(at + 4))}:DW=${rest_hex(rest_address(at + 8))}:SW=${rest_hex(rest_address(at + 12))}")
+    }
+    runtime_copy_depth_stencil(guest.r64(r + RAS_RUNTIME), tex_image(c, src), tex_image(c, dst), REST_WORDS)
+    if named { rast_marker_end(r, false) }
+}
+
+// ---- dispatches that are something simpler
+
+@inline priv fn rest_buffers(info: u64) -> u64 needs { std.Unsafe } { guest.r64(info + SHADER_BUFFERS + BUFFERS_MOST * BUFFER_RES_BYTES) }
+@inline priv fn rest_images(info: u64) -> u64 needs { std.Unsafe } { guest.r64(info + SHADER_IMAGES + IMAGES_MOST * IMAGE_RES_BYTES) }
+@inline priv fn rest_guest(b: u64) -> bool needs { std.Unsafe } { guest.r8(b + BUFFER_RES_BUFFER_TYPE) == 0 }
+@inline priv fn rest_written(b: u64) -> bool needs { std.Unsafe } { guest.r8(b + BUFFER_RES_IS_WRITTEN) != 0 }
+@inline priv fn rest_formatted(b: u64) -> bool needs { std.Unsafe } { guest.r8(b + BUFFER_RES_IS_FORMATTED) != 0 }
+
+/// Where a shader's flattened user data is, and its program: on the recording thread those of the packet at hand.
+priv fn rest_user(info: u64) -> (u64, u64) needs { guest.Sys } {
+    if guest.Kernel.thread_id() == guest.r32(REST_B_TID) {
+        let s = guest.r64(REST_B_SHADERS)
+        for i in 0..guest.r32(guest.r64(REST_B_NUM_SHADERS)) {
+            let one = s + i.to_u64() * REST_SHADER_BYTES
+            if guest.r64(one) == info { return (guest.r64(one + REST_SHADER_FLAT), guest.r64(one + REST_SHADER_BASE)) }
+        }
+    }
+    (guest.r64(info + SHADER_FLATTENED_UD_BUF), guest.r64(info + SHADER_PGM_BASE))
+}
+
+/// A compute shader that writes a surface's description and reads none clears it: it need not run. One with an xor
+/// computes addresses in a tiled surface, and then it writes something of its own.
+pub fn rast_clears_meta(r: u64, pipeline: u64) -> bool needs { RestSys } {
+    if guest.r8(pipeline + PIPELINE_IS_COMPUTE) == 0 { return false }
+    let info = guest.r64(pipeline + PIPELINE_STAGES + REST_COMPUTE * 8)
+    let c = r + RAS_TEXTURE_CACHE
+    let n = rest_buffers(info)
+    let user = rest_user(info)
+    for i in 0..n {
+        let b = info + SHADER_BUFFERS + i * BUFFER_RES_BYTES
+        if !rest_guest(b) || rest_written(b) { continue }
+        buffer_sharp(b, user.0, user.1, REST_SHARPS)
+        if RestCpp.meta(c, REST_META_IS, sharp_base(REST_SHARPS), 0) != 0 { return false }
+    }
+    if guest.r8(info + SHADER_HAS_BITWISE_XOR) != 0 { return false }
+    for i in 0..n {
+        let b = info + SHADER_BUFFERS + i * BUFFER_RES_BYTES
+        if !rest_guest(b) || !rest_written(b) { continue }
+        buffer_sharp(b, user.0, user.1, REST_SHARPS)
+        if RestCpp.meta(c, REST_META_CLEAR, sharp_base(REST_SHARPS), 0) != 0 {
+            if log_on(LOG_TRACE) { log(LOG_TRACE, "Render.Vulkan", "vk_rasterizer.cpp:2064 IsComputeMetaClear", "Metadata update skipped") }
+            return true
+        }
+    }
+    false
+}
+
+/// The shader of a dispatch of 64 threads that has two buffers, the emulator's flattened user data maybe, and no
+/// image; or 0. Its buffers are described at REST_SHARPS then.
+priv fn rest_two_buffers(r: u64, pipeline: u64, formatted: bool) -> u64 needs { RestSys } {
+    if guest.r8(pipeline + PIPELINE_IS_COMPUTE) == 0 || guest.r16(rest_cs_regs(r) + CS_NUM_THREAD_X_FULL) != 64 { return 0 }
+    let info = guest.r64(pipeline + PIPELINE_STAGES + REST_COMPUTE * 8)
+    let n = rest_buffers(info)
+    if n < 2 || n > 3 || rest_images(info) != 0 { return 0 }
+    let b0 = info + SHADER_BUFFERS
+    let b1 = b0 + BUFFER_RES_BYTES
+    if rest_formatted(b0) != formatted || !rest_formatted(b1) || rest_written(b0) == rest_written(b1) { return 0 }
+    if n == 3 && guest.r8(b1 + BUFFER_RES_BYTES + BUFFER_RES_BUFFER_TYPE) != 1 { return 0 }
+    let user = rest_user(info)
+    buffer_sharp(b0, user.0, user.1, REST_SHARPS)
+    buffer_sharp(b1, user.0, user.1, REST_SHARPS + 16)
+    info
+}
+@inline priv fn rest_image(image: u64, member: u64) -> u32 needs { std.Unsafe } { guest.r32(image + IMAGE_INFO + member) }
+
+/// A compute shader that copies one image to another, word by word through buffers: they are copied. True when it is one.
+@overflow(wrap) pub fn rast_copies_image(r: u64, pipeline: u64) -> bool needs { RestSys } {
+    let info = rest_two_buffers(r, pipeline, true)
+    if info == 0 { return false }
+    let size = sharp_size(REST_SHARPS)
+    if size != sharp_size(REST_SHARPS + 16) || guest.r32(rest_cs_regs(r) + CS_DIM_X) != size / 256 { return false }
+    let c = r + RAS_TEXTURE_CACHE
+    let id0 = textures_find_range(c, sharp_base(REST_SHARPS), size.to_u64(), true)
+    if id0 == TEX_NONE { return false }
+    let id1 = textures_find_range(c, sharp_base(REST_SHARPS + 16), size.to_u64(), false)
+    if id1 == TEX_NONE { return false }
+    let i0 = tex_image(c, id0)
+    let i1 = tex_image(c, id1)
+    if rest_image(i0, INFO_GUEST_SIZE) != rest_image(i1, INFO_GUEST_SIZE) || rest_image(i0, INFO_PITCH) != rest_image(i1, INFO_PITCH)
+        || rest_image(i0, INFO_GUEST_SIZE) != size || rest_image(i0, INFO_NUM_BITS) != rest_image(i1, INFO_NUM_BITS) { return false }
+    if rest_written(info + SHADER_BUFFERS) { runtime_copy_color_and_depth(guest.r64(r + RAS_RUNTIME), i1, i0) }
+    else { runtime_copy_color_and_depth(guest.r64(r + RAS_RUNTIME), i0, i1) }
+    true
+}
+
+/// A compute shader that fills an image with the four numbers in its first buffer. True when it is one: it is cleared.
+@overflow(wrap) pub fn rast_clears_image(r: u64, pipeline: u64) -> bool needs { RestSys } {
+    let info = rest_two_buffers(r, pipeline, false)
+    if info == 0 || rest_written(info + SHADER_BUFFERS) { return false }
+    let bits = bits_per_block(vsharp_data_format(guest.r32(REST_SHARPS + 28)))
+    let size = sharp_size(REST_SHARPS + 16)
+    if sharp_size(REST_SHARPS) != 16 || guest.r32(rest_cs_regs(r) + CS_DIM_X).to_u64() * 128 * (bits / 8).to_u64() != size.to_u64() { return false }
+    let c = r + RAS_TEXTURE_CACHE
+    let id = textures_find_range(c, sharp_base(REST_SHARPS + 16), size.to_u64(), false)
+    if id == TEX_NONE { return false }
+    let image = tex_image(c, id)
+    if rest_image(image, INFO_GUEST_SIZE) != size || rest_image(image, INFO_NUM_BITS) != bits || rest_image(image, INFO_PROPS) & PROP_DEPTH != 0 { return false }
+    let color = sharp_base(REST_SHARPS)
+    guest.w64(REST_WORDS, guest.r64(color))
+    guest.w64(REST_WORDS + 8, guest.r64(color + 8))
+    guest.w64(REST_WORDS + 16, 0)
+    guest.w64(REST_WORDS + 24, guest.r64(image + IMAGE_INFO + INFO_RESOURCES))
+    runtime_clear(guest.r64(r + RAS_RUNTIME), image, REST_WORDS + 16, REST_WORDS)
+    true
+}
+
+// ---- draws nothing sees
+
+/// BB_SKIP_EMPTY_DRAWS=0: 2, else 1. The pairs of shaders already told of: a lock, a vector.
+const REST_KEEP_EMPTY: u64 = V_REST + 0x3d8
+const REST_SEEN_LOCK: u64 = V_REST + 0x100 - 8
+const REST_SEEN: u64 = V_REST + 0x3e0
+
+/// Whether to drop a draw without targets whose shaders write no memory: on the console those feed counters that this
+/// port answers itself. With BB_FRAME_STATS=1, each new one is told of.
+pub fn rast_skips(r: u64, pipeline: u64) -> bool needs { RestSys } {
+    let skip = !rest_setting(REST_KEEP_EMPTY, b"BB_SKIP_EMPTY_DRAWS\0", 0x30)
+    if guest.r32(r + RAS_DB_DESC) != TEX_NONE || !skip && !rest_timed() { return false }
+    let mask = guest.r32(pipeline + GRAPHICS_KEY + KEY_MRT_MASK)
+    let at = r + RAS_CB_DESCS
+    while mask != 0 {
+        if guest.r32(at) != TEX_NONE { return false }
+        at += REST_TARGET_BYTES
+        mask >>= 1
+    }
+    for i in 0u64..6 {
+        let info = guest.r64(pipeline + PIPELINE_STAGES + i * 8)
+        if info != 0 && rest_writes(info) { return false }
+    }
+    if rest_timed() { rest_tell_empty(r, pipeline, skip) }
+    skip
+}
+/// Whether a shader writes to memory, or may read any.
+priv fn rest_writes(info: u64) -> bool needs { std.Unsafe } {
+    if guest.r8(info + SHADER_USES_DMA) != 0 { return true }
+    for i in 0..rest_buffers(info) { if rest_written(info + SHADER_BUFFERS + i * BUFFER_RES_BYTES) { return true } }
+    for i in 0..rest_images(info) {
+        let image = info + SHADER_IMAGES + i * IMAGE_RES_BYTES
+        if guest.r8(image + IMAGE_RES_IS_WRITTEN) != 0 || guest.r8(image + IMAGE_RES_IS_ATOMIC) != 0 { return true }
+    }
+    false
+}
+@inline priv fn rest_program(pipeline: u64, stage: u64) -> u64 needs { std.Unsafe } {
+    let info = guest.r64(pipeline + PIPELINE_STAGES + stage * 8)
+    if info != 0 { guest.r64(info + SHADER_PGM_HASH) } else { 0 }
+}
+@cold priv fn rest_tell_empty(r: u64, pipeline: u64, skip: bool) needs { RestSys } {
+    let vs = rest_program(pipeline, REST_VERTEX)
+    let ps = rest_program(pipeline, REST_FRAGMENT)
+    guest.Kernel.lock(REST_SEEN_LOCK)
+    let at = vector_begin(REST_SEEN)
+    while at < vector_end(REST_SEEN) && (guest.r64(at) != vs || guest.r64(at + 8) != ps) { at += 16 }
+    if at == vector_end(REST_SEEN) {
+        let new = vector_push(REST_SEEN, 16)
+        guest.w64(new, vs)
+        guest.w64(new + 8, ps)
+        let regs = rast_regs(r)
+        let depth = guest.r32(regs + REG_DEPTH_CONTROL)
+        let target = regs + REG_COLOR_BUFFERS
+        let set = guest.r32(target) != 0 && (guest.r32(target + 16) >> 2) & 31 != 0
+        device_print(format("Empty draw (${if skip { "skipped" } else { "drawn" }}): vs %016llx ps %016llx, %u indices x %u instances, mrt_mask %#x, color mode %u, cb0 ${if set { "set" } else { "unset" }} mask %#x, depth test %u (valid %u), stencil %u (valid %u)\n", [
+            vs, ps, guest.r32(regs + REG_NUM_INDICES).to_u64(), std.num.max(guest.r32(regs + REG_NUM_INSTANCES), 1).to_u64(),
+            guest.r32(pipeline + GRAPHICS_KEY + KEY_MRT_MASK).to_u64(), ((guest.r32(regs + REG_COLOR_CONTROL) >> 4) & 7).to_u64(),
+            (guest.r32(regs + REG_COLOR_TARGET_MASK) & 15).to_u64(), ((depth >> 1) & 1).to_u64(), if rest_plane(regs, 0, 0) { 1 } else { 0 },
+            (depth & 1).to_u64(), if rest_plane(regs, 4, 0) { 1 } else { 0 },
+        ]))
+    }
+    guest.Kernel.unlock(REST_SEEN_LOCK)
+}
+
+// ---- names
+
+/// Whether passes of the emulator's own are named in captures (BB_VK_MARKERS).
+@inline priv fn rest_marked(r: u64) -> bool needs { std.Unsafe } { guest.r8(r + RAS_HOST_MARKERS_ENABLED) != 0 }
+/// Waits for the recording thread; whether to name something of the game's or of the emulator's.
+@inline priv fn rest_marks(r: u64, game: bool, line: u32) -> bool needs { RestSys } {
+    rast_drain(r, PIPE_REASON_RASTERIZER, line)
+    guest.r8(r + if game { RAS_GUEST_MARKERS_ENABLED } else { RAS_HOST_MARKERS_ENABLED }) != 0
+}
+/// `label`: a C string.
+pub fn rast_marker_begin(r: u64, label: u64, game: bool) needs { RestSys } {
+    if !rest_marks(r, game, 3657) { return }
+    let s = vk.Scratch.new(64)
+    vk.cmd_begin_debug_utils_label_ext(sched_command_buffer(guest.r64(r + RAS_SCHEDULER)), s.put(vk.DebugUtilsLabelEXT { p_label_name: label }))
+    device_done(mut s)
+}
+pub fn rast_marker_end(r: u64, game: bool) needs { RestSys } {
+    if rest_marks(r, game, 3669) { vk.cmd_end_debug_utils_label_ext(sched_command_buffer(guest.r64(r + RAS_SCHEDULER))) }
+}
+/// `color`: ARGB, 0 for none.
+pub fn rast_marker(r: u64, label: u64, color: u32, game: bool, line: u32) needs { RestSys } {
+    if !rest_marks(r, game, line) { return }
+    let s = vk.Scratch.new(64)
+    let part = [(color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff, color >> 24]
+    vk.cmd_insert_debug_utils_label_ext(sched_command_buffer(guest.r64(r + RAS_SCHEDULER)), s.put(vk.DebugUtilsLabelEXT {
+        p_label_name: label
+        color: [part[0].to_f32() / 255.0, part[1].to_f32() / 255.0, part[2].to_f32() / 255.0, part[3].to_f32() / 255.0]
+    }))
+    device_done(mut s)
+}
+/// Names the emulator's own pass that follows, until `rast_marker_end`.
+priv fn rest_name_pass(r: u64, text: str) needs { RestSys } {
+    let label = guest.cstr(text)
+    rast_marker_begin(r, label, false)
+    guest.Kernel.free(label)
+}
+
+/// With BB_GPU_PROFILE, before a render pass: from here on the time is that of its size, targets and shaders.
+@inline pub fn rast_mark_pass(r: u64, pipeline: u64, state: u64) needs { RestSys } { if guest.r64(PROF_OBJECT) != 0 { rest_mark_pass(r, pipeline, state) } }
+@overflow(wrap) priv fn rest_mark_pass(r: u64, pipeline: u64, state: u64) needs { RestSys } {
+    if sched_is_rendering(guest.r64(r + RAS_SCHEDULER), state) { return }
+    let vs = rest_program(pipeline, REST_VERTEX)
+    let ps = rest_program(pipeline, REST_FRAGMENT)
+    let width = guest.r16(state + RS_WIDTH).to_u64()
+    let height = guest.r16(state + RS_HEIGHT).to_u64()
+    let n = guest.r16(state + RS_NUM_COLOR_ATTACHMENTS).to_u64()
+    let depth = rest_target_format(r, r + RAS_DB_DESC)
+    // The size, the shaders, the depth buffer's format, then each target's and one more.
+    let key = V_REST + 0x1680
+    let _ = guest.Kernel.fill(key, 0, 14 * 8)
+    guest.w64(key, width | height << 32)
+    guest.w64(key + 8, vs)
+    guest.w64(key + 16, ps)
+    guest.w64(key + 24, if depth == std.u32.MAX { 0 } else { depth.to_u64() })
+    for i in 0..std.num.min(n, 8) {
+        let format = rest_target_format(r, r + RAS_CB_DESCS + i * REST_TARGET_BYTES)
+        guest.w64(key + 32 + i * 8, if format == std.u32.MAX { 0 } else { format.to_u64() + 1 })
+    }
+    let hash = RestCpp.hash(key, 14 * 8)
+    let profiler = guest.r64(PROF_OBJECT)
+    if RestCpp.label(profiler, hash, b"", 0) == 0 {
+        let line = "pass ${width}x$height ["
+        for i in 0..n { line.push("${rest_format_name(rest_target_format(r, r + RAS_CB_DESCS + i * REST_TARGET_BYTES))} ") }
+        line.push("] depth ${rest_format_name(depth)} vs ${std.text.fmt_hex_u64(vs, 16)} ps ${std.text.fmt_hex_u64(ps, 16)}")
+        let _ = RestCpp.label(profiler, hash, std.bytes.of_str(line), line.len())
+    }
+    prof_write(profiler, hash)
+}
+/// The format of the image a target draws to; all ones without one.
+@inline priv fn rest_target_format(r: u64, target: u64) -> u32 needs { std.Unsafe } {
+    let id = guest.r32(target)
+    if id == TEX_NONE { std.u32.MAX } else { tex_format(tex_image(r + RAS_TEXTURE_CACHE, id) + IMAGE_INFO) }
+}
+priv fn rest_format_name(format: u32) -> str needs { RestSys } { if format == std.u32.MAX { "-" } else { device_name(NAME_FORMAT, format.to_u64()) } }

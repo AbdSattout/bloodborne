@@ -1,0 +1,487 @@
+/// Which pages of the game's memory the CPU has changed since they were copied to the GPU, and which the GPU has
+/// changed since they were copied back. Pages that need it are watched, so that the next access is noticed. From
+/// memory_tracker.h and region_manager.h.
+///
+/// Every 4 MiB have a region with a bit for each page. A page starts as changed by the CPU and is not watched until
+/// it is first copied. A region's bits change under its lock; they may be read without it. Faults come here from any
+/// thread: what they call allocates nothing.
+///
+/// Addresses have 40 bits; beyond that nothing is known, and copying there ends the game.
+namespace gpu
+
+const DIRTY_PAGE: u64 = 0x1000
+const DIRTY_REGION_SHIFT: u64 = 22
+const DIRTY_REGION: u64 = 0x40_0000
+const DIRTY_PAGES: u64 = 1024
+const DIRTY_BIT_WORDS: u64 = 16
+const DIRTY_REGIONS: u64 = 0x4_0000
+
+/// An address for each region, 0 until something in it is copied to the GPU.
+const DIRTY_TOP: u64 = V_BUFFERS + 0
+/// Regions made and not yet used: the next, and how many.
+const DIRTY_SPARE: u64 = V_BUFFERS + 8
+const DIRTY_SPARES: u64 = V_BUFFERS + 16
+const DIRTY_MAKING: u64 = V_BUFFERS + 24
+/// Until when the hot pages stay (BB_HOT_PAGES=1), or whether there are any: 0 not asked, 1 no, 2 yes.
+const DIRTY_HOT: u64 = V_BUFFERS + 32
+
+// A region.
+const DR_LOCK: u64 = 0
+const DR_HOT_COUNT: u64 = 4
+const DR_BASE: u64 = 8
+const DR_HOT_SINCE: u64 = 16
+/// Changed by the CPU. A page that is not is watched for writes, or will be before the lock is given back.
+const DR_CPU: u64 = 64
+const DR_GPU: u64 = 192
+/// What the watchers were last told: pages that may be written, and read.
+const DR_WRITEABLE: u64 = 320
+const DR_READABLE: u64 = 448
+const DR_MASK: u64 = 576
+const DR_HOT: u64 = 704
+const DR_FAULTS: u64 = 832
+const DR_BYTES: u64 = 2048
+/// 64 KiB, what Windows gives at least.
+const DR_AT_ONCE: u64 = 32
+
+/// Precise readbacks: the CPU's reads of what the GPU changed are noticed too.
+const BUFFERS_PRECISE: u64 = 2
+
+const DIRTY_HOT_FAULTS: u8 = 2
+const DIRTY_HOT_NS: u64 = 20_000_000_000
+
+pub fn dirty_open() needs { BuffersSys } {
+    let top = guest.Kernel.alloc(0, DIRTY_REGIONS * 8, 0x3000, 4)
+    if top == 0 { guest.halt("cannot allocate the changed pages: error ${guest.Kernel.last_error()}") }
+    guest.w64(DIRTY_TOP, top)
+    guest.w64(DIRTY_HOT, if (guest.env("BB_HOT_PAGES") ?? "").starts_with("1") { 2 } else { 1 })
+}
+
+/// For the tests: the bits of region `i`, 16 words each: changed by the CPU, by the GPU, may be written, may be read.
+pub fn dirty_state(i: u64) -> u64 needs { std.Unsafe } { let area = dirty_region(i); if area == 0 { 0 } else { area + DR_CPU } }
+
+// ---- regions ----
+
+@inline @overflow(wrap) priv fn dirty_region(i: u64) -> u64 needs { std.Unsafe } {
+    if i >= DIRTY_REGIONS { return 0 }
+    guest.r64(guest.r64(DIRTY_TOP) + i * 8)
+}
+
+@inline priv fn dirty_region_made(i: u64) -> u64 needs { guest.Sys } {
+    let area = dirty_region(i)
+    if area != 0 { area } else { dirty_make(i) }
+}
+
+@cold @overflow(wrap) priv fn dirty_make(i: u64) -> u64 needs { guest.Sys } {
+    if i >= DIRTY_REGIONS { guest.halt("the game gives the GPU a buffer beyond its memory, at 0x${std.text.fmt_hex_u64(i << DIRTY_REGION_SHIFT, 1)}") }
+    guest.Kernel.lock(DIRTY_MAKING)
+    let area = dirty_region(i)
+    if area == 0 {
+        if guest.r64(DIRTY_SPARES) == 0 {
+            let at = guest.Kernel.alloc(0, DR_AT_ONCE * DR_BYTES, 0x3000, 4)
+            if at == 0 { guest.halt("cannot allocate the changed pages: error ${guest.Kernel.last_error()}") }
+            guest.w64(DIRTY_SPARE, at)
+            guest.w64(DIRTY_SPARES, DR_AT_ONCE)
+        }
+        area = guest.r64(DIRTY_SPARE)
+        guest.w64(DIRTY_SPARE, area + DR_BYTES)
+        guest.w64(DIRTY_SPARES, guest.r64(DIRTY_SPARES) - 1)
+        guest.w64(area + DR_BASE, i << DIRTY_REGION_SHIFT)
+        for bits in [DR_CPU, DR_WRITEABLE, DR_READABLE] { let _ = guest.Kernel.fill(area + bits, 0xff, DIRTY_BIT_WORDS * 8) }
+        guest.store64(guest.r64(DIRTY_TOP) + i * 8, area)
+    }
+    guest.Kernel.unlock(DIRTY_MAKING)
+    area
+}
+
+/// `waited` is the counter for the time this took.
+@inline priv fn dirty_lock(area: u64, waited: u64) needs { guest.Sys } {
+    if guest.swap32(area + DR_LOCK, 1) != 0 { dirty_wait(area, waited) }
+}
+@inline priv fn dirty_unlock(area: u64) needs { guest.Sys } { guest.store32(area + DR_LOCK, 0) }
+
+@cold @overflow(wrap) priv fn dirty_wait(area: u64, waited: u64) needs { guest.Sys } {
+    let start = buffers_clock()
+    let turns: u32 = 0
+    loop {
+        while guest.load32(area + DR_LOCK) != 0 {
+            // Held for microseconds. After that long its holder is not running, and may need this very processor.
+            if turns < 256 { turns += 1; guest.pause() } else { let _ = guest.Kernel.yield() }
+        }
+        if guest.swap32(area + DR_LOCK, 1) == 0 { break }
+    }
+    buffers_timed(start, waited)
+}
+
+// ---- bits of pages `first` to `end`, at least one ----
+
+/// Those of word `i`.
+@inline(always) @overflow(wrap) priv fn dirty_span(i: u64, first: u64, end: u64) -> u64 {
+    let span = 0xffff_ffff_ffff_ffff
+    if i == first / 64 { span = span << (first % 64) }
+    if i == (end - 1) / 64 { span &= 0xffff_ffff_ffff_ffff >> (63 - (end - 1) % 64) }
+    span
+}
+
+@inline @overflow(wrap) priv fn dirty_any(bits: u64, first: u64, end: u64) -> bool needs { std.Unsafe } {
+    let i = first / 64
+    let last = (end - 1) / 64
+    while i <= last {
+        if guest.r64(bits + i * 8) & dirty_span(i, first, end) != 0 { return true }
+        i += 1
+    }
+    false
+}
+
+@inline @overflow(wrap) priv fn dirty_set(bits: u64, first: u64, end: u64) needs { std.Unsafe } {
+    let i = first / 64
+    while i <= (end - 1) / 64 {
+        guest.w64(bits + i * 8, guest.r64(bits + i * 8) | dirty_span(i, first, end))
+        i += 1
+    }
+}
+
+@inline @overflow(wrap) priv fn dirty_unset(bits: u64, first: u64, end: u64) needs { std.Unsafe } {
+    let i = first / 64
+    while i <= (end - 1) / 64 {
+        guest.w64(bits + i * 8, guest.r64(bits + i * 8) & ~dirty_span(i, first, end))
+        i += 1
+    }
+}
+
+/// The page after the last that `offset + bytes` touches.
+@inline(always) @overflow(wrap) priv fn dirty_end(offset: u64, bytes: u64) -> u64 { (offset + bytes + DIRTY_PAGE - 1) / DIRTY_PAGE }
+
+/// Tells the watchers what changed in a region since they were last told.
+@overflow(wrap) priv fn dirty_protect(area: u64, track: bool, read: bool) needs { BuffersSys } {
+    let changed: u64 = 0
+    let told = area + if read { DR_READABLE } else { DR_WRITEABLE }
+    for i in 0..DIRTY_BIT_WORDS {
+        let now = if read { ~guest.r64(area + DR_GPU + i * 8) } else { guest.r64(area + DR_CPU + i * 8) }
+        let mask = now ^ guest.r64(told + i * 8)
+        guest.w64(area + DR_MASK + i * 8, mask)
+        guest.w64(told + i * 8, now)
+        changed |= mask
+    }
+    if changed != 0 { buffers_watch(guest.r64(area + DR_BASE), area + DR_MASK, track, read) }
+}
+
+// ---- hot pages ----
+
+/// Counts the pages whose write was noticed. With BB_HOT_PAGES=1 a page that is written again and again stays
+/// writable and is copied on every use.
+@overflow(wrap) priv fn dirty_count_faults(area: u64, first: u64, end: u64) needs { guest.Sys } {
+    let faults: u64 = 0
+    let i = first / 64
+    while i <= (end - 1) / 64 {
+        faults += (~guest.r64(area + DR_WRITEABLE + i * 8) & dirty_span(i, first, end)).popcount()
+        i += 1
+    }
+    if faults == 0 { return }
+    let _ = guest.add64(guest.r64(BUFFERS_S_TRACKER_FAULTS), faults)
+    if dirty_hot() { dirty_heat(area, first, end) }
+}
+
+@inline priv fn dirty_hot() -> bool needs { std.Unsafe } { guest.r64(DIRTY_HOT) == 2 && !buffers_disabled(BUFFERS_OFF_HOT_PAGES) }
+@inline @overflow(wrap) priv fn dirty_bit(bits: u64, page: u64) -> bool needs { std.Unsafe } { guest.r64(bits + page / 64 * 8) >> (page % 64) & 1 != 0 }
+
+@cold @overflow(wrap) priv fn dirty_heat(area: u64, first: u64, end: u64) needs { guest.Sys } {
+    for page in first..end {
+        if dirty_bit(area + DR_WRITEABLE, page) { continue }
+        let faults = guest.r8(area + DR_FAULTS + page)
+        if faults < DIRTY_HOT_FAULTS { guest.w8(area + DR_FAULTS + page, faults + 1); continue }
+        if dirty_bit(area + DR_HOT, page) { continue }
+        let count = guest.r32(area + DR_HOT_COUNT)
+        if count == 0 { guest.w64(area + DR_HOT_SINCE, std.perf.now_ns()) }
+        dirty_set(area + DR_HOT, page, page + 1)
+        guest.w32(area + DR_HOT_COUNT, count + 1)
+        let _ = guest.add64(guest.r64(BUFFERS_S_HOT_PAGES), 1)
+    }
+}
+
+@cold @overflow(wrap) priv fn dirty_keep_hot(area: u64, first: u64, end: u64) needs { guest.Sys } {
+    if !dirty_hot() || std.perf.now_ns() - guest.r64(area + DR_HOT_SINCE) > DIRTY_HOT_NS {
+        // They are watched again, and counted anew.
+        let _ = guest.add64(guest.r64(BUFFERS_S_HOT_PAGES), 0 - guest.r32(area + DR_HOT_COUNT).to_u64())
+        let _ = guest.Kernel.fill(area + DR_HOT, 0, DR_FAULTS + DIRTY_PAGES - DR_HOT)
+        guest.w32(area + DR_HOT_COUNT, 0)
+        return
+    }
+    let i = first / 64
+    while i <= (end - 1) / 64 {
+        let cpu = area + DR_CPU + i * 8
+        guest.w64(cpu, guest.r64(cpu) | (guest.r64(area + DR_HOT + i * 8) & dirty_span(i, first, end)))
+        i += 1
+    }
+}
+
+// ---- questions ----
+
+/// Whether the GPU changed something there that is not copied back.
+@overflow(wrap) pub fn dirty_by_gpu(address: u64, size: u64) -> bool needs { std.Unsafe } { dirty_ask(address, size, DR_GPU) }
+
+@inline @overflow(wrap) priv fn dirty_ask(address: u64, size: u64, bits: u64) -> bool needs { std.Unsafe } {
+    let left = size
+    let i = address >> DIRTY_REGION_SHIFT
+    let offset = address % DIRTY_REGION
+    while left > 0 && i < DIRTY_REGIONS {
+        let n = std.num.min(DIRTY_REGION - offset, left)
+        let area = dirty_region(i)
+        if area != 0 && dirty_any(area + bits, offset / DIRTY_PAGE, dirty_end(offset, n)) { return true }
+        i += 1
+        offset = 0
+        left -= n
+    }
+    false
+}
+
+/// Whether the CPU changed something there that the GPU does not have.
+@overflow(wrap) pub fn dirty_by_cpu(address: u64, size: u64) -> bool needs { guest.Sys } {
+    let left = size
+    let i = address >> DIRTY_REGION_SHIFT
+    let offset = address % DIRTY_REGION
+    while left > 0 {
+        let n = std.num.min(DIRTY_REGION - offset, left)
+        if dirty_any(dirty_region_made(i) + DR_CPU, offset / DIRTY_PAGE, dirty_end(offset, n)) { return true }
+        i += 1
+        offset = 0
+        left -= n
+    }
+    false
+}
+
+// ---- changes ----
+
+/// The CPU may write there from now on.
+@overflow(wrap) pub fn dirty_mark_cpu(address: u64, size: u64) needs { BuffersSys } {
+    let left = size
+    let i = address >> DIRTY_REGION_SHIFT
+    let offset = address % DIRTY_REGION
+    while left > 0 && i < DIRTY_REGIONS {
+        let n = std.num.min(DIRTY_REGION - offset, left)
+        let area = dirty_region(i)
+        if area != 0 {
+            dirty_lock(area, 0)
+            dirty_written(area, offset / DIRTY_PAGE, dirty_end(offset, n))
+            dirty_protect(area, false, false)
+            dirty_unlock(area)
+        }
+        i += 1
+        offset = 0
+        left -= n
+    }
+}
+
+@inline priv fn dirty_written(area: u64, first: u64, end: u64) needs { guest.Sys } {
+    dirty_count_faults(area, first, end)
+    dirty_set(area + DR_CPU, first, end)
+}
+
+/// What the GPU changed there is copied back.
+@overflow(wrap) pub fn dirty_unmark_gpu(address: u64, size: u64) needs { BuffersSys } {
+    let left = size
+    let i = address >> DIRTY_REGION_SHIFT
+    let offset = address % DIRTY_REGION
+    while left > 0 && i < DIRTY_REGIONS {
+        let n = std.num.min(DIRTY_REGION - offset, left)
+        let area = dirty_region(i)
+        if area != 0 {
+            dirty_lock(area, 0)
+            dirty_unset(area + DR_GPU, offset / DIRTY_PAGE, dirty_end(offset, n))
+            if guest.r64(BUFFERS_READBACKS) == BUFFERS_PRECISE { dirty_protect(area, false, true) }
+            dirty_unlock(area)
+        }
+        i += 1
+        offset = 0
+        left -= n
+    }
+}
+
+/// The CPU is about to write there. True when the GPU changed something in the part before the new `address`: that
+/// has to be copied back and marked, which ends with `dirty_mark_cpu`, before the next call goes on with what is `left`.
+@overflow(wrap) pub fn dirty_invalidate(mut address: u64, mut left: u64) -> bool needs { BuffersSys } {
+    while left > 0 && address >> DIRTY_REGION_SHIFT < DIRTY_REGIONS {
+        let offset = address % DIRTY_REGION
+        let n = std.num.min(DIRTY_REGION - offset, left)
+        let area = dirty_region(address >> DIRTY_REGION_SHIFT)
+        address += n
+        left -= n
+        if area != 0 && dirty_invalidate_one(area, offset / DIRTY_PAGE, dirty_end(offset, n), 0, 0) { return true }
+    }
+    false
+}
+
+/// `extra` to `extra_end`: pages that are marked with them if the GPU changed nothing there.
+@overflow(wrap) priv fn dirty_invalidate_one(area: u64, first: u64, end: u64, extra: u64, extra_end: u64) -> bool needs { BuffersSys } {
+    // Both at once: the GPU's thread may be about to mark the page as its own.
+    dirty_lock(area, BUFFERS_S_FAULT_WAIT)
+    if dirty_any(area + DR_GPU, first, end) { dirty_unlock(area); return true }
+    dirty_written(area, first, end)
+    if extra < extra_end { let _ = dirty_widen(area, extra, extra_end) }
+    dirty_protect(area, false, false)
+    dirty_unlock(area)
+    false
+}
+
+/// Marks the watched pages from `first` to `end` that the GPU did not change.
+@inline @overflow(wrap) priv fn dirty_widen(area: u64, first: u64, end: u64) -> bool needs { std.Unsafe } {
+    let i = first / 64
+    let all: u64 = 0
+    while i <= (end - 1) / 64 {
+        let add = ~(guest.r64(area + DR_GPU + i * 8) | guest.r64(area + DR_WRITEABLE + i * 8)) & dirty_span(i, first, end)
+        guest.w64(area + DR_CPU + i * 8, guest.r64(area + DR_CPU + i * 8) | add)
+        all |= add
+        i += 1
+    }
+    all != 0
+}
+
+pub const DIRTY_DONE: u32 = 0
+/// As from `dirty_invalidate`, for all of it; then `dirty_extend`.
+pub const DIRTY_COPY_BACK: u32 = 1
+/// Not a write inside one window: `dirty_invalidate` and `dirty_extend`.
+pub const DIRTY_IN_PARTS: u32 = 2
+
+/// The CPU is about to write there, and soon beside it: the `window` bytes around it (a power of two) are given free
+/// in the same step, so that they do not fault too.
+@overflow(wrap) pub fn dirty_fault(address: u64, size: u64, window: u64) -> u32 needs { BuffersSys } {
+    let from = address & ~(window - 1)
+    let area = dirty_region(address >> DIRTY_REGION_SHIFT)
+    if window == 0 || window > DIRTY_REGION || area == 0 || address + size > from + window { return DIRTY_IN_PARTS }
+    let offset = address % DIRTY_REGION
+    if dirty_end(offset, size) <= offset / DIRTY_PAGE { return DIRTY_DONE }
+    let extra = from % DIRTY_REGION
+    if dirty_invalidate_one(area, offset / DIRTY_PAGE, dirty_end(offset, size), extra / DIRTY_PAGE, dirty_end(extra, window)) { DIRTY_COPY_BACK } else { DIRTY_DONE }
+}
+
+/// Gives the watched pages there free that the GPU did not change.
+@overflow(wrap) pub fn dirty_extend(address: u64, size: u64) needs { BuffersSys } {
+    let left = size
+    let i = address >> DIRTY_REGION_SHIFT
+    let offset = address % DIRTY_REGION
+    while left > 0 && i < DIRTY_REGIONS {
+        let n = std.num.min(DIRTY_REGION - offset, left)
+        let area = dirty_region(i)
+        if area != 0 {
+            dirty_lock(area, BUFFERS_S_FAULT_WAIT)
+            if dirty_widen(area, offset / DIRTY_PAGE, dirty_end(offset, n)) { dirty_protect(area, false, false) }
+            dirty_unlock(area)
+        }
+        i += 1
+        offset = 0
+        left -= n
+    }
+}
+
+/// Before the GPU uses the memory: what the CPU changed there is no longer changed, and the caller copies it.
+/// Returns the copies, from the start of one block of memory on to the game's addresses, or 0 for none; they are the
+/// caller's to give back. If the GPU will write there, `dirty_uploaded` must follow, and CPU writes to these regions
+/// wait for it.
+@overflow(wrap) pub fn dirty_upload(address: u64, size: u64, written: bool) -> u64 needs { BuffersSys } {
+    let list: u64 = 0
+    let left = size
+    let i = address >> DIRTY_REGION_SHIFT
+    let offset = address % DIRTY_REGION
+    while left > 0 {
+        let n = std.num.min(DIRTY_REGION - offset, left)
+        let area = dirty_region_made(i)
+        let first = offset / DIRTY_PAGE
+        let end = dirty_end(offset, n)
+        // A write marks its page before it is done, and the draw that reads it reaches this thread after that:
+        // no lock is needed to see that nothing changed.
+        if written || dirty_any(area + DR_CPU, first, end) || buffers_disabled(BUFFERS_OFF_LOCK_FREE_CHECK) {
+            dirty_lock(area, BUFFERS_S_GPU_WAIT)
+            let start = if written { 0 } else { buffers_clock() }
+            if dirty_any(area + DR_CPU, first, end) || buffers_disabled(BUFFERS_OFF_EARLY_EXIT) {
+                if list == 0 { list = copies_take() }
+                dirty_list(list, area + DR_CPU, i << DIRTY_REGION_SHIFT, first, end)
+                dirty_unset(area + DR_CPU, first, end)
+                if guest.r32(area + DR_HOT_COUNT) != 0 { dirty_keep_hot(area, first, end) }
+                dirty_protect(area, true, false)
+            }
+            if !written {
+                dirty_unlock(area)
+                buffers_timed(start, BUFFERS_S_UPLOAD_HELD)
+            }
+        }
+        i += 1
+        offset = 0
+        left -= n
+    }
+    if list != 0 && copies_count(list) == 0 {
+        copies_give(list)
+        list = 0
+    }
+    list
+}
+
+/// Ends what `dirty_upload` for writing began: the GPU's changes there are the only ones.
+@overflow(wrap) pub fn dirty_uploaded(address: u64, size: u64) needs { BuffersSys } {
+    let left = size
+    let i = address >> DIRTY_REGION_SHIFT
+    let offset = address % DIRTY_REGION
+    while left > 0 {
+        let n = std.num.min(DIRTY_REGION - offset, left)
+        let area = dirty_region(i)
+        dirty_set(area + DR_GPU, offset / DIRTY_PAGE, dirty_end(offset, n))
+        if guest.r64(BUFFERS_READBACKS) == BUFFERS_PRECISE { dirty_protect(area, true, true) }
+        dirty_unlock(area)
+        i += 1
+        offset = 0
+        left -= n
+    }
+}
+
+/// What the GPU changed there, as `dirty_upload` gives its copies. Nothing changes.
+@overflow(wrap) pub fn dirty_downloads(address: u64, size: u64) -> u64 needs { guest.Sys } {
+    let list: u64 = 0
+    let left = size
+    let i = address >> DIRTY_REGION_SHIFT
+    let offset = address % DIRTY_REGION
+    while left > 0 && i < DIRTY_REGIONS {
+        let n = std.num.min(DIRTY_REGION - offset, left)
+        let area = dirty_region(i)
+        if area != 0 {
+            let first = offset / DIRTY_PAGE
+            let end = dirty_end(offset, n)
+            dirty_lock(area, 0)
+            if dirty_any(area + DR_GPU, first, end) {
+                if list == 0 { list = copies_take() }
+                dirty_list(list, area + DR_GPU, i << DIRTY_REGION_SHIFT, first, end)
+            }
+            dirty_unlock(area)
+        }
+        i += 1
+        offset = 0
+        left -= n
+    }
+    list
+}
+
+/// Adds a copy for each run of set bits.
+@overflow(wrap) priv fn dirty_list(list: u64, bits: u64, base: u64, first: u64, end: u64) needs { guest.Sys } {
+    let from = DIRTY_PAGES
+    let i = first / 64
+    while i <= (end - 1) / 64 {
+        let word = guest.r64(bits + i * 8) & dirty_span(i, first, end)
+        let bit: u64 = 0
+        loop {
+            let rest = word >> bit
+            if from == DIRTY_PAGES {
+                if rest == 0 { break }
+                bit += rest.trailing_zeros()
+                from = i * 64 + bit
+                rest = word >> bit
+            }
+            // What is shifted in counts as clear: a run to the end of the word goes on in the next.
+            bit += (~rest).trailing_zeros()
+            if bit >= 64 { break }
+            dirty_add(list, base, from, i * 64 + bit)
+            from = DIRTY_PAGES
+        }
+        i += 1
+    }
+    if from != DIRTY_PAGES { dirty_add(list, base, from, i * 64) }
+}
+@inline @overflow(wrap) priv fn dirty_add(list: u64, base: u64, first: u64, end: u64) needs { guest.Sys } {
+    copies_add(list, copies_total(list), base + first * DIRTY_PAGE, (end - first) * DIRTY_PAGE)
+}

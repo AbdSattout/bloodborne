@@ -1,11 +1,11 @@
 // CUT video_core/renderer_vulkan/vk_rasterizer.cpp: Rasterizer::Rasterizer(const Instance& instance_,
 // CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline
-// The rasterizer is C++ but for its threads, which are gpu/draw_pipe.blood, and the commands of the dynamic state,
-// gpu/dynamic_state.blood. The constructor is the original's with other threads in the pipe and the helper.
+// The rasterizer's draw path is C++ but for its threads, which are gpu/draw_pipe.blood; the rest of the class is in
+// vk_rasterizer_rest.cpp. The constructor is the original's with other threads in the pipe and the helper.
 #include "draw_threads.h"
 #include "cut/vk_rasterizer.cpp"
 namespace Vulkan {
-BLOOD(void, gpu_dyn_commit, (Scheduler * scheduler, u32 can))
+BLOOD(void, gpu_rast_update_state, (const Rasterizer *self, const GraphicsPipeline *pipeline, u32 indexed))
 
 Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime& runtime_,
                        AmdGpu::Liverpool* liverpool_)
@@ -49,12 +49,6 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 }
 
 void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {
-    UpdateViewportScissorState();
-    UpdateDepthStencilState();
-    UpdatePrimitiveState(is_indexed);
-    UpdateRasterizationState();
-    UpdateColorBlendingState(pipeline);
-    gpu_dyn_commit(&scheduler, instance.IsDepthBoundsSupported() | instance.IsDynamicColorWriteMaskSupported() << 1 |
-                                   instance.IsAttachmentFeedbackLoopLayoutSupported() << 2);
+    gpu_rast_update_state(this, pipeline, is_indexed);
 }
 } // namespace Vulkan
