@@ -1,7 +1,7 @@
 /// The game's matching contexts, what is queued for their callbacks, and the thread that calls them: from
-/// np_matching2_internal.cpp and np_matching2_signaling.cpp. A context is the original's `ContextObject` in memory of
-/// Blood's, because the C++ of the signaling reads it too (host/ported_net/np_matching2.cpp); it lives as long as
-/// somebody holds it. The game asks for the newer "A" kind of context nowhere, so there is none.
+/// np_matching2_internal.cpp and np_matching2_signaling.cpp. A context has the fields of the original's `ContextObject`
+/// (layout_rooms.blood) and lives as long as somebody holds it. The game asks for the newer "A" kind of context nowhere,
+/// so there is none.
 namespace net
 
 const CONTEXTS_LOCK: u64 = V_MATCHING + 0
@@ -20,6 +20,8 @@ const EVENTS_RUN: u64 = V_MATCHING + 72
 const EVENTS_THREAD: u64 = V_MATCHING + 80
 /// The thread's start for the game's calling convention.
 const EVENTS_ENTRY: u64 = V_MATCHING + 88
+/// For tests: a table of functions in place of the client, the signaling and the socket (`room_world`).
+pub const ROOM_WORLD: u64 = V_MATCHING + 96
 /// By number, the first unused.
 const CONTEXTS: u64 = V_MATCHING + 128
 pub const CONTEXTS_MOST: u16 = 10
@@ -27,18 +29,16 @@ pub const CONTEXTS_MOST: u16 = 10
 /// Behind the original's structure: how many hold it.
 const MCTX_HOLDERS: u64 = MCTX_BYTES
 
-/// What the rooms need of the online side that is still C++, by number in the table of host/ported_net/np_matching2.cpp.
-/// The tests put their own functions there.
 @target(os: "windows")
 pub shareable extern service RoomWorld {
-    fn calls() -> u64 = "host_rooms_calls";
     @indirect fn call(fp: u64, a: u64, b: u64, c: u64, d: u64) -> u64;
     fn describe(thread: u64, @ptr name: [u16]) -> i32 = "SetThreadDescription";
     fn address(family: i32, @ptr text: [u8], mut address: u32) -> i32 = "inet_pton";
     @c_symbol("bb_rooms_dispatch") fn dispatch() -> std.ffi.CFn<u64>;
 }
-pub bundle RoomSys = { guest.Sys, RoomStore, RoomWorld }
+pub bundle RoomSys = { Online }
 
+// What the rooms need of the rest of the online side.
 /// Whether the user is signed in.
 pub const ROOM_WORLD_READY: u64 = 0
 /// Command, body, bytes; the packet's number.
@@ -65,7 +65,29 @@ pub const ROOM_WORLD_SEND_TO: u64 = 12
 /// Where its handle goes, its start. An error is negative.
 pub const ROOM_WORLD_THREAD: u64 = 13
 pub const ROOM_WORLD_JOIN: u64 = 14
-pub fn room_world(what: u64, a: u64, b: u64, c: u64, d: u64) -> u64 needs { guest.Sys, RoomWorld } { RoomWorld.call(guest.r64(RoomWorld.calls() + what * 8), a, b, c, d) }
+pub fn room_world(what: u64, a: u64, b: u64, c: u64, d: u64) -> u64 needs { RoomSys } {
+    let own = guest.r64(ROOM_WORLD)
+    if own != 0 { return RoomWorld.call(guest.r64(own + what * 8), a, b, c, d) }
+    match what {
+        ROOM_WORLD_READY => if handler_signed_in(HANDLER_USER) { 1 } else { 0 },
+        ROOM_WORLD_SEND => handler_submit(HANDLER_USER, (a & 0xffff).to_u16(), guest.bytes(b, c)),
+        ROOM_WORLD_READING => if client_reading() { 1 } else { 0 },
+        ROOM_WORLD_ONLINE => if handler_wanted() { 1 } else { 0 },
+        ROOM_WORLD_MEET => { signaling_rooms_meet(a); 0 },
+        ROOM_WORLD_LEAVE_ROOM => { signaling_leave(guest.r16(a + MCTX_CTX_ID).to_u32(), b, (c & 0xffff_ffff).to_u32()); 0 },
+        ROOM_WORLD_LEAVE => { signaling_rooms_leave(a, (b & 0xffff_ffff).to_u32()); 0 },
+        ROOM_WORLD_LEAVE_PEER => { signaling_leave_peer((a & 0xffff_ffff).to_u32()); 0 },
+        ROOM_WORLD_USE => { signaling_add_user(); 0 },
+        ROOM_WORLD_UNUSE => { signaling_end_user(); 0 },
+        ROOM_WORLD_TRANSPORT => if signaling_ensure() { 1 } else { 0 },
+        ROOM_WORLD_LOCAL => signaling_local().to_u64(),
+        ROOM_WORLD_SEND_TO => { if signaling_send_to(guest.bytes(a, b), (c & 0xffff_ffff).to_u32(), (d & 0xffff).to_u16()) < 0 { 0xffff_ffff } else { b } },
+        ROOM_WORLD_THREAD => np_thread_start(a, b, "700", EVENTS_STACK, 0, "SceNpMatching2Ex").to_u64(),
+        _ => { np_thread_join(a); 0 },
+    }
+}
+/// `ORBIS_NP_MATCHING2_THREAD_STACK_SIZE_DEFAULT`.
+const EVENTS_STACK: u64 = 32768
 
 pub const M2_INITIALIZED: u32 = 0x8055_0c02
 pub const M2_NOT_INITIALIZED: u32 = 0x8055_0c03
@@ -96,6 +118,7 @@ pub const M2_KICKED_OUT: u32 = 0x1103
 pub const M2_ROOM_UPDATED: u32 = 0x1106
 pub const M2_MEMBER_UPDATED: u32 = 0x1107
 pub const M2_DEAD: u32 = 0x5101
+pub const M2_ESTABLISHED: u32 = 0x5102
 pub const M2_CONTEXT_STARTED: u32 = 0x6f02
 pub const M2_CONTEXT_STOPPED: u32 = 0x6f03
 /// `ORBIS_NP_MATCHING2_EVENT_CAUSE_CONTEXT_ACTION`.
@@ -145,24 +168,17 @@ pub fn context_get(id: u16) -> u64 needs { guest.Sys } {
     if ctx != 0 { context_hold(ctx) }
     ctx
 }
-/// For C++, whose `shared_ptr` holds it.
-@target(os: "windows")
-@c_fn("bb_rooms_context")
-pub fn context_get_c(id: u32) -> u64 { provide { std.Unsafe } { provide { guest.Os } { if id > CONTEXTS_MOST.to_u32() { 0 } else { context_get(id.to_u16()) } } } }
-@target(os: "windows")
-@c_fn("bb_rooms_release")
-pub fn context_release_c(ctx: u64) { provide { std.Unsafe } { provide { guest.Os } { context_release(ctx) } } }
 
 /// Under the lock: the context is gone for everybody who asks from now on.
-priv fn context_drop(id: u16) needs { guest.Sys, RoomStore } {
-    RoomStore.forget(id)
+priv fn context_drop(id: u16) needs { guest.Sys } {
+    cache_forget(id)
     let ctx = guest.r64(context_slot(id))
     guest.w64(context_slot(id), 0)
     context_release(ctx)
 }
 
 /// `owner` is the user's NP ID; the new number goes to `out`.
-pub fn context_new(owner: u64, label: u32, out: u64) -> u32 needs { guest.Sys, RoomStore } {
+pub fn context_new(owner: u64, label: u32, out: u64) -> u32 needs { guest.Sys } {
     guest.Kernel.lock(CONTEXTS_LOCK)
     defer guest.Kernel.unlock(CONTEXTS_LOCK)
     let id: u16 = 0
@@ -175,7 +191,7 @@ pub fn context_new(owner: u64, label: u32, out: u64) -> u32 needs { guest.Sys, R
     guest.w16(CONTEXTS_LAST, id % CONTEXTS_MOST)
     let ctx = guest.Kernel.calloc(1, MCTX_BYTES + 8)
     if ctx == 0 { guest.halt("no memory for a matching context") }
-    RoomStore.forget(id)
+    cache_forget(id)
     context_hold(ctx)
     guest.w16(ctx + MCTX_CTX_ID, id)
     guest.w16(ctx + MCTX_SERVER_ID, 1)
@@ -194,7 +210,7 @@ pub fn context_new(owner: u64, label: u32, out: u64) -> u32 needs { guest.Sys, R
 }
 
 /// False when there is none. While its stop is on the way it stays until the game has been told.
-pub fn context_end(id: u16) -> bool needs { guest.Sys, RoomStore } {
+pub fn context_end(id: u16) -> bool needs { guest.Sys } {
     guest.Kernel.lock(CONTEXTS_LOCK)
     defer guest.Kernel.unlock(CONTEXTS_LOCK)
     let ctx = context_at(id)
@@ -210,7 +226,7 @@ pub fn context_end(id: u16) -> bool needs { guest.Sys, RoomStore } {
 }
 
 /// The stop of `ctx`, which had this number, is over.
-pub fn context_stopped(id: u16, ctx: u64) needs { guest.Sys, RoomStore } {
+pub fn context_stopped(id: u16, ctx: u64) needs { guest.Sys } {
     guest.Kernel.lock(CONTEXTS_LOCK)
     defer guest.Kernel.unlock(CONTEXTS_LOCK)
     if ctx == 0 || context_at(id) != ctx { return }
@@ -259,14 +275,14 @@ pub fn contexts_call(callback: u64, arg: u64) needs { guest.Sys } {
     }
 }
 
-pub fn contexts_end() needs { guest.Sys, RoomStore } {
+pub fn contexts_end() needs { guest.Sys } {
     guest.Kernel.lock(CONTEXTS_LOCK)
     defer guest.Kernel.unlock(CONTEXTS_LOCK)
     for id in 1..CONTEXTS_MOST + 1 {
         context_release(guest.r64(context_slot(id)))
         guest.w64(context_slot(id), 0)
     }
-    RoomStore.forget(0)
+    cache_forget(0)
     guest.w16(CONTEXTS_LAST, 0)
     guest.w64(CONTEXTS_CALL, 0)
     guest.w64(CONTEXTS_ARG, 0)
@@ -372,28 +388,23 @@ pub fn event_signaling(ctx: u64, room: u64, member: u16, event: u32, error: u32)
     guest.w32(e + EV_ERROR, error)
     event_send(e)
 }
-@target(os: "windows")
-@c_fn("bb_rooms_signaling")
-pub fn event_signaling_c(ctx: u64, room: u64, member: u32, event: u32, error: u32) {
-    provide { std.Unsafe } { provide { guest.Os } { event_signaling(ctx, room, (member & 0xffff).to_u16(), event & 0xffff, error) } }
-}
 
 /// The connections to all members of a room end.
 pub fn event_all_dead(ctx: u64, room: u64, error: u32) needs { RoomSys } {
     let gone: Vec<u16> = []
-    let c = RoomStore.lock(guest.r16(ctx + MCTX_CTX_ID))
-    let rc = RoomStore.room(c, room, ROOM_FIND)
-    if rc == 0 { RoomStore.unlock(c); return }
+    let c = cache_lock(guest.r16(ctx + MCTX_CTX_ID))
+    let rc = cache_room(c, room, ROOM_FIND)
+    if rc == 0 { cache_unlock(c); return }
     let id: u64 = 0
     let from: u64 = 0
-    while RoomStore.member_next(rc, from, mut id) != 0 {
+    while cache_member_next(rc, from, mut id) != 0 {
         from = id + 1
         if id == 0 || id == guest.r16(ctx + MCTX_MY_MEMBER_ID).to_u64() { continue }
-        let peer = RoomStore.peer(c, id.to_u16(), ROOM_FIND)
+        let peer = cache_peer(c, id.to_u16(), ROOM_FIND)
         if peer != 0 { guest.w32(peer + PEER_STATUS, 0) }
         gone.push(id.to_u16())
     }
-    RoomStore.unlock(c)
+    cache_unlock(c)
     for m in gone {
         event_signaling(ctx, room, m, M2_DEAD, error)
         room_log(LOG_INFO, "np_matching2_signaling.cpp:128 QueueMatching2DeadForRoomPeers", "Matching2 signaling dead: ctx=${guest.r16(ctx + MCTX_CTX_ID)} room=$room member=$m reason=${room_x(error.to_u64())}")
@@ -515,7 +526,7 @@ priv fn event_log_member(about: str, data: u64) needs { guest.Sys } {
 @target(os: "windows")
 @c_fn("bb_rooms_dispatch")
 pub fn events_thread(_nothing: u64) -> u64 {
-    provide { std.Unsafe } { provide { guest.Os, RoomStore, RoomWorld } {
+    provide { std.Unsafe } { provide { OnlineOs } {
         let _ = RoomWorld.describe(0xffff_ffff_ffff_fffe, guest.wide("Matching2:Dispatch"))
         while true {
             guest.Kernel.lock(EVENTS_LOCK)
@@ -531,15 +542,7 @@ pub fn events_thread(_nothing: u64) -> u64 {
 
 pub fn events_start() needs { RoomSys } {
     if guest.swap32(EVENTS_RUN, 1) != 0 { return }
-    if guest.r64(EVENTS_ENTRY) == 0 {
-        let page = guest.Kernel.alloc(0, 0x1000, 0x3000, 4)
-        if page == 0 { guest.halt("no memory for the matching thread's start") }
-        guest.put_bytes(page, bridge.guest_to_host("i", RoomWorld.dispatch().raw()).bytes)
-        let old: u32 = 0
-        if guest.Kernel.protect(page, 0x1000, 0x20, mut old) == 0 { guest.halt("cannot protect the matching thread's start") }
-        guest.w64(EVENTS_ENTRY, page)
-    }
-    let error = (room_world(ROOM_WORLD_THREAD, EVENTS_THREAD, guest.r64(EVENTS_ENTRY), 0, 0) & 0xffff_ffff).to_u32()
+    let error = (room_world(ROOM_WORLD_THREAD, EVENTS_THREAD, np_thread_entry(EVENTS_ENTRY, RoomWorld.dispatch().raw()), 0, 0) & 0xffff_ffff).to_u32()
     if error >= 0x8000_0000 {
         room_log(LOG_ERROR, "np_matching2_internal.cpp:1781 InitEventDispatcher", "failed to create event dispatcher thread: ${room_error(error)}")
         guest.store32(EVENTS_RUN, 0)

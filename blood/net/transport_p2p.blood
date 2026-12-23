@@ -18,22 +18,7 @@ const P2P_FAILED: u64 = V_TRANSPORT + 32
 /// When the port is taken, one of the next.
 const P2P_PORTS_MORE: u32 = 16
 
-/// What the rest of the online side in C++ knows (host/ported_net/transport.cpp).
-@target(os: "windows")
-pub shareable extern service P2pCpp {
-    fn port() -> u32 = "bb_net_p2p_port";
-    fn started(port: u32) = "bb_net_p2p_started";
-    fn stopped(port: u32) = "bb_net_p2p_stopped";
-    fn public_address() -> u32 = "bb_net_p2p_public_address";
-    fn error_name(error: i32, @ptr mut to: [u8], room: u32) -> u32 = "bb_net_p2p_error_name";
-}
-pub bundle P2pSys = { P2pCpp, TransportSys }
-
-priv fn p2p_error_name(error: i32) -> str needs { P2pSys } {
-    let b: [u8; 32] = [0u8; 32]
-    let n = P2pCpp.error_name(error, mut b[0..32], 32)
-    std.text.from_utf8_lossy(b[0..n.to_u64()])
-}
+pub bundle P2pSys = { PcOwn, TransportSys }
 
 /// "a.b.c.d" as in `sockaddr_in`.
 pub fn p2p_ip(text: str) -> Option<u32> {
@@ -63,7 +48,7 @@ pub fn p2p_ip(text: str) -> Option<u32> {
 
 /// Under the lock. Its port, 0 when it cannot.
 priv fn p2p_start() -> u32 needs { P2pSys } {
-    let wanted = P2pCpp.port()
+    let wanted = p2p_port_wanted().to_u32()
     let setting = guest.env("BB_P2P_ADDRESS") ?? ""
     let ip: u32 = 0
     if setting != "" {
@@ -88,7 +73,7 @@ priv fn p2p_start() -> u32 needs { P2pSys } {
         guest.w64(P2P_FAILED, failure)
         let level = if known { LOG_DEBUG } else { LOG_ERROR }
         let line: u32 = if known { 125 } else { 122 }
-        if log_on(level) { log(level, "Lib.Net", "net_p2p.cpp:$line StartLocked", "cannot start P2P on UDP port $wanted: ${p2p_error_name(error)}") }
+        if log_on(level) { log(level, "Lib.Net", "net_p2p.cpp:$line StartLocked", "cannot start P2P on UDP port $wanted: ${errno_name(error)}") }
         return 0
     }
     guest.w64(P2P_FAILED, 0)
@@ -117,7 +102,7 @@ pub fn p2p_running() -> u64 needs { P2pSys } {
     let t = guest.r64(P2P_NOW)
     if t != 0 { transport_keep(t) }
     guest.Kernel.unlock(P2P_LOCK)
-    if started != 0 { P2pCpp.started(started) }
+    if started != 0 { pc_p2p_started(started.to_u16()) }
     t
 }
 /// The transport if there is one, to be dropped afterwards, or 0.
@@ -148,7 +133,7 @@ pub fn p2p_stop() needs { P2pSys } {
     guest.Kernel.unlock(P2P_LOCK)
     if port == 0 { return }
     log(LOG_INFO, "Lib.Net", "net_p2p.cpp:249 StopP2P", "P2P transport on UDP port $port stopped")
-    P2pCpp.stopped(port)
+    pc_p2p_stopped(port.to_u16())
 }
 
 pub fn p2p_ready() -> bool needs { guest.Sys } {
@@ -165,14 +150,14 @@ pub fn p2p_port() -> u16 needs { guest.Sys } {
     guest.Kernel.unlock(P2P_LOCK)
     port
 }
-pub fn p2p_port_wanted() -> u16 needs { P2pSys } { P2pCpp.port().to_u16() }
+pub fn p2p_port_wanted() -> u16 needs { P2pSys } { pc_p2p_port() }
 /// What the others are told.
 pub fn p2p_port_told() -> u16 needs { P2pSys } {
     let port = p2p_port()
     if port != 0 { port } else { p2p_port_wanted() }
 }
 /// Our address on the internet as in `sockaddr_in`, 0 if it is not known.
-pub fn p2p_address_told() -> u32 needs { P2pSys } { P2pCpp.public_address() }
+pub fn p2p_address_told() -> u32 needs { P2pSys } { pc_public() }
 
 /// The server that passes packets on; none if address or port are 0.
 pub fn p2p_relay(server: u64) needs { guest.Sys } {
@@ -290,55 +275,4 @@ pub fn p2p_keys(port: u16, command: u64, record: u64) -> i32 needs { CodecSys } 
         },
     }
     P2P_OK
-}
-
-// ---- for the C++ that still calls it
-
-@target(os: "windows")
-pub shareable extern service TransportOwn {
-    @c_symbol("bb_net_p2p_ask") fn p2p_ask() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_net_p2p_relay") fn p2p_relay() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_net_p2p_send") fn p2p_send() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_net_p2p_take") fn p2p_take() -> std.ffi.CFn<u64>;
-}
-pub fn transport_ports() -> Vec<guest.Port> needs { TransportOwn } {
-    [
-        guest.Port { name: "net_p2p_ask", at: TransportOwn.p2p_ask().raw() },
-        guest.Port { name: "net_p2p_relay", at: TransportOwn.p2p_relay().raw() },
-        guest.Port { name: "net_p2p_send", at: TransportOwn.p2p_send().raw() },
-        guest.Port { name: "net_p2p_take", at: TransportOwn.p2p_take().raw() },
-    ]
-}
-
-/// 0 starts it and says whether it is there, 1 only says so, 2 the port to tell, 3 the address to tell, 4 stops it.
-@target(os: "windows") @c_fn("bb_net_p2p_ask")
-pub fn p2p_ask_c(what: u32) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os, Sock, CodecCrypt, StreamCall, TransportSock, TransportCalls, P2pCpp } {
-        match what {
-            0 => if p2p_ensure() { 1 } else { 0 },
-            1 => if p2p_ready() { 1 } else { 0 },
-            2 => p2p_port_told().to_u32(),
-            3 => p2p_address_told(),
-            _ => { p2p_stop(); 0 },
-        }
-    } }
-}
-/// The server that passes packets on, or with `one` an address that needs it.
-@target(os: "windows") @c_fn("bb_net_p2p_relay")
-pub fn p2p_relay_c(player: u64, one: u32) {
-    provide { std.Unsafe } { provide { guest.Os, Sock, CodecCrypt, StreamCall, TransportSock, TransportCalls, P2pCpp } { if one != 0 { p2p_relay_for(player.to_u32()) } else { p2p_relay(player) } } }
-}
-@target(os: "windows") @c_fn("bb_net_p2p_send")
-pub fn p2p_send_c(at: u64, n: u32, player: u64) -> i32 {
-    provide { std.Unsafe } { provide { guest.Os, Sock, CodecCrypt, StreamCall, TransportSock, TransportCalls, P2pCpp } { if p2p_send(at, n, player) { n.to_i32() } else { -1 } } }
-}
-/// The length, or -1; `address` and `port` may be 0.
-@target(os: "windows") @c_fn("bb_net_p2p_take")
-pub fn p2p_take_c(channel: u32, to: u64, room: u32, address: u64, port: u64) -> i32 {
-    provide { std.Unsafe } { provide { guest.Os, Sock, CodecCrypt, StreamCall, TransportSock, TransportCalls, P2pCpp } {
-        let .Some(taken) = p2p_take(channel.to_u64(), to, room) else { return -1 }
-        if address != 0 { guest.w32(address, taken.player.to_u32()) }
-        if port != 0 { guest.w16(port, (taken.player >> 32).to_u16()) }
-        taken.n.to_i32()
-    } }
 }

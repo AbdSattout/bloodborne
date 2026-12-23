@@ -4,7 +4,7 @@
 #include <cstring>
 #include <mutex>
 #include "port_gpu.h"
-#include "bbport_overlay.h"
+#include "video_core/renderer_vulkan/vk_common.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "imgui_impl_vulkan.h"
@@ -22,14 +22,6 @@ asm(".section .rdata,\"dr\"\n"
     ".text\n");
 extern "C" const unsigned char bb_font_ttf[];
 extern "C" const unsigned char bb_font_ttf_end[];
-
-// What the texture cache tells the menu.
-BLOOD(void, gpu_overlay_warn, (const char *headline, u64 headline_bytes, const char *detail, u64 detail_bytes, float fraction))
-BLOOD(void, gpu_overlay_vram, (u64 used, u64 limit, u64 pressure, u64 critical, u64 card_free))
-void BbOverlay::Warn(const std::string &headline, const std::string &detail, float fraction) {
-    gpu_overlay_warn(headline.data(), headline.size(), detail.data(), detail.size(), fraction);
-}
-void BbOverlay::SetVramUsage(u64 used, u64 limit, u64 pressure, u64 critical, u64 card_free) { gpu_overlay_vram(used, limit, pressure, critical, card_free); }
 
 // ImGui for Blood.
 

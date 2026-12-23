@@ -10,7 +10,7 @@ uintptr_t runtime_resolve(const char *nid, int is_data) {
         runtime_mutex_resolve, runtime_thread_resolve, runtime_content_resolve, runtime_time_resolve,
         runtime_sema_resolve, runtime_rwlock_resolve, runtime_memory_resolve, runtime_kernel_resolve,
         runtime_services_resolve, runtime_ajm_resolve, runtime_audio_resolve, runtime_pad_resolve,
-        runtime_rtc_resolve, runtime_savedata_resolve, runtime_file_resolve, bbgpu_resolve,
+        runtime_rtc_resolve, runtime_savedata_resolve, runtime_file_resolve,
     };
     if (is_data) return 0;
     for (size_t i=0;i<sizeof(modules)/sizeof(*modules);++i) {

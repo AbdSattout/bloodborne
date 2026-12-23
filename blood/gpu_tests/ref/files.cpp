@@ -2,7 +2,6 @@
 #include "common/elf_info.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
-#include "common/string_util.h"
 #include "common/thread.h"
 #include "video_core/cache_storage.h"
 #define REF extern "C" __declspec(dllexport)
@@ -46,7 +45,6 @@ REF u64 ref_stream(const wchar_t *path, u32 mode, u32 text, u32 share, u64 *size
     FS::IOFile f{std::filesystem::path{path}, FS::FileAccessMode(mode), FS::FileType(text), FS::FileShareFlag(share)};
     *size = f.GetSize(); return f.IsOpen();
 }
-REF void ref_lower(char *text, u64 n) { const auto s = ToLower({text, n}); memcpy(text, s.data(), n); }
 REF void ref_sleep_until(s64 at) { PreciseSleepUntil(std::chrono::steady_clock::time_point{std::chrono::nanoseconds{at}}); }
 REF s64 ref_clock() { return std::chrono::steady_clock::now().time_since_epoch().count(); }
 REF void ref_timer(u32 what, AccurateTimer *t) { what ? t->End() : t->Start(); }
