@@ -1,0 +1,63 @@
+/// The guest's memory, which a translation reads in two places: the fetch shader's code, and the tables a
+/// descriptor is loaded from (ir/passes/flatten_extended_userdata_pass.cpp). In the game that is the process's
+/// own memory; in a test what the capture recorded.
+namespace shader
+
+/// Only what reads the guest's memory needs this: the translator and Flatten.
+pub shareable extern service GuestMemory {
+    fn copy_out(@ptr mut dst: [u32], src: u64, n: u64) -> u64 = "memmove";
+    fn read_process(process: u64, at: u64, @ptr mut out: [u32], bytes: u64, mut got: u64) -> i32 = "ReadProcessMemory";
+    fn query(at: u64, @ptr mut out: [u64], bytes: u64) -> u64 = "VirtualQuery";
+}
+
+@derive(Copy) pub struct Area { pub address: u64, pub at: u64, pub words: u64 }
+pub struct Memory {
+    /// Read this process's memory; else only `areas`.
+    pub live: bool = false
+    pub areas: Vec<Area> = []
+    pub words: Vec<u32> = []
+}
+/// What a capture recorded: a count, then for each area its address, its number of words and those.
+pub fn Memory.recorded(w: [u32]) -> Memory {
+    let m = Memory {}
+    if w.len() == 0 { return m }
+    for x in w { m.words.push(x) }
+    let at: u64 = 0
+    for _ in 0..next_word(w, mut at) {
+        let address = next_long(w, mut at)
+        let n = next_word(w, mut at).to_u64()
+        m.areas.push(Area { address: address, at: at, words: n })
+        at += n
+    }
+    m
+}
+/// The words at an address.
+pub fn Memory.read(m: Memory, address: u64, mut out: [u32]) needs { GuestMemory } fails { Missing } {
+    if m.live { let _ = GuestMemory.copy_out(mut out, address, out.len() * 4); return () }
+    for a in m.areas {
+        if address >= a.address && address + out.len() * 4 <= a.address + a.words * 4 {
+            for k in 0..out.len() { out[k] = m.words[a.at + (address - a.address) / 4 + k] }
+            return ()
+        }
+    }
+    fail Missing { what: "memory: a place the capture has not" }
+}
+pub fn Memory.word(m: Memory, address: u64) -> u32 needs { GuestMemory } fails { Missing } {
+    let w: [u32; 1] = [0]
+    m.read(address, mut w)?
+    w[0]
+}
+/// A whole page of this process, for pointers the game may have left dangling; false when there is nothing to read.
+pub fn guest_page(at: u64, mut out: [u32]) -> bool needs { GuestMemory } {
+    let bytes = out.len() * 4
+    let got: u64 = 0
+    // -1 is this process.
+    if GuestMemory.read_process(0xffff_ffff_ffff_ffff, at, mut out, bytes, mut got) != 0 { return true }
+    let m: [u64; 6] = [0; 6]
+    if GuestMemory.query(at, mut m, 48) == 0 { return false }
+    // Memory that is there but locked (MEM_COMMIT, PAGE_NOACCESS) has something newer on the graphics card. Only a read
+    // that faults in this process brings it back (page_manager.cpp).
+    if (m[4] & 0xffff_ffff) != 0x1000 || m[4] >> 32 & 1 == 0 { return false }
+    let _ = GuestMemory.copy_out(mut out, at, bytes)
+    true
+}

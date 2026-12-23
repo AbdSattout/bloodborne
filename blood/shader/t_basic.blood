@@ -1,0 +1,133 @@
+/// The small kinds of instructions: flow, reads of constants, interpolation
+/// (frontend/translate/{scalar_flow,scalar_memory,vector_interpolation}.cpp).
+namespace shader
+
+// Flow. The control flow graph has the branches.
+
+pub fn Unit.t_flow(mut u: Unit, i: GcnInst) {
+    match i.op {
+        gcn.S_BARRIER => { let _ = u.ir.emit(op.Barrier, []) }
+        gcn.S_TTRACEDATA | gcn.S_SETPRIO | gcn.S_TRAP | gcn.S_SETPC_B64 | gcn.S_WAITCNT | gcn.S_NOP | gcn.S_ENDPGM => {}
+        gcn.S_CBRANCH_EXECZ | gcn.S_CBRANCH_EXECNZ | gcn.S_CBRANCH_SCC0 | gcn.S_CBRANCH_SCC1 | gcn.S_CBRANCH_VCCZ | gcn.S_CBRANCH_VCCNZ | gcn.S_BRANCH => {}
+        gcn.S_GETPC_B64 => {
+            u.ir.set_sreg(i.dst[0].code, u.ir.emit(op.GetPcLo, [imm(u.translate.pc)]))
+            u.ir.set_sreg(i.dst[0].code + 1, imm(0))
+        }
+        gcn.S_SENDMSG => {
+            // Bits 0 to 3: the message, 2 of a geometry shader, 3 its end; 4 and 5: what it does.
+            let what = i.bits(4, 2)
+            match i.bits(0, 4) {
+                3 => {}
+                2 if what == 0 => {}
+                2 if what == 1 => { let _ = u.ir.emit(op.EmitPrimitive, []) }
+                2 if what == 2 => { let _ = u.ir.emit(op.EmitVertex, []) }
+                _ => { u.unknown(i) }
+            }
+        }
+        _ => { u.unknown(i) }
+    }
+}
+
+// Reads of constants
+
+/// The first word to read, in words.
+priv fn Unit.constant_offset(mut u: Unit, i: GcnInst) -> Value {
+    let offset = i.ctl(CTL_SMRD_OFFSET)
+    if i.ctl(CTL_SMRD_IMM) != 0 { return imm(offset) }
+    if offset == 0xff { return imm(i.src[1].code) }
+    u.ir.shr(u.ir.get_sreg(offset), imm(2))
+}
+priv fn Unit.load_constants(mut u: Unit, i: GcnInst, count: u32) {
+    let base = i.src[0].code * 2
+    let offset = u.constant_offset(i)
+    let pointer = u.ir.construct([u.ir.get_sreg(base), u.ir.get_sreg(base + 1)])
+    for n in 0..count { u.ir.set_sreg(i.dst[0].code + n, u.ir.emit(op.ReadConst, [pointer, u.ir.iadd(offset, imm(n))])) }
+}
+priv fn Unit.load_buffer_constants(mut u: Unit, i: GcnInst, count: u32) {
+    let base = i.src[0].code * 2
+    let offset = u.constant_offset(i)
+    let sharp = u.ir.construct([u.ir.get_sreg(base), u.ir.get_sreg(base + 1), u.ir.get_sreg(base + 2), u.ir.get_sreg(base + 3)])
+    let flags = put_flag(BUF_PC, u.translate.pc)
+    for n in 0..count { u.ir.set_sreg(i.dst[0].code + n, u.ir.emit_flags(op.ReadConstBuffer, flags, [sharp, u.ir.iadd(offset, imm(n))])) }
+}
+pub fn Unit.t_scalar_memory(mut u: Unit, i: GcnInst) {
+    match i.op {
+        gcn.S_LOAD_DWORD => { u.load_constants(i, 1) }
+        gcn.S_LOAD_DWORDX2 => { u.load_constants(i, 2) }
+        gcn.S_LOAD_DWORDX4 => { u.load_constants(i, 4) }
+        gcn.S_LOAD_DWORDX8 => { u.load_constants(i, 8) }
+        gcn.S_LOAD_DWORDX16 => { u.load_constants(i, 16) }
+        gcn.S_BUFFER_LOAD_DWORD => { u.load_buffer_constants(i, 1) }
+        gcn.S_BUFFER_LOAD_DWORDX2 => { u.load_buffer_constants(i, 2) }
+        gcn.S_BUFFER_LOAD_DWORDX4 => { u.load_buffer_constants(i, 4) }
+        gcn.S_BUFFER_LOAD_DWORDX8 => { u.load_buffer_constants(i, 8) }
+        gcn.S_BUFFER_LOAD_DWORDX16 => { u.load_buffer_constants(i, 16) }
+        gcn.S_MEMTIME => { u.set_dst64(i.dst[0], u.ir.emit(op.Memtime, [])) }
+        _ => { u.unknown(i) }
+    }
+}
+
+// Interpolation
+
+/// What an input the stage before does not write reads as, by its `default_value`.
+priv const INPUT_DEFAULT: [[f32; 4]; 4] = [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 1.0]]
+priv fn Unit.interpolation(mut u: Unit, a: u64) -> Interpolation {
+    let none = qualifier.None
+    match a {
+        attr.BaryCoordNoPersp => Interpolation { primary: qualifier.NoPerspective, auxiliary: none }
+        attr.BaryCoordNoPerspCentroid => Interpolation { primary: qualifier.NoPerspective, auxiliary: qualifier.Centroid }
+        attr.BaryCoordNoPerspSample => Interpolation { primary: qualifier.NoPerspective, auxiliary: qualifier.Sample }
+        attr.BaryCoordSmooth | attr.BaryCoordPullModel => Interpolation { primary: qualifier.Smooth, auxiliary: none }
+        attr.BaryCoordSmoothCentroid => Interpolation { primary: qualifier.Smooth, auxiliary: qualifier.Centroid }
+        attr.BaryCoordSmoothSample => Interpolation { primary: qualifier.Smooth, auxiliary: qualifier.Sample }
+        _ => { u.ir.miss("interpolation: no barycentric coordinate"); Interpolation {} }
+    }
+}
+pub fn Unit.t_interpolation(mut u: Unit, i: GcnInst) {
+    let n = i.ctl(CTL_VINTRP_ATTR)
+    let chan = i.ctl(CTL_VINTRP_CHAN)
+    let a = attr.Param0 + n.to_u64()
+    if n >= 32 { u.unknown(i); return () }
+    let input = u.runtime.fs.inputs[n]
+    let is_default = input.is_default && !input.is_flat
+    let by_hand = u.profile.supports_amd_shader_explicit_vertex_parameter || u.profile.supports_fragment_shader_barycentric
+    match i.op {
+        gcn.V_INTERP_P1_F32 => {
+            if !u.profile.needs_manual_interpolation || is_default { return () }
+            let p0 = u.ir.get_attribute(a, chan, 0)
+            let p1 = u.ir.get_attribute(a, chan, 1)
+            let x = u.src_f(i.src[0])
+            u.set_dst(i.dst[0], u.ir.fma(u.ir.fsub(p1, p0), x, p0))
+        }
+        gcn.V_INTERP_P2_F32 => {
+            if is_default { u.set_dst(i.dst[0], immf(INPUT_DEFAULT[input.default_value][chan])); return () }
+            if input.is_flat { u.ir.miss("interpolation: of a flat input"); return () }
+            if !u.profile.needs_manual_interpolation {
+                let from = i.src[0].code
+                u.info.fs_interpolation[n] = u.interpolation(if from < 16 { u.translate.interp[from] } else { 0 })
+                u.set_dst(i.dst[0], u.ir.get_attribute(a, chan, 0))
+                return ()
+            }
+            let p0 = u.ir.get_attribute(a, chan, 0)
+            let p2 = u.ir.get_attribute(a, chan, 2)
+            let y = u.src_f(i.src[0])
+            u.info.fs_interpolation[n].primary = qualifier.PerVertex
+            u.set_dst(i.dst[0], u.ir.fma(u.ir.fsub(p2, p0), y, u.src_f(i.dst[0])))
+        }
+        gcn.V_INTERP_MOV_F32 => {
+            // 0: P10, 1: P20, 2: P0
+            let from = i.src[0].code
+            if from >= 3 || !(input.is_flat || from == 2 || by_hand) { u.ir.miss("interpolation: V_INTERP_MOV_F32 of $from"); return () }
+            if !by_hand {
+                u.info.fs_interpolation[n].primary = qualifier.Flat
+                u.set_dst(i.dst[0], u.ir.get_attribute(a, chan, 0))
+                return ()
+            }
+            u.info.fs_interpolation[n].primary = qualifier.PerVertex
+            let v = u.ir.get_attribute(a, chan, (from + 1) % 3)
+            if from != 2 && !(input.is_default && input.is_flat) { v = u.ir.fsub(v, u.ir.get_attribute(a, chan, 0)) }
+            u.set_dst(i.dst[0], v)
+        }
+        _ => { u.unknown(i) }
+    }
+}

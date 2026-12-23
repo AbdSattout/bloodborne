@@ -1,0 +1,255 @@
+/// The shaders a pipeline adds on its own: tessellation that makes quads and rectangles of patches, and a fragment
+/// shader that only discards (emit_spirv_{quad_rect,discard_frag}.cpp).
+namespace shader
+
+/// Leaves `u.spirv`. `kind`: 0 the control shader of rectangles, 1 of quads, 2 their evaluation shader; 3 the
+/// fragment shader. Of the stage it works for, only `u.runtime` is there.
+pub fn emit_auxiliary(mut u: Unit, kind: u32) fails { Missing } {
+    if kind > 3 { fail Missing { what: "aux: kind $kind" } }
+    let places = if kind == 3 { clip_places(u.runtime.vs.outputs)? } else { 0 }
+    let s = std.mem.replace(mut u.spv, Spv {})
+    s.clear()
+    s.io.clear()
+    s.version = 0x0001_0500
+    s.void = s.type(spv.OpTypeVoid, [])
+    s.b[1] = s.type(spv.OpTypeBool, [])
+    s.f[1] = s.type(spv.OpTypeFloat, [32])
+    if kind == 3 { s.discard_shader(places) } else { s.patch_shader(u.runtime.fs, kind) }
+    s.assemble(mut u.spirv)
+    u.spv = s
+}
+
+// Rectangles and quads
+
+/// What the three shaders have in common.
+@derive(Copy) priv struct AuxPatch {
+    /// How many inputs and outputs there are; in `io.inputs` and `io.outputs` their variables.
+    count: u32 = 0
+    vertices_in: u32 = 0
+    /// The control shader's per vertex; the evaluation shader's one.
+    vertices_out: u32 = 0
+    /// Which vertex is being made: an index, or coordinates.
+    place: u32 = 0
+    inner: u32 = 0
+    outer: u32 = 0
+}
+priv fn Spv.patch_shader(mut s: Spv, fs: HwFragment, kind: u32) {
+    s.u[1] = s.type(spv.OpTypeInt, [32, 0])
+    s.i[1] = s.type(spv.OpTypeInt, [32, 1])
+    s.b[2] = s.type(spv.OpTypeVector, [s.b[1], 2])
+    for n in 2..5u32 { s.f[n] = s.type(spv.OpTypeVector, [s.f[1], n]) }
+    let one = s.const_f32(1.0)
+    let minus_one = s.const_f32(-1.0)
+    let _ = s.const_i32(0)
+    let distances = s.array(s.f[1], s.const_u32(1))
+    let vertex = s.type(spv.OpTypeStruct, [s.f[4], s.f[1], distances, distances])
+    s.decorate(vertex, spv.DecorationBlock, [])
+    let builtins = [spv.BuiltInPosition, spv.BuiltInPointSize, spv.BuiltInClipDistance, spv.BuiltInCullDistance]
+    for k in 0..4u32 { s.decorate_member(vertex, k, spv.DecorationBuiltIn, [builtins[k]]) }
+
+    s.capability(spv.CapabilityShader)
+    s.capability(spv.CapabilityTessellation)
+    let signature = s.type(spv.OpTypeFunction, [s.void])
+    let main = s.op(spv.OpFunction, s.void, [spv.FunctionControlMaskNone, signature])
+    let control = kind != 2
+    if control { s.mode(main, spv.ExecutionModeOutputVertices, [4]) }
+    else { for m in [spv.ExecutionModeQuads, spv.ExecutionModeSpacingEqual, spv.ExecutionModeVertexOrderCw] { s.mode(main, m, []) } }
+    let p = AuxPatch {}
+    p.place = if control { s.builtin_in(s.i[1], spv.BuiltInInvocationId) } else { s.builtin_in(s.f[3], spv.BuiltInTessCoord) }
+    p.vertices_in = s.interface(s.array(vertex, s.const_u32(32)), spv.StorageClassInput, NIL, 0)
+    let many = s.array(s.f[4], s.const_i32(32))
+    for k in 0..fs.num_inputs {
+        let input = fs.inputs[k]
+        if input.is_default && !input.is_flat { continue }
+        s.io.inputs[p.count].id = s.input(many, input.param_index)
+        p.count += 1
+    }
+    if control {
+        p.vertices_out = s.interface(s.array(vertex, s.const_u32(4)), spv.StorageClassOutput, NIL, 0)
+        p.inner = s.builtin_out(s.array(s.f[1], s.const_u32(2)), spv.BuiltInTessLevelInner)
+        s.decorate(p.inner, spv.DecorationPatch, [])
+        p.outer = s.builtin_out(s.array(s.f[1], s.const_u32(4)), spv.BuiltInTessLevelOuter)
+        s.decorate(p.outer, spv.DecorationPatch, [])
+    } else { p.vertices_out = s.interface(vertex, spv.StorageClassOutput, NIL, 0) }
+    let at: u32 = 0
+    for k in 0..fs.num_inputs {
+        let input = fs.inputs[k]
+        if input.is_default && !input.is_flat { continue }
+        let t = if control { s.array(s.f[4], s.const_i32(4)) } else { s.f[4] }
+        s.io.outputs[at].id = s.output(t, input.param_index)
+        at += 1
+    }
+    s.begin_aux(main, if control { spv.ExecutionModelTessellationControl } else { spv.ExecutionModelTessellationEvaluation })
+    match kind {
+        0 => { s.rectangle_control(p, one, minus_one) }
+        1 => { s.quad_control(p, one) }
+        _ => { s.quad_evaluation(p) }
+    }
+    s.end_aux()
+}
+priv fn Spv.begin_aux(mut s: Spv, main: u32, model: u32) {
+    let interfaces = std.mem.take(mut s.io.interfaces)
+    s.entry_point(model, main, "main", interfaces)
+    s.io.interfaces = interfaces
+    if model == spv.ExecutionModelFragment { s.mode(main, spv.ExecutionModeOriginUpperLeft, []) }
+    let label = s.new_label()
+    s.place(label)
+}
+priv fn Spv.end_aux(mut s: Spv) {
+    s.act(spv.OpReturn, [])
+    s.act(spv.OpFunctionEnd, [])
+}
+/// Element `n` of what `base` is, by a pointer of type `t`.
+priv fn Spv.aux_at(mut s: Spv, t: u32, base: u32, n: i32) -> u32 { s.op(spv.OpAccessChain, t, [base, s.const_i32(n)]) }
+/// Every patch becomes one quad.
+priv fn Spv.no_tessellation(mut s: Spv, p: AuxPatch, one: u32) {
+    let to = s.pointer(spv.StorageClassOutput, s.f[1])
+    for k in 0..4i32 { let at = s.aux_at(to, p.outer, k); s.store(at, one) }
+    for k in 0..2i32 { let at = s.aux_at(to, p.inner, k); s.store(at, one) }
+}
+/// Position of a vertex: `vertices` is an array of them.
+priv fn Spv.aux_position(mut s: Spv, t: u32, vertices: u32, index: u32) -> u32 { s.op(spv.OpAccessChain, t, [vertices, index, s.const_i32(0)]) }
+
+/// The fourth vertex lies opposite the one between the two edges: the sum of the others with that one negative.
+priv fn Spv.rectangle_control(mut s: Spv, p: AuxPatch, one: u32, minus_one: u32) {
+    let (f, b, i) = (s.f[1], s.b[1], s.i[1])
+    s.no_tessellation(p, one)
+    let from = s.pointer(spv.StorageClassInput, s.f[4])
+    let to_vec = s.pointer(spv.StorageClassOutput, s.f[4])
+    let pos: [u32; 3] = [0; 3]
+    for k in 0..3u32 { pos[k] = s.load(s.f[4], s.aux_position(from, p.vertices_in, s.const_i32(k.cast_signed()))) }
+    let equal: [u32; 3] = [0; 3]
+    for k in 0..3u32 {
+        let (l, r) = (pos[k], pos[(k + 1) % 3])
+        let left = s.op(spv.OpVectorShuffle, s.f[2], [l, l, 0, 1])
+        let right = s.op(spv.OpVectorShuffle, s.f[2], [r, r, 0, 1])
+        equal[k] = s.op(spv.OpFOrdEqual, s.b[2], [left, right])
+    }
+    let weight: [u32; 3] = [0; 3]
+    let is_corner: [u32; 3] = [0; 3]
+    for k in 0..3u32 {
+        let before = equal[(k + 2) % 3]
+        let xy = s.op(spv.OpLogicalAnd, b, [s.op(spv.OpCompositeExtract, b, [equal[k], 0]), s.op(spv.OpCompositeExtract, b, [before, 1])])
+        let yx = s.op(spv.OpLogicalAnd, b, [s.op(spv.OpCompositeExtract, b, [equal[k], 1]), s.op(spv.OpCompositeExtract, b, [before, 0])])
+        is_corner[k] = s.op(spv.OpLogicalOr, b, [xy, yx])
+        weight[k] = s.op(spv.OpSelect, f, [is_corner[k], minus_one, one])
+    }
+    // The corner comes first, the others behind it.
+    let first = s.op(spv.OpSelect, i, [is_corner[2], s.const_i32(2), s.const_i32(0)])
+    first = s.op(spv.OpSelect, i, [is_corner[1], s.const_i32(1), first])
+    let n = s.load(i, p.place)
+    let is_fourth = s.op(spv.OpIEqual, b, [n, s.const_i32(3)])
+    let index = s.op(spv.OpSMod, i, [s.op(spv.OpIAdd, i, [first, n]), s.const_i32(3)])
+
+    let fourth = s.aux_fourth(weight, pos)
+    let given = s.aux_position(from, p.vertices_in, index)
+    let position = s.op(spv.OpSelect, s.f[4], [is_fourth, fourth, s.load(s.f[4], given)])
+    let to = s.aux_position(to_vec, p.vertices_out, n)
+    s.store(to, position)
+    for k in 0..p.count {
+        let input = s.io.inputs[k].id
+        let v: [u32; 3] = [0; 3]
+        for c in 0..3u32 { v[c] = s.load(s.f[4], s.aux_at(from, input, c.cast_signed())) }
+        let fourth = s.aux_fourth(weight, v)
+        let given = s.load(s.f[4], s.op(spv.OpAccessChain, from, [input, index]))
+        let x = s.op(spv.OpSelect, s.f[4], [is_fourth, fourth, given])
+        let to = s.op(spv.OpAccessChain, to_vec, [s.io.outputs[k].id, n])
+        s.store(to, x)
+    }
+}
+priv fn Spv.aux_fourth(mut s: Spv, weight: [u32; 3], v: [u32; 3]) -> u32 {
+    let t = s.f[4]
+    let p: [u32; 3] = [0; 3]
+    for k in 0..3u32 { p[k] = s.op(spv.OpVectorTimesScalar, t, [v[k], weight[k]]) }
+    s.op(spv.OpFAdd, t, [p[0], s.op(spv.OpFAdd, t, [p[1], p[2]])])
+}
+priv fn Spv.quad_control(mut s: Spv, p: AuxPatch, one: u32) {
+    let i = s.i[1]
+    let t = s.array(i, s.const_i32(4))
+    let order = s.constant_of(spv.OpConstantComposite, t, [s.const_i32(1), s.const_i32(2), s.const_i32(0), s.const_i32(3)])
+    let indices = s.op(spv.OpVariable, s.pointer(spv.StorageClassFunction, t), [spv.StorageClassFunction, order])
+    s.no_tessellation(p, one)
+    let from = s.pointer(spv.StorageClassInput, s.f[4])
+    let to_vec = s.pointer(spv.StorageClassOutput, s.f[4])
+    let to_index = s.pointer(spv.StorageClassFunction, i)
+    let n = s.load(i, p.place)
+    let index = s.load(i, s.op(spv.OpAccessChain, to_index, [indices, n]))
+    let position = s.load(s.f[4], s.aux_position(from, p.vertices_in, index))
+    let to = s.aux_position(to_vec, p.vertices_out, n)
+    s.store(to, position)
+    for k in 0..p.count {
+        let v = s.load(s.f[4], s.op(spv.OpAccessChain, from, [s.io.inputs[k].id, index]))
+        let to = s.op(spv.OpAccessChain, to_vec, [s.io.outputs[k].id, n])
+        s.store(to, v)
+    }
+}
+/// Each corner of the quad is one vertex of the patch: y * 2 + x.
+priv fn Spv.quad_evaluation(mut s: Spv, p: AuxPatch) {
+    let (f, i) = (s.f[1], s.i[1])
+    let to_float = s.pointer(spv.StorageClassInput, f)
+    let x = s.load(f, s.aux_at(to_float, p.place, 0))
+    let y = s.load(f, s.aux_at(to_float, p.place, 1))
+    let row = s.op(spv.OpIMul, i, [s.op(spv.OpConvertFToS, i, [y]), s.const_i32(2)])
+    let index = s.op(spv.OpIAdd, i, [row, s.op(spv.OpConvertFToS, i, [x])])
+    let from = s.pointer(spv.StorageClassInput, s.f[4])
+    let to_vec = s.pointer(spv.StorageClassOutput, s.f[4])
+    let position = s.load(s.f[4], s.aux_position(from, p.vertices_in, index))
+    let to = s.aux_at(to_vec, p.vertices_out, 0)
+    s.store(to, position)
+    for k in 0..p.count {
+        let v = s.load(s.f[4], s.op(spv.OpAccessChain, from, [s.io.inputs[k].id, index]))
+        s.store(s.io.outputs[k].id, v)
+    }
+}
+
+// Discarding what clip distances cut off
+
+/// Bit n: component n % 4 of output n / 4 is a clip distance.
+priv fn clip_places(outputs: [u32; 12]) -> u32 fails { Missing } {
+    let places: u32 = 0
+    for k in 0..12u32 { if outputs[k] >= output.ClipDist0 && outputs[k] <= output.ClipDist7 { places |= 1u32 << k } }
+    if places & 15 != 0 && places & 0xf0 != 0 && places & 0xf00 != 0 { fail Missing { what: "aux: clip distances in three outputs" } }
+    places
+}
+priv fn Spv.discard_shader(mut s: Spv, places: u32) {
+    let v4 = s.type(spv.OpTypeVector, [s.f[1], 4])
+    let zero = s.const_f32(0.0)
+    s.capability(spv.CapabilityShader)
+    s.extension("SPV_EXT_demote_to_helper_invocation")
+    s.capability(spv.CapabilityDemoteToHelperInvocation)
+    let signature = s.type(spv.OpTypeFunction, [s.void])
+    let main = s.op(spv.OpFunction, s.void, [spv.FunctionControlMaskNone, signature])
+    let _ = s.pointer(spv.StorageClassInput, v4)
+    // By location: the variable, then its value.
+    let v: [u32; 3] = [0; 3]
+    let n: u32 = 0
+    for k in 0..3u32 {
+        if places >> k * 4 & 15 == 0 { continue }
+        let id = s.input(v4, k)
+        v[k] = s.name(id, "ccdist${n}_in")
+        n += 1
+    }
+    s.begin_aux(main, spv.ExecutionModelFragment)
+    n = 0
+    for k in 0..3u32 {
+        if v[k] == 0 { continue }
+        let x = s.load(v4, v[k])
+        v[k] = s.name(x, "ccdist$n")
+        n += 1
+    }
+    for k in 0..12u32 {
+        if places >> k & 1 == 0 { continue }
+        let x = s.op(spv.OpCompositeExtract, s.f[1], [v[k / 4], k % 4])
+        let plane = s.name(x, "plane$k")
+        let cut = s.op(spv.OpFOrdLessThan, s.b[1], [plane, zero])
+        let kill = s.new_label()
+        let merge = s.new_label()
+        s.selection(merge)
+        s.branch_if(cut, kill, merge)
+        s.place(kill)
+        s.act(spv.OpDemoteToHelperInvocation, [])
+        s.branch(merge)
+        s.place(merge)
+    }
+    s.end_aux()
+}

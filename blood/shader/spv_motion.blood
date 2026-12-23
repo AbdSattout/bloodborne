@@ -1,0 +1,263 @@
+/// Object motion vectors: vertex shaders keep their positions of each frame, fragment shaders write how far a
+/// pixel moved (MotionVectors in runtime_info.h; emit_spirv_special.cpp).
+namespace shader
+
+/// The color attachment they go to.
+pub const MOTION_OUTPUT: u32 = 7
+/// How many parameter records there are, positions in each of the two storage buffers, and positions in all.
+priv const MOTION_PARAMS: u32 = 32769
+priv const MOTION_HALF: u32 = 0x40_0000
+priv const MOTION_POSITIONS: u64 = 0x80_0001
+/// Bits of a draw's flags.
+priv const MOTION_STORE: u32 = 1
+priv const MOTION_LOAD: u32 = 2
+/// The storage buffers' descriptor set; the parameters are binding 0, the halves of the positions 1 and 2.
+priv const MOTION_SET: u32 = 1
+
+/// Only of this module when its unit has `vertex_motion` or `fragment_motion`, else a former one's.
+pub struct SpvMotion {
+    pub out_cur: u32 = 0
+    pub out_prev: u32 = 0
+    pub in_cur: u32 = 0
+    pub in_prev: u32 = 0
+    pub target: u32 = 0
+    pub params: u32 = 0
+    pub history: [u32; 2] = [0; 2]
+}
+pub fn Unit.vertex_motion(u: Unit) -> bool { u.info.sw_stage == sw.Vertex && u.info.hw_stage == hw.Vertex && u.runtime.vs.motion_vectors && u.motion_positions }
+pub fn Unit.fragment_motion(u: Unit) -> bool { u.info.sw_stage == sw.Fragment && u.runtime.fs.motion_vectors }
+/// Where the two positions pass from one stage to the next.
+priv fn motion_locations(u: Unit) -> (u32, u32) { if u.motion_storage { (24u32, 25u32) } else { (30u32, 31u32) } }
+
+pub fn Spv.define_motion_outputs(mut s: Spv, u: Unit) fails { Missing } {
+    let (cur, prev) = motion_locations(u)
+    s.motion.out_cur = s.output(s.f[4], cur)
+    s.motion.out_prev = s.output(s.f[4], prev)
+    let _ = s.name(s.motion.out_cur, "motion_cur")
+    let _ = s.name(s.motion.out_prev, "motion_prev")
+}
+pub fn Spv.define_motion_target(mut s: Spv, u: Unit) fails { Missing } {
+    let (cur, prev) = motion_locations(u)
+    s.motion.target = s.output(s.f[4], MOTION_OUTPUT)
+    s.motion.in_cur = s.input(s.f[4], cur)
+    s.motion.in_prev = s.input(s.f[4], prev)
+    let _ = s.name(s.motion.target, "motion_vector")
+}
+/// DefineMotionParameters.
+pub fn Spv.define_motion(mut s: Spv, u: Unit) fails { Missing } {
+    if !u.vertex_motion() || !u.motion_storage { return () }
+    // No buffer of the game's has elements of four words: this type is decorated only here.
+    let array = s.type(spv.OpTypeRuntimeArray, [s.u[4]])
+    let block = s.type(spv.OpTypeStruct, [array])
+    s.decorate(array, spv.DecorationArrayStride, [16])
+    s.decorate(block, spv.DecorationBlock, [])
+    s.decorate_member(block, 0, spv.DecorationOffset, [0])
+    s.motion.params = s.define_motion_buffer(block, 0)
+    s.decorate(s.motion.params, spv.DecorationNonWritable, [])
+    let _ = s.name(s.motion.params, "omv_parameters")
+    for k in 0..2u32 {
+        s.motion.history[k] = s.define_motion_buffer(block, k + 1)
+        let _ = s.name(s.motion.history[k], if k == 0 { "omv_history_half0" } else { "omv_history_half1" })
+    }
+}
+priv fn Spv.define_motion_buffer(mut s: Spv, block: u32, binding: u32) -> u32 {
+    let id = s.interface(block, spv.StorageClassStorageBuffer, NIL, 0)
+    s.decorate(id, spv.DecorationDescriptorSet, [MOTION_SET])
+    s.decorate(id, spv.DecorationBinding, [binding])
+    id
+}
+/// EmitVertexMotion and EmitFragmentMotion, when their outputs are defined.
+pub fn Spv.motion_epilogue(mut s: Spv, u: Unit) fails { Missing } {
+    if u.vertex_motion() { if u.motion_storage { s.motion_by_storage() } else { s.motion_by_address() } }
+    if u.fragment_motion() && s.io.targets[MOTION_OUTPUT].id == 0 { s.motion_of_pixel() }
+}
+
+priv fn Spv.motion_field(mut s: Spv, v: u32, n: u32) -> u32 { s.op(spv.OpCompositeExtract, s.u[1], [v, n]) }
+priv fn Spv.motion_wide(mut s: Spv, v: u32) -> u32 { s.op(spv.OpUConvert, s.u64_, [v]) }
+/// The positions of this frame and the last one; the last one's z says whether it is one.
+priv fn Spv.store_motion(mut s: Spv, position: u32, previous: u32, do_load: u32) {
+    let valid = s.op(spv.OpSelect, s.f[1], [do_load, s.const_f32(1.0), s.const_f32(0.0)])
+    let v = s.op(spv.OpCompositeInsert, s.f[4], [valid, previous, 2])
+    s.store(s.motion.out_cur, position)
+    s.store(s.motion.out_prev, v)
+}
+
+// Parameters and positions behind addresses
+
+/// The element `index` of `stride` bytes behind `base`, as a pointer of type `pointer`.
+priv fn Spv.motion_pointer(mut s: Spv, pointer: u32, base: u32, index: u32, stride: u64) -> u32 {
+    let bytes = s.op(spv.OpIMul, s.u64_, [s.motion_wide(index), s.const_u64(stride)])
+    s.op(spv.OpConvertUToPtr, pointer, [s.op(spv.OpIAdd, s.u64_, [base, bytes])])
+}
+priv fn Spv.motion_address(mut s: Spv, id: u32, unset: u32) -> u32 {
+    let c = s.constant_of(spv.OpSpecConstant, s.u64_, [unset, 0])
+    s.decorate(c, spv.DecorationSpecId, [id])
+    c
+}
+priv fn Spv.load_16(mut s: Spv, t: u32, from: u32) -> u32 { s.op(spv.OpLoad, t, [from, spv.MemoryAccessAlignedMask, 16]) }
+priv fn Spv.motion_by_address(mut s: Spv) {
+    let (w, b) = (s.u[1], s.b[1])
+    let position = s.load(s.f[4], s.io.position)
+    let index = s.push_scalar(w, PUSH_MOTION)
+    // Given when the pipeline is made: so the SPIR-V is the same in every session. The defaults only keep them apart.
+    let params_base = s.motion_address(900, 0x100)
+    let positions_base = s.motion_address(901, 0x200)
+    let to_words = s.pointer(spv.StorageClassPhysicalStorageBuffer, s.u[4])
+    let to_position = s.pointer(spv.StorageClassPhysicalStorageBuffer, s.f[4])
+
+    let params = s.load_16(s.u[4], s.motion_pointer(to_words, params_base, index, 32))
+    let store_base = s.motion_field(params, 0)
+    let load_base = s.motion_field(params, 1)
+    let vertices = s.motion_field(params, 2)
+    let flags = s.motion_field(params, 3)
+    let second = s.op(spv.OpIAdd, s.u64_, [params_base, s.const_u64(16)])
+    let offsets = s.load_16(s.u[4], s.motion_pointer(to_words, second, index, 32))
+    let first_vertex = s.motion_field(offsets, 0)
+    let first_instance = s.motion_field(offsets, 1)
+    let instances = s.motion_field(offsets, 2)
+    let vertex = s.op(spv.OpISub, w, [s.load(w, s.io.vertex_index), first_vertex])
+    let instance = s.op(spv.OpISub, w, [s.load(w, s.io.instance_id), first_instance])
+    let in_range = s.op(spv.OpLogicalAnd, b, [s.op(spv.OpULessThan, b, [vertex, vertices]), s.op(spv.OpULessThan, b, [instance, instances])])
+    let slot = s.op(spv.OpIAdd, w, [vertex, s.op(spv.OpIMul, w, [instance, vertices])])
+    let wanted: [u32; 2] = [0; 2]
+    for k in 0..2u32 {
+        let flag = s.op(spv.OpBitwiseAnd, w, [flags, s.const_u32(if k == 0 { MOTION_STORE } else { MOTION_LOAD })])
+        wanted[k] = s.op(spv.OpLogicalAnd, b, [in_range, s.op(spv.OpINotEqual, b, [flag, s.zero])])
+    }
+
+    let store = s.new_label()
+    let stored = s.new_label()
+    s.selection(stored)
+    s.branch_if(wanted[0], store, stored)
+    s.place(store)
+    let to = s.motion_pointer(to_position, positions_base, s.op(spv.OpIAdd, w, [store_base, slot]), 16)
+    s.act(spv.OpStore, [to, position, spv.MemoryAccessAlignedMask, 16])
+    s.branch(stored)
+    s.place(stored)
+
+    let load = s.new_label()
+    let loaded = s.new_label()
+    s.selection(loaded)
+    s.branch_if(wanted[1], load, loaded)
+    s.place(load)
+    let v = s.load_16(s.f[4], s.motion_pointer(to_position, positions_base, s.op(spv.OpIAdd, w, [load_base, slot]), 16))
+    s.branch(loaded)
+    s.place(loaded)
+    s.store_motion(position, s.op(spv.OpPhi, s.f[4], [position, stored, v, load]), wanted[1])
+}
+
+// Parameters and positions in storage buffers, for AMD's RX 6000
+
+/// Which half a position is in, and where there.
+priv fn Spv.motion_place(mut s: Spv, base: u32, slot: u32) -> (u32, u32) {
+    let w = s.u[1]
+    let all = s.op(spv.OpUConvert, w, [s.op(spv.OpIAdd, s.u64_, [s.motion_wide(base), slot])])
+    let half = s.const_u32(MOTION_HALF)
+    let second = s.op(spv.OpUGreaterThan, s.b[1], [all, half])
+    (second, s.op(spv.OpSelect, w, [second, s.op(spv.OpISub, w, [all, half]), all]))
+}
+/// Whether the draw wants this (`flag`), and the position has a place.
+priv fn Spv.motion_wanted(mut s: Spv, in_range: u32, flags: u32, flag: u32, base: u32, slot: u32) -> u32 {
+    let b = s.b[1]
+    let asked = s.op(spv.OpINotEqual, b, [s.op(spv.OpBitwiseAnd, s.u[1], [flags, s.const_u32(flag)]), s.zero])
+    let nonzero = s.op(spv.OpINotEqual, b, [base, s.zero])
+    let bounded = s.op(spv.OpULessThan, b, [s.op(spv.OpIAdd, s.u64_, [s.motion_wide(base), slot]), s.const_u64(MOTION_POSITIONS)])
+    s.op(spv.OpLogicalAnd, b, [s.op(spv.OpLogicalAnd, b, [in_range, asked]), s.op(spv.OpLogicalAnd, b, [nonzero, bounded])])
+}
+/// Branches to the half a position is in: the halves' labels, where they join, and the place there.
+priv fn Spv.motion_halves(mut s: Spv, base: u32, slot: u32) -> ([u32; 2], u32, u32) {
+    let (second, at) = s.motion_place(base, slot)
+    let first = s.new_label()
+    let other = s.new_label()
+    let join = s.new_label()
+    s.selection(join)
+    s.branch_if(second, other, first)
+    ([first, other], join, at)
+}
+priv fn Spv.motion_by_storage(mut s: Spv) {
+    let (w, b) = (s.u[1], s.b[1])
+    let position = s.load(s.f[4], s.io.position)
+    let raw = s.push_scalar(w, PUSH_MOTION)
+    let index = s.op(spv.OpSelect, w, [s.op(spv.OpULessThan, b, [raw, s.const_u32(MOTION_PARAMS)]), raw, s.zero])
+    let to_words = s.pointer(spv.StorageClassStorageBuffer, s.u[4])
+    let record = s.op(spv.OpIMul, w, [index, s.const_u32(2)])
+    let params = s.load(s.u[4], s.op(spv.OpAccessChain, to_words, [s.motion.params, s.zero, record]))
+    let offsets = s.load(s.u[4], s.op(spv.OpAccessChain, to_words, [s.motion.params, s.zero, s.op(spv.OpIAdd, w, [record, s.const_u32(1)])]))
+    let store_base = s.motion_field(params, 0)
+    let load_base = s.motion_field(params, 1)
+    let vertices = s.motion_field(params, 2)
+    let flags = s.motion_field(params, 3)
+    let vertex = s.op(spv.OpISub, w, [s.load(w, s.io.vertex_index), s.motion_field(offsets, 0)])
+    let instance = s.op(spv.OpISub, w, [s.load(w, s.io.instance_id), s.motion_field(offsets, 1)])
+    let in_range = s.op(spv.OpLogicalAnd, b, [s.op(spv.OpULessThan, b, [vertex, vertices]), s.op(spv.OpULessThan, b, [instance, s.motion_field(offsets, 2)])])
+    let slot = s.op(spv.OpIAdd, s.u64_, [s.motion_wide(vertex), s.op(spv.OpIMul, s.u64_, [s.motion_wide(instance), s.motion_wide(vertices)])])
+    let do_store = s.motion_wanted(in_range, flags, MOTION_STORE, store_base, slot)
+    let do_load = s.motion_wanted(in_range, flags, MOTION_LOAD, load_base, slot)
+
+    let store = s.new_label()
+    let stored = s.new_label()
+    s.selection(stored)
+    s.branch_if(do_store, store, stored)
+    s.place(store)
+    let (to_half, store_join, store_at) = s.motion_halves(store_base, slot)
+    let to_word = s.pointer(spv.StorageClassStorageBuffer, w)
+    for k in 0..2u32 {
+        s.place(to_half[k])
+        // Atomic, because an indexed vertex may be computed twice at once.
+        for n in 0..4u32 {
+            let to = s.op(spv.OpAccessChain, to_word, [s.motion.history[k], s.zero, store_at, s.const_u32(n)])
+            let v = s.op(spv.OpBitcast, w, [s.op(spv.OpCompositeExtract, s.f[1], [position, n])])
+            let _ = s.op(spv.OpAtomicExchange, w, [to, s.const_u32(spv.ScopeDevice), s.zero, v])
+        }
+        s.branch(store_join)
+    }
+    s.place(store_join)
+    s.branch(stored)
+    s.place(stored)
+
+    let load = s.new_label()
+    let loaded = s.new_label()
+    s.selection(loaded)
+    s.branch_if(do_load, load, loaded)
+    s.place(load)
+    let (from_half, load_join, load_at) = s.motion_halves(load_base, slot)
+    let values: [u32; 2] = [0; 2]
+    for k in 0..2u32 {
+        s.place(from_half[k])
+        let from = s.op(spv.OpAccessChain, to_words, [s.motion.history[k], s.zero, load_at])
+        values[k] = s.op(spv.OpBitcast, s.f[4], [s.load(s.u[4], from)])
+        s.branch(load_join)
+    }
+    s.place(load_join)
+    let v = s.op(spv.OpPhi, s.f[4], [values[0], from_half[0], values[1], from_half[1]])
+    s.branch(loaded)
+    s.place(loaded)
+    s.store_motion(position, s.op(spv.OpPhi, s.f[4], [position, stored, v, load_join]), do_load)
+}
+
+// The fragment shader's
+
+priv fn Spv.motion_ndc(mut s: Spv, clip: u32, n: u32) -> u32 {
+    let f = s.f[1]
+    s.op(spv.OpFDiv, f, [s.op(spv.OpCompositeExtract, f, [clip, n]), s.op(spv.OpCompositeExtract, f, [clip, 3])])
+}
+/// Previous minus current position in pixels, whether that is valid, and the depth, by which a later pass sees
+/// that something without motion was drawn over it.
+priv fn Spv.motion_of_pixel(mut s: Spv) {
+    let (f, b) = (s.f[1], s.b[1])
+    let current = s.load(s.f[4], s.motion.in_cur)
+    let previous = s.load(s.f[4], s.motion.in_prev)
+    let scale: [u32; 2] = [0; 2]
+    for k in 0..2u32 { scale[k] = s.push_scalar(f, PUSH_XSCALE + k) }
+    let moved: [u32; 2] = [0; 2]
+    for k in 0..2u32 { moved[k] = s.op(spv.OpFMul, f, [s.op(spv.OpFSub, f, [s.motion_ndc(previous, k), s.motion_ndc(current, k)]), scale[k]]) }
+    let zero = s.const_f32(0.0)
+    let epsilon = s.const_f32(1e-5)
+    let front = s.op(spv.OpLogicalAnd, b, [
+        s.op(spv.OpFOrdGreaterThan, b, [s.op(spv.OpCompositeExtract, f, [previous, 3]), epsilon]),
+        s.op(spv.OpFOrdGreaterThan, b, [s.op(spv.OpCompositeExtract, f, [current, 3]), epsilon])])
+    let valid = s.op(spv.OpSelect, f, [front, s.op(spv.OpCompositeExtract, f, [previous, 2]), zero])
+    let depth = s.op(spv.OpCompositeExtract, f, [s.load(s.f[4], s.io.frag_coord), 2])
+    s.store(s.motion.target, s.op(spv.OpCompositeConstruct, s.f[4], [
+        s.op(spv.OpSelect, f, [front, moved[0], zero]), s.op(spv.OpSelect, f, [front, moved[1], zero]), valid, depth]))
+}

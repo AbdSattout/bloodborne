@@ -288,3 +288,23 @@ REF void SIDE(sched_trace)(u64 seed) {
     std::fflush(stdout);
 }
 REF void SIDE(sched_flush)(Scheduler *s) { s->Flush(); }
+// With the real driver: command buffers with state, submitted, waited for. Returns the operations done and the tick.
+REF u64 SIDE(sched_real)(Scheduler *sp, u32 rounds) {
+    Scheduler &s = *sp;
+    u32 done = 0;
+    for (u32 i = 0; i < rounds; ++i) {
+        auto &d = s.GetDynamicState();
+        d.Invalidate();
+        Viewports v; v.push_back({0, 0, 1920, 1080, 0, 1}); d.SetViewports(v);
+        Scissors c; c.push_back({{0, 0}, {100 + i, 5}}); d.SetScissors(c);
+        d.SetDepthBias(1.f, 0.f, 2.f);
+        commit(s, 0);
+        s.DeferOperation([&done] { ++done; });
+        if (i % 7 == 0) s.CommandBuffer();
+        if (i % 5 == 0) s.Finish(); else s.Flush();
+        if (i % 11 == 0) s.WaitSubmitted();
+    }
+    s.Finish();
+    s.PopPendingOperations();
+    return u64(done) << 32 | s.CurrentTick();
+}

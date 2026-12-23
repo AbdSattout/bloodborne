@@ -32,7 +32,5 @@ BLOOD(void, gpu_dyn_commit, (Scheduler * scheduler, u32 can))
 static void commit(Scheduler &s, u32 can) { gpu_dyn_commit(&s, can); }
 
 // Blood's functions for the glue in this library.
-extern "C" int host_set_port(const char *name, void *function);
 extern "C" const char *host_port_missing();
-REF u32 ref_port(const char *name, void *at) { return host_set_port(name, at); }
 REF const char *ref_port_missing() { return host_port_missing(); }

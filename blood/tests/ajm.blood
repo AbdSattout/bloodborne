@@ -1,0 +1,440 @@
+/// Audio decoding: batches as the SDK's functions build them, ATRAC9 streams made here from random bits
+/// that the decoder accepts, in every format, with every kind of job, and what is wrong with them. With
+/// `BB_GAME_DIR` set, also the game's own sounds, read from there.
+namespace tests
+
+/// The calls, and memory for one batch: the chunks, the output and what the job reports.
+@derive(Copy)
+priv struct Ajm {
+    context: u64
+    wide: u64
+    control: u64
+    run: u64
+    start: u64
+    wait: u64
+    batch: u64
+    out: u64
+    side: u64
+}
+const OUT_BYTES: u64 = 0x10_0000
+
+/// A stream: LibAtrac9's configuration, and superframes of `superframe` bytes.
+@derive(Copy)
+priv struct Stream { config: u32, at: u64, bytes: u64, superframe: u64, frames: u64, samples: u64, channels: u64 }
+
+/// Calls a function with up to 10 integers: `code` is a function of the game's side that puts the last
+/// four on the stack.
+priv fn wide(s: Side, code: u64, at: u64, args: [u64]) -> u64 needs { Os, std.Unsafe } {
+    let a = guest.Kernel.calloc(10, 8)
+    for i in 0..args.len() { guest.w64(a + i * 8, args[i]) }
+    let r = s.call_at(code, [at, a])
+    guest.Kernel.free(a)
+    r
+}
+const WIDE: [u8; 76] = b"\x55\x48\x89\xe5\x48\x89\xf8\x49\x89\xf2\x48\x83\xec\x20\x4d\x8b\x5a\x30\x4c\x89\x1c\x24\x4d\x8b\x5a\x38\x4c\x89\x5c\x24\x08\x4d\x8b\x5a\x40\x4c\x89\x5c\x24\x10\x4d\x8b\x5a\x48\x4c\x89\x5c\x24\x18\x49\x8b\x3a\x49\x8b\x72\x08\x49\x8b\x52\x10\x49\x8b\x4a\x18\x4d\x8b\x42\x20\x4d\x8b\x4a\x28\xff\xd0\xc9\xc3"
+
+/// A number for the `n` bytes at `at`.
+pub fn sum_of(at: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..n / 8 { h = (h ^ guest.r64(at + i * 8)).wrapping_mul(0x100_0000_01b3).rotate_left(23) }
+    for i in n / 8 * 8..n { h = (h ^ guest.r8(at + i).to_u64()).wrapping_mul(0x100_0000_01b3) }
+    h
+}
+
+/// fe, then: 4 bits sample rate, 3 bits channels, 0, 11 bits frame bytes - 1, 2 bits frames in a
+/// superframe, 3 unused.
+priv fn config(rate: u32, channels: u32, frame_bytes: u32, frames: u32) -> u32 {
+    let bits = (rate << 20) | (channels << 17) | ((frame_bytes - 1) << 5) | (frames << 3)
+    0xfe | (((bits >> 16) & 255) << 8) | (((bits >> 8) & 255) << 16) | ((bits & 255) << 24)
+}
+
+/// The blocks of each channel configuration: mono, stereo, low frequencies.
+const BLOCKS: [str; 6] = ["m", "mm", "s", "smls", "smlss", "ss"]
+
+/// A frame is a block for each part of its channels, and random bits are a block when the decoder takes
+/// them. So each block has a decoder of its own, for a stream of only that block; one that refused some
+/// bits has to be put back.
+priv fn make_stream(rate: u32, channels: u32, frame_bytes: u32, frames: u32, superframes: u64, mut seed: u64) -> Stream needs { Os, std.Unsafe } {
+    let info = guest.Kernel.calloc(1, 64)
+    let blocks = std.bytes.of_str(BLOCKS[channels.to_u64()])
+    let decoders: Vec<u64> = []
+    for b in blocks {
+        guest.w32(info + 32, config(rate, if b == 's' { 2 } else { 0 }, frame_bytes, frames))
+        let d = runtime.At9.open()
+        if runtime.At9.init(d, info + 32) != 0 || runtime.At9.info(d, info) != 0 { guest.halt("no such ATRAC9 configuration") }
+        decoders.push(d)
+    }
+    let superframe = guest.r32(info + 12).to_u64()
+    let in_superframe = guest.r32(info + 16).to_u64()
+    let bytes = superframe * superframes
+    // The decoder may read past its input while it finds out that a block is bad.
+    let at = guest.Kernel.calloc(1, bytes + 0x4000)
+    let pcm = guest.Kernel.calloc(1, 0x1000)
+    let state = Ref.block_bytes(decoders[0])
+    let kept = guest.Kernel.malloc(state)
+    for k in 0..superframes {
+        let p = at + k * superframe
+        for f in 0..in_superframe { for i in 0..blocks.len() {
+            let room = (at + (k + 1) * superframe - p) / ((in_superframe - f) * blocks.len() - i)
+            let d = decoders[i]
+            let _ = guest.Kernel.copy(kept, d, state)
+            for tries in 0..200_001u64 {
+                if tries == 200_000 { guest.halt("no random bits are a block") }
+                for q in 0..room / 8 + 1 { guest.w64(p + q * 8, next_random(mut seed)) }
+                // Not the superframe's first block: 1 bit. The band parameters of the last one again: 1 bit.
+                guest.w8(p, (guest.r8(p) & (if f == 0 { 0x3f } else { 0x7f })) | (if f == 0 { 0 } else { 0x80 }))
+                // LibAtrac9 reads outside a table when so few bands are extended; the bit after the bands' number.
+                if (guest.r8(p) & 0x40) == 0 && ((guest.r8(p) >> 2) & 15).to_u32() + (if rate > 7 { 1 } else { 3 }) < 5 {
+                    if blocks[i] == 'm' { guest.w8(p, guest.r8(p) & 0xfd) } else { guest.w8(p + 1, guest.r8(p + 1) & 0xdf) }
+                }
+                if blocks[i] == 'l' { p += if (guest.r8(p) & 0x40) != 0 { 6 } else { 4 }; break }
+                let used: i32 = 0
+                if runtime.At9.decode(d, p, pcm, mut used) == 0 && used.to_u64() <= room { p += used.to_u64(); break }
+                let _ = guest.Kernel.copy(d, kept, state)
+            }
+        } }
+        let _ = guest.Kernel.fill(p, 0, at + (k + 1) * superframe - p)
+    }
+    let count: u64 = 0
+    for b in blocks { count += if b == 's' { 2 } else { 1 } }
+    let r = Stream { config: config(rate, channels, frame_bytes, frames), at, bytes, superframe, frames: in_superframe, samples: guest.r32(info + 20).to_u64(), channels: count }
+    for d in decoders { runtime.At9.release(d) }
+    guest.Kernel.free(kept)
+    guest.Kernel.free(pcm)
+    guest.Kernel.free(info)
+    r
+}
+
+const MULTIPLE: u64 = 0x1000
+const TELL_ALL: u64 = 0xE000_0000_0800
+const TELL_BYTES: u64 = 8 + 16 + 24 + 8 + 8 + 16
+
+/// Submits the batch of `bytes` and waits for it.
+priv fn Ajm.submit(a: Ajm, mut s: Side, bytes: u64) needs { Os, std.Unsafe } {
+    let r = s.call_at(a.start, [a.context, a.batch, bytes, 0, a.side + 0x800, a.side + 0x900]) & 0xffff_ffff
+    let id = guest.r32(a.side + 0x900).to_u64()
+    s.note("  start ${hex(r)} batch $id wait ${hex(s.call_at(a.wait, [a.context, id, 0, 0]) & 0xffff_ffff)}")
+}
+
+/// Sets an instance up: the configuration, then gapless playback of `total` samples after `skip`.
+priv fn Ajm.setup(a: Ajm, mut s: Side, instance: u64, config: u32, total: u64, skip: u64, more: u64) needs { Os, std.Unsafe } {
+    guest.w32(a.side + 0xa00, total.to_u32())
+    guest.w32(a.side + 0xa04, skip.to_u32())
+    guest.w32(a.side + 0xa08, config)
+    guest.w32(a.side + 0xa0c, 0)
+    guest.w64(a.side, 0x5555)
+    let end = wide(s, a.wide, a.control, [a.batch, instance, 0x2000_0000_4000 | more, a.side + 0xa00, 16, a.side, 16, 0])
+    a.submit(mut s, end - a.batch)
+    s.note("  setup ${hex(guest.r64(a.side))}")
+}
+
+/// One job with all its reports; notes them and the output.
+priv fn Ajm.play(a: Ajm, mut s: Side, instance: u64, flags: u64, at: u64, bytes: u64, room: u64) -> u64 needs { Os, std.Unsafe } {
+    let _ = guest.Kernel.fill(a.side, 0x77, 0x100)
+    let _ = guest.Kernel.fill(a.out, 0x33, room + 64)
+    let end = wide(s, a.wide, a.run, [a.batch, instance, flags, at, bytes, a.out, room, a.side, TELL_BYTES, 0])
+    a.submit(mut s, end - a.batch)
+    s.note("  ${hex(flags)}: ${report(a.side)} pcm ${hex(sum_of(a.out, room + 64))}")
+    guest.r32(a.side + 8).to_u64()
+}
+
+/// The reports of a job, as numbers.
+priv fn report(at: u64) -> str needs { std.Unsafe } {
+    let line = ""
+    for i in 0..TELL_BYTES / 4 { line = "$line ${hex(guest.r32(at + i * 4).to_u64())}" }
+    line
+}
+
+priv fn create(s: Side, context: u64, flags: u64) -> u64 needs { Os, std.Unsafe } {
+    let out = guest.Kernel.calloc(1, 8)
+    let r = s.call("AxoDrINp4J8#N#O", [context, 1, flags, out]) & 0xffff_ffff
+    let id = guest.r32(out).to_u64()
+    guest.Kernel.free(out)
+    if r == 0 { id } else { r }
+}
+
+/// Instance flags: version 1, the format and the codec's own flags.
+priv fn as_format(format: u64) -> u64 { 1 | (format << 7) }
+const LOOPING: u64 = 0x400
+const READ_HEADER: u64 = 0x1_0000_0000
+const NOT_INTERLEAVED: u64 = 0x100_0000_0000
+
+pub fn ajm(mut s: Side) needs { Os, std.Unsafe } {
+    let room = guest.Kernel.calloc(1, 64)
+    let initialize = s.find("dl+4eHSzUu4#N#O")
+    let finalize = s.find("MHur6qCsUus#N#O")
+    let register = s.find("Q3dyFuwGn64#N#O")
+    let unregister = s.find("Wi7DtlLV+KI#N#O")
+    let destroy = s.find("RbLbuKv8zho#N#O")
+    let cancel = s.find("NVDXiUesSbA#N#O")
+    let code = guest.Kernel.alloc(0, 0x1000, 0x3000, 0x40)
+    guest.put_bytes(code, WIDE[0..76])
+
+    s.note("initialize ${hex(s.call_at(initialize, [0, 0]) & 0xffff_ffff)} ${hex(s.call_at(initialize, [1, room]) & 0xffff_ffff)}")
+    for i in 0..9 { s.note("initialize ${hex(s.call_at(initialize, [0, room]) & 0xffff_ffff)} ${guest.r32(room)}") }
+    for id in [2u64, 2, 0, 9, 8, 7, 6, 5, 4, 3] { s.note("finalize $id ${hex(s.call_at(finalize, [id]) & 0xffff_ffff)}") }
+    for id in [0u64, 1, 2] { for codec in [0u64, 1, 23, 24, 0xffff_ffff] { for reserved in [0u64, 1] {
+        s.note("register $id $codec $reserved ${hex(s.call_at(register, [id, codec, reserved]) & 0xffff_ffff)} again ${hex(s.call_at(register, [id, codec, reserved]) & 0xffff_ffff)}")
+    } } }
+    s.note("create ${hex(create(s, 1, 0))} ${hex(create(s, 2, 1))} ${hex(create(s, 1, as_format(3)))} ${hex(s.call("AxoDrINp4J8#N#O", [1, 1, 1, 0]) & 0xffff_ffff)} ${hex(s.call("AxoDrINp4J8#N#O", [1, 24, 1, room]) & 0xffff_ffff)}")
+    for id in [0u64, 1, 2] { for codec in [1u64, 1, 24] { s.note("unregister $id $codec ${hex(s.call_at(unregister, [id, codec]) & 0xffff_ffff)}") } }
+    s.note("create unregistered ${hex(create(s, 1, 1))}")
+    s.note("register ${hex(s.call_at(register, [1, 1, 0]) & 0xffff_ffff)}")
+    let a = Ajm {
+        context: 1, wide: code, control: s.find("dmDybN--Fn8#N#O"), run: s.find("ElslOCpOIns#N#O"), start: s.find("fFFkk0xfGWs#N#O"), wait: s.find("-qLsfDAywIY#N#O"),
+        batch: guest.Kernel.calloc(1, 0x4000), out: guest.Kernel.calloc(1, OUT_BYTES), side: guest.Kernel.calloc(1, 0x1000),
+    }
+    builders(mut s, a)
+    refused(mut s, a)
+
+    // Every number of channels and frame length, in each format, frame by frame and all at once.
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15
+    for rate in [1u32, 4, 7, 9, 12, 15] { for channels in 0..6u32 { for frames in [0u32, 2] {
+        if rate % 2 == 0 && frames == 0 { continue }
+        let stream = make_stream(rate, channels, if channels < 3 { 700 } else { 1900 }, frames, 6, mut seed)
+        s.note("stream ${hex(stream.config.to_u64())}: ${stream.channels} channels, ${stream.samples} samples, ${stream.frames} frames in ${stream.superframe} bytes, sum ${hex(sum_of(stream.at, stream.bytes))}")
+        for format in 0..3u64 { for flags in [0u64, NOT_INTERLEAVED] {
+            let id = create(s, 1, as_format(format) | flags)
+            a.setup(mut s, id, stream.config, 0, 0, 0)
+            let at: u64 = 0
+            for k in 0..7 { at += a.play(mut s, id, 1 | TELL_ALL, stream.at + at, stream.bytes - at, 0x4000) }
+            let _ = a.play(mut s, id, 1 | TELL_ALL | MULTIPLE, stream.at + at, stream.bytes - at, 0x4_0000)
+            // Again from the start, with too little room for all of it.
+            a.setup(mut s, id, stream.config, 0, 0, 0x2000)
+            let _ = a.play(mut s, id, 1 | TELL_ALL | MULTIPLE, stream.at, stream.bytes, stream.samples * stream.channels * 10)
+            s.note("destroy ${hex(s.call_at(destroy, [1, id]) & 0xffff_ffff)} ${hex(s.call_at(destroy, [1, id]) & 0xffff_ffff)}")
+        } }
+        if channels < 2 { gapless(mut s, a, stream) }
+        if channels == 1 { header(mut s, a, stream); spoiled(mut s, a, stream, mut seed) }
+        if channels == 1 && s.has("sceAjmBatchJobRunSplitBufferRa") { split(mut s, a, stream) }
+        if rate == 7 && channels == 4 && frames == 2 { for format in 0..3u64 { speed(s, a, stream, format) } }
+        guest.Kernel.free(stream.at)
+    } } }
+    s.note("destroy ${hex(s.call_at(destroy, [1, 0]) & 0xffff_ffff)} ${hex(s.call_at(destroy, [2, 1]) & 0xffff_ffff)} ${hex(s.call_at(destroy, [1, 77]) & 0xffff_ffff)}")
+    if s.has("sceAjmInstanceCodecType") {
+        for v in [0u64, 0x4001, 0xffff_ffff] { s.note("codec of ${hex(v)} ${s.call("sceAjmInstanceCodecType", [v]) & 0xffff_ffff}") }
+        s.note("memory ${hex(s.call("sceAjmMemoryRegister", [1, 0, 0]) & 0xffff_ffff)} ${hex(s.call("sceAjmMemoryRegister", [2, 0, 0]) & 0xffff_ffff)}")
+    }
+    s.note("dump ${s.call("WfAiBW8Wcek#N#O", []) & 0xffff_ffff}")
+
+    // More batches than there may be.
+    let last: u64 = 0
+    for i in 0..258 {
+        let r = s.call_at(a.start, [1, a.batch, 0, 0, 0, room]) & 0xffff_ffff
+        if i > 250 { s.note("batch $i ${hex(r)} ${guest.r32(room)}") }
+    }
+    for id in [0u64, 1, 1, 256, 256, 257] { s.note("cancel $id ${hex(s.call_at(cancel, [1, id]) & 0xffff_ffff)} wait ${hex(s.call_at(a.wait, [1, id, 0, 0]) & 0xffff_ffff)} other context ${hex(s.call_at(a.wait, [2, id, 0, 0]) & 0xffff_ffff)} ${hex(s.call_at(cancel, [2, id]) & 0xffff_ffff)}") }
+    for id in 2..256u64 { let _ = s.call_at(a.wait, [1, id, 0, 0]) }
+
+    game_sounds(mut s, a)
+    // Instances that still have a decoder.
+    let _ = create(s, 1, 1)
+    a.setup(mut s, create(s, 1, 1), config(7, 1, 200, 2), 0, 0, 0)
+    s.note("finalize ${hex(s.call_at(finalize, [1]) & 0xffff_ffff)}")
+    for at in [room, a.batch, a.out, a.side] { guest.Kernel.free(at) }
+}
+
+/// What the builder functions write, with addresses that are only numbers.
+priv fn builders(mut s: Side, a: Ajm) needs { Os, std.Unsafe } {
+    for ra in [0u64, 0x1234_5678_9abc] { for instance in [0x4001u64, 0x8_0000, 0xffff_ffff] { for flags in [0u64, 0xffff_ffff_ffff_ffff, 0x1234_5678_9abc_def0] {
+        let _ = guest.Kernel.fill(a.batch, 0x11, 256)
+        let end = wide(s, a.wide, a.control, [a.batch, instance, flags, 0x10_0000_1000, 0x1_0000_0010, 0x10_0000_2000, 48, ra])
+        s.note("control ${end - a.batch} ${hex(sum_of(a.batch, 256))}")
+        let _ = guest.Kernel.fill(a.batch, 0x11, 256)
+        end = wide(s, a.wide, a.run, [a.batch, instance, flags, 0x10_0000_1000, 0x1234, 0x10_0000_2000, 0x5678, 0x10_0000_3000, 48, ra])
+        s.note("run ${end - a.batch} ${hex(sum_of(a.batch, 256))}")
+    } } }
+    if !s.has("sceAjmBatchJobInlineBuffer") { return }
+    for size in 0..20u64 {
+        let _ = guest.Kernel.fill(a.batch, 0x11, 256)
+        let end = s.call("sceAjmBatchJobInlineBuffer", [a.batch, a.wide, size, a.side])
+        s.note("inline ${end - a.batch} at ${guest.r64(a.side) - a.batch} ${hex(sum_of(a.batch, 256))}")
+    }
+}
+
+/// Batches and jobs that are not right.
+priv fn refused(mut s: Side, a: Ajm) needs { Os, std.Unsafe } {
+    let id = create(s, 1, as_format(2))
+    let garbage = guest.Kernel.calloc(1, 0x1000)
+    let r: u64 = 77
+    for i in 0..64 { guest.w64(garbage + i * 8, next_random(mut r)) }
+    // Not set up, an instance that is none, number 0, and the statistics.
+    for i in [id, id + 1, 0, 0x4000, 0x8_0000] { let _ = a.play(mut s, i, 1 | TELL_ALL, garbage, 512, 0x1000) }
+    for bytes in [0u64, 4, 7, 8, 12, 24, 40, 64] {
+        let _ = guest.Kernel.fill(a.side, 0x77, 0x100)
+        let end = wide(s, a.wide, a.run, [a.batch, id, TELL_ALL, garbage, 0, a.out, 0, a.side, bytes, 0x1234])
+        a.submit(mut s, end - a.batch)
+        s.note("$bytes bytes of reports: ${report(a.side)}")
+        end = wide(s, a.wide, a.control, [a.batch, 0x8_0000, 0, 0, 0, a.side, bytes, 0])
+        a.submit(mut s, end - a.batch)
+        s.note("statistics: ${report(a.side)}")
+    }
+    // A configuration that is none, twice.
+    for i in 0..2 { a.setup(mut s, id, 0x1234_5678, 0, 0, 0); let _ = a.play(mut s, id, 1 | TELL_ALL, garbage, 512, 0x1000) }
+
+    // Chunks of every kind where a job, and where a part of one, should be.
+    let whole = wide(s, a.wide, a.run, [a.batch, id, 1, garbage, 64, a.out, 64, a.side, 8, 0]) - a.batch
+    s.note("size ${hex(s.call_at(a.start, [1, a.batch, whole + 4, 0, a.side, a.side]) & 0xffff_ffff)} context ${hex(s.call_at(a.start, [2, a.batch, whole, 0, a.side, a.side]) & 0xffff_ffff)}")
+    for kind in 0..64u32 { for at in [0u64, 8, 24, 32] {
+        let _ = wide(s, a.wide, a.run, [a.batch, id, 1, garbage, 64, a.out, 64, a.side, 8, 0])
+        let _ = guest.Kernel.copy(a.batch + whole, a.batch, whole)
+        guest.w32(a.batch + whole + at, kind)
+        let _ = guest.Kernel.fill(a.side + 0x800, 0, 64)
+        let e = s.call_at(a.start, [1, a.batch, whole * 2, 0, a.side + 0x800, a.side + 0x900]) & 0xffff_ffff
+        let where = guest.r64(a.side + 0x808)
+        s.note("kind $kind at $at: ${hex(e)} ${hex(guest.r32(a.side + 0x800).to_u64())} ${if where == 0 { 0 } else { where - a.batch }} ${guest.r32(a.side + 0x810)} ${guest.r64(a.side + 0x818)}")
+        if e == 0 { let _ = s.call_at(a.wait, [1, guest.r32(a.side + 0x900).to_u64(), 0, 0]) }
+    } }
+    // A chunk longer than the batch.
+    guest.w32(a.batch, 0)
+    guest.w32(a.batch + 4, 0x1000)
+    s.note("long ${hex(s.call_at(a.start, [1, a.batch, 64, 0, 0, a.side]) & 0xffff_ffff)}")
+    // 17 inputs.
+    guest.w32(a.batch + 4, 17 * 16)
+    for i in 0..17u64 { guest.w32(a.batch + 8 + i * 16, 1); guest.w32(a.batch + 12 + i * 16, 0); guest.w64(a.batch + 16 + i * 16, garbage) }
+    s.note("17 inputs ${hex(s.call_at(a.start, [1, a.batch, 8 + 17 * 16, 0, 0, a.side]) & 0xffff_ffff)}")
+    let _ = s.call("RbLbuKv8zho#N#O", [1, id])
+    guest.Kernel.free(garbage)
+}
+
+/// Streams with a set length and samples to skip, once and over and over, and changes while they play.
+priv fn gapless(mut s: Side, a: Ajm, t: Stream) needs { Os, std.Unsafe } {
+    let n = t.samples
+    for loops in [0u64, LOOPING] { for total in [0u64, 1, n - 1, n, n * 2 + 7, n * 5] { for skip in [0u64, 5, n, n + 9, 0xffff] {
+        let id = create(s, 1, as_format(total % 3) | loops)
+        a.setup(mut s, id, t.config, total, skip, 0)
+        let at: u64 = 0
+        for k in 0..6 { at += a.play(mut s, id, 1 | TELL_ALL | (if k == 3 { MULTIPLE } else { 0 }), t.at + at, t.bytes - at, 0x1000) }
+        for change in [[total, skip + 1], [n * 9, 0], [0, 3], [1, 0], [0, 0], [n * 20, 2]] {
+            guest.w32(a.side + 0xa00, change[0].to_u32())
+            guest.w32(a.side + 0xa04, change[1].to_u32())
+            let end = wide(s, a.wide, a.control, [a.batch, id, 0x2000_0000_0000, a.side + 0xa00, 8, a.side, 16, 0])
+            a.submit(mut s, end - a.batch)
+            s.note("  change ${change[0]} ${change[1]}: ${hex(guest.r64(a.side))} ${hex(guest.r64(a.side + 8))}")
+            if at < t.bytes { at += a.play(mut s, id, 1 | TELL_ALL, t.at + at, t.bytes - at, 0x1000) }
+        }
+        let _ = s.call("RbLbuKv8zho#N#O", [1, id])
+    } } }
+}
+
+/// The same stream as a .at9 file.
+priv fn header(mut s: Side, a: Ajm, t: Stream) needs { Os, std.Unsafe } {
+    let file = guest.Kernel.calloc(1, t.bytes + 0x200)
+    guest.w32(file, 0x4646_4952)
+    guest.w32(file + 12, 0x2074_6d66)
+    guest.w32(file + 16, 52)
+    guest.w32(file + 20 + 44, t.config)
+    guest.w32(file + 72, 0x7463_6166)
+    guest.w32(file + 76, 12)
+    guest.w32(file + 80, (t.samples * 7).to_u32())
+    guest.w32(file + 84, 33)
+    guest.w32(file + 92, 0x6174_6164)
+    guest.w32(file + 96, t.bytes.to_u32())
+    let _ = guest.Kernel.copy(file + 100, t.at, t.bytes)
+    for flags in [0u64, READ_HEADER] {
+        let id = create(s, 1, as_format(0) | flags)
+        let at: u64 = 0
+        for k in 0..4 { at += a.play(mut s, id, 1 | TELL_ALL | (if k == 2 { MULTIPLE } else { 0 }), file + at, t.bytes + 100 - at, 0x3000) }
+        let _ = s.call("RbLbuKv8zho#N#O", [1, id])
+    }
+    guest.Kernel.free(file)
+}
+
+/// The stream with bits changed, and cut short.
+priv fn spoiled(mut s: Side, a: Ajm, t: Stream, mut seed: u64) needs { Os, std.Unsafe } {
+    let copy = guest.Kernel.calloc(1, t.bytes + 0x4000)
+    for k in 0..12 {
+        let _ = guest.Kernel.copy(copy, t.at, t.bytes)
+        for i in 0..k { let at = copy + next_random(mut seed) % t.bytes; guest.w8(at, guest.r8(at) ^ 0x10) }
+        let id = create(s, 1, as_format(2))
+        a.setup(mut s, id, t.config, 0, 0, 0)
+        let _ = a.play(mut s, id, 1 | TELL_ALL | MULTIPLE, copy, t.bytes - k * 13, 0x1_0000)
+        let _ = a.play(mut s, id, 1 | TELL_ALL, copy, k, 0x1000)
+        let _ = s.call("RbLbuKv8zho#N#O", [1, id])
+    }
+    guest.Kernel.free(copy)
+}
+
+/// Prints how long a stream takes from its start, decoder and all.
+priv fn speed(s: Side, a: Ajm, t: Stream, format: u64) needs { Os, std.Unsafe } {
+    let id = create(s, 1, as_format(format))
+    guest.w32(a.side + 0xa00, t.config)
+    let end = wide(s, a.wide, a.control, [a.batch, id, CONTROL_RESET_INIT, a.side + 0xa00, 8, a.side, 16, 0])
+    end = wide(s, a.wide, a.run, [end, id, 1 | TELL_ALL | MULTIPLE, t.at, t.bytes, a.out, OUT_BYTES, a.side, TELL_BYTES, 0])
+    let best: u64 = 0xffff_ffff_ffff
+    for i in 0..3000 {
+        let from = runtime.now_ns()
+        let _ = s.call_at(a.start, [1, a.batch, end - a.batch, 0, 0, a.side + 0x900])
+        best = std.num.min(best, runtime.now_ns() - from)
+        let _ = s.call_at(a.wait, [1, guest.r32(a.side + 0x900).to_u64(), 0, 0])
+    }
+    guest.say("${if s.blood { "Blood" } else { "C    " }} decodes ${guest.r32(a.side + 56)} frames of ${t.channels} channels to format $format in ${best / 1000} us")
+    let _ = s.call("RbLbuKv8zho#N#O", [1, id])
+}
+const CONTROL_RESET_INIT: u64 = 0x6000
+
+/// Input and output in pieces.
+priv fn split(mut s: Side, a: Ajm, t: Stream) needs { Os, std.Unsafe } {
+    let run = s.find("sceAjmBatchJobRunSplitBufferRa")
+    let lists = a.side + 0xb00
+    for pieces in [1u64, 2, 5, 16] { for format in 0..3u64 {
+        let id = create(s, 1, as_format(format))
+        a.setup(mut s, id, t.config, 0, 0, 0)
+        let _ = guest.Kernel.fill(a.side, 0x77, 0x100)
+        let _ = guest.Kernel.fill(a.out, 0x33, 0x2_0000)
+        let at: u64 = 0
+        for i in 0..pieces {
+            let n = if i + 1 == pieces { t.bytes - at } else { t.bytes / pieces - i * 3 }
+            guest.w64(lists + i * 16, t.at + at)
+            guest.w64(lists + i * 16 + 8, n)
+            at += n
+            guest.w64(lists + 256 + i * 16, a.out + i * 0x1800)
+            guest.w64(lists + 256 + i * 16 + 8, 1001 + i * 7)
+        }
+        let end = wide(s, a.wide, run, [a.batch, id, 1 | TELL_ALL | MULTIPLE, lists, pieces, lists + 256, pieces, a.side, TELL_BYTES, 0])
+        a.submit(mut s, end - a.batch)
+        s.note("  $pieces pieces: ${report(a.side)} pcm ${hex(sum_of(a.out, 0x2_0000))}")
+        let _ = s.call("RbLbuKv8zho#N#O", [1, id])
+    } }
+}
+
+/// The first sounds of some of the game's FSB5 files, as it plays them.
+priv fn game_sounds(mut s: Side, a: Ajm) needs { Os, std.Unsafe } {
+    let dir = guest.env("BB_GAME_DIR") ?? ""
+    if dir == "" { return }
+    let data = guest.Kernel.calloc(1, 0x80_0000)
+    for name in ["sprj_c1000", "sprj_c1020_eng", "sprj_main", "sprj_pscom", "sprj_sm24_eng", "sprj_c7100"] {
+        let file = Ref.open(guest.wide("$dir/dvdroot_ps4/sound/$name.fsb"), guest.wide("rb"))
+        if file == 0 { continue }
+        let bytes = Ref.read(data, 1, 0x80_0000, file)
+        let _ = Ref.shut(file)
+        let played: u64 = 0
+        let p = data + 60
+        let sounds = data + 60 + guest.r32(data + 12).to_u64() + guest.r32(data + 16).to_u64()
+        for i in 0..guest.r32(data + 8) {
+            // Next chunk 1 bit, rate 4, channels 1, offset / 16 in 28, samples in 30.
+            let word = guest.r64(p)
+            let samples = word >> 34
+            let from = sounds + ((word >> 6) & 0xfff_ffff) * 16
+            let config: u32 = 0
+            let more = word & 1
+            p += 8
+            while more != 0 {
+                let chunk = guest.r32(p)
+                if chunk >> 25 == 9 { config = guest.r32(p + 8) }
+                more = (chunk & 1).to_u64()
+                p += 4 + ((chunk >> 1) & 0xff_ffff).to_u64()
+            }
+            if config & 255 != 0xfe || played == 12 || from + 0x1_0000 > data + bytes { continue }
+            played += 1
+            let id = create(s, 1, as_format(played % 3))
+            a.setup(mut s, id, config, std.num.min(samples, 20_000), 0, 0)
+            let at: u64 = 0
+            for k in 0..24 { at += a.play(mut s, id, 1 | TELL_ALL | (if k % 2 == 0 { MULTIPLE } else { 0 }), from + at, std.num.min(0x1000, 0x1_0000 - at), 0x4000) }
+            let _ = s.call("RbLbuKv8zho#N#O", [1, id])
+        }
+        s.note("$name: $played sounds")
+        if s.blood { guest.say("$name: $played sounds") }
+    }
+    guest.Kernel.free(data)
+}

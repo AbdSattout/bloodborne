@@ -357,7 +357,7 @@ REF void ref_mock(u64 number) {
 REF u64 ref_made(char *out, u64 room) { made += said; said.clear(); const u64 n = std::min<u64>(made.size(), room); memcpy(out, made.data(), n); made.clear(); return n; }
 
 // Everything written to stdout and stderr goes to a file until the next call without one.
-REF void ref_capture(const char *path) {
+REF void ref_device_capture(const char *path) {
     static int one = -1, two = -1;
     fflush(stdout); fflush(stderr);
     if (one < 0) { one = _dup(1); two = _dup(2); }

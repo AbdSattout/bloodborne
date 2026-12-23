@@ -1,0 +1,340 @@
+/// The program between the game's instructions and SPIR-V: blocks of instructions in SSA form, as in the
+/// C++ (ir/{value,microinstruction,basic_block}). Nothing points at anything: instructions, blocks and
+/// arguments are numbers into the arrays of one `Ir`, which every stage gets as `mut`. The arrays are kept
+/// from one translation to the next, so that a warm translation allocates nothing.
+namespace shader
+
+/// No instruction, block or argument.
+pub const NIL: u32 = 0xffff_ffff
+
+/// Something this port cannot do yet, or that the C++ stops the game for. `what` groups the test's results.
+pub struct Missing { pub what: str }
+
+/// An argument: an instruction's result (`ty.Opaque`, `bits` its number), a constant, or a name (register,
+/// attribute). `ty` is one of the bits in `ty.*`; `ir.type_of` gives the type of an instruction's result.
+@derive(Copy, Eq) pub struct Value { pub ty: u32 = 0, pub bits: u64 = 0 }
+pub const NONE: Value = Value {}
+
+@inline pub fn val(inst: u32) -> Value { Value { ty: ty.Opaque, bits: inst.to_u64() } }
+@inline pub fn imm1(x: bool) -> Value { Value { ty: ty.U1, bits: bit64(x) } }
+@inline pub fn imm8(x: u32) -> Value { Value { ty: ty.U8, bits: (x & 0xff).to_u64() } }
+@inline pub fn imm16(x: u32) -> Value { Value { ty: ty.U16, bits: (x & 0xffff).to_u64() } }
+@inline pub fn imm(x: u32) -> Value { Value { ty: ty.U32, bits: x.to_u64() } }
+@inline pub fn imm64(x: u64) -> Value { Value { ty: ty.U64, bits: x } }
+@inline pub fn immf(x: f32) -> Value { Value { ty: ty.F32, bits: x.to_bits().to_u64() } }
+@inline pub fn immf64(x: f64) -> Value { Value { ty: ty.F64, bits: x.to_bits() } }
+@inline pub fn val_sreg(r: u32) -> Value { Value { ty: ty.ScalarReg, bits: r.to_u64() } }
+@inline pub fn val_vreg(r: u32) -> Value { Value { ty: ty.VectorReg, bits: r.to_u64() } }
+@inline pub fn val_attr(a: u64) -> Value { Value { ty: ty.Attribute, bits: a } }
+@inline pub fn val_patch(p: u64) -> Value { Value { ty: ty.Patch, bits: p } }
+/// A register the recompiler made up: its number and type.
+@inline pub fn val_virtual(index: u32, t: u32) -> Value { Value { ty: ty.VirtualReg, bits: index.to_u64() | t.to_u64() << 32 } }
+
+@inline pub fn Value.is_none(v: Value) -> bool { v.ty == ty.Void }
+/// Everything but an instruction's result.
+@inline pub fn Value.is_imm(v: Value) -> bool { v.ty != ty.Opaque }
+@inline pub fn Value.is_inst(v: Value) -> bool { v.ty == ty.Opaque }
+/// The instruction; NIL for the others.
+@inline pub fn Value.inst(v: Value) -> u32 { if v.ty == ty.Opaque { (v.bits & 0xffff_ffff).to_u32() } else { NIL } }
+@inline pub fn Value.u(v: Value) -> u32 { (v.bits & 0xffff_ffff).to_u32() }
+@inline pub fn Value.b(v: Value) -> bool { v.bits & 1 != 0 }
+@inline pub fn Value.f(v: Value) -> f32 { f32.from_bits((v.bits & 0xffff_ffff).to_u32()) }
+@inline pub fn Value.d(v: Value) -> f64 { f64.from_bits(v.bits) }
+@inline pub fn Value.high(v: Value) -> u32 { (v.bits >> 32).to_u32() }
+
+/// One argument of an instruction, and its place in the list of uses of what it names.
+@derive(Copy) pub struct Slot {
+    pub ty: u32 = 0
+    /// The instruction this is an argument of, and which.
+    pub user: u32 = NIL
+    pub operand: u32 = 0
+    pub next: u32 = NIL
+    pub prev: u32 = NIL
+    /// The block a phi's argument comes from.
+    pub block: u32 = NIL
+    pub bits: u64 = 0
+}
+@derive(Copy) pub struct Inst {
+    pub op: u32 = 0
+    pub block: u32 = NIL
+    pub next: u32 = NIL
+    pub prev: u32 = NIL
+    /// Its arguments: `room` slots from `slots` on, `count` of them used by a phi.
+    pub slots: u32 = 0
+    pub room: u32 = 0
+    pub count: u32 = 0
+    /// The newest use, a slot.
+    pub uses: u32 = NIL
+    pub use_count: u32 = 0
+    /// The register it was read from or written to (reg.*), for the SSA stages.
+    pub tag: u32 = reg.None
+    pub tag_index: u64 = 0
+    pub flags: u64 = 0
+    pub scc: u32 = 0
+    /// The SPIR-V id of its result.
+    pub id: u32 = 0
+}
+@derive(Copy) pub struct Block {
+    pub first: u32 = NIL
+    pub last: u32 = NIL
+    pub count: u32 = 0
+    /// The block of the control flow graph it was translated from.
+    pub cfg: u32 = NIL
+    pub cond: Value = Value {}
+    pub succ: [u32; 2] = [NIL, NIL]
+    pub succ_count: u32 = 0
+    /// The edges into it in the order they were made: an edge is its source * 2 + which successor.
+    pub pred_first: u32 = NIL
+    pub pred_last: u32 = NIL
+    pub pred_count: u32 = 0
+    /// The next edge into the same block, for each of this block's own edges.
+    pub edge_next: [u32; 2] = [NIL, NIL]
+    pub po_index: u32 = 0
+    pub idom: u32 = NIL
+    pub id: u32 = 0
+}
+/// One node of the structured program (syntax.*): If: body, merge. EndIf: merge. Loop: body, continue,
+/// merge. Repeat: header, merge. Break: merge, skip.
+@derive(Copy) pub struct Node { pub kind: u32 = 0, pub cond: Value = Value {}, pub blocks: [u32; 3] = [NIL, NIL, NIL] }
+
+pub struct Ir {
+    pub insts: Vec<Inst> = []
+    pub slots: Vec<Slot> = []
+    pub blocks: Vec<Block> = []
+    /// The program's blocks in order; blocks not in here are gone.
+    pub order: Vec<u32> = []
+    pub post_order: Vec<u32> = []
+    pub syntax: Vec<Node> = []
+    pub next_reg: u32 = 0
+    /// Where `emit` puts instructions: before `before` in `block`, at its end when NIL.
+    pub block: u32 = NIL
+    pub before: u32 = NIL
+    /// What an emitter could not do (emit.blood); empty when nothing.
+    pub missing: str = ""
+    /// For stages that need a number per instruction or block for a moment.
+    pub scratch: Vec<u32> = []
+    pub stack: Vec<u32> = []
+}
+pub fn Ir.new() -> Ir { Ir {} }
+pub fn Ir.clear(mut ir: Ir) {
+    ir.insts.clear()
+    ir.slots.clear()
+    ir.blocks.clear()
+    ir.order.clear()
+    ir.post_order.clear()
+    ir.syntax.clear()
+    ir.next_reg = 0
+    ir.missing = ""
+    ir.block = NIL
+    ir.before = NIL
+}
+
+// Blocks
+
+pub fn Ir.new_block(mut ir: Ir) -> u32 {
+    ir.blocks.push(Block {})
+    (ir.blocks.len() - 1).to_u32()
+}
+/// An edge from `from` to `to`.
+pub fn Ir.add_branch(mut ir: Ir, from: u32, to: u32) fails { Missing } {
+    let n = ir.blocks[from].succ_count
+    if n == 2 || n == 1 && ir.blocks[from].succ[0] == to { fail Missing { what: "ir: a third or repeated successor" } }
+    let edge = from * 2 + n
+    ir.blocks[from].succ[n] = to
+    ir.blocks[from].edge_next[n] = NIL
+    ir.blocks[from].succ_count = n + 1
+    let last = ir.blocks[to].pred_last
+    if last == NIL { ir.blocks[to].pred_first = edge } else { ir.blocks[last / 2].edge_next[last % 2] = edge }
+    ir.blocks[to].pred_last = edge
+    ir.blocks[to].pred_count += 1
+}
+/// Forgets all edges, before the structured program makes its own.
+pub fn Ir.clear_edges(mut ir: Ir) {
+    for i in 0..ir.blocks.len() {
+        ir.blocks[i].succ_count = 0
+        ir.blocks[i].succ = [NIL, NIL]
+        ir.blocks[i].pred_first = NIL
+        ir.blocks[i].pred_last = NIL
+        ir.blocks[i].pred_count = 0
+    }
+}
+/// A block's predecessors: `let e = ir.preds(b); while e != NIL { let p = e / 2; ...; e = ir.next_pred(e) }`.
+@inline pub fn Ir.preds(ir: Ir, block: u32) -> u32 { ir.blocks[block].pred_first }
+@inline pub fn Ir.next_pred(ir: Ir, edge: u32) -> u32 { ir.blocks[edge / 2].edge_next[edge % 2] }
+
+/// `post_order` from `first` on: a block after everything it leads to.
+pub fn Ir.find_post_order(mut ir: Ir, first: u32) {
+    ir.post_order.clear()
+    fill(mut ir.scratch, ir.blocks.len(), 0)
+    ir.stack.clear()
+    ir.scratch[first] = 1
+    ir.stack.push(first)
+    while ir.stack.len() > 0 {
+        let block = ir.stack[ir.stack.len() - 1]
+        ir.stack.truncate(ir.stack.len() - 1)
+        let went = false
+        for k in 0..ir.blocks[block].succ_count {
+            let next = ir.blocks[block].succ[k]
+            if ir.scratch[next] == 0 {
+                ir.scratch[next] = 1
+                ir.stack.push(block)
+                ir.stack.push(next)
+                went = true
+                break
+            }
+        }
+        if !went {
+            ir.blocks[block].po_index = ir.post_order.len().to_u32()
+            ir.post_order.push(block)
+        }
+    }
+}
+
+// Instructions
+
+@inline pub fn Ir.op(ir: Ir, i: u32) -> u32 { ir.insts[i].op }
+/// The opcode of the instruction a value names; `op.Void` for constants.
+@inline pub fn Ir.op_of(ir: Ir, v: Value) -> u32 { if v.ty == ty.Opaque { ir.insts[v.bits].op } else { op.Void } }
+@inline pub fn Ir.num_args(ir: Ir, i: u32) -> u32 {
+    let x = ir.insts[i]
+    if x.op == op.Phi { x.count } else { op.ARGS[x.op].to_u32() }
+}
+@inline pub fn Ir.arg(ir: Ir, i: u32, n: u32) -> Value { let s = ir.slots[ir.insts[i].slots + n]; Value { ty: s.ty, bits: s.bits } }
+@inline pub fn Ir.phi_block(ir: Ir, i: u32, n: u32) -> u32 { ir.slots[ir.insts[i].slots + n].block }
+@inline pub fn Ir.has_uses(ir: Ir, i: u32) -> bool { ir.insts[i].use_count > 0 }
+/// The type of what an instruction makes.
+pub fn Ir.inst_type(ir: Ir, i: u32) -> u32 {
+    match ir.insts[i].op {
+        op.Phi => (ir.insts[i].flags & 0xffff_ffff).to_u32()
+        op.GetVirtualRegister => ir.arg(i, 0).high()
+        o => op.TYPE[o]
+    }
+}
+pub fn Ir.type_of(ir: Ir, v: Value) -> u32 { if v.ty == ty.Opaque { ir.inst_type(v.inst()) } else { v.ty } }
+
+priv fn ir_unlink_use(mut ir: Ir, slot: u32) {
+    let s = ir.slots[slot]
+    if s.ty != ty.Opaque || s.bits == NIL.to_u64() { return }
+    let used = s.bits
+    if s.prev == NIL { ir.insts[used].uses = s.next } else { ir.slots[s.prev].next = s.next }
+    if s.next != NIL { ir.slots[s.next].prev = s.prev }
+    ir.insts[used].use_count -= 1
+}
+priv fn ir_set_slot(mut ir: Ir, slot: u32, v: Value) {
+    ir_unlink_use(mut ir, slot)
+    ir.slots[slot].ty = v.ty
+    ir.slots[slot].bits = v.bits
+    if v.ty != ty.Opaque || v.bits == NIL.to_u64() { return }
+    // The newest use comes first, as in the C++: stages that go through the uses depend on it.
+    let first = ir.insts[v.bits].uses
+    ir.slots[slot].next = first
+    ir.slots[slot].prev = NIL
+    if first != NIL { ir.slots[first].prev = slot }
+    ir.insts[v.bits].uses = slot
+    ir.insts[v.bits].use_count += 1
+}
+@inline pub fn Ir.set_arg(mut ir: Ir, i: u32, n: u32, v: Value) { ir_set_slot(mut ir, ir.insts[i].slots + n, v) }
+
+/// Room for `room` arguments, moving those there are. Only a phi grows, or a changed opcode.
+priv fn ir_grow(mut ir: Ir, i: u32, room: u32) {
+    let old = ir.insts[i]
+    let at = ir.slots.len().to_u32()
+    for n in 0..room {
+        if n < old.room {
+            let s = ir.slots[old.slots + n]
+            let to = at + n
+            ir.slots.push(s)
+            if s.ty == ty.Opaque && s.bits != NIL.to_u64() {
+                if s.prev == NIL { ir.insts[s.bits].uses = to } else { ir.slots[s.prev].next = to }
+                if s.next != NIL { ir.slots[s.next].prev = to }
+            }
+        } else {
+            ir.slots.push(Slot { user: i, operand: n })
+        }
+    }
+    ir.insts[i].slots = at
+    ir.insts[i].room = room
+}
+pub fn Ir.add_phi_arg(mut ir: Ir, phi: u32, block: u32, v: Value) {
+    let n = ir.insts[phi].count
+    if n == ir.insts[phi].room { ir_grow(mut ir, phi, if n == 0 { 2 } else { n * 2 }) }
+    ir.insts[phi].count = n + 1
+    let slot = ir.insts[phi].slots + n
+    ir.slots[slot].block = block
+    ir_set_slot(mut ir, slot, v)
+}
+pub fn Ir.clear_args(mut ir: Ir, i: u32) {
+    let x = ir.insts[i]
+    for n in 0..x.room {
+        ir_unlink_use(mut ir, x.slots + n)
+        ir.slots[x.slots + n].ty = 0
+        ir.slots[x.slots + n].bits = 0
+    }
+    ir.insts[i].count = 0
+}
+/// Makes it nothing, but leaves it in its block.
+pub fn Ir.invalidate(mut ir: Ir, i: u32) {
+    ir.clear_args(i)
+    ir.insts[i].op = op.Void
+}
+pub fn Ir.set_op(mut ir: Ir, i: u32, o: u32) {
+    if op.ARGS[o].to_u32() > ir.insts[i].room { ir_grow(mut ir, i, op.ARGS[o].to_u32()) }
+    ir.insts[i].op = o
+}
+/// Everything that used `i` uses `v`; `i` becomes nothing.
+pub fn Ir.replace_uses(mut ir: Ir, i: u32, v: Value) {
+    let slot = ir.insts[i].uses
+    while slot != NIL {
+        let next = ir.slots[slot].next
+        ir_set_slot(mut ir, slot, v)
+        slot = next
+    }
+    ir.invalidate(i)
+}
+/// Puts instruction `i` before `before` in `block`; at its end when NIL.
+pub fn Ir.link(mut ir: Ir, i: u32, block: u32, before: u32) {
+    let prev = if before == NIL { ir.blocks[block].last } else { ir.insts[before].prev }
+    ir.insts[i].block = block
+    ir.insts[i].prev = prev
+    ir.insts[i].next = before
+    if prev == NIL { ir.blocks[block].first = i } else { ir.insts[prev].next = i }
+    if before == NIL { ir.blocks[block].last = i } else { ir.insts[before].prev = i }
+    ir.blocks[block].count += 1
+}
+/// Takes `i` out of its block, and says what came after it.
+pub fn Ir.unlink(mut ir: Ir, i: u32) -> u32 {
+    let x = ir.insts[i]
+    if x.prev == NIL { ir.blocks[x.block].first = x.next } else { ir.insts[x.prev].next = x.next }
+    if x.next == NIL { ir.blocks[x.block].last = x.prev } else { ir.insts[x.next].prev = x.prev }
+    ir.blocks[x.block].count -= 1
+    x.next
+}
+/// A new instruction before `before` in `block`. As in the C++, only 32 bits of flags go in this way.
+pub fn Ir.insert(mut ir: Ir, block: u32, before: u32, o: u32, args: [Value], flags: u64) -> u32 {
+    let i = ir.insts.len().to_u32()
+    let slots = ir.slots.len().to_u32()
+    let room = op.ARGS[o].to_u32()
+    ir.insts.push(Inst { op: o, slots: slots, room: room, flags: flags & 0xffff_ffff })
+    ir.link(i, block, before)
+    assert args.len() == room.to_u64()
+    for n in 0..room { ir.slots.push(Slot { user: i, operand: n }) }
+    for n in 0..room { ir_set_slot(mut ir, slots + n, args[n]) }
+    i
+}
+/// Where `emit` goes from now on.
+pub fn Ir.at(mut ir: Ir, block: u32, before: u32) {
+    ir.block = block
+    ir.before = before
+}
+pub fn Ir.at_inst(mut ir: Ir, before: u32) {
+    ir.block = ir.insts[before].block
+    ir.before = before
+}
+pub fn Ir.emit(mut ir: Ir, o: u32, args: [Value]) -> Value { val(ir.insert(ir.block, ir.before, o, args, 0)) }
+pub fn Ir.emit_flags(mut ir: Ir, o: u32, flags: u64, args: [Value]) -> Value { val(ir.insert(ir.block, ir.before, o, args, flags)) }
+/// The first instruction of a block that is no phi; NIL when there is none.
+pub fn Ir.first_non_phi(ir: Ir, block: u32) -> u32 {
+    let i = ir.blocks[block].first
+    while i != NIL && ir.insts[i].op == op.Phi { i = ir.insts[i].next }
+    i
+}

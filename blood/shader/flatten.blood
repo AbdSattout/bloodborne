@@ -1,0 +1,533 @@
+/// Tables of descriptors in one buffer (ir/passes/flatten_extended_userdata_pass.cpp, ir/srt_gvn_table.h). A shader
+/// reads its descriptors through pointers in the user data; every word it reads there, and in the tables those
+/// point to, gets a place in `u.flat`, noted in the reading instruction (BUF_FLAT_OFFSET, or a ReadConst's low 16
+/// bits).
+namespace shader
+
+/// A read through a pointer, among the others through the same one, sorted by offset.
+@derive(Copy) priv struct FlatUse { offset: Value, inst: u32, next: u32 }
+/// What a value number stands for: words in `keys`.
+@derive(Copy) priv struct FlatKey { at: u64, len: u64, next: u32, number: u32 }
+const FLAT_BUCKETS: u64 = 256
+/// The bits of an address.
+const FLAT_ADDRESS: u64 = 0xffff_ffff_ffff
+const FLAT_PAGE: u64 = 1024
+
+pub struct FlattenState {
+    /// The reads to flatten, in the order found; some twice.
+    priv reads: Vec<u32> = []
+    priv queue: Vec<u32> = []
+    priv seen: Vec<bool> = []
+    /// Value numbers: by instruction; for each the first instruction that had it, and its list in `uses`.
+    priv numbers: Vec<u32> = []
+    priv firsts: Vec<u32> = []
+    priv lists: Vec<u32> = []
+    priv uses: Vec<FlatUse> = []
+    priv keys: Vec<u32> = []
+    priv entries: Vec<FlatKey> = []
+    priv buckets: Vec<u32> = []
+    /// The instructions' order; empty until an offset is no constant.
+    priv place: Vec<u32> = []
+    /// By register of the user data: the instruction that reads it as a pointer.
+    priv roots: [u32; 16] = [NIL; 16]
+    priv next_word: u32 = 0
+    /// Read the tables; else a capture has what comes out.
+    priv walk: bool = false
+    /// The page of guest memory read last.
+    priv page: Vec<u32> = []
+    priv page_at: u64 = 0
+}
+
+/// Leaves `u.walker`, x86 code that copies what the shader's tables point to into `u.flat`; C++ runs it before
+/// each draw. `u.flat` is filled here by the same walk, unless a capture has it.
+pub fn pass_flatten(mut u: Unit) needs { GuestMemory } fails { Missing } {
+    u.walker.clear()
+    u.flat.clear()
+    u.flatten.walk = u.recorded_flat.len() == 0
+    u.flatten.page_at = 0
+    if u.flatten.walk { for x in u.user_data { u.flat.push(x) } } else { for x in u.recorded_flat { u.flat.push(x) } }
+    flat_find(mut u.flatten, mut u.ir)?
+    if u.flatten.reads.len() == 0 { return () }
+    flat_sort(mut u.flatten, u.ir)?
+    u.flatten.next_word = 16
+    for r in 0..16u32 {
+        let root = u.flatten.roots[r]
+        if root == NIL { continue }
+        let high = if r < 15 { u.user_data[r + 1].to_u64() } else { 0 }
+        flat_visit(mut u, imm(r), root, (u.user_data[r].to_u64() | high << 32) & FLAT_ADDRESS)?
+    }
+    if u.walker.len() > 0 {
+        x86_ret(mut u.walker)
+        u.info.flattened_bufsize_dw = u.flatten.next_word
+    }
+    for k in 0..u.flatten.reads.len() {
+        let i = u.flatten.reads[k]
+        let first = flat_first(mut u.flatten, u.ir, i)
+        flat_set_offset(mut u.ir, i, flat_offset(u.ir, first))
+    }
+}
+
+// The reads
+
+priv fn flat_is_source(ir: Ir, v: Value) -> bool { match ir.op_of(v) { op.GetUserData | op.ReadConst | op.ReadConstBuffer => true, _ => false } }
+/// The walker can compute these.
+priv fn flat_is_arithmetic(o: u32) -> bool {
+    match o {
+        op.IAdd32 | op.ISub32 | op.IMul32 | op.ShiftLeftLogical32 | op.ShiftRightLogical32 | op.BitwiseAnd32 | op.BitwiseOr32 | op.BitwiseXor32 => true
+        op.BitwiseNot32 | op.UMin32 | op.UMax32 | op.BitFieldUExtract => true
+        _ => false
+    }
+}
+priv fn flat_queue(mut s: FlattenState, v: Value) {
+    if v.is_imm() { return () }
+    let i = v.inst().to_u64()
+    while s.seen.len() <= i { s.seen.push(false) }
+    if !s.seen[i] { s.seen[i] = true; s.queue.push(v.inst()) }
+}
+priv fn flat_find(mut s: FlattenState, mut ir: Ir) fails { Missing } {
+    s.reads.clear()
+    s.seen.clear()
+    let k = ir.post_order.len()
+    while k > 0 {
+        k -= 1
+        let i = ir.blocks[ir.post_order[k]].first
+        while i != NIL {
+            let o = ir.insts[i].op
+            if o == op.ReadConst || o == op.ReadConstBuffer && flag(ir.insts[i].flags, BUF_SHARP_SOURCE) != 0 {
+                if o == op.ReadConst { flat_simplify(mut ir, i)? }
+                s.reads.push(i)
+                if ir.arg(i, 1).is_inst() { flat_find_in(mut s, ir, ir.arg(i, 1).inst()) }
+            }
+            i = ir.insts[i].next
+        }
+    }
+}
+/// The constant buffers an offset comes from are read by the walker too.
+priv fn flat_find_in(mut s: FlattenState, ir: Ir, offset: u32) {
+    s.queue.clear()
+    s.queue.push(offset)
+    let at: u64 = 0
+    while at < s.queue.len() {
+        let i = s.queue[at]
+        at += 1
+        let o = ir.insts[i].op
+        if o == op.ReadConstBuffer {
+            if flag(ir.insts[i].flags, BUF_SHARP_SOURCE) == 0 { s.reads.push(i); flat_queue(mut s, ir.arg(i, 1)) }
+        } else if flat_is_arithmetic(o) {
+            let n = ir.num_args(i)
+            while n > 0 { n -= 1; flat_queue(mut s, ir.arg(i, n)) }
+        }
+    }
+}
+/// A constant added to a table's address goes into the offsets of all reads through it: s_add_u32, s_addc_u32,
+/// s_load_dword.
+priv fn flat_simplify(mut ir: Ir, i: u32) fails { Missing } {
+    let address = ir.arg(i, 0).inst()
+    if address == NIL || ir.num_args(address) < 2 { fail Missing { what: "flatten: a pointer that is not two words" } }
+    let low = ir.arg(address, 0).inst()
+    let high = ir.arg(address, 1).inst()
+    if low == NIL || high == NIL || ir.insts[low].op != op.IAdd32 || ir.insts[high].op != op.IAdd32 { return () }
+    let base = ir.arg(low, 0)
+    let add = ir.arg(low, 1)
+    if !flat_is_source(ir, base) {
+        base = ir.arg(low, 1)
+        add = ir.arg(low, 0)
+        if !flat_is_source(ir, base) { return () }
+    }
+    let carry = ir.arg(high, 1).inst()
+    if carry == NIL || ir.insts[carry].op != op.SelectU32 || ir.arg(carry, 1) != imm(1) || ir.arg(carry, 2) != imm(0) { return () }
+    ir.set_arg(address, 0, base)
+    ir.set_arg(address, 1, ir.arg(high, 0))
+    let use = ir.insts[address].uses
+    while use != NIL {
+        let user = ir.slots[use].user
+        if ir.insts[user].op != op.ReadConst || ir.slots[use].operand != 0 { fail Missing { what: "flatten: a pointer another instruction uses" } }
+        ir.at_inst(user)
+        let offset = ir.arg(user, 1)
+        let words = if add.is_imm() { imm(add.u() >> 2) } else { ir.shr(add, imm(2)) }
+        let sum = if offset.is_imm() && words.is_imm() { imm(offset.u().wrapping_add(words.u())) } else { ir.iadd(offset, words) }
+        ir.set_arg(user, 1, sum)
+        use = ir.slots[use].next
+    }
+}
+
+// Value numbers: instructions that compute the same have the same
+
+/// The number of what `keys` has from `at` on; those words go when it is known already.
+priv fn flat_number_of_key(mut s: FlattenState, at: u64) -> u32 {
+    let len = s.keys.len() - at
+    let h: u64 = 0
+    for k in at..s.keys.len() { h = (h ^ s.keys[k].to_u64()).wrapping_mul(0x9e37_79b9_7f4a_7c15); h = h ^ h >> 29 }
+    let bucket = h % FLAT_BUCKETS
+    let e = s.buckets[bucket]
+    while e != NIL {
+        let x = s.entries[e]
+        if x.len == len {
+            let same = true
+            for k in 0..len { if s.keys[x.at + k] != s.keys[at + k] { same = false; break } }
+            if same { s.keys.truncate(at); return x.number }
+        }
+        e = x.next
+    }
+    let number = flat_new_number(mut s)
+    s.entries.push(FlatKey { at: at, len: len, next: s.buckets[bucket], number: number })
+    s.buckets[bucket] = (s.entries.len() - 1).to_u32()
+    number
+}
+priv fn flat_new_number(mut s: FlattenState) -> u32 {
+    s.firsts.push(NIL)
+    s.lists.push(NIL)
+    (s.firsts.len() - 1).to_u32()
+}
+priv fn flat_number(mut s: FlattenState, ir: Ir, v: Value) -> u32 {
+    if v.is_imm() {
+        let at = s.keys.len()
+        s.keys.push(NIL)
+        s.keys.push(v.ty)
+        push_long(mut s.keys, v.bits)
+        return flat_number_of_key(mut s, at)
+    }
+    let i = v.inst()
+    if s.numbers[i] != NIL { return s.numbers[i] }
+    let o = ir.insts[i].op
+    let number: u32 = 0
+    if flat_is_source(ir, v) || flat_is_arithmetic(o) || o == op.CompositeConstructU32x2 {
+        let args: [u32; 4] = [0; 4]
+        let n = ir.num_args(i)
+        for k in 0..n { args[k] = flat_number(mut s, ir, ir.arg(i, k)) }
+        let at = s.keys.len()
+        s.keys.push(o)
+        s.keys.push((ir.insts[i].flags & 0xffff_ffff).to_u32())
+        for k in 0..n { s.keys.push(args[k]) }
+        number = flat_number_of_key(mut s, at)
+    } else { number = flat_new_number(mut s) }
+    s.numbers[i] = number
+    number
+}
+/// The one instruction that stands for all that compute the same: the first this was asked of.
+priv fn flat_first(mut s: FlattenState, ir: Ir, i: u32) -> u32 {
+    let n = flat_number(mut s, ir, val(i))
+    if s.firsts[n] == NIL { s.firsts[n] = i }
+    s.firsts[n]
+}
+
+// The pointers
+
+/// Constant offsets first, then the others in the order of their instructions. As in the C++, an instruction comes
+/// before itself.
+priv fn flat_before(s: FlattenState, a: Value, b: Value) -> bool {
+    if a.is_imm() && b.is_imm() { return a.u() < b.u() }
+    if a.is_imm() || b.is_imm() { return a.is_imm() }
+    s.place[a.inst()] <= s.place[b.inst()]
+}
+priv fn flat_sort(mut s: FlattenState, ir: Ir) fails { Missing } {
+    fill(mut s.numbers, ir.insts.len(), NIL)
+    fill(mut s.buckets, FLAT_BUCKETS, NIL)
+    s.firsts.clear()
+    s.lists.clear()
+    s.uses.clear()
+    s.keys.clear()
+    s.entries.clear()
+    s.place.clear()
+    s.roots = [NIL; 16]
+    for k in 0..s.reads.len() {
+        let i = s.reads[k]
+        if flat_first(mut s, ir, i) != i { continue }
+        let base = ir.arg(i, 0).inst()
+        if base == NIL || ir.num_args(base) < 2 { fail Missing { what: "flatten: a pointer that is not two words" } }
+        if ir.op_of(ir.arg(base, 0)) == op.ReadFirstLane { continue }
+        if !flat_is_source(ir, ir.arg(base, 0)) || !flat_is_source(ir, ir.arg(base, 1)) { fail Missing { what: "flatten: a pointer not from constant memory" } }
+        let pointer = flat_first(mut s, ir, ir.arg(base, 0).inst())
+        let offset = ir.arg(i, 1)
+        if offset.is_inst() && s.place.len() == 0 { flat_place_all(mut s, ir) }
+        flat_insert(mut s, s.numbers[pointer], offset, i)
+        if ir.insts[pointer].op == op.GetUserData {
+            let r = ir.arg(pointer, 0).u()
+            if r >= 16 { fail Missing { what: "flatten: a pointer behind the user data" } }
+            s.roots[r] = pointer
+        }
+    }
+}
+/// Blocks count in the order they were made; the C++ compares their addresses.
+priv fn flat_place_all(mut s: FlattenState, ir: Ir) {
+    fill(mut s.place, ir.insts.len(), NIL)
+    let next: u32 = 0
+    for b in 0..ir.blocks.len() {
+        let i = ir.blocks[b].first
+        while i != NIL { s.place[i] = next; next += 1; i = ir.insts[i].next }
+    }
+}
+priv fn flat_insert(mut s: FlattenState, list: u32, offset: Value, inst: u32) {
+    let last = NIL
+    let at = s.lists[list]
+    while at != NIL && flat_before(s, s.uses[at].offset, offset) { last = at; at = s.uses[at].next }
+    if at != NIL && !flat_before(s, offset, s.uses[at].offset) { s.uses[at].inst = inst; return () }
+    let new = s.uses.len().to_u32()
+    s.uses.push(FlatUse { offset: offset, inst: inst, next: at })
+    if last == NIL { s.lists[list] = new } else { s.uses[last].next = new }
+}
+
+// The walker, and the walk
+
+priv fn flat_offset(ir: Ir, i: u32) -> u32 {
+    if ir.insts[i].op == op.ReadConstBuffer { flag(ir.insts[i].flags, BUF_FLAT_OFFSET) } else { (ir.insts[i].flags & 0xffff).to_u32() }
+}
+priv fn flat_set_offset(mut ir: Ir, i: u32, offset: u32) {
+    let at = if ir.insts[i].op == op.ReadConstBuffer { BUF_FLAT_OFFSET } else { (0u32, 16u32) }
+    ir.insts[i].flags = with_flag(ir.insts[i].flags, at, offset)
+}
+/// The words read through `pointer`, and through those among them that are pointers themselves. The code is at the
+/// table that has it at word `offset`; `table` is where it leads, 0 when nowhere.
+priv fn flat_visit(mut u: Unit, offset: Value, pointer: u32, table: u64) needs { GuestMemory } fails { Missing } {
+    if u.ir.insts[pointer].op != op.GetUserData && flat_offset(u.ir, pointer) == 0 { return () }
+    x86_push(mut u.walker, RDI)
+    if offset.is_imm() {
+        x86_load64(mut u.walker, RDI, RDI, flat_bytes(offset.u())?)
+    } else {
+        let now: u32 = 0
+        // The C++ would leave code here that crashes.
+        if !flat_compute(mut u, offset, mut now)? { fail Missing { what: "flatten: a pointer at an offset nobody can compute" } }
+        flat_scale(mut u.walker)
+        x86_load64_indexed(mut u.walker, RDI, RDI, R10)
+    }
+    x86_mov_r10_long(mut u.walker, FLAT_ADDRESS)
+    x86_and64(mut u.walker, RDI, R10)
+    let null_from = x86_jump(mut u.walker, X86_JZ)
+    let first = u.flatten.next_word
+    let list = u.flatten.lists[u.flatten.numbers[pointer]]
+    let at = list
+    while at != NIL {
+        let use = u.flatten.uses[at]
+        at = use.next
+        let bytes: u32 = 0
+        if use.offset.is_imm() {
+            bytes = flat_bytes(use.offset.u())?
+            x86_load(mut u.walker, R10, RDI, bytes)
+        } else {
+            let words: u32 = 0
+            if !flat_compute(mut u, use.offset, mut words)? { continue }
+            flat_scale(mut u.walker)
+            x86_load_indexed(mut u.walker, R10, RDI, R10)
+            bytes = words << 2
+        }
+        let to = u.flatten.next_word
+        if to == 0xffff { fail Missing { what: "flatten: too many words" } }
+        x86_store(mut u.walker, RSI, to << 2, R10)
+        if u.flatten.walk {
+            let x = flat_read(mut u, table, bytes)?
+            u.flat.push(x)
+        }
+        flat_set_offset(mut u.ir, use.inst, to)
+        u.flatten.next_word = to + 1
+    }
+    at = list
+    while at != NIL {
+        let use = u.flatten.uses[at]
+        at = use.next
+        if u.flatten.lists[u.flatten.numbers[use.inst]] == NIL { continue }
+        let next = if u.flatten.walk { flat_follow(mut u, use, table)? } else { 0 }
+        flat_visit(mut u, use.offset, use.inst, next)?
+    }
+    // A null pointer: zeros for all of that.
+    let done_from = x86_jump(mut u.walker, X86_JMP)
+    x86_land(mut u.walker, null_from)
+    let count = u.flatten.next_word - first
+    if count != 0 {
+        x86_lea64(mut u.walker, RDI, RSI, first << 2)
+        x86_mov_imm(mut u.walker, RCX, count)
+        x86_rm(mut u.walker, 0x31, RAX, RAX)
+        x86_rep_stosd(mut u.walker)
+    }
+    x86_land(mut u.walker, done_from)
+    x86_pop(mut u.walker, RDI)
+}
+
+/// Words as bytes, which have to fit an instruction.
+priv fn flat_bytes(words: u32) -> u32 fails { Missing } {
+    if words & 0x3fff_ffff > 0x1fff_ffff { fail Missing { what: "flatten: an offset too large" } }
+    words << 2
+}
+/// r10 from words to bytes.
+priv fn flat_scale(mut c: Vec<u8>) {
+    x86_shift(mut c, X86_SHL, R10, 2)
+    x86_mov(mut c, R10, R10)
+}
+/// The address that `use` read half of.
+priv fn flat_follow(mut u: Unit, use: FlatUse, table: u64) -> u64 needs { GuestMemory } fails { Missing } {
+    let words = use.offset.u()
+    if use.offset.is_inst() {
+        // Only the number: the code for it comes in `flat_visit`.
+        let len = u.walker.len()
+        let known = flat_compute(mut u, use.offset, mut words)?
+        u.walker.truncate(len)
+        if !known { return 0 }
+    }
+    let low = flat_read(mut u, table, words << 2)?
+    let high = flat_read(mut u, table, (words << 2).wrapping_add(4))?
+    (low.to_u64() | high.to_u64() << 32) & FLAT_ADDRESS
+}
+/// A word of a table; 0 where there is none.
+priv fn flat_read(mut u: Unit, table: u64, bytes: u32) -> u32 needs { GuestMemory } fails { Missing } {
+    if table == 0 { return 0 }
+    let address = table + bytes.to_u64()
+    if !u.memory.live { return u.memory.word(address)? }
+    let low = flat_live(mut u.flatten, address & ~3u64)
+    if address & 3 == 0 { return low }
+    let high = flat_live(mut u.flatten, (address & ~3u64) + 4)
+    let by = (address & 3).to_u32() * 8
+    low >> by | high << 32 - by
+}
+priv fn flat_live(mut s: FlattenState, address: u64) -> u32 needs { GuestMemory } {
+    let page = address & ~(FLAT_PAGE * 4 - 1)
+    // Page 0 is no memory, and `page_at` before the first read.
+    if page == 0 { return 0 }
+    if page != s.page_at {
+        s.page_at = page
+        fill(mut s.page, FLAT_PAGE, 0)
+        if !guest_page(page, mut s.page) { fill(mut s.page, FLAT_PAGE, 0) }
+    }
+    s.page[(address - page) / 4]
+}
+
+/// Code that leaves an offset in r10d, and what that is now. False when there is none; then the code so far leaves
+/// the stack as it was.
+priv fn flat_compute(mut u: Unit, offset: Value, mut now: u32) -> bool fails { Missing } {
+    let i = offset.inst()
+    let o = u.ir.insts[i].op
+    if o == op.GetUserData {
+        let r = u.ir.arg(i, 0).u()
+        x86_load(mut u.walker, R10, RSI, r << 2)
+        now = flat_now(u, r)
+        return true
+    }
+    if o == op.ReadConst || o == op.ReadConstBuffer {
+        let first = flat_first(mut u.flatten, u.ir, i)
+        let from = flat_offset(u.ir, first)
+        if from == 0 { return false }
+        x86_load(mut u.walker, R10, RSI, from << 2)
+        now = flat_now(u, from)
+        return true
+    }
+    if !flat_is_arithmetic(o) { return false }
+    let constant = true
+    for k in 0..u.ir.num_args(i) { if u.ir.arg(i, k).is_inst() { constant = false } }
+    if constant { fail Missing { what: "flatten: arithmetic of constants" } }
+    if o == op.BitFieldUExtract { return flat_extract(mut u, i, mut now)? }
+    let a = u.ir.arg(i, 0)
+    if o == op.BitwiseNot32 {
+        if !flat_compute(mut u, a, mut now)? { return false }
+        x86_group3(mut u.walker, X86_NOT, R10)
+        now = ~now
+        return true
+    }
+    let b = u.ir.arg(i, 1)
+    if a.is_imm() || b.is_imm() {
+        if !flat_compute(mut u, if a.is_imm() { b } else { a }, mut now)? { return false }
+        let k = if a.is_imm() { a.u() } else { b.u() }
+        flat_with_constant(mut u.walker, o, a.is_imm(), k)
+        if a.is_imm() && o == op.ShiftLeftLogical32 { now = now << (k & 31) }
+        now = if a.is_imm() { flat_result(o, k, now) } else { flat_result(o, now, k) }
+        return true
+    }
+    // A shift needs its count last, in cl.
+    let shift = o == op.ShiftLeftLogical32 || o == op.ShiftRightLogical32
+    let one: u32 = 0
+    let two: u32 = 0
+    if !flat_compute(mut u, if shift { b } else { a }, mut one)? { return false }
+    x86_push(mut u.walker, R10)
+    if !flat_compute(mut u, if shift { a } else { b }, mut two)? { x86_drop(mut u.walker); return false }
+    if shift {
+        x86_pop(mut u.walker, RCX)
+        x86_shift_cl(mut u.walker, if o == op.ShiftLeftLogical32 { X86_SHL } else { X86_SHR }, R10)
+        now = flat_result(o, two, one)
+        return true
+    }
+    match o {
+        op.IMul32 => { x86_two_stack(mut u.walker, 0xaf, R10) }
+        op.UMin32 | op.UMax32 => {
+            x86_stack(mut u.walker, 0x3b, R10)
+            x86_two_stack(mut u.walker, if o == op.UMin32 { X86_CMOVA } else { X86_CMOVB }, R10)
+        }
+        op.ISub32 => { x86_group3(mut u.walker, X86_NEG, R10); x86_stack(mut u.walker, 0x03, R10) }
+        _ => { x86_stack(mut u.walker, (flat_group(o) * 8 + 3).to_u8(), R10) }
+    }
+    x86_drop(mut u.walker)
+    now = flat_result(o, one, two)
+    true
+}
+/// A word of `u.flat` as the walker has it now.
+priv fn flat_now(u: Unit, word: u32) -> u32 { if u.flatten.walk { u.flat[word] } else { 0 } }
+/// The number x86 has for an operation with a constant.
+priv fn flat_group(o: u32) -> u32 { match o { op.IAdd32 => 0, op.BitwiseOr32 => 1, op.BitwiseAnd32 => 4, op.ISub32 => 5, _ => 6 } }
+/// r10d and a constant, which comes first or second.
+priv fn flat_with_constant(mut c: Vec<u8>, o: u32, first: bool, k: u32) {
+    match o {
+        op.IMul32 => { x86_imul_imm(mut c, R10, k) }
+        op.UMin32 | op.UMax32 => {
+            x86_mov_imm(mut c, RCX, k)
+            x86_rm(mut c, 0x39, RCX, R10)
+            x86_two(mut c, if o == op.UMin32 { X86_CMOVA } else { X86_CMOVB }, R10, RCX)
+        }
+        op.ShiftLeftLogical32 | op.ShiftRightLogical32 => {
+            let how = if o == op.ShiftLeftLogical32 { X86_SHL } else { X86_SHR }
+            // That a left shift's count is shifted itself first is a mistake of the C++, kept.
+            if !first || how == X86_SHL { x86_shift(mut c, how, R10, k) }
+            if first {
+                x86_mov(mut c, RCX, R10)
+                x86_mov_imm(mut c, R10, k)
+                x86_shift_cl(mut c, how, R10)
+            }
+        }
+        op.ISub32 => {
+            if first { x86_group3(mut c, X86_NEG, R10); x86_group1(mut c, 0, R10, k) } else { x86_group1(mut c, 5, R10, k) }
+        }
+        _ => { x86_group1(mut c, flat_group(o), R10, k) }
+    }
+}
+@overflow(wrap) priv fn flat_result(o: u32, a: u32, b: u32) -> u32 {
+    match o {
+        op.IAdd32 => a + b
+        op.ISub32 => a - b
+        op.IMul32 => a * b
+        op.ShiftLeftLogical32 => a << (b & 31)
+        op.ShiftRightLogical32 => a >> (b & 31)
+        op.BitwiseAnd32 => a & b
+        op.BitwiseOr32 => a | b
+        op.BitwiseXor32 => a ^ b
+        op.UMin32 => if a < b { a } else { b }
+        _ => if a > b { a } else { b }
+    }
+}
+priv fn flat_extract(mut u: Unit, i: u32, mut now: u32) -> bool fails { Missing } {
+    let base = u.ir.arg(i, 0)
+    let offset = u.ir.arg(i, 1)
+    let count = u.ir.arg(i, 2)
+    if base.is_imm() { x86_mov_imm(mut u.walker, R10, base.u()); now = base.u() }
+    else if !flat_compute(mut u, base, mut now)? { return false }
+    let by = offset.u()
+    if offset.is_imm() { x86_shift(mut u.walker, X86_SHR, R10, by) }
+    else {
+        x86_push(mut u.walker, R10)
+        if !flat_compute(mut u, offset, mut by)? { x86_drop(mut u.walker); return false }
+        x86_mov(mut u.walker, RCX, R10)
+        x86_shr_stack_cl(mut u.walker)
+    }
+    now = now >> (by & 31)
+    let n = count.u()
+    if count.is_imm() {
+        if offset.is_inst() { x86_pop(mut u.walker, R10) }
+        x86_group1(mut u.walker, 4, R10, flat_mask(n))
+    } else {
+        if offset.is_imm() { x86_push(mut u.walker, R10) }
+        if !flat_compute(mut u, count, mut n)? { x86_drop(mut u.walker); return false }
+        x86_mov(mut u.walker, RCX, R10)
+        x86_mov_imm(mut u.walker, RDX, 1)
+        x86_shift_cl(mut u.walker, X86_SHL, RDX)
+        x86_dec(mut u.walker, RDX)
+        x86_stack(mut u.walker, 0x21, RDX)
+        x86_pop(mut u.walker, R10)
+    }
+    now = now & flat_mask(n)
+    true
+}
+priv fn flat_mask(count: u32) -> u32 { (1u32 << (count & 31)) - 1 }

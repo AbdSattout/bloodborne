@@ -1,0 +1,133 @@
+/// Atomic operations on buffers, images and shared memory, and shared memory itself (emit_spirv_{atomic,
+/// shared_memory}.cpp).
+namespace shader
+
+/// LoadSharedU16 .. SharedAtomicCmpSwap64, BufferAtomicIAdd32 .. BufferAtomicFCmpSwap32, ImageAtomicIAdd32 ..
+/// ImageAtomicCmpSwap32, DataAppend, DataConsume, CubeFaceIndex.
+pub fn Spv.emit_atomic(mut s: Spv, u: Unit, i: u32) -> u32 fails { Missing } {
+    let o = u.ir.insts[i].op
+    if o >= op.LoadSharedU16 && o <= op.SharedAtomicCmpSwap64 { return s.emit_shared(u, i, o) }
+    if o >= op.BufferAtomicIAdd32 && o <= op.BufferAtomicFCmpSwap32 { return s.emit_buffer_atomic(u, i, o) }
+    if o >= op.ImageAtomicIAdd32 && o <= op.ImageAtomicCmpSwap32 && o != op.ImageAtomicInc32 && o != op.ImageAtomicDec32 { return s.emit_image_atomic(u, i, o) }
+    if o == op.CubeFaceIndex && u.profile.supports_native_cube_calc { return s.op_amd_gcn(1, s.f[1], [s.def(u.ir.arg(i, 0))]) }
+    fail Missing { what: "spirv: ${op.NAME[o]}" }
+}
+/// The arguments from `first` on, in their order: value and what it is compared with.
+priv fn Spv.atomic_values(mut s: Spv, u: Unit, i: u32, first: u32) -> [u32; 2] {
+    let v: [u32; 2] = [0; 2]
+    for k in first..u.ir.num_args(i) { v[k - first] = s.def(u.ir.arg(i, k)) }
+    v
+}
+/// `what` on the memory at `to`; `v` as it takes them.
+priv fn Spv.atomic(mut s: Spv, what: u32, t: u32, to: u32, v: [u32; 2]) -> u32 {
+    let scope = s.const_u32(spv.ScopeDevice)
+    match what {
+        spv.OpAtomicIIncrement | spv.OpAtomicIDecrement => s.op(what, t, [to, scope, s.zero])
+        spv.OpAtomicCompareExchange => s.op(what, t, [to, scope, s.zero, s.zero, v[0], v[1]])
+        _ => s.op(what, t, [to, scope, s.zero, v[0]])
+    }
+}
+
+// Shared memory
+
+/// For SharedAtomicIAdd32 and on, by twos.
+priv const SHARED_ATOMICS: [u32; 12] = [spv.OpAtomicIAdd, spv.OpAtomicISub, spv.OpAtomicSMin, spv.OpAtomicUMin, spv.OpAtomicSMax, spv.OpAtomicUMax,
+    spv.OpAtomicIIncrement, spv.OpAtomicIDecrement, spv.OpAtomicAnd, spv.OpAtomicOr, spv.OpAtomicXor, spv.OpAtomicCompareExchange]
+priv fn Spv.emit_shared(mut s: Spv, u: Unit, i: u32, o: u32) -> u32 {
+    let offset = s.def(u.ir.arg(i, 0))
+    let v = s.atomic_values(u, i, 1)
+    // 0, 1, 2: elements of 16, 32, 64 bits.
+    let size = if o < op.WriteSharedU16 { o - op.LoadSharedU16 } else if o < op.SharedAtomicIAdd32 { o - op.WriteSharedU16 } else { 1 + (o - op.SharedAtomicIAdd32 & 1) }
+    let t = match size { 0 => s.u16_, 1 => s.u[1], _ => s.u64_ }
+    let index = s.op(spv.OpShiftRightLogical, s.u[1], [offset, s.const_u32(size + 1)])
+    let (element, all) = (s.lib.shared_element[size], s.lib.shared[size])
+    let at = if u.info.shared_types.popcount() > 1 { s.op(spv.OpAccessChain, element, [all, s.zero, index]) } else { s.op(spv.OpAccessChain, element, [all, index]) }
+    if o < op.WriteSharedU16 { return s.load(t, at) }
+    if o < op.SharedAtomicIAdd32 { s.store(at, v[0]); return 0 }
+    s.atomic(SHARED_ATOMICS[o - op.SharedAtomicIAdd32 >> 1], t, at, v)
+}
+
+// Buffers
+
+/// On element `index` of 4 or 8 bytes, seen as `kind`.
+priv fn Spv.buffer_atomic(mut s: Spv, b: SpvBuffer, kind: u32, what: u32, index: u32, v: [u32; 2]) -> u32 {
+    let at = s.buffer_index(b, if kind == AS_U64 { 3 } else { 2 }, index)
+    let to = s.op(spv.OpAccessChain, b.pointer[kind], [b.id[kind], s.zero, at])
+    s.atomic(what, match kind { AS_U64 => s.u64_, AS_F32 => s.f[1], _ => s.u[1] }, to, v)
+}
+priv fn Spv.emit_buffer_atomic(mut s: Spv, u: Unit, i: u32, o: u32) -> u32 {
+    let b = s.io.buffers[u.ir.arg(i, 0).u()]
+    let index = s.def(u.ir.arg(i, 1))
+    let v = s.atomic_values(u, i, 2)
+    let what = match o {
+        op.BufferAtomicIAdd32 | op.BufferAtomicIAdd64 => spv.OpAtomicIAdd
+        op.BufferAtomicISub32 => spv.OpAtomicISub
+        op.BufferAtomicSMin32 | op.BufferAtomicSMin64 => spv.OpAtomicSMin
+        op.BufferAtomicUMin32 | op.BufferAtomicUMin64 => spv.OpAtomicUMin
+        op.BufferAtomicSMax32 | op.BufferAtomicSMax64 => spv.OpAtomicSMax
+        op.BufferAtomicUMax32 | op.BufferAtomicUMax64 => spv.OpAtomicUMax
+        op.BufferAtomicInc32 => spv.OpAtomicIIncrement
+        op.BufferAtomicDec32 => spv.OpAtomicIDecrement
+        op.BufferAtomicAnd32 => spv.OpAtomicAnd
+        op.BufferAtomicOr32 => spv.OpAtomicOr
+        op.BufferAtomicXor32 => spv.OpAtomicXor
+        op.BufferAtomicSwap32 => spv.OpAtomicExchange
+        op.BufferAtomicCmpSwap32 => spv.OpAtomicCompareExchange
+        op.BufferAtomicFCmpSwap32 => {
+            for k in 0..2u32 { v[k] = s.op(spv.OpBitcast, s.u[1], [v[k]]) }
+            return s.op(spv.OpBitcast, s.f[1], [s.buffer_atomic(b, AS_U32, spv.OpAtomicCompareExchange, index, v)])
+        }
+        _ => {
+            let is_min = o == op.BufferAtomicFMin32
+            if u.profile.supports_buffer_fp32_atomic_min_max { return s.buffer_atomic(b, AS_F32, if is_min { spv.OpAtomicFMinEXT } else { spv.OpAtomicFMaxEXT }, index, v) }
+            let (bits, negative) = s.float_order(v[0])
+            // Like the C++, does both.
+            let x = s.buffer_atomic(b, AS_U32, if is_min { spv.OpAtomicUMax } else { spv.OpAtomicUMin }, index, [bits, 0])
+            let below = s.op(spv.OpBitcast, s.f[1], [x])
+            let y = s.buffer_atomic(b, AS_U32, if is_min { spv.OpAtomicSMin } else { spv.OpAtomicSMax }, index, [bits, 0])
+            return s.op(spv.OpSelect, s.f[1], [negative, below, s.op(spv.OpBitcast, s.f[1], [y])])
+        }
+    }
+    let wide = match o { op.BufferAtomicIAdd64 | op.BufferAtomicSMin64 | op.BufferAtomicUMin64 | op.BufferAtomicSMax64 | op.BufferAtomicUMax64 => true, _ => false }
+    s.buffer_atomic(b, if wide { AS_U64 } else { AS_U32 }, what, index, v)
+}
+/// A float's bits, and whether it is negative: negative ones are ordered the other way round as integers.
+priv fn Spv.float_order(mut s: Spv, v: u32) -> (u32, u32) {
+    let bits = s.op(spv.OpBitcast, s.u[1], [v])
+    let sign = s.op(spv.OpBitFieldUExtract, s.u[1], [bits, s.const_u32(31), s.const_u32(1)])
+    (bits, s.op(spv.OpINotEqual, s.b[1], [sign, s.zero]))
+}
+
+// Images
+
+priv fn Spv.image_atomic(mut s: Spv, image: u32, what: u32, float: bool, coords: u32, v: [u32; 2]) -> u32 {
+    let to = s.op(spv.OpImageTexelPointer, if float { s.io.image_f32 } else { s.io.image_u32 }, [image, coords, s.const_u32(0)])
+    s.atomic(what, if float { s.f[1] } else { s.u[1] }, to, v)
+}
+priv fn Spv.emit_image_atomic(mut s: Spv, u: Unit, i: u32, o: u32) -> u32 {
+    let image = s.io.images[u.ir.arg(i, 0).u() & 0xffff].id
+    let coords = s.def(u.ir.arg(i, 1))
+    let v = s.atomic_values(u, i, 2)
+    let what = match o {
+        op.ImageAtomicIAdd32 => spv.OpAtomicIAdd
+        op.ImageAtomicSMin32 => spv.OpAtomicSMin
+        op.ImageAtomicUMin32 => spv.OpAtomicUMin
+        op.ImageAtomicSMax32 => spv.OpAtomicSMax
+        op.ImageAtomicUMax32 => spv.OpAtomicUMax
+        op.ImageAtomicAnd32 => spv.OpAtomicAnd
+        op.ImageAtomicOr32 => spv.OpAtomicOr
+        op.ImageAtomicXor32 => spv.OpAtomicXor
+        op.ImageAtomicExchange32 => spv.OpAtomicExchange
+        op.ImageAtomicCmpSwap32 => spv.OpAtomicCompareExchange
+        _ => {
+            let is_min = o == op.ImageAtomicFMin32
+            if u.profile.supports_image_fp32_atomic_min_max { return s.image_atomic(image, if is_min { spv.OpAtomicFMinEXT } else { spv.OpAtomicFMaxEXT }, true, coords, v) }
+            let (bits, negative) = s.float_order(v[0])
+            let x = s.image_atomic(image, if is_min { spv.OpAtomicUMax } else { spv.OpAtomicUMin }, false, coords, [bits, 0])
+            let below = s.op(spv.OpBitcast, s.f[1], [x])
+            let y = s.image_atomic(image, if is_min { spv.OpAtomicSMin } else { spv.OpAtomicSMax }, false, coords, [bits, 0])
+            return s.op(spv.OpSelect, s.f[1], [negative, below, s.op(spv.OpBitcast, s.f[1], [y])])
+        }
+    }
+    s.image_atomic(image, what, false, coords, v)
+}

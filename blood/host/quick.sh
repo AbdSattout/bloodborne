@@ -3,6 +3,8 @@
 # libraries that host/build.sh has built, in this checkout or in $BB_BUILT (another checkout's blood
 # folder). With `ref` it builds out/ref/bbref.dll instead: the unchanged C, for tests/. With `gpuref`
 # out/ref/bbgpuref.dll: the unchanged graphics, for gpu_tests/. Runs in an MSYS2 CLANG64 shell.
+# $BB_GPU_OBJECTS: objects that take the place of the same ones in the graphics library
+# (shader/ref/build.sh makes them).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 built=${BB_BUILT:-$PWD}; tree=$built/..; obj=out/quick; ref=${1:-}; [[ -z $ref ]] || obj=out/quick-ref
@@ -44,15 +46,20 @@ if [[ $ref == gpuref ]]; then
 fi
 if [[ -n $ref ]]; then
     # Everything the headers of C and C++ declare, so that tests can call it, without what only host/ported has.
-    { grep -vwFf <(grep -hoE '\bhost_[a-z0-9_]+' host/ported/*.c | sort -u) host/bbhost.def; printf '    %s\n' lc_install lc_set_host runtime_thread_tcb_offset; grep -ohE '\bruntime_[a-z0-9_]+ ?\(' ../src/runtime.h ../gpu/shim/bbgpu.cpp | tr -d ' (' | sort -u | grep -vxFf <(awk '{print $1}' host/bbhost.def) | sed 's/^/    /'; } |
+    { grep -vwFf <(grep -hoE '\b(host|bb_gpu)_[a-z0-9_]+' host/ported/*.c host/ported_gpu/*.cpp | sort -u) host/bbhost.def; printf '    %s\n' lc_install lc_set_host runtime_thread_tcb_offset; grep -ohE '\bruntime_[a-z0-9_]+ ?\(' ../src/runtime.h ../gpu/shim/bbgpu.cpp | tr -d ' (' | sort -u | grep -vxFf <(awk '{print $1}' host/bbhost.def) | sed 's/^/    /'; } |
         sed 's/^LIBRARY.*/LIBRARY bbref.dll/' > "$obj/bbref.def"
     clang++ -O2 -g -shared -mwindows "$obj/bbref.def" -o out/ref/bbref.dll "${objects[@]}" $libs
     echo "Built out/ref/bbref.dll"; exit
 fi
-clang++ -O2 -g -shared -mwindows host/bbhost.def -o "$obj/bbhost.dll" "${objects[@]}" $libs
+clang++ -O2 -g -shared -mwindows host/bbhost.def -o "$obj/bbhost.dll" "${objects[@]}" ${BB_GPU_OBJECTS:-} $libs
 llvm-strip --strip-debug -o out/bin/bbhost.dll "$obj/bbhost.dll"
 llvm-dlltool -m i386:x86-64 -d host/bbhost.def -l guest/lib/bbhost.lib
+cp -u /clang64/lib/libSDL3.dll.a guest/lib/SDL3.lib
 # The other DLLs, from the checkout that has them.
 [[ $built == "$PWD" ]] || for f in "$built"/out/bin/*.dll; do n=out/bin/$(basename "$f"); [[ -e $n ]] || ln "$f" "$n"; done
 mkdir -p out/bin/LocalChalice; cp ../data/local_chalice/catalog.bin out/bin/LocalChalice/
+# The original's pad by itself, for tests/pad.blood.
+if [[ ! out/bin/padref.dll -nt tests/pad_ref.c ]]; then
+    clang -std=gnu11 -O2 -w -pthread -DWIN32_LEAN_AND_MEAN -I.. -I../src -shared tests/pad_ref.c -o out/bin/padref.dll guest/lib/SDL3.lib
+fi
 echo "Built out/bin/bbhost.dll"
