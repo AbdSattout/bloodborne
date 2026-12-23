@@ -816,7 +816,8 @@ void State(World &w, u32 step) {
 void Forget(World &w) {
     w.r->InvalidateMemory(guest, guest_bytes, true);
     DWORD old;
-    VirtualProtect(reinterpret_cast<void *>(guest), guest_bytes, PAGE_READWRITE, &old);
+    VirtualProtect(reinterpret_cast<void *>(guest), HoleAt, PAGE_READWRITE, &old);
+    VirtualProtect(reinterpret_cast<void *>(guest + HoleEnd), guest_bytes - HoleEnd, PAGE_READWRITE, &old);
 }
 
 void Settle(World &w) {
@@ -879,8 +880,10 @@ TEST u64 rasterizer_t_round(u64 seed, u64 steps, u64 how) {
     Rand r{(seed + 1) * 0x9e3779b97f4a7c15ull};
     Forget(w);
     auto *words = reinterpret_cast<u32 *>(guest);
-    std::memset(words, 7, TextureAt);
-    for (u64 i = 0; i < TextureAt / 4; i += 16) words[i] = r();
+    std::memset(words, 7, HoleAt);
+    std::memset(words + HoleEnd / 4, 7, TextureAt - HoleEnd);
+    for (u64 i = 0; i < TextureAt / 4; i += 16)
+        if (const u32 x = r(); i < HoleAt / 4 || i >= HoleEnd / 4) words[i] = x;
     // Indices that name few vertices.
     auto *indices = reinterpret_cast<u16 *>(guest + IndexAt);
     for (u64 i = 0; i < 2 * Mega; ++i) indices[i] = u16(i * 7 % 500);

@@ -674,6 +674,7 @@ static void Motion(bool on, bool storage) {
     Shader::MotionVectors::positions_address = on ? 0x123456000 : 0;
     Shader::MotionVectors::params_address = on ? 0x123457000 : 0;
     Shader::MotionVectors::storage_buffers = storage;
+    BloodCacheMotion(storage, Shader::MotionVectors::params_address, Shader::MotionVectors::positions_address);
 }
 
 /// Modules that belong to no pipeline of the preload are made in the order of a map, which is each side's own.

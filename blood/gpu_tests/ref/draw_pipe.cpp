@@ -1,6 +1,6 @@
 // The draw pipe's, the bind helper's and the constants' ring's doors for gpu_tests/draw_pipe.blood. `blood`: whether
 // their thread runs Blood's loop.
-#include "../../host/ported_gpu/draw_threads.h"
+#include "../glue/draw_threads.h"
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
