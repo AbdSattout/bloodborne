@@ -1,7 +1,7 @@
 /// Video out: the game's display buffers and its flips. A flip becomes a frame on the command thread and waits here
 /// for its time; the present thread takes it then, tells the game, and hands it to the thread that shows it. From
 /// videoout/driver.cpp and videoout/video_out.cpp: the 8 functions the game imports and the 2 that gnm calls. The
-/// rest of the graphics is behind a table of functions (host/ported_gpu/video_out_world.h).
+/// rest of the graphics is `vo_do`, or in gpu_tests a table of functions (gpu_tests/ref/video_out_world.h).
 ///
 /// The port keeps C++'s layout, because the command processor waits for its labels.
 namespace gpu
@@ -27,6 +27,8 @@ const VO_EVENTS: u64 = V_VIDEO_OUT + 112
 const VO_LATE_LABELS: u64 = V_VIDEO_OUT + 120
 /// The performance counter's ticks a second.
 const VO_TICKS: u64 = V_VIDEO_OUT + 128
+/// The addresses of what C++ counts for BB_FRAME_STATS: the C_ constants.
+const VO_COUNTERS: u64 = V_VIDEO_OUT + 136
 /// The only port there is: handle 1.
 pub const VO_PORT: u64 = V_VIDEO_OUT + 0x1000
 
@@ -109,6 +111,8 @@ const LIMITS_VBLANKS: u64 = 4
 pub shareable extern service VoOs {
     @indirect fn call(fp: u64, a: u64, b: u64, c: u64) -> u64;
     @indirect fn write_log(fp: u64, level: u64, @ptr file: [u8], line: u64, @ptr function: [u8], @ptr text: [u8]) -> u64;
+    fn capture_display(address: u64) = "bb_gpu_capture_display";
+    fn capture_flip(address: u64) = "bb_gpu_capture_flip";
     fn create(sec: u64, stack: u64, start: std.ffi.CFn<u64>, argument: u64, flags: u32, id: u64) -> u64 = "CreateThread";
     fn describe(thread: u64, @ptr name: [u16]) -> i32 = "SetThreadDescription";
     fn description(thread: u64, mut text: u64) -> i32 = "GetThreadDescription";
@@ -118,18 +122,69 @@ pub shareable extern service VoOs {
 }
 const VO_THIS_THREAD: u64 = 0xffff_ffff_ffff_fffe
 
-pub bundle VoAll = { guest.Os, VoOs, RateOs, FormatOs }
+pub bundle VoAll = { AllOs }
 pub bundle Vo = { VoAll, std.Unsafe }
 
-@inline priv fn world(what: u64, a: u64 = 0, b: u64 = 0, c: u64 = 0) -> u64 needs { std.Unsafe, VoOs } {
-    VoOs.call(guest.r64(guest.r64(VO_WORLD) + what), a, b, c)
+@inline priv fn world(what: u64, a: u64 = 0, b: u64 = 0, c: u64 = 0) -> u64 needs { Vo } {
+    let table = guest.r64(VO_WORLD)
+    if table != 0 { VoOs.call(guest.r64(table + what), a, b, c) } else { vo_do(what, a, b, c) }
 }
 
-@inline priv fn vo_logs(level: u32) -> bool needs { std.Unsafe, VoOs } { world(W_LOGS, level.to_u64()) & 0xff != 0 }
+/// The world of the game. Times are std::chrono's steady clock in nanoseconds.
+@inline priv fn vo_do(what: u64, a: u64, b: u64, c: u64) -> u64 needs { Vo } {
+    match what {
+        W_VBLANK_HZ => emu_vblank_hz().to_u64(),
+        W_FRAME_LIMIT => emu_frame_limit().to_u64(),
+        // Of 32 bits, while frames are generated.
+        W_FLIP_LIMIT => SETTINGS + SETTINGS_FRAME_GEN_FLIP_LIMIT,
+        W_SET_PORT => { guest.w64(guest.load64(CPV_CP) + CP_VO_PORT, a); 0 }
+        // Later, on the command thread: `vo_submit_now`.
+        W_SEND_FLIP => { commands_send(VoOwn.submit_now().raw(), a, b, c); 0 }
+        // At the frame's end of pipe: `vo_irq`.
+        W_ON_FLIP_IRQ => { irq_flip(b.to_u32(), c); 0 }
+        W_PRESENT => { present_set_hdr(b != 0); present_frame(a, false, true); 0 }
+        W_PRESENT_BLANK => { present_frame(present_blank(true), false, false); 0 }
+        W_PREPARE => present_prepare(a, b),
+        W_PREPARE_BLANK => present_blank(false),
+        W_SURFACE => { present_surface(a, b); 1 }
+        W_CAPTURE_BUFFER => { capture_add_display(a); VoOs.capture_display(a); 0 }
+        // The rasterizer still tells the frame capture in C++.
+        W_CAPTURE_FLIP => { VoOs.capture_flip(a); 0 }
+        W_HANG_FLIP => { hang_flip(); 0 }
+        W_SUBMIT_END => ll_submit_end(),
+        W_GPU_WORK => { ll_gpu_work(guest.r64(a + FRAME_LATENCY_ID), guest.r64(a + FRAME_READY_SEMAPHORE), guest.r64(a + FRAME_READY_TICK)); 0 }
+        W_PACING => ll_state(),
+        W_PRESENT_TARGET => ll_present_target(a).to_u64(),
+        W_PRESENT_SHOWN => { ll_present_shown(a.to_i64()); 0 }
+        W_VBLANKS_PER_FLIP => { ll_flip_vblanks(a.to_u32()); 0 }
+        W_EVENT_ADD => {
+            let q = equeue_find(a)
+            if q != 0 { equeue_add(q, VO_FLIP_EVENT, EVENTS_VIDEO_OUT, EVENT_ADD, 0, b); 1 } else { 0 }
+        }
+        W_EVENT_TRIGGER => { let q = equeue_find(a); if q != 0 { let _ = equeue_trigger(q, VO_FLIP_EVENT, EVENTS_VIDEO_OUT, b) }; 0 }
+        W_EVENT_REMOVE => { let q = equeue_find(a); if q != 0 { let _ = equeue_remove(q, VO_FLIP_EVENT, EVENTS_VIDEO_OUT) }; 0 }
+        W_PROCESS_TIME => runtime.kernel_process_ns() / 1000,
+        W_TSC => guest.tsc(),
+        W_LOGS => if log_on(a.to_u32()) { 1 } else { 0 },
+        W_SLEEP_ACCURATE => { sleep_ns(a.to_i64()); 0 }
+        W_SLEEP_PRECISE => { sleep_until(a.to_i64()); 0 }
+        W_COUNTERS => guest.r64(VO_COUNTERS),
+        W_NOW => vo_now(),
+        W_SLEEP => { vo_sleep(a); 0 }
+        W_WAIT => vo_wait(a, b, c),
+        W_YIELD => { let _ = guest.Kernel.yield(); 0 }
+        _ => { guest.halt("video out has no function at $what"); 0 }
+    }
+}
+/// The number of a flip's event.
+const VO_FLIP_EVENT: u64 = 6
+
+@inline priv fn vo_logs(level: u32) -> bool needs { Vo } { world(W_LOGS, level.to_u64()) & 0xff != 0 }
 
 /// `line` and the names are the original's: people search the log for them.
-priv fn vo_log(level: u32, file: str, line: u64, function: str, text: str) needs { std.Unsafe, VoOs } {
+priv fn vo_log(level: u32, file: str, line: u64, function: str, text: str) needs { Vo } {
     if !vo_logs(level) { return }
+    if guest.r64(VO_WORLD) == 0 { log(level, "Lib.VideoOut", "$file:$line $function", text); return }
     let f = std.bytes.of_str(file)
     f.push(0)
     let n = std.bytes.of_str(function)
@@ -138,7 +193,7 @@ priv fn vo_log(level: u32, file: str, line: u64, function: str, text: str) needs
     t.push(0)
     let _ = VoOs.write_log(guest.r64(guest.r64(VO_WORLD) + W_LOG), level.to_u64(), f, line, n, t)
 }
-priv fn vo_error(line: u64, function: str, text: str) needs { std.Unsafe, VoOs } { vo_log(LOG_ERROR, "video_out.cpp", line, function, text) }
+priv fn vo_error(line: u64, function: str, text: str) needs { Vo } { vo_log(LOG_ERROR, "video_out.cpp", line, function, text) }
 
 @inline priv fn vo_port(handle: i32) -> u64 { if handle == 1 { VO_PORT } else { 0 } }
 @inline priv fn vo_buffer(index: u32) -> u64 { VO_PORT + PORT_BUFFER_SLOTS + index.to_u64() * PORT_BUFFER_BYTES }
@@ -155,12 +210,16 @@ priv fn vo_signal_label() needs { guest.Kernel } {
 
 // ---- the game's calls
 
-pub fn vo_open(table: u64, threads: bool) needs { Vo, VoOwn } {
+/// `table` is the made-up world of gpu_tests, 0 in the game; `counters` are C++'s.
+pub fn vo_open(table: u64, threads: bool, counters: u64) needs { Vo } {
     let ticks: u64 = 0
     let _ = guest.Kernel.frequency(mut ticks)
     guest.w64(VO_TICKS, ticks)
     guest.w64(VO_WORLD, table)
-    if guest.r64(table + W_NOW) == 0 {
+    if table == 0 {
+        guest.w64(VO_COUNTERS, counters)
+        capture_open()
+    } else if guest.r64(table + W_NOW) == 0 {
         guest.w64(table + W_NOW, VoOwn.now().raw())
         guest.w64(table + W_SLEEP, VoOwn.sleep().raw())
         guest.w64(table + W_WAIT, VoOwn.wait().raw())
@@ -266,7 +325,7 @@ priv fn vo_add_flip_event(queue: u64, handle: i32, udata: u64) -> u32 needs { Vo
     0
 }
 
-priv fn vo_refuse(line: u64, text: str, error: u32) -> u32 needs { std.Unsafe, VoOs } {
+priv fn vo_refuse(line: u64, text: str, error: u32) -> u32 needs { Vo } {
     vo_log(LOG_ERROR, "driver.cpp", line, "RegisterBuffers", text)
     error
 }
@@ -376,6 +435,16 @@ priv fn vo_status(handle: i32, out: u64) -> u32 needs { Vo } {
 
 // ---- a flip on its way
 
+/// Whether each buffer is on the screen, 8 bytes for each.
+const VO_LABELS: u64 = VO_PORT + PORT_BUFFER_LABELS
+
+/// For gnm: a flip at the end of what the game has submitted.
+priv fn vo_submit_eop(handle: i32, buffer: u32, arg: u64) -> u32 needs { Vo } {
+    if vo_port(handle) == 0 { return VO_INVALID_HANDLE }
+    let _ = world(W_ON_FLIP_IRQ, VO_PORT, buffer.to_u64(), arg)
+    0
+}
+
 /// Counts a flip as pending and sends it to the command thread, or, there already, makes its frame. False when 17
 /// are waiting.
 @overflow(wrap) priv fn vo_submit_flip(index: u32, arg: u64, eop: bool) -> bool needs { Vo } {
@@ -456,8 +525,8 @@ priv fn vo_irq(buffer: u32, arg: u64) needs { Vo } {
     if eop { guest.w32(status + FLIP_GC_QUEUE_NUM, guest.r32(status + FLIP_GC_QUEUE_NUM) - 1) }
     guest.w32(status + FLIP_FLIP_PENDING_NUM, guest.r32(status + FLIP_FLIP_PENDING_NUM) - 1)
     guest.Kernel.unlock(VO_PORT + PORT_PORT_MUTEX)
-    // 6: the flip's event, in the low byte.
-    let data = arg << 16 | 6
+    // The event is in the low byte.
+    let data = arg << 16 | VO_FLIP_EVENT
     for i in 0..guest.load64(VO_EVENTS) { let _ = world(W_EVENT_TRIGGER, guest.r64(EVENTS + i * 8), data) }
     let before = guest.r32(VO_PORT + PORT_PREV_INDEX)
     if before < MAX_BUFFERS {
@@ -487,7 +556,7 @@ priv fn vo_show(frame: u64, hdr: u64) needs { Vo } {
     guest.Kernel.wake(SHOW_ARRIVED)
 }
 
-@inline priv fn vo_show_now(frame: u64, hdr: u64) needs { std.Unsafe, VoOs } {
+@inline priv fn vo_show_now(frame: u64, hdr: u64) needs { Vo } {
     let _ = if frame == 0 { world(W_PRESENT_BLANK) } else { world(W_PRESENT, frame, hdr) }
 }
 
@@ -555,7 +624,7 @@ priv fn vo_pace(r: Request) needs { Vo } {
 }
 
 /// The time between two flips, 0 for no limit.
-priv fn vo_period(frame_limit: u32) -> u64 needs { std.Unsafe, VoOs } {
+priv fn vo_period(frame_limit: u32) -> u64 needs { Vo } {
     // While frames are generated the presenter may lower it.
     let generated = guest.ri32(world(W_FLIP_LIMIT))
     // Low latency keeps the limit before the game starts a frame, and a finished one is shown at once.
@@ -566,20 +635,20 @@ priv fn vo_period(frame_limit: u32) -> u64 needs { std.Unsafe, VoOs } {
 
 /// The next flip's time: a period after this one's, but not much sooner than a period from now, so that the frame
 /// after a late one is not early.
-priv fn vo_next_slot(slot: u64, frame_limit: u32) -> u64 needs { std.Unsafe, VoOs } {
+priv fn vo_next_slot(slot: u64, frame_limit: u32) -> u64 needs { Vo } {
     let period = vo_period(frame_limit)
     std.num.max(slot + period, world(W_NOW) + period - period / 16)
 }
 
 /// Sleeps what is left of each period, and makes up for the error the next time (`AccurateTimer`).
 @derive(Copy) priv struct VoTimer { period: i64, left: i64, start: u64 }
-priv fn VoTimer.begin(mut t: VoTimer) needs { std.Unsafe, VoOs } {
+priv fn VoTimer.begin(mut t: VoTimer) needs { Vo } {
     let before = world(W_NOW)
     if t.left > 0 { let _ = world(W_SLEEP_ACCURATE, t.left.to_u64()) }
     t.start = world(W_NOW)
     t.left -= (t.start - before).to_i64()
 }
-priv fn VoTimer.finish(mut t: VoTimer) needs { std.Unsafe, VoOs } { t.left += t.period - (world(W_NOW) - t.start).to_i64() }
+priv fn VoTimer.finish(mut t: VoTimer) needs { Vo } { t.left += t.period - (world(W_NOW) - t.start).to_i64() }
 
 priv fn vo_flag(name: str, fallback: bool) -> bool needs { guest.Sys } {
     match guest.env(name) { .Some(v) => v.starts_with("1") || v.starts_with("y") || v.starts_with("t"), .None => fallback }
@@ -678,27 +747,25 @@ priv fn vo_present_loop() needs { Vo } {
 pub fn vo_now_c() -> u64 { provide { std.Unsafe } { provide { guest.Os } { vo_now() } } }
 
 /// `std::this_thread::sleep_until`: whole milliseconds, rounded up.
+priv fn vo_sleep(until: u64) needs { guest.Sys } {
+    let now = vo_now()
+    if until > now { guest.Kernel.sleep(((until - now + 999_999) / 1_000_000).to_u32()) }
+}
 @target(os: "windows")
 @c_fn("bb_gpu_vo_sleep")
-pub fn vo_sleep_c(until: u64) {
-    provide { std.Unsafe } { provide { guest.Os } {
-        let now = vo_now()
-        if until > now { guest.Kernel.sleep(((until - now + 999_999) / 1_000_000).to_u32()) }
-    } }
-}
+pub fn vo_sleep_c(until: u64) { provide { std.Unsafe } { provide { guest.Os } { vo_sleep(until) } } }
 
 /// `std::condition_variable::wait_until`: whole milliseconds, rounded down, so the last one is spun and a flip that
 /// comes then is not kept waiting. 1 when the time has come.
+priv fn vo_wait(condition: u64, lock: u64, until: u64) -> u64 needs { guest.Sys } {
+    let now = vo_now()
+    if until <= now { return 1 }
+    let _ = guest.Kernel.sleep_on(condition, lock, ((until - now) / 1_000_000).to_u32(), 0)
+    if vo_now() < until { 0 } else { 1 }
+}
 @target(os: "windows")
 @c_fn("bb_gpu_vo_wait")
-pub fn vo_wait_c(condition: u64, lock: u64, until: u64) -> u64 {
-    provide { std.Unsafe } { provide { guest.Os } {
-        let now = vo_now()
-        if until <= now { return 1 }
-        let _ = guest.Kernel.sleep_on(condition, lock, ((until - now) / 1_000_000).to_u32(), 0)
-        if vo_now() < until { 0 } else { 1 }
-    } }
-}
+pub fn vo_wait_c(condition: u64, lock: u64, until: u64) -> u64 { provide { std.Unsafe } { provide { guest.Os } { vo_wait(condition, lock, until) } } }
 
 @target(os: "windows")
 @c_fn("bb_gpu_vo_give_way")
@@ -728,7 +795,7 @@ pub fn vo_show_thread(_none: u64) -> u32 { provide { std.Unsafe } { provide { Vo
 
 @target(os: "windows")
 @c_fn("bb_gpu_vo_open")
-pub fn vo_open_c(table: u64, threads: u32) { provide { std.Unsafe } { provide { VoAll, VoOwn } { vo_open(table, threads != 0) } } }
+pub fn vo_open_c(table: u64, threads: u32, counters: u64) { provide { std.Unsafe } { provide { VoAll } { vo_open(table, threads != 0, counters) } } }
 
 @target(os: "windows")
 @c_fn("bb_gpu_vo_stop")
@@ -796,20 +863,14 @@ pub fn vo_labels_c(handle: i32, out: u64) -> u32 {
     provide { std.Unsafe } {
         if out == 0 { return VO_INVALID_ADDRESS }
         if vo_port(handle) == 0 { return VO_INVALID_HANDLE }
-        guest.w64(out, VO_PORT + PORT_BUFFER_LABELS)
+        guest.w64(out, VO_LABELS)
         16
     }
 }
 
 @target(os: "windows")
 @c_fn("bb_gpu_vo_submit_eop")
-pub fn vo_submit_eop_c(handle: i32, buffer: u32, arg: u64) -> u32 {
-    provide { std.Unsafe } { provide { VoOs } {
-        if vo_port(handle) == 0 { return VO_INVALID_HANDLE }
-        let _ = world(W_ON_FLIP_IRQ, VO_PORT, buffer.to_u64(), arg)
-        0
-    } }
-}
+pub fn vo_submit_eop_c(handle: i32, buffer: u32, arg: u64) -> u32 { provide { std.Unsafe } { provide { VoAll } { vo_submit_eop(handle, buffer, arg) } } }
 
 @target(os: "windows")
 pub shareable extern service VoOwn {

@@ -25,6 +25,11 @@ BLOOD(void, gpu_submit_compute, (Liverpool * cp, u32 queue, const u32 *acb, u64 
 BLOOD(u64, gpu_pm4_hash, (u64 checksum, const u32 *words, u32 count))
 BLOOD(u64, gpu_pm4_apply, (Regs * regs, const PM4Header *packet, u64 checksum, RegDirty *dirty))
 BLOOD(void, gpu_eop_signal, (const void *eop))
+// The test gives a function of its own.
+#ifndef IRQ_SIGNAL
+BLOOD(void, gpu_irq_signal, (u64 id))
+#define IRQ_SIGNAL(id) (gpu_irq_signal(id), 0)
+#endif
 
 namespace {
 Vulkan::Rasterizer &R(void *r) { return *static_cast<Vulkan::Rasterizer *>(r); }
@@ -46,6 +51,7 @@ u64 Caught(Func &&func) {
 
 u64 Drain(void *r, u64 reason, u64 line) {
     const char *function = line == 192    ? "Process"
+                           : line == 97   ? "ProcessCommands"
                            : line == 473  ? "ProcessCeUpdate"
                            : line == 1511 ? "ProcessCompute"
                                           : "ProcessGraphics";
@@ -172,7 +178,7 @@ Liverpool::Liverpool() : guest_markers_enabled{EmulatorSettings.IsVkGuestMarkers
         .retire = [](void *r) { return Caught([&] { R(r).RetireSubmission(); }); },
         .fence = Fence,
         .after_copies = AfterCopies,
-        .irq = [](u64 id) { return Caught([&] { Platform::IrqC::Instance()->Signal(static_cast<Platform::InterruptId>(id)); }); },
+        .irq = [](u64 id) -> u64 { return IRQ_SIGNAL(id); },
         .marker = Marker,
         .recording = [](u64) { return u64{Vulkan::DrawPipe::OnStageB()}; },
         .clock = [](u64 which) { return which == 0 ? GetGpuClock64() : GetGpuPerfCounter(); },
@@ -202,10 +208,11 @@ void Liverpool::ProcessCommands() {
     if (rasterizer) {
         rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCommands, 97, "ProcessCommands");
     }
-    while (num_commands) {
+    while (true) {
         Common::UniqueFunction<void> callback{};
         {
             std::scoped_lock lk{submit_mutex};
+            if (command_queue.empty()) return; // the others that `num_commands` counts are Blood's
             callback = std::move(command_queue.front());
             command_queue.pop();
             --num_commands;

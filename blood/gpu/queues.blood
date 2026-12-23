@@ -30,6 +30,11 @@ const CPV_COPIES: u64 = CPV + 40
 const CPV_CHECK: u64 = CPV + 44
 const CPV_STATS: u64 = CPV + 48
 const CPV_ASYNC_FENCES: u64 = CPV + 52
+/// BB_WORK_RETIRED=0: `commands_idle` once all is read.
+const CPV_READ_IS_DONE: u64 = CPV + 56
+/// What Blood's threads want done on the command thread, a vector of functions with three arguments each. Under the
+/// submit lock.
+const CPV_CALLS: u64 = CPV + 0x40
 /// For the arguments of one call, on the command thread.
 const CPV_ARGS: u64 = CPV + 0x80
 /// Fences handed to the draw recording thread and not known to be done: a ring of CPF_ entries.
@@ -345,6 +350,34 @@ pub fn submit_compute(cp: u64, queue: u32, acb: u64, words: u64) needs { CpSys }
     submit_count(cp)
 }
 
+/// The compute queues that the game maps: a ring of `words` words of commands, where the GPU says how far it is, and the
+/// pipe. Numbers from 0, the lowest free one. Under gnm's lock.
+@inline @overflow(wrap) pub fn compute_queue_at(cp: u64, queue: u32) -> u64 needs { std.Unsafe } { guest.r64(cp + CP_ASC_QUEUES + CP_RINGS_VALUES) + queue.to_u64() * CP_RING_BYTES }
+@overflow(wrap) pub fn compute_queue_new(cp: u64, ring: u64, read_ptr: u64, words: u32, pipe: u32) -> u32 needs { guest.Sys } {
+    let free = cp + CP_ASC_QUEUES + CP_RINGS_FREE_LIST
+    // The object starts with room for more than the 56 there can be.
+    if vector_bytes(free) == 0 { guest.halt("the game maps too many compute queues") }
+    let last = vector_end(free) - 4
+    let queue = guest.r32(last)
+    vector_remove(free, last, 4)
+    let q = compute_queue_at(cp, queue)
+    let _ = guest.Kernel.fill(q, 0, CP_RING_BYTES)
+    guest.w64(q + CP_RING_MAP_ADDR, ring)
+    guest.w64(q + CP_RING_READ_ADDR, read_ptr)
+    guest.w32(q + CP_RING_RING_SIZE_DW, words)
+    guest.w32(q + CP_RING_PIPE_ID, pipe)
+    let bits = compute_queue_bits(cp, queue)
+    guest.w64(bits, guest.r64(bits) | 1u64 << (queue % 64))
+    queue
+}
+pub fn compute_queue_free(cp: u64, queue: u32) needs { guest.Sys } {
+    if queue >= CP_QUEUES { assert_failed("slot_vector.h:147 erase", "no such compute queue"); return }
+    guest.w32(vector_push(cp + CP_ASC_QUEUES + CP_RINGS_FREE_LIST, 4), queue)
+    let bits = compute_queue_bits(cp, queue)
+    guest.w64(bits, guest.r64(bits) & ~(1u64 << (queue % 64)))
+}
+priv fn compute_queue_bits(cp: u64, queue: u32) -> u64 needs { std.Unsafe } { vector_begin(cp + CP_ASC_QUEUES + CP_RINGS_STORED_BITSET) + (queue / 64).to_u64() * 8 }
+
 // ---- the command thread ----
 
 @inline priv fn cp_ns() -> u64 needs { guest.Sys } {
@@ -355,7 +388,56 @@ pub fn submit_compute(cp: u64, queue: u32, acb: u64, words: u64) needs { CpSys }
 
 /// Runs what other threads want done on this one (SendCommand). It touches the caches and the scheduler, so the draw
 /// recording thread runs dry first.
-@inline priv fn cp_commands(cp: u64) needs { std.Unsafe, CpOs } { if guest.r32(cp + CP_NUM_COMMANDS) != 0 { let _ = CpOs.c1(cpx(CPX_COMMANDS), cp) } }
+@inline priv fn cp_commands(cp: u64) needs { CpSys } {
+    if guest.r32(cp + CP_NUM_COMMANDS) == 0 { return }
+    if vector_bytes(CPV_CALLS) != 0 { cp_calls(cp) } else { let _ = CpOs.c1(cpx(CPX_COMMANDS), cp) }
+}
+/// Those of Blood. None may run before the drain: one queued by a thread of the game after a check that saw none would
+/// run beside the draw recording thread.
+@cold @overflow(wrap) priv fn cp_calls(cp: u64) needs { CpSys } {
+    let r = guest.r64(cp + CP_RASTERIZER)
+    if r != 0 { cp_drain(r, DRAIN_COMMANDS, 97) }
+    loop {
+        guest.Kernel.lock(cp + CP_SUBMIT_MUTEX)
+        if vector_bytes(CPV_CALLS) == 0 { guest.Kernel.unlock(cp + CP_SUBMIT_MUTEX); return }
+        let first = vector_begin(CPV_CALLS)
+        let run = guest.r64(first)
+        let a = guest.r64(first + 8)
+        let b = guest.r64(first + 16)
+        let c = guest.r64(first + 24)
+        vector_remove(CPV_CALLS, first, 32)
+        let _ = guest.add32(cp + CP_NUM_COMMANDS, 0xffff_ffff)
+        guest.Kernel.unlock(cp + CP_SUBMIT_MUTEX)
+        let _ = CpOs.c3(run, a, b, c)
+    }
+}
+
+/// SendCommand: `run(a, b, c)`, a C function, on the command thread.
+pub fn commands_send(run: u64, a: u64, b: u64, c: u64) needs { CpSys } {
+    let cp = guest.load64(CPV_CP)
+    guest.Kernel.lock(cp + CP_SUBMIT_MUTEX)
+    let at = vector_push(CPV_CALLS, 32)
+    guest.w64(at, run)
+    guest.w64(at + 8, a)
+    guest.w64(at + 16, b)
+    guest.w64(at + 24, c)
+    let _ = guest.add32(cp + CP_NUM_COMMANDS, 1)
+    submit_wake_one(cp)
+    guest.Kernel.unlock(cp + CP_SUBMIT_MUTEX)
+}
+
+/// The end of a frame.
+pub fn commands_frame_done(cp: u64) needs { guest.Sys } {
+    guest.Kernel.lock(cp + CP_SUBMIT_MUTEX)
+    atomic_set8(cp + CP_SUBMIT_DONE, 1)
+    submit_wake_one(cp)
+    guest.Kernel.unlock(cp + CP_SUBMIT_MUTEX)
+}
+
+/// Whether everything submitted is done, and the draw recording thread and its fences too (see `commands_loop`).
+pub fn commands_idle(cp: u64) -> bool needs { guest.Sys } {
+    guest.load32(cp + CP_NUM_SUBMITS) == 0 && (guest.r8(cp + CP_WORK_RETIRED) != 0 || guest.r32(CPV_READ_IS_DONE) != 0)
+}
 
 /// `Liverpool::Process`: until `commands_stop`.
 @overflow(wrap) pub fn commands_loop(cp: u64) needs { CpSys } {
@@ -435,6 +517,8 @@ pub fn commands_open(cp: u64, world: u64) needs { guest.Sys, CpOs } {
     guest.w32(CPV_STATS, if cp_flag("BB_DCB_STATS") { 1 } else { 0 })
     let fences = match guest.env("BB_ASYNC_FENCES") { .Some(v) => v.starts_with("1"), .None => false }
     guest.w32(CPV_ASYNC_FENCES, if fences { 1 } else { 0 })
+    guest.w32(CPV_READ_IS_DONE, if (guest.env("BB_WORK_RETIRED") ?? "").starts_with("0") { 1 } else { 0 })
+    vector_clear(CPV_CALLS)
     guest.w64(CPV_STOP, 0)
     // What an object before this one left.
     guest.w64(CPV_FENCES + CPR_COUNT, 0)
