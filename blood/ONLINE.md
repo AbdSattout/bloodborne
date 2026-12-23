@@ -314,6 +314,12 @@ so no DLL would go, and a new version could only be tested with a real router.
   on the router when the window is closed or the game restarts: both end the process at once. The next start asks for the
   same port again.
 
+## Seen on the way
+
+The original can sleep for ever in a receive from another player that has no time limit: the other side has ended the
+stream, a look without waiting finds that, but the sleeper was not woken. 33 of 750 runs of the players' script of
+`objects`; the cause is not known. Blood in the same runs: never. The test lets the original look again after 3 s, not Blood.
+
 ## Trying it for real
 
 The settings are environment variables. `bb-prep.exe` hands on those it was started with, and so does the launcher, except
