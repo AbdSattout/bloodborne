@@ -16,7 +16,6 @@
 #include <unordered_set>
 
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
-#include "bb_shader_capture.h"
 #include "bbport_toggles.h"
 #include "common/hash.h"
 #include "common/io_file.h"
@@ -1129,10 +1128,8 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
     CompileTimer timer;
 
-    BbShader::Capture capture{info, runtime_info, profile, code, binding, perm_idx};
     const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
-    capture.Finish(info, runtime_info, binding, spv);
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 
     vk::ShaderModule module;
