@@ -20,6 +20,7 @@ same time; only their last step, dropping the C++ objects, has an order.
 | `gpu/pm4.blood` | one function of a 1,849-line file moved: the packet reader in `amdgpu/liverpool.cpp` |
 | `gpu/files.blood`, `gpu/cache_storage.blood` | whole files moved: `video_core/cache_storage.cpp`, `common/`: `io_file`, `path_util`, `string_util`, `thread`, `error` (of C++'s `IOFile` only the reading and writing in its header stays, for shader dumps) |
 | `gpu/settings.blood`, `gpu/pc_menu.blood` | whole files moved: `shim/bbport_settings.cpp`, `shim/bbport_pc_menu.cpp`; C++ reads the settings in Blood's memory. `bbport_toggles.h` and `bbport_pc_fsr.h` are only headers and stay while C++ includes them |
+| `gpu/overlay*.blood` | whole file moved: `shim/bbport_overlay.cpp`. ImGui and its Vulkan backend stay C++, called by the `bb_gpu_ui_...` functions of `host/ported_gpu/overlay.cpp` |
 | `gpu_tests/` | Blood and C++ on the same input in one process, compared and timed |
 | `tools/cut.py`, `tools/layout.py` | leave functions out of a C++ file; where the fields of a C++ class are |
 
@@ -89,7 +90,7 @@ direct; whoever is second does it.
     # in blood/, after the exports of PORTING.md
     (cd .. && $MAIN/.local/toolchain/sh.sh "BB_BUILT=$BB bash blood/host/quick.sh")          # out/bin/bbhost.dll
     (cd .. && $MAIN/.local/toolchain/sh.sh "BB_BUILT=$BB bash blood/host/quick.sh gpuref")   # out/ref/bbgpuref.dll
-    blood build gpu_tests.main -o out/bin/gpu-tests.exe --release --lto thin
+    blood build gpu_tests.main -o out/bin/gpu-tests.exe --release
     (cd out/bin && ./gpu-tests.exe ../ref/bbgpuref.dll x)
 
 ## Vulkan
