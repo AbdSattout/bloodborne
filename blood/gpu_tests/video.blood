@@ -1,0 +1,592 @@
+/// The film player: both sides play the same films (gpu_tests/films.sh makes them) at the same time, called through
+/// the PS4's convention as the game does, with file, memory and event functions of the test. Every picture and every
+/// piece of sound must be the same to the last byte, and so must all results, the game's memory and file calls, and,
+/// with BB_GPU_LOG=trace, the log. Then the copy of random pictures, random calls against Blood alone, and times.
+namespace gpu_tests
+
+// One side: what the test's functions know, and what they noted.
+const VT_FILE: u64 = 0
+const VT_FILE_BYTES: u64 = 8
+const VT_LOCK: u64 = 16
+/// Events since the start, by their number, a bit each.
+const VT_SEEN: u64 = 24
+/// Open files, buffers, and a sum over all reads.
+const VT_OPEN: u64 = 32
+const VT_HELD: u64 = 40
+const VT_READS: u64 = 48
+/// A sum over sizes and alignments of buffers.
+const VT_SIZES: u64 = 56
+/// The events in turn, one digit each, without those of buffering, which depend on the PC's load.
+const VT_EVENTS: u64 = 64
+/// What was played: a count, then for each piece its AvPlayerFrameInfoEx and where its bytes are.
+const VT_PICTURES: u64 = 72
+const VT_SOUNDS: u64 = 80
+const VT_ROOM: u64 = 88
+const VT_ROOM_USED: u64 = 96
+/// The player's functions, in VIDEO_FUNCTIONS' order.
+const VT_FUNCTIONS: u64 = 256
+const VT_BYTES: u64 = 4096
+const VT_ENTRY: u64 = 128
+const VT_ENTRIES: u64 = 4000
+const VT_ROOM_BYTES: u64 = 0x2000_0000
+
+const VIDEO_FUNCTIONS: [str; 16] = ["aS66RI0gGgo", "HD1YKVU26-M", "KMcEa+rHsIo", "OVths0xGfho", "NkJwDzKmIlw", "ET4Gr-Uu07s", "ZC17w3vB5Lo",
+    "UbQoYawOsfY", "9y5v+fGN4Wk", "w5moABNwnRY", "JdksQu8pNdQ", "wwM99gjFf1Y", "hdTyRzCXQeQ", "d8FcbzfAdQw", "ODJK2sn9w4A", "Wnp1OVcrZgk"]
+const F_INIT: u64 = 0
+const F_POST_INIT: u64 = 1
+const F_ADD: u64 = 2
+const F_LOOPING: u64 = 3
+const F_CLOSE: u64 = 4
+const F_START: u64 = 5
+const F_STOP: u64 = 6
+const F_ACTIVE: u64 = 7
+const F_PAUSE: u64 = 8
+const F_RESUME: u64 = 9
+const F_VIDEO: u64 = 10
+const F_TIME: u64 = 11
+const F_COUNT: u64 = 12
+const F_INFO: u64 = 13
+const F_ENABLE: u64 = 14
+const F_AUDIO: u64 = 15
+
+@target(os: "windows")
+pub shareable extern service VideoTestC {
+    fn open(path: u64, mode: u64) -> u64 = "fopen";
+    fn read(to: u64, size: u64, n: u64, file: u64) -> u64 = "fread";
+    fn close(file: u64) -> i32 = "fclose";
+    @c_symbol("bb_test_video_allocate") fn allocate() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_test_video_free") fn free() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_test_video_open") fn file_open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_test_video_close") fn file_close() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_test_video_read") fn file_read() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_test_video_size") fn file_size() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_test_video_event") fn event() -> std.ffi.CFn<u64>;
+}
+
+// The game's functions.
+
+@target(os: "windows")
+@c_fn("bb_test_video_allocate")
+@overflow(wrap) pub fn video_allocate_c(side: u64, align: u32, bytes: u32) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let _ = guest.add64(side + VT_HELD, 1)
+        let _ = guest.add64(side + VT_SIZES, align.to_u64() * 0x1_0000_0001 + bytes.to_u64() * bytes.to_u64())
+        let raw = guest.Kernel.calloc(1, bytes.to_u64() + align.to_u64() + 16)
+        let at = (raw + 16 + align.to_u64() - 1) / align.to_u64() * align.to_u64()
+        guest.w64(at - 8, raw)
+        at
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_test_video_free")
+pub fn video_free_c(side: u64, at: u64) {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let _ = guest.add64(side + VT_HELD, 0xffff_ffff_ffff_ffff)
+        guest.Kernel.free(guest.r64(at - 8))
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_test_video_open")
+pub fn video_open_c(side: u64, _path: u64) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if guest.r64(side + VT_FILE) == 0 { return -1 }
+        let _ = guest.add64(side + VT_OPEN, 1)
+        0
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_test_video_close")
+pub fn video_close_c(side: u64) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os } { let _ = guest.add64(side + VT_OPEN, 0xffff_ffff_ffff_ffff) } }
+    0
+}
+@target(os: "windows")
+@c_fn("bb_test_video_read")
+@overflow(wrap) pub fn video_read_c(side: u64, to: u64, at: u64, bytes: u32) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let sum = guest.r64(side + VT_READS)
+        guest.w64(side + VT_READS, (sum ^ (at << 20) ^ bytes.to_u64()) * 0x100_0000_01b3 + 1)
+        let size = guest.r64(side + VT_FILE_BYTES)
+        if at >= size { return 0 }
+        let n = std.num.min(bytes.to_u64(), size - at)
+        let _ = guest.Kernel.copy(to, guest.r64(side + VT_FILE) + at, n)
+        n.to_i32()
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_test_video_size")
+pub fn video_size_c(side: u64) -> u64 { provide { std.Unsafe } { guest.r64(side + VT_FILE_BYTES) } }
+@target(os: "windows")
+@c_fn("bb_test_video_event")
+@overflow(wrap) pub fn video_event_c(side: u64, id: u32, _source: u32, data: u64) {
+    provide { std.Unsafe } { provide { guest.Os } {
+        guest.Kernel.lock(side + VT_LOCK)
+        let seen = guest.r64(side + VT_SEEN)
+        let buffering = seen & (1 << 63) != 0
+        let warning = if id == 0x20 { guest.r32(data) } else { 0 }
+        // Play after Buffering belongs to it.
+        if id == 5 { seen = seen | 1 << 63 }
+        else {
+            if !(id == 3 && buffering) { guest.w64(side + VT_EVENTS, guest.r64(side + VT_EVENTS) * 16 + (id & 15).to_u64() + (warning & 0xff).to_u64() * 0x9e37_79b9) }
+            seen = seen & 0x7fff_ffff_ffff_ffff
+        }
+        guest.store64(side + VT_SEEN, seen | 1 << (id & 63).to_u64())
+        guest.Kernel.unlock(side + VT_LOCK)
+    } }
+}
+
+struct VideoSides { a: u64, b: u64, table: guest.Table, scratch: u64 }
+
+@inline priv fn video_do(side: u64, f: u64, a: u64, b: u64, c: u64) -> u64 needs { Os, std.Unsafe } { guest.enter(guest.r64(side + VT_FUNCTIONS + f * 8), [a, b, c]) }
+priv fn video_both(mut t: Test, s: VideoSides, what: str, f: u64, a: u64, b: u64, x: u64, y: u64, mask: u64) -> u64 needs { Os, std.Unsafe } {
+    let mine = video_do(s.a, f, a, x, y) & mask
+    t.same(what, mine, video_do(s.b, f, b, x, y) & mask)
+    mine
+}
+const ALL_32: u64 = 0xffff_ffff
+
+priv fn video_open(t: Test) -> VideoSides needs { Os, std.Unsafe } {
+    let table = guest.Table.new()
+    table.add(gpu.video_imports())
+    table.add([
+        guest.Import { name: "allocate", sig: "iii", at: VideoTestC.allocate().raw() }
+        guest.Import { name: "free", sig: "ii", at: VideoTestC.free().raw() }
+        guest.Import { name: "open", sig: "ii", at: VideoTestC.file_open().raw() }
+        guest.Import { name: "close", sig: "i", at: VideoTestC.file_close().raw() }
+        guest.Import { name: "read", sig: "iiii", at: VideoTestC.file_read().raw() }
+        guest.Import { name: "size", sig: "i", at: VideoTestC.file_size().raw() }
+        guest.Import { name: "event", sig: "iiii", at: VideoTestC.event().raw() }
+    ])
+    table.close()
+    let s = VideoSides { a: room(VT_BYTES), b: room(VT_BYTES), table: move table, scratch: room(0x1_0000) }
+    let find = t.original("ref_video_function")
+    for i in 0u64..16 {
+        let mine = s.table.find(guest.cstr("${VIDEO_FUNCTIONS[i]}#m#n"))
+        let theirs = Ref.call(find, guest.cstr(VIDEO_FUNCTIONS[i]), 0, 0, 0, 0)
+        if mine == 0 || theirs == 0 { guest.halt("no function ${VIDEO_FUNCTIONS[i]}") }
+        guest.w64(s.a + VT_FUNCTIONS + i * 8, mine)
+        guest.w64(s.b + VT_FUNCTIONS + i * 8, theirs)
+    }
+    for side in [s.a, s.b] {
+        guest.w64(side + VT_PICTURES, room(VT_ENTRIES * VT_ENTRY))
+        guest.w64(side + VT_SOUNDS, room(VT_ENTRIES * VT_ENTRY))
+        // Committed as it is written.
+        guest.w64(side + VT_ROOM, room(VT_ROOM_BYTES))
+    }
+    s
+}
+
+/// Forgets what was noted; `film` is a file in out/films, or "" for none.
+priv fn video_reset(s: VideoSides, film: str) needs { Os, std.Unsafe } {
+    for side in [s.a, s.b] {
+        guest.Kernel.free(guest.r64(side + VT_FILE))
+        for at in [VT_FILE, VT_FILE_BYTES, VT_SEEN, VT_READS, VT_SIZES, VT_EVENTS, VT_ROOM_USED] { guest.w64(side + at, 0) }
+        guest.w64(guest.r64(side + VT_PICTURES), 0)
+        guest.w64(guest.r64(side + VT_SOUNDS), 0)
+        if film == "" { continue }
+        let f = VideoTestC.open(guest.cstr("../films/$film"), guest.cstr("rb"))
+        if f == 0 { guest.halt("no out/films/$film: run gpu_tests/films.sh") }
+        guest.w64(side + VT_FILE, guest.Kernel.malloc(0x100_0000))
+        guest.w64(side + VT_FILE_BYTES, VideoTestC.read(guest.r64(side + VT_FILE), 1, 0x100_0000, f))
+        let _ = VideoTestC.close(f)
+    }
+}
+
+/// How the game sets a player up.
+@derive(Copy)
+struct VideoSetup { files: bool = true, events: bool = true, auto: bool = false, buffers: u32 = 3, language: u64 = 0 }
+
+priv fn video_init_data(s: VideoSides, side: u64, how: VideoSetup) -> u64 needs { Os, std.Unsafe } {
+    let d = s.scratch + if side == s.a { 0 } else { 256 }
+    let _ = guest.Kernel.fill(d, 0, 256)
+    guest.w64(d, side)
+    let at: u64 = 8
+    for name in ["allocate", "free", "allocate", "free"] { guest.w64(d + at, s.table.find(guest.cstr(name))); at += 8 }
+    guest.w64(d + 40, side)
+    at = 48
+    if how.files { for name in ["open", "close", "read", "size"] { guest.w64(d + at, s.table.find(guest.cstr(name))); at += 8 } }
+    guest.w64(d + 80, side)
+    if how.events { guest.w64(d + 88, s.table.find(guest.cstr("event"))) }
+    guest.w32(d + 104, how.buffers)
+    guest.w8(d + 108, if how.auto { 1 } else { 0 })
+    guest.w64(d + 112, how.language)
+    d
+}
+
+/// Waits until both sides had the event, at most 5 s.
+priv fn video_await(mut t: Test, s: VideoSides, what: str, id: u32) needs { Os, std.Unsafe } {
+    for side in [s.a, s.b] {
+        let n: u32 = 0
+        while guest.load64(side + VT_SEEN) >> id.to_u64() & 1 == 0 && n < 5000 { guest.Kernel.sleep(1); n += 1 }
+        t.same("$what: event $id after ${n} ms", guest.load64(side + VT_SEEN) >> id.to_u64() & 1, 1)
+    }
+}
+
+/// Copies a piece that was fetched into the side's room.
+priv fn video_keep(side: u64, list: u64, info: u64, info_bytes: u64, bytes: u64) needs { Os, std.Unsafe } {
+    let l = guest.r64(side + list)
+    let n = guest.r64(l)
+    let used = guest.r64(side + VT_ROOM_USED)
+    if n + 2 > VT_ENTRIES || used + bytes > VT_ROOM_BYTES { return }
+    let e = l + (n + 1) * VT_ENTRY
+    let _ = guest.Kernel.fill(e, 0, VT_ENTRY)
+    let _ = guest.Kernel.copy(e, info, info_bytes)
+    let to = guest.r64(side + VT_ROOM) + used
+    let _ = guest.Kernel.copy(to, guest.r64(info), bytes)
+    guest.w64(e, to)
+    guest.w64(e + 112, bytes)
+    guest.w64(l, n + 1)
+    guest.w64(side + VT_ROOM_USED, used + (bytes + 15) / 16 * 16)
+}
+
+/// Fetches what is due. The sound is taken at its own speed, as the game does.
+priv fn video_fetch(s: VideoSides, side: u64, p: u64, mut heard_until: u64) needs { Os, std.Unsafe } {
+    let info = s.scratch + 0x1000
+    if video_do(side, F_VIDEO, p, info, 0) & 0xff != 0 {
+        let lines = guest.r32(info + 28)
+        video_keep(side, VT_PICTURES, info, 104, guest.r32(info + 60).to_u64() * lines.to_u64() * 3 / 2)
+    }
+    let now = video_ms()
+    if now >= heard_until && video_do(side, F_AUDIO, p, info, 0) & 0xff != 0 {
+        video_keep(side, VT_SOUNDS, info, 40, guest.r32(info + 32).to_u64())
+        let samples = guest.r32(info + 32) / 2 / guest.r16(info + 24).to_u32()
+        // A bit faster, so that the test's own delays do not add up.
+        heard_until = std.num.max(heard_until, now - std.num.min(now, 20)) + samples.to_u64() * 1000 / guest.r32(info + 28).to_u64()
+    }
+}
+
+priv fn video_ms() -> u64 needs { Os, std.Unsafe } { video_ns() / 1_000_000 }
+priv fn video_ns() -> u64 needs { Os, std.Unsafe } {
+    let ticks: u64 = 0
+    let rate: u64 = 1
+    let _ = guest.Kernel.counter(mut ticks)
+    let _ = guest.Kernel.frequency(mut rate)
+    ticks / rate * 1_000_000_000 + ticks % rate * 1_000_000_000 / rate
+}
+
+/// Plays both to their end, or for `ms`.
+priv fn video_play(s: VideoSides, a: u64, b: u64, ms: u64) needs { Os, std.Unsafe } {
+    let ends = video_ms() + ms
+    let until: [u64; 2] = [0u64; 2]
+    while video_ms() < ends {
+        let mine = video_do(s.a, F_ACTIVE, a, 0, 0) & 0xff
+        let theirs = video_do(s.b, F_ACTIVE, b, 0, 0) & 0xff
+        if mine | theirs == 0 { break }
+        if mine != 0 { video_fetch(s, s.a, a, mut until[0]) }
+        if theirs != 0 { video_fetch(s, s.b, b, mut until[1]) }
+        guest.Kernel.sleep(1)
+    }
+}
+
+/// Compares what both played; `all`: also how much.
+priv fn video_compare(mut t: Test, s: VideoSides, what: str, all: bool) needs { Os, std.Unsafe } {
+    let differ = t.original("ref_video_differ")
+    let counts: [u64; 2] = [0u64; 2]
+    for k in 0u64..2 {
+        let list = if k == 0 { VT_PICTURES } else { VT_SOUNDS }
+        let kind = if k == 0 { "picture" } else { "sound" }
+        let a = guest.r64(s.a + list)
+        let b = guest.r64(s.b + list)
+        let n = std.num.min(guest.r64(a), guest.r64(b))
+        counts[k] = n
+        if all { t.same("$what: number of ${kind}s", guest.r64(a), guest.r64(b)) }
+        for i in 1u64..=n {
+            let x = a + i * VT_ENTRY
+            let y = b + i * VT_ENTRY
+            // The words of the information after the address; 4 bytes at 12 are padding.
+            for w in 1u64..15 { t.same("$what: $kind $i, word $w", guest.r64(x + w * 8) & if w == 1 { 0 } else { 0xffff_ffff_ffff_ffff }, guest.r64(y + w * 8) & if w == 1 { 0 } else { 0xffff_ffff_ffff_ffff }) }
+            let bytes = guest.r64(x + 112)
+            if bytes == guest.r64(y + 112) { t.same("$what: first byte that differs in $kind $i", Ref.call(differ, guest.r64(x), guest.r64(y), bytes, 0, 0), bytes) }
+        }
+    }
+    let more = if all { "" } else { " (Blood had ${guest.r64(guest.r64(s.a + VT_PICTURES))} and ${guest.r64(guest.r64(s.a + VT_SOUNDS))}, C++ ${guest.r64(guest.r64(s.b + VT_PICTURES))} and ${guest.r64(guest.r64(s.b + VT_SOUNDS))})" }
+    guest.say("  $what: ${counts[0]} pictures and ${counts[1]} pieces of sound compared$more")
+}
+
+/// What the game's own functions were asked, after both players are closed.
+priv fn video_closed(mut t: Test, s: VideoSides, what: str, reads: bool) needs { Os, std.Unsafe } {
+    t.same("$what: buffers' sizes", guest.r64(s.a + VT_SIZES), guest.r64(s.b + VT_SIZES))
+    t.same("$what: events", guest.r64(s.a + VT_EVENTS), guest.r64(s.b + VT_EVENTS))
+    if reads { t.same("$what: reads", guest.r64(s.a + VT_READS), guest.r64(s.b + VT_READS)) }
+    for side in [s.a, s.b] {
+        t.same("$what: buffers never freed", guest.r64(side + VT_HELD), 0)
+        t.same("$what: files never closed", guest.r64(side + VT_OPEN), 0)
+        guest.w64(side + VT_HELD, 0)
+        guest.w64(side + VT_OPEN, 0)
+    }
+}
+
+/// Opens a film on both sides, up to the event that it is ready.
+priv fn video_ready(mut t: Test, s: VideoSides, film: str, how: VideoSetup, path: str) -> (u64, u64) needs { Os, std.Unsafe } {
+    video_reset(s, film)
+    let a = video_do(s.a, F_INIT, video_init_data(s, s.a, how), 0, 0)
+    let b = video_do(s.b, F_INIT, video_init_data(s, s.b, how), 0, 0)
+    let _ = guest.Kernel.fill(s.scratch + 512, 0, 256)
+    let _ = video_both(mut t, s, "$film: PostInit", F_POST_INIT, a, b, s.scratch + 512, 0, ALL_32)
+    let _ = video_both(mut t, s, "$film: SetLooping without a film", F_LOOPING, a, b, 0, 0, ALL_32)
+    let _ = video_both(mut t, s, "$film: AddSource", F_ADD, a, b, guest.cstr(path), 0, ALL_32)
+    if how.events && !how.auto { video_await(mut t, s, film, 2) }
+    (a, b)
+}
+
+/// Enables every stream, as the game does, or only one, and compares what each is.
+priv fn video_enable(mut t: Test, s: VideoSides, film: str, a: u64, b: u64, only: u64) needs { Os, std.Unsafe } {
+    let n = video_both(mut t, s, "$film: StreamCount", F_COUNT, a, b, 0, 0, ALL_32)
+    for i in 0..n + 2 {
+        let x = s.scratch + 1024
+        let _ = guest.Kernel.fill(x, 0, 128)
+        t.same("$film: GetStreamInfo $i", video_do(s.a, F_INFO, a, i, x) & ALL_32, video_do(s.b, F_INFO, b, i, x + 64) & ALL_32)
+        // 4 bytes after the kind are padding.
+        for w in 0u64..5 { t.same("$film: stream $i, word $w", guest.r64(x + w * 8) & if w == 0 { ALL_32 } else { 0xffff_ffff_ffff_ffff }, guest.r64(x + 64 + w * 8) & if w == 0 { ALL_32 } else { 0xffff_ffff_ffff_ffff }) }
+        if only == 99 || only == i || i >= n { let _ = video_both(mut t, s, "$film: EnableStream $i", F_ENABLE, a, b, i, 0, ALL_32) }
+    }
+}
+
+/// How a film ends: the event for it comes; it does not come, as a decoder waits for good; the file is broken, and
+/// what was not fetched by then is lost.
+const VT_TOLD: u32 = 0
+const VT_SILENT: u32 = 1
+const VT_BROKEN: u32 = 2
+/// Either of the first two: a film so short that it can be read before the decoder without a stream starts.
+const VT_EITHER: u32 = 3
+
+/// From beginning to end.
+priv fn video_whole(mut t: Test, s: VideoSides, film: str, how: VideoSetup, only: u64, path: str, end: u32) needs { Os, std.Unsafe } {
+    let (a, b) = video_ready(mut t, s, film, how, path)
+    if !how.auto && how.events {
+        video_enable(mut t, s, film, a, b, only)
+        let _ = video_both(mut t, s, "$film: Start", F_START, a, b, 0, 0, ALL_32)
+    }
+    else { guest.Kernel.sleep(500) }
+    video_play(s, a, b, 6000)
+    // The end is told when all threads of the player are at theirs.
+    if end == VT_TOLD { video_await(mut t, s, film, 1) } else { guest.Kernel.sleep(60) }
+    let _ = video_both(mut t, s, "$film: IsActive at the end", F_ACTIVE, a, b, 0, 0, 0xff)
+    if end != VT_BROKEN { let _ = video_both(mut t, s, "$film: CurrentTime at the end", F_TIME, a, b, 0, 0, 0xffff_ffff_ffff_ffff) }
+    if end != VT_EITHER {
+        let _ = video_both(mut t, s, "$film: Pause at the end", F_PAUSE, a, b, 0, 0, ALL_32)
+        let _ = video_both(mut t, s, "$film: Stop at the end", F_STOP, a, b, 0, 0, ALL_32)
+    }
+    let _ = video_both(mut t, s, "$film: Close", F_CLOSE, a, b, 0, 0, ALL_32)
+    video_compare(mut t, s, film, end != VT_BROKEN)
+    // Stop wakes the decoder that waits. If the controller sees the end before Stop is done, it is told twice.
+    if end == VT_SILENT { for side in [s.a, s.b] { let e = guest.r64(side + VT_EVENTS); if e & 255 == 0x11 { guest.w64(side + VT_EVENTS, e >> 4) } } }
+    if end == VT_EITHER { for side in [s.a, s.b] { guest.w64(side + VT_EVENTS, 0) } }
+    video_closed(mut t, s, film, true)
+}
+
+/// Goes around, with a pause, a stop and a new start.
+priv fn video_around(mut t: Test, s: VideoSides, film: str) needs { Os, std.Unsafe } {
+    let (a, b) = video_ready(mut t, s, film, VideoSetup { buffers: 1 }, "x.mp4")
+    let _ = video_both(mut t, s, "Start without streams", F_START, a, b, 0, 0, ALL_32)
+    let _ = video_both(mut t, s, "Close", F_CLOSE, a, b, 0, 0, ALL_32)
+    let (a, b) = video_ready(mut t, s, film, VideoSetup { buffers: 40 }, "x.mp4")
+    let _ = video_both(mut t, s, "a second film", F_ADD, a, b, guest.cstr("y.mp4"), 0, ALL_32)
+    let _ = video_both(mut t, s, "SetLooping", F_LOOPING, a, b, 1, 0, ALL_32)
+    let _ = video_both(mut t, s, "Pause before the start", F_PAUSE, a, b, 0, 0, ALL_32)
+    let _ = video_both(mut t, s, "Resume before the start", F_RESUME, a, b, 0, 0, ALL_32)
+    let _ = video_both(mut t, s, "CurrentTime before the start", F_TIME, a, b, 0, 0, 0xffff_ffff_ffff_ffff)
+    let _ = video_both(mut t, s, "Stop before the start", F_STOP, a, b, 0, 0, ALL_32)
+    video_enable(mut t, s, film, a, b, 99)
+    let _ = video_both(mut t, s, "Start", F_START, a, b, 0, 0, ALL_32)
+    video_play(s, a, b, 700)
+    let _ = video_both(mut t, s, "Pause", F_PAUSE, a, b, 0, 0, ALL_32)
+    let _ = video_both(mut t, s, "Pause twice", F_PAUSE, a, b, 0, 0, ALL_32)
+    let info = s.scratch + 0x1000
+    let before = [video_do(s.a, F_TIME, a, 0, 0), video_do(s.b, F_TIME, b, 0, 0)]
+    guest.Kernel.sleep(300)
+    t.same("the time stands still", video_do(s.a, F_TIME, a, 0, 0), before[0])
+    t.same("the original's time stands still", video_do(s.b, F_TIME, b, 0, 0), before[1])
+    let _ = video_both(mut t, s, "a picture in the pause", F_VIDEO, a, b, info, 0, 0xff)
+    let _ = video_both(mut t, s, "sound in the pause", F_AUDIO, a, b, info, 0, 0xff)
+    let _ = video_both(mut t, s, "Resume", F_RESUME, a, b, 0, 0, ALL_32)
+    let _ = video_both(mut t, s, "Resume twice", F_RESUME, a, b, 0, 0, ALL_32)
+    let mine = video_do(s.a, F_TIME, a, 0, 0)
+    let theirs = video_do(s.b, F_TIME, b, 0, 0)
+    t.same("the time goes on alike: $mine, $theirs", if std.num.max(mine, theirs) - std.num.min(mine, theirs) < 60 { 1 } else { 0 }, 1)
+    video_play(s, a, b, 2600)
+    video_compare(mut t, s, "around $film", false)
+    let _ = video_both(mut t, s, "Stop", F_STOP, a, b, 0, 0, ALL_32)
+    let _ = video_both(mut t, s, "Stop twice", F_STOP, a, b, 0, 0, ALL_32)
+    let _ = video_both(mut t, s, "IsActive when stopped", F_ACTIVE, a, b, 0, 0, 0xff)
+    let _ = video_both(mut t, s, "CurrentTime when stopped", F_TIME, a, b, 0, 0, 0xffff_ffff_ffff_ffff)
+    for side in [s.a, s.b] { guest.w64(side + VT_ROOM_USED, 0); guest.w64(guest.r64(side + VT_PICTURES), 0); guest.w64(guest.r64(side + VT_SOUNDS), 0) }
+    let _ = video_both(mut t, s, "SetLooping off", F_LOOPING, a, b, 0, 0, ALL_32)
+    let _ = video_both(mut t, s, "Start again", F_START, a, b, 0, 0, ALL_32)
+    video_play(s, a, b, 1000)
+    let _ = video_both(mut t, s, "Close while it plays", F_CLOSE, a, b, 0, 0, ALL_32)
+    video_compare(mut t, s, "$film after the new start", false)
+    // How often the film went around is a matter of time, so events and reads may differ.
+    for side in [s.a, s.b] { guest.w64(side + VT_EVENTS, 0) }
+    video_closed(mut t, s, "around $film", false)
+}
+
+/// What cannot be played, and calls without a player.
+priv fn video_wrong(mut t: Test, s: VideoSides) needs { Os, std.Unsafe } {
+    for f in 1u64..16 { let _ = video_both(mut t, s, "function $f without a player", f, 0, 0, s.scratch + 512, s.scratch + 512, if f == F_ACTIVE || f == F_VIDEO || f == F_AUDIO { 0xff } else { 0xffff_ffff }) }
+    let _ = video_both(mut t, s, "CurrentTime without a player", F_TIME, 0, 0, 0, 0, 0xffff_ffff_ffff_ffff)
+    let _ = video_both(mut t, s, "Init with nothing", F_INIT, 0, 0, 0, 0, 0xffff_ffff_ffff_ffff)
+    for hole in 1u64..5 {
+        let d = video_init_data(s, s.a, VideoSetup {})
+        guest.w64(d + hole * 8, 0)
+        let _ = video_both(mut t, s, "Init without allocator $hole", F_INIT, d, d, 0, 0, 0xffff_ffff_ffff_ffff)
+    }
+    video_reset(s, "")
+    let how = VideoSetup {}
+    let a = video_do(s.a, F_INIT, video_init_data(s, s.a, how), 0, 0)
+    let b = video_do(s.b, F_INIT, video_init_data(s, s.b, how), 0, 0)
+    let out = s.scratch + 512
+    for f in [F_COUNT, F_ENABLE, F_STOP, F_PAUSE, F_RESUME, F_LOOPING, F_TIME] { let _ = video_both(mut t, s, "function $f without a film", f, a, b, 0, 0, ALL_32) }
+    for f in [F_ACTIVE, F_VIDEO, F_AUDIO] { let _ = video_both(mut t, s, "function $f without a film", f, a, b, out, 0, 0xff) }
+    let _ = video_both(mut t, s, "GetStreamInfo without a film", F_INFO, a, b, 0, out, ALL_32)
+    for f in [F_POST_INIT, F_VIDEO, F_AUDIO] { let _ = video_both(mut t, s, "function $f with nothing", f, a, b, 0, 0, if f == F_POST_INIT { ALL_32 } else { 0xff }) }
+    let _ = video_both(mut t, s, "GetStreamInfo with nothing", F_INFO, a, b, 0, 0, ALL_32)
+    for path in ["", "list.m3u8", "a/list.M3u8", "http://x/y.m3u8?z=1.mp4", "http://x/y.mp4?z=1.m3u8", "x.m3u8/and/more", "x.m3u", "x.m3u8.mp4", "m3u8", "#.m3u8", "missing.mp4"] {
+        let _ = video_both(mut t, s, "AddSource '$path'", F_ADD, a, b, guest.cstr(path), 0, ALL_32)
+    }
+    let _ = video_both(mut t, s, "Close", F_CLOSE, a, b, 0, 0, ALL_32)
+    video_closed(mut t, s, "without a file", true)
+    let how = VideoSetup { files: false }
+    let a = video_do(s.a, F_INIT, video_init_data(s, s.a, how), 0, 0)
+    let b = video_do(s.b, F_INIT, video_init_data(s, s.b, how), 0, 0)
+    for path in ["/nowhere/x.mp4", "../x.mp4", "/app0/missing.mp4", "/app0/none.mp4"] { let _ = video_both(mut t, s, "AddSource '$path'", F_ADD, a, b, guest.cstr(path), 0, ALL_32) }
+    let _ = video_both(mut t, s, "Close", F_CLOSE, a, b, 0, 0, ALL_32)
+    let how = VideoSetup {}
+    for film in ["none.mp4", "words.mp4"] {
+        video_reset(s, film)
+        let a = video_do(s.a, F_INIT, video_init_data(s, s.a, how), 0, 0)
+        let b = video_do(s.b, F_INIT, video_init_data(s, s.b, how), 0, 0)
+        let _ = video_both(mut t, s, "AddSource $film", F_ADD, a, b, guest.cstr(film), 0, ALL_32)
+        guest.Kernel.sleep(300)
+        let _ = video_both(mut t, s, "StreamCount of $film", F_COUNT, a, b, 0, 0, ALL_32)
+        let _ = video_both(mut t, s, "IsActive of $film", F_ACTIVE, a, b, 0, 0, 0xff)
+        let _ = video_both(mut t, s, "Close $film", F_CLOSE, a, b, 0, 0, ALL_32)
+        video_closed(mut t, s, film, true)
+    }
+}
+
+/// Random pictures through the copy that makes the game's layout.
+priv fn video_copies(mut t: Test, mut r: Random) needs { Os, std.Unsafe } {
+    let copy = t.original("ref_video_copy")
+    let differ = t.original("ref_video_differ")
+    let from = room(0x80_0000)
+    let a = room(0x80_0000)
+    let b = room(0x80_0000)
+    let frame = room(4096)
+    for i in 0u64..0x10_0000 { guest.w64(from + i * 8, r.next().to_u64() << 32 | r.next().to_u64()) }
+    for i in 0u32..3000 {
+        let w = if i % 3 == 0 { (r.below(12) + 1) * 64 } else { r.below(700) + 1 }
+        let h = r.below(300) + 2
+        let line = if i % 6 == 0 { w } else { (w + 1) / 2 * 2 + r.below(90) }
+        // The original copies a picture of whole 64s in one piece, whatever its lines.
+        let line = if w % 64 == 0 { w } else { line }
+        guest.w64(frame, from + r.below(4096).to_u64())
+        guest.w64(frame + 8, from + 0x40_0000 + r.below(4096).to_u64())
+        guest.w32(frame + 64, line)
+        guest.w32(frame + 68, line)
+        guest.w32(frame + 104, w)
+        guest.w32(frame + 108, h)
+        let bytes = ((w + 63) / 64 * 64 * ((h + 15) / 16 * 16) * 3 / 2).to_u64()
+        for at in [a, b] { let _ = guest.Kernel.fill(at, 0x55, bytes + 64) }
+        gpu.video_copy_nv12(a, bytes, frame)
+        let _ = Ref.call(copy, b, bytes, frame, 0, 0)
+        t.same("copy of $w x $h", Ref.call(differ, a, b, bytes + 64, 0, 0), bytes + 64)
+    }
+    guest.w32(frame + 64, 1920)
+    guest.w32(frame + 68, 1920)
+    guest.w32(frame + 104, 1920)
+    guest.w32(frame + 108, 1080)
+    guest.w64(frame, from)
+    guest.w64(frame + 8, from + 0x40_0000)
+    let best: [u64; 2] = [0xffff_ffff_ffffu64; 2]
+    for _ in 0..200 {
+        let x = video_ns()
+        gpu.video_copy_nv12(a, 1920 * 1088 * 3 / 2, frame)
+        let y = video_ns()
+        let _ = Ref.call(copy, b, 1920 * 1088 * 3 / 2, frame, 0, 0)
+        let z = video_ns()
+        best[0] = std.num.min(best[0], y - x)
+        best[1] = std.num.min(best[1], z - y)
+    }
+    guest.say("  copy of a 1920 x 1080 picture: Blood ${best[0] / 1000} us, C++ ${best[1] / 1000} us")
+}
+
+/// What the game's thread calls all the time, on a film that plays. The fastest of many rounds.
+priv fn video_times(mut t: Test, s: VideoSides) needs { Os, std.Unsafe } {
+    let (a, b) = video_ready(mut t, s, "full.mp4", VideoSetup {}, "x.mp4")
+    for i in 0u64..2 { let _ = video_both(mut t, s, "EnableStream", F_ENABLE, a, b, i, 0, ALL_32) }
+    let _ = video_both(mut t, s, "Start", F_START, a, b, 0, 0, ALL_32)
+    guest.Kernel.sleep(300)
+    // The first picture is due at once, the second is not as long as no sound is fetched.
+    let info = s.scratch + 0x1000
+    for _ in 0..3 { let _ = video_do(s.a, F_VIDEO, a, info, 0); let _ = video_do(s.b, F_VIDEO, b, info, 0) }
+    for (f, name) in [(F_ACTIVE, "IsActive"), (F_TIME, "CurrentTime"), (F_VIDEO, "GetVideoDataEx, none due")] {
+        let best: [u64; 2] = [0xffff_ffff_ffffu64; 2]
+        for _ in 0..300 {
+            for k in 0u64..2 {
+                let side = if k == 0 { s.a } else { s.b }
+                let p = if k == 0 { a } else { b }
+                let x = video_ns()
+                for _ in 0..200 { let _ = video_do(side, f, p, info, 0) }
+                best[k] = std.num.min(best[k], video_ns() - x)
+            }
+        }
+        guest.say("  $name: Blood ${tenths(best[0], 200)} ns, C++ ${tenths(best[1], 200)} ns")
+    }
+    let _ = video_both(mut t, s, "Close", F_CLOSE, a, b, 0, 0, ALL_32)
+}
+
+/// Random calls at random moments, Blood alone: it must neither hang nor fall, and give everything back. (The
+/// original can fail here: its threads race for each other's handles.)
+priv fn video_storm(mut t: Test, s: VideoSides, mut r: Random) needs { Os, std.Unsafe } {
+    let calls: u64 = 0
+    for i in 0u32..60 {
+        let film = ["odd.mp4", "silent.mp4", "cut.mp4", "sound.m4a", "deep.mp4"][(i % 5).to_u64()]
+        video_reset(s, film)
+        let p = video_do(s.a, F_INIT, video_init_data(s, s.a, VideoSetup { auto: r.below(2) == 0, buffers: r.below(5) }), 0, 0)
+        let _ = video_do(s.a, F_ADD, p, guest.cstr("x.mp4"), 0)
+        if r.below(4) != 0 { guest.Kernel.sleep(r.below(40)) }
+        let info = s.scratch + 0x1000
+        for _ in 0..r.below(120) {
+            let f = [F_VIDEO, F_AUDIO, F_VIDEO, F_AUDIO, F_ACTIVE, F_TIME, F_START, F_STOP, F_PAUSE, F_RESUME, F_LOOPING, F_ENABLE, F_COUNT][r.below(13).to_u64()]
+            let _ = video_do(s.a, f, p, if f == F_VIDEO || f == F_AUDIO { info } else { r.below(3).to_u64() }, 0)
+            calls += 1
+            if r.below(3) == 0 { guest.Kernel.sleep(r.below(12)) }
+        }
+        let _ = video_do(s.a, F_CLOSE, p, 0, 0)
+        t.same("storm $i on $film: buffers never freed", guest.r64(s.a + VT_HELD), 0)
+        t.same("storm $i on $film: files never closed", guest.r64(s.a + VT_OPEN), 0)
+    }
+    guest.say("  $calls random calls on 60 films")
+}
+
+pub fn video(mut t: Test) needs { Os, std.Unsafe } {
+    let r = Random.new(11)
+    let from = video_ms()
+    video_copies(mut t, mut r)
+    let there = VideoTestC.open(guest.cstr("../films/full.mp4"), guest.cstr("rb"))
+    if there == 0 { guest.say("  the copy only: gpu_tests/films.sh makes the films for the rest"); return }
+    let _ = VideoTestC.close(there)
+    // Threads and paths are the runtime's; both sides use the original's.
+    t.same("the port for threads", guest.Still.set_port(guest.cstr("runtime_thread_attach_host"), t.original("ref_video_attach")).to_u64(), 1)
+    t.same("the port for paths", guest.Still.set_port(guest.cstr("runtime_file_translate"), t.original("ref_video_translate")).to_u64(), 1)
+    let _ = Ref.call(t.original("ref_video_files"), guest.cstr("../films"), guest.cstr("../films/user"), 0, 0, 0)
+    let s = video_open(t)
+    video_wrong(mut t, s)
+    video_whole(mut t, s, "full.mp4", VideoSetup {}, 99, "/app0/movie/x.mp4", VT_TOLD)
+    video_whole(mut t, s, "odd.mp4", VideoSetup {}, 99, "x.mp4", VT_TOLD)
+    video_whole(mut t, s, "deep.mp4", VideoSetup { buffers: 16 }, 99, "x.mp4", VT_TOLD)
+    video_whole(mut t, s, "odd.mp4", VideoSetup { auto: true, language: guest.cstr("jpn") }, 99, "x.mp4", VT_TOLD)
+    video_whole(mut t, s, "cut.mp4", VideoSetup { files: false }, 99, "/app0/cut.mp4", VT_BROKEN)
+    // Only one kind of stream: the other decoder waits for good, and the end is not told.
+    video_whole(mut t, s, "silent.mp4", VideoSetup { files: false }, 99, "silent.mp4", VT_EITHER)
+    video_whole(mut t, s, "sound.m4a", VideoSetup {}, 99, "x.m4a", VT_EITHER)
+    video_whole(mut t, s, "odd.mp4", VideoSetup {}, 0, "x.mp4", VT_SILENT)
+    video_whole(mut t, s, "odd.mp4", VideoSetup { events: false }, 99, "x.mp4", VT_SILENT)
+    video_around(mut t, s, "loop.ts")
+    video_around(mut t, s, "odd.mp4")
+    video_times(mut t, s)
+    guest.say("  ${(video_ms() - from) / 1000} s so far")
+    video_storm(mut t, s, mut r)
+    guest.say("  ${(video_ms() - from) / 1000} s in all")
+}
