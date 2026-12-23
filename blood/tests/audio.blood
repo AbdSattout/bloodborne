@@ -1,0 +1,163 @@
+/// Audio output on SDL's dummy device, which plays nothing: what the ports answer, every sample that would
+/// go to SDL (BB_AUDIO_DUMP), and the pace. The device is stereo, or has `BB_TEST_CHANNELS`, 1 to 8;
+/// `BB_AUDIO_GAIN` and `BB_AUDIO=none` work as in the game.
+namespace tests
+
+@derive(Copy)
+priv struct Audio { open: u64, close: u64, output: u64, volume: u64, state: u64 }
+
+const DUMP: str = "bb-tests-audio"
+
+pub fn audio(mut s: Side) needs { Os, std.Unsafe } {
+    if guest.env("SDL_AUDIO_DRIVER").is_none() { let _ = Ref.set_env(guest.wide("SDL_AUDIO_DRIVER"), guest.wide("dummy")) }
+    // Keeps the device in use, so that it answers both sides alike.
+    if s.blood {
+        let channels = std.num.parse_u32(guest.env("BB_TEST_CHANNELS") ?? "2") ?? 2
+        let _ = runtime.Sound.sdl_init(16)
+        let _ = runtime.Sound.open(0xffff_ffff, [0x8120, channels, 48_000], 0, 0)
+    }
+    let init = s.find("JfEPXVxhFqA#G#H")
+    let a = Audio { open: s.find("ekNvsT22rsY#G#H"), close: s.find("s1--uE9mBFw#G#H"), output: s.find("QOQtbeDqsT4#G#H"), volume: s.find("b+uAV89IlxE#G#H"), state: s.find("GrQ9s4IrNaQ#G#H") }
+    let room = guest.Kernel.calloc(1, 0x1000)
+    s.note("before init ${hex(s.call_at(a.open, [0, 0, 0, 256, 48_000, 0]) & 0xffff_ffff)}")
+    for i in 0..3 { s.note("init ${hex(s.call_at(init, []) & 0xffff_ffff)}") }
+
+    for length in [0u64, 1, 255, 257, 2049, 2304, 0xffff_ff00] { s.note("length $length ${hex(s.call_at(a.open, [0, 0, 0, length, 48_000, 0]) & 0xffff_ffff)}") }
+    for rate in [0u64, 44_100, 96_000] { s.note("rate $rate ${hex(s.call_at(a.open, [0, 0, 0, 256, rate, 0]) & 0xffff_ffff)}") }
+    for format in [8u64, 0xff] { s.note("format $format ${hex(s.call_at(a.open, [0, 0, 0, 256, 48_000, format]) & 0xffff_ffff)}") }
+    for kind in [5u64, 125, 128, 0xffff_ffff] { s.note("type $kind ${hex(s.call_at(a.open, [0, kind, 0, 256, 48_000, 0]) & 0xffff_ffff)}") }
+
+    // Every port there is, and one more of each type.
+    let handles: Vec<u64> = []
+    for kind in [0u64, 1, 2, 3, 4, 126, 127] { for i in 0..9u64 {
+        let h = s.call_at(a.open, [255, kind, i, 256, 48_000, 0x1_0000 | (i % 8)]) & 0xffff_ffff
+        s.note("open $kind ${hex(h)}")
+        if h < 0x8000_0000 { handles.push(h) } else { break }
+    } }
+    for h in handles {
+        let _ = guest.Kernel.fill(room, 0x55, 64)
+        s.note("state of ${hex(h)} ${hex(s.call_at(a.state, [h, room]) & 0xffff_ffff)} ${hex(sum_of(room, 64))} ${hex(guest.r64(room))}")
+    }
+    for h in [0u64, 0x2000_0019, 0x2000_00ff, 0x1000_0000, 0x3f00_0000, 0xffff_ffff, 0xe000_0000] {
+        s.note("handle ${hex(h)} ${hex(s.call_at(a.state, [h, room]) & 0xffff_ffff)} ${hex(s.call_at(a.output, [h, room]) & 0xffff_ffff)} ${hex(s.call_at(a.volume, [h, 1, room]) & 0xffff_ffff)}")
+    }
+    s.note("null ${hex(s.call_at(a.state, [handles[0], 0]) & 0xffff_ffff)} ${hex(s.call_at(a.volume, [handles[0], 1, 0]) & 0xffff_ffff)} ${hex(s.call_at(a.output, [handles[0], 0]) & 0xffff_ffff)}")
+    for h in handles { s.note("close ${hex(h)} ${hex(s.call_at(a.close, [h]) & 0xffff_ffff)} ${hex(s.call_at(a.close, [h]) & 0xffff_ffff)} ${hex(s.call_at(a.output, [h, room]) & 0xffff_ffff)}") }
+
+    let _ = Ref.set_env(guest.wide("BB_AUDIO_DUMP"), guest.wide(DUMP))
+    let data = guest.Kernel.calloc(1, 2048 * 32)
+    for format in 0..8u64 { for frames in [256u64, 2048] { samples(mut s, a, format, frames, data) } }
+    let _ = Ref.set_env(guest.wide("BB_AUDIO_DUMP"), guest.wide(""))
+    pace(mut s, a, data)
+    if s.has("sceAudioOutOutputs") { together(mut s, a, data) }
+    guest.Kernel.free(data)
+    guest.Kernel.free(room)
+}
+
+/// Random samples: 16 bits of anything, or floats to a bit past 1 with some that are no sample at all.
+priv fn fill_samples(data: u64, count: u64, float: bool, mut r: u64) needs { std.Unsafe } {
+    for i in 0..count {
+        let v = next_random(mut r)
+        if !float { guest.w16(data + i * 2, (v >> 9).to_u16()); continue }
+        guest.wf32(data + i * 4, ((v >> 20) & 0xff_ffff).to_f32() / 6_000_000.0 - 1.4)
+        if v % 61 == 0 { guest.w32(data + i * 4, [0x7f80_0000u32, 0xff80_0000, 0x7fc0_0000, 0x8000_0000, 1, 0x7f7f_ffff, 0, 0x3f80_0000][(v >> 50) % 8]) }
+    }
+}
+
+/// Buffers with one volume and another, as they went to SDL.
+priv fn samples(mut s: Side, a: Audio, format: u64, frames: u64, data: u64) needs { Os, std.Unsafe } {
+    let channels: u64 = [1u64, 2, 8, 1, 2, 8, 8, 8][format]
+    let float = format >= 3 && format != 6
+    let h = s.call_at(a.open, [255, 0, 0, frames, 48_000, format]) & 0xffff_ffff
+    let r: u64 = 0xabcd_ef01 + format
+    let volume = data + 2048 * 32 - 32
+    let pieces: Vec<str> = []
+    for k in 0..6u64 {
+        // The volumes wait where no buffer of this size reaches, or are written before the samples.
+        if k == 2 || k == 4 {
+            for c in 0..8u64 { guest.w32(volume + c * 4, (next_random(mut r) % 32_769).to_u32()) }
+            if k == 4 { guest.w32(volume + 20, 32_769) }
+            let flags: u64 = if k == 2 { 0xff } else { 0xffff_ff55 | 32 }
+            pieces.push("volume ${hex(s.call_at(a.volume, [h, flags, volume]) & 0xffff_ffff)}")
+        }
+        fill_samples(data, frames * channels, float, mut r)
+        pieces.push("${s.call_at(a.output, [h, data]) & 0xffff_ffff}")
+    }
+    s.note("format $format of $frames: ${std.text.join(pieces, ", ")}")
+    s.note("close ${hex(s.call_at(a.close, [h]) & 0xffff_ffff)}")
+    // The file's name has the channels of the device.
+    let file = guest.Kernel.calloc(1, 0x8_0000)
+    for out in 1..=8u64 {
+        let name = guest.wide("$DUMP.port0.${out}ch.${if float { "f32" } else { "s16" }}")
+        let f = Ref.open(name, guest.wide("rb"))
+        if f == 0 { continue }
+        let n = Ref.read(file, 1, 0x8_0000, f)
+        let _ = Ref.shut(f)
+        let _ = Ref.remove(name)
+        let width: u64 = if float { 4 } else { 2 }
+        s.note("  $out channels: $n bytes, sum ${hex(sum_of(file, n))}")
+        for i in 0..32u64 { s.note("  sample ${i * 7}: ${hex(if float { guest.r32(file + i * 28).to_u64() } else { guest.r16(file + i * 14).to_u64() })}") }
+        if n != frames * out * width * 6 { s.note("  not all") }
+    }
+    guest.Kernel.free(file)
+}
+
+/// 150 buffers take as long as they last, on a port of each length.
+priv fn pace(mut s: Side, a: Audio, data: u64) needs { Os, std.Unsafe } {
+    for frames in [256u64, 512, 1024] {
+        let h = s.call_at(a.open, [255, 0, 0, frames, 48_000, 7]) & 0xffff_ffff
+        let _ = s.call_at(a.output, [h, data])
+        let from = runtime.now_ns()
+        let last = from
+        let longest: u64 = 0
+        let ran: u64 = 0
+        let now_ran: u64 = 0
+        let _ = Ref.cycles(0xffff_ffff_ffff_fffe, mut ran)
+        for i in 0..150 {
+            let _ = s.call_at(a.output, [h, data])
+            let now = runtime.now_ns()
+            longest = std.num.max(longest, now - last)
+            last = now
+        }
+        let _ = Ref.cycles(0xffff_ffff_ffff_fffe, mut now_ran)
+        let us = (last - from) / 1000
+        let wanted = 150 * frames * 1_000_000 / 48_000
+        // Up to 3% faster or slower steers the queue.
+        s.note("150 buffers of $frames in time: ${us > wanted * 95 / 100 && us < wanted * 107 / 100}")
+        guest.say("${if s.blood { "Blood" } else { "C    " }} 150 buffers of $frames frames: $us us, they last $wanted us; longest wait ${longest / 1000} us; ${(now_ran - ran) / 150} cycles for each")
+        let _ = s.call_at(a.close, [h])
+    }
+}
+
+/// sceAudioOutOutputs, which waits once for all its ports, and how long the mix itself takes.
+priv fn together(mut s: Side, a: Audio, data: u64) needs { Os, std.Unsafe } {
+    let outputs = s.find("sceAudioOutOutputs")
+    let time = s.find("sceAudioOutGetLastOutputTime")
+    let list = guest.Kernel.calloc(26, 16)
+    s.note("none ${hex(s.call_at(outputs, [0, 1]) & 0xffff_ffff)} ${hex(s.call_at(outputs, [list, 0]) & 0xffff_ffff)} ${hex(s.call_at(outputs, [list, 26]) & 0xffff_ffff)} ${hex(s.call_at(outputs, [list, 1]) & 0xffff_ffff)}")
+    for format in 0..8u64 {
+        let h = s.call_at(a.open, [255, 0, 0, 256, 48_000, format]) & 0xffff_ffff
+        let r: u64 = 5
+        fill_samples(data, 2048, format >= 3 && format != 6, mut r)
+        for i in 0..25u64 { guest.w32(list + i * 16, h.to_u32()); guest.w64(list + i * 16 + 8, data) }
+        for i in 0..4 { let _ = s.call_at(outputs, [list, 25]) }
+        let best: u64 = 0xffff_ffff_ffff
+        let from = runtime.now_ns()
+        for i in 0..60 {
+            let ran: u64 = 0
+            let now_ran: u64 = 0
+            let _ = Ref.cycles(0xffff_ffff_ffff_fffe, mut ran)
+            let n = s.call_at(outputs, [list, 25]) & 0xffff_ffff
+            let _ = Ref.cycles(0xffff_ffff_ffff_fffe, mut now_ran)
+            best = std.num.min(best, (now_ran - ran) / 25)
+            if i == 0 { s.note("outputs of format $format: $n") }
+        }
+        let us = (runtime.now_ns() - from) / 1000
+        s.note("one wait for all: ${us > 300_000 && us < 345_000}")
+        let t = list + 408
+        s.note("time ${hex(s.call_at(time, [h, t]) & 0xffff_ffff)} ${hex(s.call_at(time, [h, 0]) & 0xffff_ffff)} now ${near(guest.r64(t), runtime.now_ns() / 1000)}")
+        guest.say("${if s.blood { "Blood" } else { "C    " }} format $format: $best cycles for a buffer of 256 frames")
+        let _ = s.call_at(a.close, [h])
+    }
+    guest.Kernel.free(list)
+}
