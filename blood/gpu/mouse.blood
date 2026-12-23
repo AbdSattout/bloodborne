@@ -1,0 +1,160 @@
+/// The mouse camera's sampling, and whether a controller is in use. From shim/bbport_mouse.cpp and bbport_pad_use.h.
+///
+/// The camera reads SDL's relative motion a thousand times a second on a thread of its own, not from the window's
+/// events, so that their queue and timing stay out of the way from the hand to the game.
+namespace gpu
+
+const MOUSE_RUNNING: u64 = V_WINDOW + 0x200
+pub const MOUSE_ACTIVE: u64 = V_WINDOW + 0x204
+pub const MOUSE_PAD_IN_USE: u64 = V_WINDOW + 0x208
+const MOUSE_STOP: u64 = V_WINDOW + 0x210
+/// The timer after it: the thread waits for both as an array.
+const MOUSE_TIMER: u64 = V_WINDOW + 0x218
+const MOUSE_THREAD: u64 = V_WINDOW + 0x220
+
+@target(os: "windows")
+pub shareable extern service MouseOs {
+    fn relative(mut x: f32, mut y: f32) -> u32 = "SDL_GetRelativeMouseState";
+    fn relative_drop(x: u64, y: u64) -> u32 = "SDL_GetRelativeMouseState";
+    fn event_new(sec: u64, manual: i32, set: i32, name: u64) -> u64 = "CreateEventW";
+    fn event_set(event: u64) -> i32 = "SetEvent";
+    fn wait_many(n: u32, handles: u64, all: i32, ms: u32) -> u32 = "WaitForMultipleObjects";
+    @c_symbol("bb_gpu_mouse_thread") fn body() -> std.ffi.CFn<u64>;
+}
+pub bundle MouseSys = { AimSys, FilesWin, MouseOs }
+
+pub fn mouse_sample() needs { MouseSys } {
+    if guest.load32(MOUSE_ACTIVE) != 0 && guest.load32(MOUSE_PAD_IN_USE) == 0 {
+        let x: f32 = 0.0
+        let y: f32 = 0.0
+        let _ = MouseOs.relative(mut x, mut y)
+        if x != 0.0 || y != 0.0 { aim_motion(x, y) }
+    } else {
+        // What moves while the camera is not the mouse's must not count later.
+        let _ = MouseOs.relative_drop(0, 0)
+    }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_mouse_thread")
+pub fn mouse_thread(_arg: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, AimOs, FilesWin, MouseOs } {
+        thread_name("bb:mouse")
+        if guest.r64(MOUSE_TIMER) != 0 {
+            while MouseOs.wait_many(2, MOUSE_STOP, 0, 0xffff_ffff) == 1 { mouse_sample() }
+        } else {
+            while guest.Kernel.wait(guest.r64(MOUSE_STOP), 1) == 0x102 { mouse_sample() }
+        }
+        0
+    } }
+}
+
+/// Once per window.
+pub fn mouse_start() needs { MouseSys } {
+    if guest.swap32(MOUSE_RUNNING, 1) != 0 { return }
+    let stop = MouseOs.event_new(0, 1, 0, 0)
+    // A timer of high resolution; without one the thread waits a millisecond at a time.
+    let timer = FilesWin.timer_ex(0, 0, 2, 0x1f_0003)
+    if stop == 0 {
+        guest.store32(MOUSE_RUNNING, 0)
+        log_error("Frontend", "bbport_mouse.cpp:86 Start", "BbMouse: stop event creation failed")
+        return
+    }
+    if timer != 0 && FilesWin.timer_set(timer, [-10_000i64], 1, 0, 0, 0) == 0 {
+        let _ = guest.Kernel.close(timer)
+        timer = 0
+    }
+    guest.w64(MOUSE_STOP, stop)
+    guest.w64(MOUSE_TIMER, timer)
+    guest.w64(MOUSE_THREAD, FilesWin.thread(0, 0, MouseOs.body(), 0, 0, 0))
+}
+
+pub fn mouse_stop() needs { MouseSys } {
+    if guest.swap32(MOUSE_RUNNING, 0) == 0 { return }
+    let _ = MouseOs.event_set(guest.r64(MOUSE_STOP))
+    let thread = guest.r64(MOUSE_THREAD)
+    if thread != 0 {
+        let _ = guest.Kernel.wait(thread, 0xffff_ffff)
+        let _ = guest.Kernel.close(thread)
+    }
+    if guest.r64(MOUSE_TIMER) != 0 { let _ = guest.Kernel.close(guest.r64(MOUSE_TIMER)) }
+    let _ = guest.Kernel.close(guest.r64(MOUSE_STOP))
+    guest.w64(MOUSE_THREAD, 0)
+    guest.w64(MOUSE_TIMER, 0)
+    guest.w64(MOUSE_STOP, 0)
+}
+
+/// The window's thread, each time it has read its events.
+pub fn mouse_active(on: bool) needs { guest.Sys } { guest.store32(MOUSE_ACTIVE, if on { 1 } else { 0 }) }
+/// A controller is in use: then the mouse is moved by a program that maps its stick, which must not turn the camera too.
+pub fn mouse_pad_in_use(on: bool) needs { guest.Sys } { guest.store32(MOUSE_PAD_IN_USE, if on { 1 } else { 0 }) }
+
+// ---- Whether a controller is in use, from its events (the window's thread). The mouse's input is then the
+// controller's, through a program that maps it (Steam's desktop layout, reWASD, JoyToKey).
+
+/// A stick or trigger past an eighth of its way: beyond a worn stick's drift, before such programs' dead zone.
+pub const PADS_OFF_REST: i32 = 4000
+/// For the camera, a third of its way: a player with keyboard and mouse keeps it while a controller drifts beside.
+pub const PADS_TURNING: i32 = 12000
+
+/// Four controllers, a fifth is not followed: SDL's id (0: free), six axes in SDL's order, a bit for each button held.
+pub const PADS_BYTES: u64 = 80
+const PADS_EACH: u64 = 20
+const PADS_COUNT: u64 = 4
+const PADS_AXES: u64 = 4
+const PADS_BUTTONS: u64 = 16
+
+priv fn pads_slot(pads: u64, id: u32) -> u64 needs { std.Unsafe } {
+    let free: u64 = 0
+    for i in 0..PADS_COUNT {
+        let p = pads + i * PADS_EACH
+        let has = guest.r32(p)
+        if has == id { return p }
+        if free == 0 && has == 0 { free = p }
+    }
+    if free != 0 { guest.w32(free, id) }
+    free
+}
+pub fn pads_button(pads: u64, id: u32, button: u32, down: bool) needs { std.Unsafe } {
+    let p = pads_slot(pads, id)
+    if p == 0 { return }
+    let bit = 1u32 << (button & 31)
+    let held = guest.r32(p + PADS_BUTTONS)
+    guest.w32(p + PADS_BUTTONS, if down { held | bit } else { held & ~bit })
+}
+/// `value` is a signed number of 16 bits.
+pub fn pads_axis(pads: u64, id: u32, axis: i32, value: u16) needs { std.Unsafe } {
+    let p = pads_slot(pads, id)
+    if p != 0 && axis >= 0 && axis < 6 { guest.w16(p + PADS_AXES + axis.to_u64() * 2, value) }
+}
+pub fn pads_removed(pads: u64, id: u32) needs { std.Unsafe } {
+    for i in 0..PADS_COUNT {
+        let p = pads + i * PADS_EACH
+        if guest.r32(p) == id { for k in 0u64..5 { guest.w32(p + k * 4, 0) } }
+    }
+}
+/// How far from its rest an axis with this value is.
+pub fn pads_way(value: u16) -> i32 {
+    let n = value.to_i32()
+    if n >= 0x8000 { 0x1_0000 - n } else { n }
+}
+
+/// A stick past `off_rest`: what moves the mouse through a mapping program.
+pub fn pads_sticks(pads: u64, off_rest: i32) -> bool needs { std.Unsafe } {
+    for i in 0..PADS_COUNT {
+        let p = pads + i * PADS_EACH
+        if guest.r32(p) == 0 { continue }
+        for axis in 0u64..4 { if pads_way(guest.r16(p + PADS_AXES + axis * 2)) > off_rest { return true } }
+    }
+    false
+}
+/// A button held, or a stick or trigger off its rest.
+pub fn pads_in_use(pads: u64) -> bool needs { std.Unsafe } {
+    for i in 0..PADS_COUNT {
+        let p = pads + i * PADS_EACH
+        if guest.r32(p) == 0 { continue }
+        if guest.r32(p + PADS_BUTTONS) != 0 { return true }
+        for axis in 0u64..6 { if pads_way(guest.r16(p + PADS_AXES + axis * 2)) > PADS_OFF_REST { return true } }
+    }
+    false
+}

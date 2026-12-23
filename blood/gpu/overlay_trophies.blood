@@ -1,0 +1,335 @@
+/// A card at the top left for each trophy the player earns, as the console shows it. Their names come from the
+/// launcher: run.py writes them in the game's text language to the file that BB_TROPHY_TEXT names, in lines
+/// "lang\t<code>", "heading\t<text>" and "<id>\t<grade>\t<name>\t<description>"; without it the card says "Trophy <id>".
+namespace gpu
+
+const OV_HEADING: u64 = V_OVERLAY + 0x100
+/// Vectors: what is known of the trophies, those to show, and their pictures (id, ImGui's texture or 0).
+const OV_TROPHIES: u64 = V_OVERLAY + 0x110
+const OV_QUEUE: u64 = V_OVERLAY + 0x128
+const OV_PICTURES: u64 = V_OVERLAY + 0x140
+/// When the overlay began, and whether BB_TROPHY_TEST's trophies were shown.
+const OV_BEGAN: u64 = V_OVERLAY + 0x158
+const OV_TESTED: u64 = V_OVERLAY + 0x160
+const OV_SOUND_FAILED: u64 = V_OVERLAY + 0x164
+const OV_SOUND: u64 = V_OVERLAY + 0x168
+const OV_CHIME: u64 = V_OVERLAY + 0x170
+
+const TROPHY_ID: u64 = 0
+/// 'p', 'g', 's' or 'b'.
+const TROPHY_GRADE: u64 = 4
+const TROPHY_NAME: u64 = 8
+const TROPHY_BYTES: u64 = 24
+
+// One to show.
+const NOTE_ID: u64 = 0
+const NOTE_STARTED: u64 = 4
+const NOTE_SHOWN: u64 = 8
+const NOTE_BYTES: u64 = 16
+
+/// Seconds: all of it, sliding in, fading.
+const TROPHY_SHOW: f32 = 5.0
+const TROPHY_IN: f32 = 0.35
+const TROPHY_OUT: f32 = 0.5
+const TROPHY_PI: f32 = 3.14159265
+
+/// Reads the file and gives its letters to the font. Returns its language.
+priv fn ov_trophies_read() -> str needs { OvSys } {
+    let heading = ov_b("Trophy earned")
+    let lang = "en"
+    // The last of two lines for one trophy counts, for its letters too.
+    let about: Vec<Vec<u8>> = []
+    let path = files_env("BB_TROPHY_TEXT") ?? []
+    let file = if path.len() == 0 { [] } else { settings_file(path) ?? [] }
+    let from: u64 = 0
+    while from < file.len() && file[from] != 26 {
+        let end = from
+        while end < file.len() && file[end] != 10 && file[end] != 26 { end += 1 }
+        let next = if end < file.len() && file[end] == 10 { end + 1 } else { end }
+        // C++ reads "\r\n" as one end and drops one more "\r".
+        for _ in 0..2 { if end > from && file[end - 1] == 13 { end -= 1 } }
+        let fields: Vec<(u64, u64)> = []
+        let start = from
+        for i in from..end { if file[i] == 9 { fields.push((start, i)); start = i + 1 } }
+        fields.push((start, end))
+        from = next
+        let first = guest_slice(file, fields[0])
+        if fields.len() == 2 {
+            let value = guest_slice(file, fields[1])
+            if prompt_is(first, "lang") { lang = std.text.from_utf8_lossy(value) }
+            if prompt_is(first, "heading") && value.len() != 0 { heading = value }
+        } else if fields.len() == 4 && first.len() != 0 {
+            let digits = true
+            for c in first { if c < '0' || c > '9' { digits = false } }
+            if !digits { continue }
+            first.push(0)
+            let id = SettingsWin.integer(first)
+            let t = ov_trophy(id)
+            if t == 0 {
+                t = vector_push(OV_TROPHIES, TROPHY_BYTES)
+                let _ = guest.Kernel.fill(t, 0, TROPHY_BYTES)
+                guest.wi32(t + TROPHY_ID, id)
+                about.push([])
+            }
+            let grade = if fields[1].0 == fields[1].1 { 'b' } else { file[fields[1].0] }
+            guest.w8(t + TROPHY_GRADE, if grade >= 'A' && grade <= 'Z' { grade + 32 } else { grade })
+            ov_keep_bytes(t + TROPHY_NAME, guest_slice(file, fields[2]))
+            about[(t - vector_begin(OV_TROPHIES)) / TROPHY_BYTES] = guest_slice(file, fields[3])
+        }
+    }
+    ov_keep_bytes(OV_HEADING, heading)
+    OvUi.glyphs_of(heading)
+    for i in 0..about.len() {
+        OvUi.glyphs_of(ov_kept(vector_begin(OV_TROPHIES) + i * TROPHY_BYTES + TROPHY_NAME))
+        OvUi.glyphs_of(about[i])
+    }
+    lang
+}
+priv fn guest_slice(b: [u8], range: (u64, u64)) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(range.1 - range.0 + 1)
+    for i in range.0..range.1 { out.push(b[i]) }
+    out
+}
+/// What is known of a trophy, or 0.
+priv fn ov_trophy(id: i32) -> u64 needs { std.Unsafe } {
+    for i in 0..vector_bytes(OV_TROPHIES) / TROPHY_BYTES {
+        let t = vector_begin(OV_TROPHIES) + i * TROPHY_BYTES
+        if guest.ri32(t + TROPHY_ID) == id { return t }
+    }
+    0
+}
+
+priv fn ov_note(id: i32) needs { guest.Sys } {
+    let n = vector_push(OV_QUEUE, NOTE_BYTES)
+    guest.wi32(n + NOTE_ID, id)
+    guest.w32(n + NOTE_STARTED, 0)
+    guest.w64(n + NOTE_SHOWN, 0)
+}
+/// Any thread, also before the start: a trophy earned for the first time (0 = platinum). One shows after another.
+/// BB_TROPHY_POPUPS=0 turns them off.
+pub fn overlay_trophy(id: i32) needs { guest.Sys } {
+    if id < 0 || (guest.env("BB_TROPHY_POPUPS") ?? "").starts_with("0") { return }
+    guest.Kernel.lock(OV_TROPHY_LOCK)
+    ov_note(id)
+    guest.Kernel.unlock(OV_TROPHY_LOCK)
+}
+
+priv fn ov_trophies_began(now: u64) needs { guest.Sys } {
+    guest.Kernel.lock(OV_TROPHY_LOCK)
+    guest.w64(OV_BEGAN, now)
+    guest.Kernel.unlock(OV_TROPHY_LOCK)
+}
+/// BB_TROPHY_TEST=5,0 (test runs): those trophies, BB_TROPHY_TEST_AT seconds (30) after the start.
+priv fn ov_trophy_test(now: u64) needs { OvSys } {
+    if guest.r32(OV_TESTED) != 0 || guest.r64(OV_BEGAN) == 0 { return }
+    let ids = ov_b(guest.env("BB_TROPHY_TEST") ?? "")
+    if ids.len() != 0 {
+        let at = guest.env("BB_TROPHY_TEST_AT") ?? ""
+        let seconds = if at == "" { 30.0 } else { FilesWin.float(ov_b("$at\0")) }
+        if (now.to_i64() - guest.r64(OV_BEGAN).to_i64()).to_f64() < seconds * 1.0e9 { return }
+    }
+    guest.w32(OV_TESTED, 1)
+    let i: u64 = 0
+    while i < ids.len() {
+        // As C's strtol: spaces, a sign and digits.
+        let p = i
+        while p < ids.len() && (ids[p] == 32 || ids[p] >= 9 && ids[p] <= 13) { p += 1 }
+        let minus = p < ids.len() && ids[p] == '-'
+        if minus || p < ids.len() && ids[p] == '+' { p += 1 }
+        let digits = p
+        let n: i64 = 0
+        while p < ids.len() && ids[p] >= '0' && ids[p] <= '9' { n = std.num.min(n * 10 + (ids[p] - '0').to_i64(), 0x7fff_ffff); p += 1 }
+        if p == digits { i += 1; continue }
+        ov_note((if minus { -n } else { n }).to_i32())
+        i = p
+    }
+}
+
+/// Whether one shows or waits. Drops the first when its time is up.
+priv fn ov_trophy_active(now: u64) -> bool needs { OvSys } {
+    guest.Kernel.lock(OV_TROPHY_LOCK)
+    ov_trophy_test(now)
+    while vector_bytes(OV_QUEUE) != 0 {
+        let front = vector_begin(OV_QUEUE)
+        if guest.r32(front + NOTE_STARTED) == 0 || ov_nanoseconds(now, guest.r64(front + NOTE_SHOWN)) < TROPHY_SHOW * 1.0e9f32 { break }
+        vector_remove(OV_QUEUE, front, NOTE_BYTES)
+    }
+    let any = vector_bytes(OV_QUEUE) != 0
+    guest.Kernel.unlock(OV_TROPHY_LOCK)
+    any
+}
+/// Of a time that may be a moment before `from`, as C++ has it: in a float.
+priv fn ov_nanoseconds(now: u64, from: u64) -> f32 { (now.to_i64() - from.to_i64()).to_f32() }
+
+/// The cup in the grade's color, in the square of size `s` at `x`, `y`.
+priv fn ov_cup(x: f32, y: f32, s: f32, color: u32, shine: u32) needs { OvUi } {
+    let cx = x + s * 0.5
+    let x0 = x + s * 0.27
+    let y0 = y + s * 0.14
+    let x1 = x + s * 0.73
+    let y1 = y + s * 0.52
+    OvUi.rect(x0, y0, x1, y1, color, s * 0.18, UI_CORNERS_BOTTOM)
+    let thick = ov_max(1.5, s * 0.06)
+    let handle_y = y + s * 0.29
+    let handle = s * 0.10
+    OvUi.arc(x0, handle_y, handle, TROPHY_PI * 0.5, TROPHY_PI * 1.5, color, thick)
+    OvUi.arc(x1, handle_y, handle, -TROPHY_PI * 0.5, TROPHY_PI * 0.5, color, thick)
+    OvUi.rect(cx - s * 0.05, y1 - 1.0, cx + s * 0.05, y + s * 0.71, color, 0.0, 0)
+    OvUi.rect(cx - s * 0.19, y + s * 0.71, cx + s * 0.19, y + s * 0.82, color, s * 0.03, 0)
+    OvUi.rect(x0 + s * 0.06, y0 + s * 0.05, x0 + s * 0.11, y0 + s * 0.24, shine, s * 0.02, 0)
+}
+
+/// The trophy's own picture, the one on the launcher's trophy page: run.py writes it from the player's trophy00.trp as
+/// <id>.rgba, 128 x 128, to the folder BB_TROPHY_ICONS names. 0 without one: the card has the cup then.
+priv fn ov_picture(id: i32) -> u64 needs { OvSys } {
+    for i in 0..vector_bytes(OV_PICTURES) / 16 {
+        let p = vector_begin(OV_PICTURES) + i * 16
+        if guest.ri32(p) == id { return guest.r64(p + 8) }
+    }
+    let p = vector_push(OV_PICTURES, 16)
+    guest.wi32(p, id)
+    guest.w64(p + 8, 0)
+    let dir = files_env("BB_TROPHY_ICONS") ?? []
+    if dir.len() == 0 { return 0 }
+    let pixels = settings_file(files_join(dir, "$id.rgba")) ?? []
+    if pixels.len() != 128 * 128 * 4 { return 0 }
+    let at = guest.Kernel.calloc(pixels.len(), 1)
+    if at == 0 { return 0 }
+    guest.put_bytes(at, pixels)
+    let picture = OvUi.picture(at, 128)
+    guest.Kernel.free(at)
+    guest.w64(p + 8, picture)
+    picture
+}
+
+// The sound: a short chime of two notes made here. BB_TROPHY_SOUND=0 leaves it out; silent without the game's sound and
+// while the game is muted in the background.
+const CHIME_RATE: f32 = 48000.0
+pub const CHIME_SAMPLES: u64 = 43200
+
+/// Two notes like bells a fifth apart (E6, then B6 0.11 s later): a sine with a quieter octave that begins within 4 ms
+/// and dies away in about half a second. `to`: zeros.
+pub fn overlay_chime(to: u64) needs { std.Unsafe, OvWin } {
+    for note in [(0.0f32, 1318.5f32), (0.11f32, 1975.5f32)] {
+        for i in (note.0 * CHIME_RATE).to_u64()..CHIME_SAMPLES {
+            let t = i.to_f32() / CHIME_RATE - note.0
+            let envelope = ov_min(t / 0.004, 1.0) * OvWin.exp(-t * 7.0)
+            let wave = OvWin.sin(2.0 * TROPHY_PI * note.1 * t) + 0.25 * OvWin.sin(4.0 * TROPHY_PI * note.1 * t)
+            guest.wf32(to + i * 4, guest.rf32(to + i * 4) + 0.16 * envelope * wave)
+        }
+    }
+}
+priv fn ov_sound() needs { OvSys } {
+    if guest.r32(OV_SOUND_FAILED) != 0 || (guest.env("BB_TROPHY_SOUND") ?? "").starts_with("0") { return }
+    if OvWin.sound_on(0x10) == 0 || OvWin.muted() != 0 { return }
+    let stream = guest.r64(OV_SOUND)
+    if stream == 0 {
+        // Floats in one channel, for the default device.
+        stream = OvWin.sound_open(0xffff_ffff, [0x8120, 1, 48000], 0, 0)
+        if stream == 0 {
+            guest.w32(OV_SOUND_FAILED, 1)
+            guest.say("Overlay: trophy sound unavailable (${guest.text(OvWin.sound_error())})")
+            return
+        }
+        guest.w64(OV_SOUND, stream)
+        let _ = OvWin.sound_resume(stream)
+        guest.say("Overlay: trophy sound ready (${guest.text(OvWin.sound_driver())})")
+        let chime = guest.Kernel.calloc(CHIME_SAMPLES, 4)
+        if chime != 0 { overlay_chime(chime) }
+        guest.w64(OV_CHIME, chime)
+    }
+    let _ = OvWin.sound_clear(stream)
+    if guest.r64(OV_CHIME) != 0 { let _ = OvWin.sound_put(stream, guest.r64(OV_CHIME), (CHIME_SAMPLES * 4).to_i32()) }
+}
+
+/// The first of the queue, top left: slides in, stays five seconds, fades.
+priv fn ov_trophy_popup(now: u64) needs { OvSys } {
+    guest.Kernel.lock(OV_TROPHY_LOCK)
+    if vector_bytes(OV_QUEUE) == 0 { guest.Kernel.unlock(OV_TROPHY_LOCK); return }
+    let note = vector_begin(OV_QUEUE)
+    let first = guest.r32(note + NOTE_STARTED) == 0
+    if first {
+        guest.w32(note + NOTE_STARTED, 1)
+        guest.w64(note + NOTE_SHOWN, now)
+    }
+    let id = guest.ri32(note + NOTE_ID)
+    let age = ov_nanoseconds(now, guest.r64(note + NOTE_SHOWN)) / 1.0e9f32
+    guest.Kernel.unlock(OV_TROPHY_LOCK)
+
+    let entry = ov_trophy(id)
+    let grade = if entry != 0 { guest.r8(entry + TROPHY_GRADE) } else if id == 0 { 'p' } else { 'b' }
+    let name = if entry != 0 { ov_kept(entry + TROPHY_NAME) } else { ov_b("Trophy $id") }
+    let picture = ov_picture(id)
+    if first {
+        guest.say("Overlay: trophy $id pop-up (${std.text.from_utf8_lossy(name)})${if picture != 0 { ", its picture" } else { "" }}")
+        ov_sound()
+    }
+
+    // Platinum, gold, silver, bronze.
+    let c: [f32; 3] = match grade { 'p' => [0.80, 0.88, 0.94], 'g' => [0.90, 0.75, 0.31], 's' => [0.76, 0.78, 0.80], _ => [0.80, 0.51, 0.27] }
+    let come = ov_clamp(age / TROPHY_IN, 0.0, 1.0)
+    let go = ov_clamp((TROPHY_SHOW - age) / TROPHY_OUT, 0.0, 1.0)
+    let ease = 1.0f32 - (1.0f32 - come) * (1.0f32 - come) * (1.0f32 - come)
+    // A dark rounded card, as the PS5 has it: the trophy's picture, a cup in the grade's color before the name, and the
+    // heading under it. All are the same size: a long name gets a smaller font, not a wider card (35 letters fit at the
+    // full size, the longest name of any language at the smallest).
+    let scale = ov_scale()
+    let margin = 24.0 * scale
+    let icon = 64.0 * scale
+    let gap = 14.0 * scale
+    let width = 536.0 * scale
+    let cup_gap = 7.0 * scale
+    let pad = 14.0 * scale
+    let full_scale = 1.3f32
+    let v = ov_view()
+    OvUi.next_place(v[0] + margin - (1.0f32 - ease) * (width + margin), v[1] + margin, UI_ALWAYS, 0.0, 0.0)
+    OvUi.next_size(width, 0.0, UI_ALWAYS)
+    OvUi.style_one(UI_VAR_ALPHA, ov_min(come, go))
+    OvUi.style_two(UI_VAR_PADDING, pad, 12.0 * scale)
+    OvUi.style_one(UI_VAR_ROUNDING, 22.0 * scale)
+    OvUi.style_one(UI_VAR_BORDER, 0.0)
+    OvUi.color(UI_COLOR_WINDOW, 0.11, 0.11, 0.12, 0.96)
+    if ov_begin("##trophy", (UI_SHOW_ONLY | UI_NOT_SAVED) ^ UI_FITS) {
+        let at = OvUi.at()
+        let color = OvUi.paint(c[0], c[1], c[2], 1.0, 1)
+        let shine = OvUi.paint(1.0, 1.0, 1.0, 0.55, 1)
+        if picture != 0 && OvUi.picture_ready(picture) != 0 {
+            OvUi.picture_draw(picture, ov_x(at), ov_y(at), icon, OvUi.paint(1.0, 1.0, 1.0, 1.0, 1), 6.0 * scale)
+        } else {
+            OvUi.rect(ov_x(at), ov_y(at), ov_x(at) + icon, ov_y(at) + icon, OvUi.paint(0.18, 0.18, 0.20, 1.0, 1), 6.0 * scale, 0)
+            ov_cup(ov_x(at), ov_y(at), icon, color, shine)
+        }
+        OvUi.dummy(icon, icon)
+        ov_same_line(gap)
+        OvUi.group()
+        let heading_height = OvUi.font_size()
+        OvUi.font_scale(full_scale)
+        let name_height = OvUi.font_size()
+        let full = OvUi.capitals()
+        // The two lines in the middle of the picture's height, in the same place on every card.
+        let spacing = guest.rf32(OvUi.style() + UI_STYLE_ITEM_SPACING_Y)
+        OvUi.go_down(ov_max(0.0, (icon - name_height - spacing - heading_height) * 0.5))
+        let line = OvUi.at()
+        // The cup as tall as the full-size capitals and level with them: it fills 0.14 to 0.82 of its square.
+        let cup = ov_y(full) / 0.68
+        ov_cup(ov_x(line), ov_y(line) + ov_x(full) - cup * 0.48, cup, color, shine)
+        let room = width - pad * 2.0 - icon - gap - cup - cup_gap
+        let full_width = ov_x(OvUi.text_size(name))
+        // A step under what just fits: the font's sizes are rounded.
+        if full_width > room { OvUi.font_scale(ov_max(0.95, full_scale * room / full_width * 0.98)) }
+        // Its capitals level with the cup. Placed by hand: `same_line` would put it back at the picture's top.
+        OvUi.go(ov_x(line) + cup + cup_gap, ov_y(line) + ov_x(full) - ov_x(OvUi.capitals()))
+        OvUi.color(UI_COLOR_TEXT, 0.96, 0.96, 0.96, 1.0)
+        OvUi.text(name)
+        OvUi.color_end(1)
+        OvUi.font_scale(1.0)
+        OvUi.go(ov_x(line), ov_y(line) + name_height + spacing)
+        OvUi.color(UI_COLOR_TEXT, 0.66, 0.66, 0.69, 1.0)
+        OvUi.text(ov_kept(OV_HEADING))
+        OvUi.color_end(1)
+        OvUi.group_end()
+    }
+    OvUi.close()
+    OvUi.color_end(1)
+    OvUi.style_end(4)
+}

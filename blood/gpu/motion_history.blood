@@ -1,0 +1,365 @@
+/// Which vertices each draw stored for its motion vectors, and where the same draw stored them a frame ago: the
+/// original's motion_history.h. The C++ object is worked on in place (layout_motion.blood) while the rasterizer's
+/// inlined calls still use it.
+namespace gpu
+
+@derive(Copy)
+pub struct MotionRange { pub first: u32, pub count: u32 }
+
+/// The vertices that `count` indices of `bytes` each name, not the whole shared vertex buffer. A primitive restart
+/// is no vertex. {0, 0} for what leaves the signed range.
+@overflow(wrap) pub fn motion_indexed_range(indices: u64, count: u64, bytes: u64, base_vertex: i32, restart: bool) -> MotionRange needs { std.Unsafe } {
+    let lo = 0xffff_ffffu32
+    let hi = 0u32
+    if bytes == 2 {
+        for i in 0..count {
+            let v = guest.r16(indices + i * 2).to_u32()
+            if restart && v == 0xffff { continue }
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+    } else {
+        for i in 0..count {
+            let v = guest.r32(indices + i * 4)
+            if restart && v == 0xffff_ffff { continue }
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+    }
+    let base = base_vertex.to_i64()
+    if lo > hi || lo.to_i64() + base < 0 || hi.to_i64() + base > 0x7fff_ffff { return MotionRange { first: 0, count: 0 } }
+    MotionRange { first: (lo.to_i64() + base).to_u32(), count: hi - lo + 1 }
+}
+
+// What a constant buffer of a G-buffer vertex shader holds, by its size: 864 bytes are the scene's, 416 a model's;
+// a palette has 48 bytes for each bone. Characters have 656 and more; weapons and props 2 to 8 bones.
+pub const BUFFER_OTHER: u32 = 0
+pub const BUFFER_SKELETON: u32 = 1
+pub const BUFFER_SMALL_SKELETON: u32 = 2
+pub fn motion_buffer_role(size: u32) -> u32 {
+    if size == 864 || size > 16384 { BUFFER_OTHER }
+    else if size >= 640 { BUFFER_SKELETON }
+    else if size >= 96 && size % 48 == 0 { BUFFER_SMALL_SKELETON }
+    else { BUFFER_OTHER }
+}
+
+pub fn motion_jitter_phases(render_width: u32, output_width: u32) -> u32 {
+    if render_width == 0 || output_width == 0 { return 8 }
+    let ratio = output_width.to_f64() / render_width.to_f64()
+    let phases = std.f64.ceil(8.0 * ratio * ratio)
+    (if phases < 8.0 { 8.0 } else if phases > 256.0 { 256.0 } else { phases }).to_u32()
+}
+
+const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15
+@inline @overflow(wrap) priv fn motion_mix(h: u64, v: u64) -> u64 { h ^ (v + GOLDEN + (h << 6) + (h >> 2)) }
+
+// The maps of History: open addressing, a power of two of slots, cleared by a new generation. A map is the vector's
+// three pointers, the size and the generation. A slot of the draws' maps is the draw (56 bytes, the last 4 unused),
+// its occurrence, the value and the generation; one of the gates' is 36 bytes of key, the occurrence, the value (4 or
+// 8 bytes) and the generation.
+const MAP_END: u64 = 8
+const MAP_CAPACITY: u64 = 16
+const MAP_SIZE: u64 = 24
+const MAP_GENERATION: u64 = 32
+const MAP_BYTES: u64 = 40
+
+/// The three kinds of map: bytes of the key before the occurrence, where the value is, where the generation is, and
+/// the slot's size.
+@derive(Copy)
+priv struct MapKind { gate: bool, occurrence: u64, value: u64, generation: u64, bytes: u64 }
+const DRAW_MAP: MapKind = MapKind { gate: false, occurrence: 56, value: 64, generation: 68, bytes: 72 }
+const GATE_MAP: MapKind = MapKind { gate: true, occurrence: 36, value: 40, generation: 48, bytes: 56 }
+const GATE_COUNT_MAP: MapKind = MapKind { gate: true, occurrence: 36, value: 40, generation: 44, bytes: 48 }
+
+/// The hash of a key up to its occurrence, which is the last to be mixed in.
+@inline priv fn motion_hash(kind: MapKind, key: u64) -> u64 needs { std.Unsafe } {
+    let h = motion_mix(motion_mix(motion_mix(0, guest.r64(key)), guest.r64(key + 8)), guest.r64(key + 16))
+    if !kind.gate { h = motion_mix(h, guest.r64(key + 24)) }
+    let at = if kind.gate { key + 24 } else { key + 32 }
+    h = motion_mix(motion_mix(motion_mix(h, guest.r32(at).to_u64()), guest.r32(at + 4).to_u64()), guest.r32(at + 8).to_u64())
+    if !kind.gate { h = motion_mix(motion_mix(h, guest.r32(key + 44).to_u64()), guest.r32(key + 48).to_u64()) }
+    h
+}
+
+@inline @overflow(wrap) priv fn motion_start(hash: u64, occurrence: u32) -> u64 {
+    let h = motion_mix(hash, occurrence.to_u64()) * GOLDEN
+    h ^ (h >> 29)
+}
+
+@inline priv fn motion_same(kind: MapKind, slot: u64, key: u64, occurrence: u32) -> bool needs { std.Unsafe } {
+    if guest.r64(slot) != guest.r64(key) || guest.r64(slot + 8) != guest.r64(key + 8) || guest.r64(slot + 16) != guest.r64(key + 16)
+        || guest.r64(slot + 24) != guest.r64(key + 24) || guest.r32(slot + 32) != guest.r32(key + 32) { return false }
+    if !kind.gate && (guest.r32(slot + 36) != guest.r32(key + 36) || guest.r64(slot + 40) != guest.r64(key + 40) || guest.r32(slot + 48) != guest.r32(key + 48)) { return false }
+    guest.r32(slot + kind.occurrence) == occurrence
+}
+
+@inline priv fn motion_slots(kind: MapKind, map: u64) -> u64 needs { std.Unsafe } { (guest.r64(map + MAP_END) - guest.r64(map)) / kind.bytes }
+
+/// The key's value, or 0.
+@inline @overflow(wrap) priv fn motion_find(kind: MapKind, map: u64, key: u64, occurrence: u32, start: u64) -> u64 needs { std.Unsafe } {
+    let slots = guest.r64(map)
+    let mask = motion_slots(kind, map) - 1
+    let now = guest.r32(map + MAP_GENERATION)
+    let i = start & mask
+    loop {
+        let slot = slots + i * kind.bytes
+        if guest.r32(slot + kind.generation) != now { return 0 }
+        if motion_same(kind, slot, key, occurrence) { return slot + kind.value }
+        i = (i + 1) & mask
+    }
+}
+
+/// The key's value and whether it is new, then 0.
+@inline @overflow(wrap) priv fn motion_insert(kind: MapKind, map: u64, key: u64, occurrence: u32, start: u64) -> (u64, bool) needs { guest.Sys } {
+    if (guest.r64(map + MAP_SIZE) + 1) * 2 > motion_slots(kind, map) { motion_grow(kind, map) }
+    let slots = guest.r64(map)
+    let mask = motion_slots(kind, map) - 1
+    let now = guest.r32(map + MAP_GENERATION)
+    let i = start & mask
+    loop {
+        let slot = slots + i * kind.bytes
+        if guest.r32(slot + kind.generation) != now {
+            for w in 0..4u64 { guest.w64(slot + w * 8, guest.r64(key + w * 8)) }
+            guest.w32(slot + 32, guest.r32(key + 32))
+            if !kind.gate { guest.w32(slot + 36, guest.r32(key + 36)); guest.w64(slot + 40, guest.r64(key + 40)); guest.w32(slot + 48, guest.r32(key + 48)) }
+            guest.w32(slot + kind.occurrence, occurrence)
+            if kind.generation - kind.value == 8 { guest.w64(slot + kind.value, 0) } else { guest.w32(slot + kind.value, 0) }
+            guest.w32(slot + kind.generation, now)
+            guest.w64(map + MAP_SIZE, guest.r64(map + MAP_SIZE) + 1)
+            return (slot + kind.value, true)
+        }
+        if motion_same(kind, slot, key, occurrence) { return (slot + kind.value, false) }
+        i = (i + 1) & mask
+    }
+}
+
+/// Twice the slots. The vector's memory is malloc's on both sides.
+@cold @overflow(wrap) priv fn motion_grow(kind: MapKind, map: u64) needs { guest.Sys } {
+    let old = guest.r64(map)
+    let count = motion_slots(kind, map)
+    let live = guest.r32(map + MAP_GENERATION)
+    let slots = guest.Kernel.calloc(count * 2, kind.bytes)
+    // Without memory the next line ends the game. A message would need memory too, and every draw would pay for it: a
+    // function that C++ calls prepares Blood's memory when it can reach one that needs it.
+    guest.w64(map, slots)
+    guest.w64(map + MAP_END, slots + count * 2 * kind.bytes)
+    guest.w64(map + MAP_CAPACITY, slots + count * 2 * kind.bytes)
+    let mask = count * 2 - 1
+    let size = 0u64
+    for n in 0..count {
+        let from = old + n * kind.bytes
+        if guest.r32(from + kind.generation) != live { continue }
+        let i = motion_start(motion_hash(kind, from), guest.r32(from + kind.occurrence)) & mask
+        while guest.r32(slots + i * kind.bytes + kind.generation) == 1 { i = (i + 1) & mask }
+        let _ = guest.Kernel.copy(slots + i * kind.bytes, from, kind.bytes)
+        guest.w32(slots + i * kind.bytes + kind.generation, 1)
+        size += 1
+    }
+    guest.w64(map + MAP_SIZE, size)
+    guest.w32(map + MAP_GENERATION, 1)
+    guest.Kernel.free(old)
+}
+
+@overflow(wrap) priv fn motion_clear(kind: MapKind, map: u64) needs { std.Unsafe } {
+    guest.w64(map + MAP_SIZE, 0)
+    let next = guest.r32(map + MAP_GENERATION) + 1
+    if next == 0 { // wrapped: old slots could look current
+        let slots = guest.r64(map)
+        for i in 0..motion_slots(kind, map) { guest.w32(slots + i * kind.bytes + kind.generation, 0) }
+        next = 1
+    }
+    guest.w32(map + MAP_GENERATION, next)
+}
+
+priv fn motion_swap(a: u64, b: u64) needs { std.Unsafe } {
+    for w in 0..MAP_BYTES / 8 {
+        let v = guest.r64(a + w * 8)
+        guest.w64(a + w * 8, guest.r64(b + w * 8))
+        guest.w64(b + w * 8, v)
+    }
+}
+
+@inline @overflow(wrap) priv fn motion_count(at: u64) needs { std.Unsafe } { guest.w64(at, guest.r64(at) + 1) }
+
+/// Whether a small skeleton's palette changed since the last frame. Only then does it need history: with last
+/// frame's bones its motion is the camera's. The first frame of a change stores positions, the next one loads them.
+/// `key`: shader, geometry, indices (8 bytes each), index count, instances, first instance (4 each).
+@overflow(wrap) pub fn motion_moving(h: u64, key: u64, palette: u64) -> bool needs { guest.Sys } {
+    let hash = motion_hash(GATE_MAP, key)
+    let times = motion_insert(GATE_COUNT_MAP, h + HISTORY_GATE_OCCURRENCES, key, 0, motion_start(hash, 0)).0
+    let occurrence = guest.r32(times)
+    guest.w32(times, occurrence + 1)
+    let start = motion_start(hash, occurrence)
+    let before = motion_find(GATE_MAP, h + HISTORY_GATE_PREVIOUS, key, occurrence, start)
+    let moving = before != 0 && guest.r64(before) != palette
+    let now = motion_insert(GATE_MAP, h + HISTORY_GATE_CURRENT, key, occurrence, start)
+    if now.1 { guest.w64(now.0, palette) }
+    if !moving { motion_count(h + HISTORY_STATS_STILL) }
+    moving
+}
+
+@overflow(wrap) pub fn motion_next_frame(h: u64) needs { std.Unsafe } {
+    motion_swap(h + HISTORY_PREVIOUS, h + HISTORY_CURRENT)
+    motion_clear(DRAW_MAP, h + HISTORY_CURRENT)
+    motion_clear(DRAW_MAP, h + HISTORY_OCCURRENCES)
+    motion_swap(h + HISTORY_GATE_PREVIOUS, h + HISTORY_GATE_CURRENT)
+    motion_clear(GATE_MAP, h + HISTORY_GATE_CURRENT)
+    motion_clear(GATE_COUNT_MAP, h + HISTORY_GATE_OCCURRENCES)
+    motion_count(h + HISTORY_FRAME)
+    guest.w32(h + HISTORY_USED, 0)
+}
+
+/// Where a draw writes its positions and where last frame's are, as elements; 0 for neither.
+@derive(Copy)
+pub struct MotionPlace {
+    pub store: u32 = 0
+    pub load: u32 = 0
+    pub vertices: u32 = 0
+    pub instances: u32 = 0
+    pub first_vertex: u32 = 0
+    pub first_instance: u32 = 0
+}
+
+/// `draw`: shader, geometry, indices, topology (8 bytes each), index count, instances, first instance, first vertex,
+/// vertices (4 each). A reused index buffer or another submesh is another draw, so nothing unwritten is read.
+@overflow(wrap) pub fn motion_prepare(h: u64, draw: u64) -> MotionPlace needs { guest.Sys } {
+    motion_count(h + HISTORY_STATS_DRAWS)
+    let hash = motion_hash(DRAW_MAP, draw)
+    let times = motion_insert(DRAW_MAP, h + HISTORY_OCCURRENCES, draw, 0, motion_start(hash, 0)).0
+    let occurrence = guest.r32(times)
+    guest.w32(times, occurrence + 1)
+    let instances = guest.r32(draw + 36)
+    let first_instance = guest.r32(draw + 40)
+    let first = guest.r32(draw + 44)
+    let vertices = guest.r32(draw + 48)
+    let count = vertices.to_u64() * instances.to_u64()
+    if count == 0 || first.to_u64() + vertices.to_u64() - 1 > 0x7fff_ffff || first_instance.to_u64() + instances.to_u64() > 0xffff_ffff {
+        motion_count(h + HISTORY_STATS_INVALID)
+        return MotionPlace {}
+    }
+    let start = motion_start(hash, occurrence)
+    let place = MotionPlace { vertices: vertices, instances: instances, first_vertex: first, first_instance: first_instance }
+    let before = motion_find(DRAW_MAP, h + HISTORY_PREVIOUS, draw, occurrence, start)
+    if before != 0 { place.load = guest.r32(before) }
+    motion_count(if before != 0 { h + HISTORY_STATS_LOADED } else { h + HISTORY_STATS_UNMATCHED })
+    let capacity = guest.r32(h + HISTORY_CAPACITY)
+    let used = guest.r32(h + HISTORY_USED)
+    if count <= (capacity - used).to_u64() {
+        place.store = 1 + (guest.r64(h + HISTORY_FRAME) & 1).to_u32() * capacity + used
+        guest.w32(h + HISTORY_USED, used + count.to_u32())
+        let now = motion_insert(DRAW_MAP, h + HISTORY_CURRENT, draw, occurrence, start)
+        if now.1 { guest.w32(now.0, place.store) }
+        motion_count(h + HISTORY_STATS_STORED)
+    } else { motion_count(h + HISTORY_STATS_EXHAUSTED) }
+    place
+}
+
+// Scanning and hashing the indices of every stored draw took a tenth of the GPU's thread. Static meshes keep their
+// index buffers, so a result is used again and only checked every 32 frames. A stale one costs quality alone: the
+// shader bounds every access by the stored range. For the rasterizer, once it is Blood; until then its C++ has its own.
+const RANGE_REVALIDATE: u64 = 32
+pub const RANGE_UNUSED: u64 = 600
+/// A cache, zero at the start: hits, scans, stale results; then the slots, how many there are and how many are used.
+pub const RANGES_BYTES: u64 = 48
+pub const RANGES_HITS: u64 = 0
+pub const RANGES_SCANS: u64 = 8
+pub const RANGES_STALE: u64 = 16
+const RANGES_SLOTS: u64 = 24
+const RANGES_COUNT: u64 = 32
+pub const RANGES_SIZE: u64 = 40
+// A slot: the key (address, count, index size, base vertex, restart), 1 when it holds a result and 0 when free, the
+// result (first, count, topology), the frame of the last scan and of the last use.
+const RANGE_STATE: u64 = 24
+const RANGE_FIRST: u64 = 28
+const RANGE_VERTICES: u64 = 32
+const RANGE_TOPOLOGY: u64 = 40
+const RANGE_VERIFIED: u64 = 48
+const RANGE_LAST_USE: u64 = 56
+const RANGE_BYTES: u64 = 64
+
+@derive(Copy)
+pub struct IndexKey { pub address: u64, pub count: u32, pub index_size: u32, pub base_vertex: i32, pub restart: bool }
+@derive(Copy)
+pub struct IndexResult { pub range: MotionRange, pub topology: u64 }
+
+@inline @overflow(wrap) priv fn range_hash(address: u64, count: u32, size: u32, base: u32, restart: u32) -> u64 {
+    let h = address * GOLDEN
+    h ^= (count.to_u64() << 32 | base.to_u64()) + (h << 6) + (h >> 2)
+    h ^= ((size << 1) | restart).to_u64() + (h << 6) + (h >> 2)
+    h ^ (h >> 29)
+}
+
+/// All slots into new memory of `count` slots, without those not used since `oldest`.
+@overflow(wrap) priv fn range_move(cache: u64, count: u64, oldest: u64) needs { guest.Sys } {
+    let old = guest.r64(cache + RANGES_SLOTS)
+    let slots = guest.Kernel.calloc(count, RANGE_BYTES)
+    if slots == 0 { guest.halt("no memory for the index ranges") }
+    let size = 0u64
+    for n in 0..guest.r64(cache + RANGES_COUNT) {
+        let from = old + n * RANGE_BYTES
+        if guest.r32(from + RANGE_STATE) == 0 || guest.r64(from + RANGE_LAST_USE) < oldest { continue }
+        let i = range_hash(guest.r64(from), guest.r32(from + 8), guest.r32(from + 12), guest.r32(from + 16), guest.r32(from + 20)) & (count - 1)
+        while guest.r32(slots + i * RANGE_BYTES + RANGE_STATE) != 0 { i = (i + 1) & (count - 1) }
+        let _ = guest.Kernel.copy(slots + i * RANGE_BYTES, from, RANGE_BYTES)
+        size += 1
+    }
+    guest.w64(cache + RANGES_SLOTS, slots)
+    guest.w64(cache + RANGES_COUNT, count)
+    guest.w64(cache + RANGES_SIZE, size)
+    guest.Kernel.free(old)
+}
+
+/// The slot of a draw's indices, and whether its result can be used as it is. Otherwise the caller scans and gives
+/// the result to `motion_range_scanned`.
+@overflow(wrap) pub fn motion_range_look(cache: u64, k: IndexKey, frame: u64) -> (u64, bool) needs { guest.Sys } {
+    if (guest.r64(cache + RANGES_SIZE) + 1) * 2 > guest.r64(cache + RANGES_COUNT) { range_move(cache, std.num.max(64u64, guest.r64(cache + RANGES_COUNT) * 2), 0) }
+    let slots = guest.r64(cache + RANGES_SLOTS)
+    let mask = guest.r64(cache + RANGES_COUNT) - 1
+    let base = k.base_vertex.to_u32()
+    let restart: u32 = if k.restart { 1 } else { 0 }
+    let i = range_hash(k.address, k.count, k.index_size, base, restart) & mask
+    loop {
+        let slot = slots + i * RANGE_BYTES
+        if guest.r32(slot + RANGE_STATE) == 0 {
+            guest.w64(slot, k.address)
+            guest.w32(slot + 8, k.count)
+            guest.w32(slot + 12, k.index_size)
+            guest.w32(slot + 16, base)
+            guest.w32(slot + 20, restart)
+            guest.w64(slot + RANGE_LAST_USE, frame)
+            guest.w64(cache + RANGES_SIZE, guest.r64(cache + RANGES_SIZE) + 1)
+            // Taken: 2 until the scan is in.
+            guest.w32(slot + RANGE_STATE, 2)
+            motion_count(cache + RANGES_SCANS)
+            return (slot, false)
+        }
+        if guest.r64(slot) == k.address && guest.r32(slot + 8) == k.count && guest.r32(slot + 12) == k.index_size
+            && guest.r32(slot + 16) == base && guest.r32(slot + 20) == restart {
+            guest.w64(slot + RANGE_LAST_USE, frame)
+            let hit = guest.r32(slot + RANGE_STATE) == 1 && frame - guest.r64(slot + RANGE_VERIFIED) < RANGE_REVALIDATE
+            motion_count(if hit { cache + RANGES_HITS } else { cache + RANGES_SCANS })
+            return (slot, hit)
+        }
+        i = (i + 1) & mask
+    }
+}
+
+@inline pub fn motion_range_result(slot: u64) -> IndexResult needs { std.Unsafe } {
+    IndexResult { range: MotionRange { first: guest.r32(slot + RANGE_FIRST), count: guest.r32(slot + RANGE_VERTICES) }, topology: guest.r64(slot + RANGE_TOPOLOGY) }
+}
+
+pub fn motion_range_scanned(cache: u64, slot: u64, frame: u64, r: IndexResult) needs { std.Unsafe } {
+    let was = motion_range_result(slot)
+    if guest.r32(slot + RANGE_STATE) == 1 && (was.topology != r.topology || was.range.first != r.range.first || was.range.count != r.range.count) {
+        motion_count(cache + RANGES_STALE)
+    }
+    guest.w32(slot + RANGE_FIRST, r.range.first)
+    guest.w32(slot + RANGE_VERTICES, r.range.count)
+    guest.w64(slot + RANGE_TOPOLOGY, r.topology)
+    guest.w64(slot + RANGE_VERIFIED, frame)
+    guest.w32(slot + RANGE_STATE, 1)
+}
+
+pub fn motion_range_trim(cache: u64, frame: u64) needs { guest.Sys } {
+    if frame > RANGE_UNUSED && guest.r64(cache + RANGES_COUNT) != 0 { range_move(cache, guest.r64(cache + RANGES_COUNT), frame - RANGE_UNUSED) }
+}
