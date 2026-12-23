@@ -1,0 +1,701 @@
+/// The scene drawn smaller than the game asked for: vk_scene_resolution.cpp. Each eligible render target gets a proxy
+/// of the reduced size; the image of the native size stays for the game's compute shaders, integer loads, copies and
+/// reads by the CPU. Every native access comes through `scene_native`, which brings the one up to date from the other.
+namespace gpu
+
+// Lists are an address, the room they have and how many are in use. Three are in the memory of the C++ object's own
+// containers, which stay empty: the table of proxies by key (16 bytes a slot: key, proxy), what formats outside the
+// flat table can do (8 bytes: format, features) and the resamplers (16 bytes: format, stencil, pipeline).
+const LIST_ROOM: u64 = 8
+const LIST_COUNT: u64 = 16
+const LIST_BYTES: u64 = 24
+const PROXIES: u64 = SCENE_ENTRIES
+const OTHER_FORMATS: u64 = SCENE_FORMAT_FEATURES
+const RESAMPLERS: u64 = SCENE_RESAMPLE_PIPELINES
+const RECENT: u64 = 8
+
+// A proxy: the image it stands for, its layout and state (scene_resolution.blood), a list of its views (ImageViewInfo
+// and handle, 64 bytes) and its UniqueImage.
+const PROXY_SOURCE: u64 = 0
+const PROXY_LEVEL: u64 = 4
+const PROXY_UID: u64 = 8
+const PROXY_LAYOUT: u64 = 16
+const PROXY_STATE: u64 = 20
+const PROXY_VIEWS: u64 = 24
+const PROXY_IMAGE: u64 = 48
+const PROXY_BYTES: u64 = PROXY_IMAGE + UNIQUE_IMAGE_BYTES
+const PROXY_VIEW_BYTES: u64 = VIEW_BYTES + 8
+
+const IMAGE_CI_FORMAT: u64 = UNIQUE_IMAGE_IMAGE_CI + 24
+const IMAGE_CI_EXTENT: u64 = UNIQUE_IMAGE_IMAGE_CI + 28
+const IMAGE_CI_USAGE: u64 = UNIQUE_IMAGE_IMAGE_CI + 56
+
+// Values of VkDynamicState that the vk package leaves out.
+const DYNAMIC_VIEWPORT_WITH_COUNT: u32 = 1000267003
+const DYNAMIC_SCISSOR_WITH_COUNT: u32 = 1000267004
+const DYNAMIC_STENCIL_WRITE_MASK: u32 = 7
+const DYNAMIC_STENCIL_REFERENCE: u32 = 8
+const TOGGLE_HALF_RESOLUTION: u64 = 1 << 50
+const SCENE_STENCIL_EXPORT: u64 = V_CAMERA + 0x60
+/// Room for views and pipelines, apart from that of the commands.
+const SCENE_ROOM_2: u64 = MOTION_SCENE_ROOM + 0x800
+
+@inline fn scene_key(uid: u64, level: u32) -> u64 { uid << 4 | level.to_u64() }
+@inline @overflow(wrap) priv fn scene_hash(key: u64) -> u64 { let h = key * GOLDEN; h ^ (h >> 29) }
+
+/// The place of a new element of `bytes`.
+priv fn scene_append(list: u64, bytes: u64) -> u64 needs { guest.Sys } {
+    let n = guest.r64(list + LIST_COUNT)
+    if n == guest.r64(list + LIST_ROOM) {
+        let room = n * 2 + 2
+        let at = guest.Kernel.calloc(room, bytes)
+        if at == 0 { guest.halt("no memory for the scene's targets") }
+        if n != 0 { let _ = guest.Kernel.copy(at, guest.r64(list), n * bytes) }
+        guest.Kernel.free(guest.r64(list))
+        guest.w64(list, at)
+        guest.w64(list + LIST_ROOM, room)
+    }
+    guest.w64(list + LIST_COUNT, n + 1)
+    guest.r64(list) + n * bytes
+}
+priv fn scene_forget(list: u64) needs { guest.Sys } {
+    guest.Kernel.free(guest.r64(list))
+    let _ = guest.Kernel.fill(list, 0, LIST_BYTES)
+}
+
+/// The proxy of a key, or 0.
+@inline fn scene_find(this: u64, key: u64) -> u64 needs { std.Unsafe } {
+    let room = guest.r64(this + PROXIES + LIST_ROOM)
+    if room == 0 { return 0 }
+    let slots = guest.r64(this + PROXIES)
+    let i = scene_hash(key) & (room - 1)
+    loop {
+        let proxy = guest.r64(slots + i * 16 + 8)
+        if proxy == 0 || guest.r64(slots + i * 16) == key { return proxy }
+        i = (i + 1) & (room - 1)
+    }
+}
+priv fn scene_place(slots: u64, room: u64, key: u64, proxy: u64) needs { std.Unsafe } {
+    let i = scene_hash(key) & (room - 1)
+    while guest.r64(slots + i * 16 + 8) != 0 { i = (i + 1) & (room - 1) }
+    guest.w64(slots + i * 16, key)
+    guest.w64(slots + i * 16 + 8, proxy)
+}
+priv fn scene_insert(this: u64, key: u64, proxy: u64) needs { guest.Sys } {
+    let table = this + PROXIES
+    let room = guest.r64(table + LIST_ROOM)
+    let count = guest.r64(table + LIST_COUNT)
+    if (count + 1) * 2 > room {
+        let more = std.num.max(64u64, room * 2)
+        let slots = guest.Kernel.calloc(more, 16)
+        if slots == 0 { guest.halt("no memory for the scene's targets") }
+        let old = guest.r64(table)
+        for i in 0..room {
+            let p = guest.r64(old + i * 16 + 8)
+            if p != 0 { scene_place(slots, more, guest.r64(old + i * 16), p) }
+        }
+        guest.Kernel.free(old)
+        guest.w64(table, slots)
+        guest.w64(table + LIST_ROOM, more)
+        room = more
+    }
+    scene_place(guest.r64(table), room, key, proxy)
+    guest.w64(table + LIST_COUNT, count + 1)
+}
+
+/// What a format can do. Asked for every attachment of every draw: the driver's answer took 5% of the GPU's thread.
+fn scene_features(this: u64, format: u32) -> u32 needs { vk.Sys } {
+    let i = format.to_u64()
+    if i < 256 {
+        if guest.r8(this + SCENE_FORMAT_KNOWN + i) != 0 { return guest.r32(this + SCENE_FORMAT_TABLE + i * 4) }
+    } else {
+        let list = guest.r64(this + OTHER_FORMATS)
+        for n in 0..guest.r64(this + OTHER_FORMATS + LIST_COUNT) { if guest.r32(list + n * 8) == format { return guest.r32(list + n * 8 + 4) } }
+    }
+    let r = MotionRoom { at: SCENE_ROOM_2 }
+    let at = r.put(vk.FormatProperties {})
+    vk.get_physical_device_format_properties(physical_device(), format, at)
+    let features = vk.get<vk.FormatProperties>(at).optimal_tiling_features
+    if i < 256 {
+        guest.w32(this + SCENE_FORMAT_TABLE + i * 4, features)
+        guest.w8(this + SCENE_FORMAT_KNOWN + i, 1)
+    } else {
+        let e = scene_append(this + OTHER_FORMATS, 8)
+        guest.w32(e, format)
+        guest.w32(e + 4, features)
+    }
+    features
+}
+@inline priv fn scene_blits(this: u64, format: u32) -> bool needs { vk.Sys } {
+    let both = vk.FORMAT_FEATURE_BLIT_SRC_BIT | vk.FORMAT_FEATURE_BLIT_DST_BIT
+    scene_features(this, format) & both == both
+}
+@inline priv fn scene_is_depth(image: u64) -> bool needs { std.Unsafe } { (guest.r32(image + IMAGE_INFO + INFO_PROPS_IS_DEPTH) >> INFO_PROPS_IS_DEPTH_BIT) & 1 != 0 }
+/// The format the image was made with, which can differ from the one the game named.
+@inline priv fn scene_format(image: u64) -> u32 needs { std.Unsafe } { guest.r32(guest.r64(image + IMAGE_BACKING) + BACKING_IMAGE + IMAGE_CI_FORMAT) }
+
+/// Whether a depth image is resampled by a draw that writes the depth, as its format cannot be blitted (D32S8 on
+/// RADV). Without a shader's stencil export (Pascal) such an image stays native: the resampler that does without it
+/// takes nine draws. BB_SCENE_STENCIL_BITS=1 forces it, for tests.
+fn scene_by_shader(this: u64, image: u64) -> bool needs { vk.Sys } {
+    if !scene_is_depth(image) { return false }
+    let forced = guest.r8(this + SCENE_FORCE_STENCIL_BITS) != 0
+    let format = scene_format(image)
+    if scene_blits(this, format) && !forced { return false }
+    let both = vk.FORMAT_FEATURE_SAMPLED_IMAGE_BIT | vk.FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT
+    scene_features(this, format) & both == both
+        && (guest.r32(image + IMAGE_ASPECT_MASK) & vk.IMAGE_ASPECT_STENCIL_BIT == 0 || guest.r8(SCENE_STENCIL_EXPORT) != 0 || forced)
+}
+
+/// 1 for a target of the scene's size, 2 for one of half of it (the game's post-processing), else 0. Half needs a
+/// scene that halves exactly: the proxy keeps its factor, so the shaders' conversion of FragCoord stays right.
+@inline priv fn scene_divisor(this: u64, image: u64) -> u32 needs { std.Unsafe } {
+    let width = guest.r32(image + IMAGE_INFO + INFO_SIZE_WIDTH)
+    let height = guest.r32(image + IMAGE_INFO + INFO_SIZE_HEIGHT)
+    if width == 1920 && height == 1080 { return 1 }
+    if width == 960 && height == 540 && (guest.r32(this + SCENE_SIZE_WIDTH) | guest.r32(this + SCENE_SIZE_HEIGHT)) & 1 == 0
+        && guest.r64(guest.r64(MOTION_TOGGLES)) & TOGGLE_HALF_RESOLUTION == 0 { return 2 }
+    0
+}
+
+/// Whether a reduced proxy can stand in for the image.
+fn scene_eligible(this: u64, image: u64) -> bool needs { vk.Sys } {
+    let divisor = scene_divisor(this, image)
+    if divisor == 0 { return false }
+    let info = image + IMAGE_INFO
+    let backing = guest.r64(image + IMAGE_BACKING)
+    if guest.r32(info + INFO_SIZE_DEPTH) != 1 || guest.r32(info + INFO_RESOURCES_LAYERS) != 1 || guest.r32(info + INFO_NUM_SAMPLES) != 1
+        || (guest.r32(info + INFO_PROPS_IS_BLOCK) >> INFO_PROPS_IS_BLOCK_BIT) & 1 != 0 || backing == 0 || guest.r32(backing + BACKING_NUM_SAMPLES) != 1 { return false }
+    let levels = guest.r32(info + INFO_RESOURCES_LEVELS)
+    if levels != 1 {
+        // The bloom's pyramid at half resolution: a blitted proxy for each level.
+        return divisor == 2 && levels <= 16 && !scene_is_depth(image) && scene_blits(this, scene_format(image))
+    }
+    scene_blits(this, scene_format(image)) || scene_by_shader(this, image)
+}
+
+@inline priv fn scene_halved(v: u32, level: u32) -> u32 { if level > 31 || v >> level == 0 { 1 } else { v >> level } }
+
+fn scene_proxy_size(this: u64, image: u64, level: u32) -> SceneSize needs { std.Unsafe } {
+    let half: u32 = if scene_divisor(this, image) == 2 { 1 } else { 0 }
+    SceneSize { width: scene_halved(guest.r32(this + SCENE_SIZE_WIDTH) >> half, level), height: scene_halved(guest.r32(this + SCENE_SIZE_HEIGHT) >> half, level) }
+}
+
+/// Destroys all proxies and their views. No command may still use them.
+priv fn scene_clear(this: u64) needs { MotionSys } {
+    let slots = guest.r64(this + PROXIES)
+    for i in 0..guest.r64(this + PROXIES + LIST_ROOM) {
+        let proxy = guest.r64(slots + i * 16 + 8)
+        if proxy == 0 { continue }
+        let views = proxy + PROXY_VIEWS
+        for v in 0..guest.r64(views + LIST_COUNT) { motion_drop_view(guest.r64(views) + v * PROXY_VIEW_BYTES + VIEW_BYTES) }
+        guest.Kernel.free(guest.r64(views))
+        MotionHost.image_destroy(proxy + PROXY_IMAGE)
+        guest.Kernel.free(proxy)
+    }
+    scene_forget(this + PROXIES)
+    let _ = guest.Kernel.fill(this + SCENE_RECENT, 0, RECENT * 16)
+}
+
+fn scene_resolve_all(this: u64) needs { MotionSys } {
+    let slots = guest.r64(this + PROXIES)
+    for i in 0..guest.r64(this + PROXIES + LIST_ROOM) {
+        let proxy = guest.r64(slots + i * 16 + 8)
+        if proxy == 0 || !scene_proxy_dirty(proxy + PROXY_STATE) { continue }
+        let image = MotionHost.lookup(this, guest.r32(proxy + PROXY_SOURCE), guest.r64(proxy + PROXY_UID))
+        if image != 0 { scene_copy(this, proxy, image, true) }
+    }
+}
+
+fn scene_set_size(this: u64, width: u32, height: u32) -> bool needs { MotionSys } {
+    if width == guest.r32(this + SCENE_SIZE_WIDTH) && height == guest.r32(this + SCENE_SIZE_HEIGHT) { return false }
+    scene_resolve_all(this)
+    MotionHost.finish(guest.r64(this + SCENE_SCHEDULER), MOTION_SITE_SCENE_SIZE)
+    scene_clear(this)
+    MotionHost.track(this, 0)
+    guest.w64(this + SCENE_GENERATION, guest.r64(this + SCENE_GENERATION) + 1)
+    guest.w32(this + SCENE_SIZE_WIDTH, width)
+    guest.w32(this + SCENE_SIZE_HEIGHT, height)
+    guest.say("Scene resolution: raster ${width}x$height, half-resolution targets ${width / 2}x${height / 2}, UI 1920x1080 (live)")
+    true
+}
+
+/// Before anything touches the native image: what is newer in a proxy is copied back, and a write makes the proxy
+/// worthless. The caller has seen that the image has one.
+fn scene_native(this: u64, image: u64, access: u64) needs { MotionSys } {
+    if guest.r8(this + SCENE_COPYING) != 0 { return }
+    let writes = vk.ACCESS_2_SHADER_WRITE_BIT | vk.ACCESS_2_TRANSFER_WRITE_BIT | vk.ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+        | vk.ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | vk.ACCESS_2_MEMORY_WRITE_BIT
+    let uid = guest.r64(image + IMAGE_IMAGE_UID)
+    for level in 0..std.num.min(16u32, guest.r32(image + IMAGE_INFO + INFO_RESOURCES_LEVELS)) {
+        let proxy = scene_find(this, scene_key(uid, level))
+        if proxy == 0 { continue }
+        if scene_proxy_dirty(proxy + PROXY_STATE) { scene_copy(this, proxy, image, true) }
+        if access & writes != 0 { scene_native_written(proxy + PROXY_STATE) }
+    }
+}
+
+@cold priv fn scene_transition(this: u64, proxy: u64, aspect: u32, layout: u32, stages: u64, access: u64) needs { MotionSys } {
+    let scheduler = guest.r64(this + SCENE_SCHEDULER)
+    MotionHost.end_rendering(scheduler)
+    motion_record_barrier(scheduler, vk.ImageMemoryBarrier2 {
+        src_stage_mask: vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT
+        src_access_mask: vk.ACCESS_2_MEMORY_READ_BIT | vk.ACCESS_2_MEMORY_WRITE_BIT
+        dst_stage_mask: stages
+        dst_access_mask: access
+        old_layout: guest.r32(proxy + PROXY_LAYOUT)
+        new_layout: layout
+        image: guest.r64(proxy + PROXY_IMAGE + UNIQUE_IMAGE_IMAGE)
+        subresource_range: motion_whole(aspect)
+    }, MOTION_SCENE_ROOM)
+    guest.w32(proxy + PROXY_LAYOUT, layout)
+}
+
+/// One blit: the two images, then the region.
+@repr(C) @derive(Copy)
+struct SceneBlit { src: u64, dst: u64, r#region: vk.ImageBlit }
+@target(os: "windows")
+@c_fn("bb_gpu_scene_blit")
+pub fn scene_blit_c(cmd: u64, data: u64) {
+    // Nearest keeps depth and stencil as they are and needs no linear filter for integer formats. The upscaler makes
+    // the colours whole again where the scene ends.
+    provide { std.Unsafe } { provide { vk.Os } {
+        vk.cmd_blit_image(cmd, guest.r64(data), vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, guest.r64(data + 8), vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, data + 16, vk.FILTER_NEAREST)
+    } }
+}
+
+/// Which way a copy goes: what the image it reads and the one it writes need.
+@derive(Copy)
+struct SceneUse { layout: u32, stages: u64, access: u64 }
+
+/// Between the proxy and the native image, either way.
+@cold fn scene_copy(this: u64, proxy: u64, original: u64, to_native: bool) needs { MotionSys } {
+    let scheduler = guest.r64(this + SCENE_SCHEDULER)
+    let runtime = guest.r64(this + SCENE_RUNTIME)
+    let info = original + IMAGE_INFO
+    let level = guest.r32(proxy + PROXY_LEVEL)
+    let aspects = guest.r32(original + IMAGE_ASPECT_MASK)
+    let width = guest.r32(info + INFO_SIZE_WIDTH)
+    let height = guest.r32(info + INFO_SIZE_HEIGHT)
+    guest.w8(this + SCENE_COPYING, 1)
+    MotionHost.end_rendering(scheduler)
+    let mark = MOTION_SCENE_ROOM + 0xff0
+    MotionHost.mark(runtime, mark, original, if to_native { 1 } else { 0 })
+    if guest.r8(this + SCENE_DEBUG) != 0 {
+        guest.say("Scene ${if to_native { "resolve" } else { "fill" }}: ${motion_format_name(guest.r32(info + INFO_PIXEL_FORMAT))} ${width}x$height level $level")
+    }
+    let small = guest.r64(proxy + PROXY_IMAGE + UNIQUE_IMAGE_IMAGE)
+    let native = guest.r64(guest.r64(original + IMAGE_BACKING) + BACKING_IMAGE + UNIQUE_IMAGE_IMAGE)
+    let src = if to_native { small } else { native }
+    let dst = if to_native { native } else { small }
+    let extent = vk.get<vk.Extent3D>(proxy + PROXY_IMAGE + IMAGE_CI_EXTENT)
+    let draws = scene_by_shader(this, original)
+    let transfer = vk.PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+    let reads = if draws { SceneUse { layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, stages: vk.PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, access: vk.ACCESS_2_SHADER_SAMPLED_READ_BIT } }
+        else { SceneUse { layout: vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stages: transfer, access: vk.ACCESS_2_TRANSFER_READ_BIT } }
+    let writes = if draws {
+        SceneUse {
+            layout: vk.IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            stages: vk.PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | vk.PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT
+            access: vk.ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | vk.ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+        }
+    } else { SceneUse { layout: vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, stages: transfer, access: vk.ACCESS_2_TRANSFER_WRITE_BIT } }
+    let outer = if to_native { writes } else { reads }
+    let inner = if to_native { reads } else { writes }
+    MotionHost.transit(runtime, original, outer.layout, outer.stages, outer.access, if draws { -1 } else { level.to_i32() })
+    MotionHost.flush_barriers(runtime)
+    scene_transition(this, proxy, aspects, inner.layout, inner.stages, inner.access)
+    if draws {
+        if to_native { scene_resample(this, src, dst, original, width, height) } else { scene_resample(this, src, dst, original, extent.width, extent.height) }
+    } else {
+        let large = vk.Offset3D { x: scene_halved(width, level).to_i32(), y: scene_halved(height, level).to_i32(), z: 1 }
+        let reduced = vk.Offset3D { x: extent.width.to_i32(), y: extent.height.to_i32(), z: 1 }
+        for aspect in [vk.IMAGE_ASPECT_COLOR_BIT, vk.IMAGE_ASPECT_DEPTH_BIT, vk.IMAGE_ASPECT_STENCIL_BIT] {
+            if aspects & aspect == 0 { continue }
+            let r = MotionRoom { at: MOTION_SCENE_ROOM }
+            let blit = r.put(SceneBlit { src: src, dst: dst, r#region: vk.ImageBlit {
+                src_subresource: vk.ImageSubresourceLayers { aspect_mask: aspect, mip_level: if to_native { 0 } else { level }, layer_count: 1 }
+                src_offsets: [vk.Offset3D {}, if to_native { reduced } else { large }]
+                dst_subresource: vk.ImageSubresourceLayers { aspect_mask: aspect, mip_level: if to_native { level } else { 0 }, layer_count: 1 }
+                dst_offsets: [vk.Offset3D {}, if to_native { large } else { reduced }]
+            } })
+            MotionHost.record(scheduler, MotionOwn.blit().raw(), blit, std.mem.size_of<SceneBlit>())
+        }
+    }
+    if to_native { scene_proxy_resolved(proxy + PROXY_STATE) } else { scene_proxy_filled(proxy + PROXY_STATE) }
+    guest.w8(this + SCENE_COPYING, 0)
+    MotionHost.unmark(mark)
+}
+
+/// One resampling draw. In the recorded command, room for the structures it needs follows.
+@repr(C) @derive(Copy)
+struct SceneDraw { target: u64, depth: u64, stencil: u64, pipeline: u64, layout: u64, width: u32, height: u32, bits: u32, unused: u32 = 0 }
+const SCENE_DRAW_BYTES: u64 = 1024
+
+priv fn scene_aspect_view(image: u64, format: u32, aspect: u32, usage: u32) -> u64 needs { MotionSys } {
+    let r = MotionRoom { at: SCENE_ROOM_2 }
+    let uses = r.put(vk.ImageViewUsageCreateInfo { usage: usage })
+    motion_view(vk.ImageViewCreateInfo { p_next: uses, image: image, view_type: vk.IMAGE_VIEW_TYPE_2D, format: format, subresource_range: motion_whole(aspect) }, r.at)
+}
+
+@cold priv fn scene_resample(this: u64, src: u64, dst: u64, original: u64, width: u32, height: u32) needs { MotionSys } {
+    let scheduler = guest.r64(this + SCENE_SCHEDULER)
+    let format = scene_format(original)
+    let aspects = guest.r32(original + IMAGE_ASPECT_MASK)
+    let stencil = aspects & vk.IMAGE_ASPECT_STENCIL_BIT != 0
+    let depth_view = scene_aspect_view(src, format, vk.IMAGE_ASPECT_DEPTH_BIT, vk.IMAGE_USAGE_SAMPLED_BIT)
+    let stencil_view = if stencil { scene_aspect_view(src, format, vk.IMAGE_ASPECT_STENCIL_BIT, vk.IMAGE_USAGE_SAMPLED_BIT) } else { 0 }
+    let target_view = scene_aspect_view(dst, format, aspects, vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
+    MotionHost.defer(scheduler, MotionOwn.drop_views().raw(), depth_view, stencil_view, target_view)
+    let pipeline = scene_resampler(this, format, stencil)
+    let r = MotionRoom { at: MOTION_SCENE_ROOM }
+    let draw = r.put(SceneDraw {
+        target: target_view, depth: depth_view, stencil: stencil_view, pipeline: pipeline
+        layout: guest.r64(this + SCENE_RESAMPLE_LAYOUT + HANDLE_AT), width: width, height: height
+        bits: if stencil && guest.r64(this + SCENE_DEPTH_STENCIL_FRAG + HANDLE_AT) == 0 { 1 } else { 0 }
+    })
+    MotionHost.record(scheduler, MotionOwn.resample().raw(), draw, SCENE_DRAW_BYTES)
+    // The game's pipelines need their dynamic state again after this one.
+    MotionHost.dynamic_state_changed(scheduler)
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_scene_resample")
+pub fn scene_resample_c(cmd: u64, data: u64) {
+    provide { std.Unsafe } { provide { vk.Os } {
+        let d = vk.get<SceneDraw>(data)
+        let r = MotionRoom { at: data + std.mem.size_of<SceneDraw>() }
+        let attachment = vk.RenderingAttachmentInfo { image_view: d.target, image_layout: vk.IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, load_op: vk.ATTACHMENT_LOAD_OP_DONT_CARE, store_op: vk.ATTACHMENT_STORE_OP_STORE }
+        let depth = r.put(attachment)
+        // Cleared to 0 when its bits are drawn one by one.
+        if d.bits != 0 { attachment.load_op = vk.ATTACHMENT_LOAD_OP_CLEAR }
+        let stencil = if d.stencil != 0 { r.put(attachment) } else { 0 }
+        let area = vk.Rect2D { extent: vk.Extent2D { width: d.width, height: d.height } }
+        vk.cmd_begin_rendering(cmd, r.put(vk.RenderingInfo { render_area: area, layer_count: 1, p_depth_attachment: depth, p_stencil_attachment: stencil }))
+        let depth_info = r.put(vk.DescriptorImageInfo { image_view: d.depth, image_layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL })
+        let stencil_info = r.put(vk.DescriptorImageInfo { image_view: d.stencil, image_layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL })
+        let kind = vk.DESCRIPTOR_TYPE_SAMPLED_IMAGE
+        let writes = r.put([
+            vk.WriteDescriptorSet { dst_binding: 0, descriptor_count: 1, descriptor_type: kind, p_image_info: depth_info }
+            vk.WriteDescriptorSet { dst_binding: 1, descriptor_count: 1, descriptor_type: kind, p_image_info: stencil_info }
+        ])
+        vk.cmd_push_descriptor_set(cmd, vk.PIPELINE_BIND_POINT_GRAPHICS, d.layout, 0, if d.stencil != 0 { 2 } else { 1 }, writes)
+        vk.cmd_bind_pipeline(cmd, vk.PIPELINE_BIND_POINT_GRAPHICS, d.pipeline)
+        vk.cmd_set_viewport_with_count(cmd, 1, r.put(vk.Viewport { width: d.width.to_f32(), height: d.height.to_f32(), max_depth: 1.0 }))
+        vk.cmd_set_scissor_with_count(cmd, 1, r.put(area))
+        if d.bits != 0 {
+            // The depth first, then each bit of the stencil without VK_EXT_shader_stencil_export: the shader discards
+            // where the bit is not set.
+            let bit_at = r.put(0u32)
+            for bit in [0u32, 1, 2, 4, 8, 16, 32, 64, 128] {
+                guest.w32(bit_at, bit)
+                vk.cmd_push_constants(cmd, d.layout, vk.SHADER_STAGE_FRAGMENT_BIT, 0, 4, bit_at)
+                vk.cmd_set_stencil_write_mask(cmd, vk.STENCIL_FACE_FRONT_AND_BACK, bit)
+                vk.cmd_set_stencil_reference(cmd, vk.STENCIL_FACE_FRONT_AND_BACK, bit)
+                vk.cmd_draw(cmd, 3, 1, 0, 0)
+            }
+        } else { vk.cmd_draw(cmd, 3, 1, 0, 0) }
+        vk.cmd_end_rendering(cmd)
+    } }
+}
+
+/// The pipeline that resamples a depth format, made at its first use.
+@cold priv fn scene_resampler(this: u64, format: u32, stencil: bool) -> u64 needs { MotionSys } {
+    let with: u32 = if stencil { 1 } else { 0 }
+    let list = guest.r64(this + RESAMPLERS)
+    for i in 0..guest.r64(this + RESAMPLERS + LIST_COUNT) {
+        if guest.r32(list + i * 16) == format && guest.r32(list + i * 16 + 4) == with { return guest.r64(list + i * 16 + 8) }
+    }
+    let export = guest.r64(this + SCENE_DEPTH_STENCIL_FRAG + HANDLE_AT)
+    let bits = stencil && export == 0
+    let frag = if bits { guest.r64(this + SCENE_STENCIL_BITS_FRAG + HANDLE_AT) } else if stencil { export } else { guest.r64(this + SCENE_DEPTH_FRAG + HANDLE_AT) }
+    let r = MotionRoom { at: SCENE_ROOM_2 }
+    let name = r.put(0x6e_6961_6du64) // "main"
+    // The exported value replaces the reference.
+    let op = vk.StencilOpState { fail_op: vk.STENCIL_OP_REPLACE, pass_op: vk.STENCIL_OP_REPLACE, depth_fail_op: vk.STENCIL_OP_REPLACE, compare_op: vk.COMPARE_OP_ALWAYS, compare_mask: 0xff, write_mask: 0xff }
+    let depth = r.put(vk.PipelineDepthStencilStateCreateInfo { depth_test_enable: 1, depth_write_enable: 1, depth_compare_op: vk.COMPARE_OP_ALWAYS, stencil_test_enable: with, front: op, back: op })
+    let states = r.put([DYNAMIC_VIEWPORT_WITH_COUNT, DYNAMIC_SCISSOR_WITH_COUNT, DYNAMIC_STENCIL_WRITE_MASK, DYNAMIC_STENCIL_REFERENCE])
+    let dynamic = r.put(vk.PipelineDynamicStateCreateInfo { dynamic_state_count: if bits { 4 } else { 2 }, p_dynamic_states: states })
+    let stages = r.put([
+        vk.PipelineShaderStageCreateInfo { stage: vk.SHADER_STAGE_VERTEX_BIT, r#module: guest.r64(this + SCENE_FS_TRI_VERT + HANDLE_AT), p_name: name }
+        vk.PipelineShaderStageCreateInfo { stage: vk.SHADER_STAGE_FRAGMENT_BIT, r#module: frag, p_name: name }
+    ])
+    let rendering = r.put(vk.PipelineRenderingCreateInfo { depth_attachment_format: format, stencil_attachment_format: if stencil { format } else { 0 } })
+    let vertex = r.put(vk.PipelineVertexInputStateCreateInfo {})
+    let assembly = r.put(vk.PipelineInputAssemblyStateCreateInfo { topology: vk.PRIMITIVE_TOPOLOGY_TRIANGLE_LIST })
+    let viewport = r.put(vk.PipelineViewportStateCreateInfo {})
+    let raster = r.put(vk.PipelineRasterizationStateCreateInfo { line_width: 1.0 })
+    let samples = r.put(vk.PipelineMultisampleStateCreateInfo { rasterization_samples: vk.SAMPLE_COUNT_1_BIT })
+    let blend = r.put(vk.PipelineColorBlendStateCreateInfo {})
+    let info = r.put(vk.GraphicsPipelineCreateInfo {
+        p_next: rendering, stage_count: 2, p_stages: stages, p_vertex_input_state: vertex, p_input_assembly_state: assembly, p_viewport_state: viewport
+        p_rasterization_state: raster, p_multisample_state: samples, p_depth_stencil_state: depth, p_color_blend_state: blend, p_dynamic_state: dynamic
+        layout: guest.r64(this + SCENE_RESAMPLE_LAYOUT + HANDLE_AT)
+    })
+    let e = scene_append(this + RESAMPLERS, 16)
+    guest.w32(e, format)
+    guest.w32(e + 4, with)
+    vk.check(vk.create_graphics_pipelines(device(), 0, 1, info, 0, e + 8), "graphics pipeline")
+    guest.r64(e + 8)
+}
+
+priv fn scene_module(this: u64, code: u64, at: u64) needs { MotionSys } {
+    motion_module(guest.r64(code), guest.r64(code + 8), SCENE_ROOM_2)
+    guest.w64(this + at + HANDLE_AT, guest.r64(SCENE_ROOM_2))
+}
+
+/// `code`: the SPIR-V of the fullscreen triangle, of the depth's resampler, of the one with stencil export and of the
+/// one without, as address and bytes each.
+fn scene_open(this: u64, code: u64, stencil_export: bool) needs { MotionSys } {
+    motion_open()
+    let forced = (guest.env("BB_SCENE_STENCIL_BITS") ?? "").starts_with("1")
+    guest.w8(this + SCENE_FORCE_STENCIL_BITS, if forced { 1 } else { 0 })
+    guest.w8(SCENE_STENCIL_EXPORT, if stencil_export { 1 } else { 0 })
+    // Containers that C++ has made; nothing is in them.
+    for list in [PROXIES, OTHER_FORMATS, RESAMPLERS] { let _ = guest.Kernel.fill(this + list, 0, LIST_BYTES) }
+    scene_module(this, code, SCENE_FS_TRI_VERT)
+    scene_module(this, code + 16, SCENE_DEPTH_FRAG)
+    if stencil_export && !forced { scene_module(this, code + 32, SCENE_DEPTH_STENCIL_FRAG) } else { scene_module(this, code + 48, SCENE_STENCIL_BITS_FRAG) }
+    motion_layout([vk.DESCRIPTOR_TYPE_SAMPLED_IMAGE, vk.DESCRIPTOR_TYPE_SAMPLED_IMAGE], vk.SHADER_STAGE_FRAGMENT_BIT, 4,
+        this + SCENE_RESAMPLE_SET_LAYOUT + HANDLE_AT, this + SCENE_RESAMPLE_LAYOUT + HANDLE_AT, SCENE_ROOM_2)
+}
+
+fn scene_close(this: u64) needs { MotionSys } {
+    MotionHost.finish(guest.r64(this + SCENE_SCHEDULER), MOTION_SITE_SCENE_CLOSE)
+    for i in 0..guest.r64(this + RESAMPLERS + LIST_COUNT) { motion_drop_pipeline(guest.r64(this + RESAMPLERS) + i * 16 + 8) }
+    scene_forget(this + RESAMPLERS)
+    scene_forget(this + OTHER_FORMATS)
+    motion_drop_pipeline_layout(this + SCENE_RESAMPLE_LAYOUT + HANDLE_AT)
+    motion_drop_set_layout(this + SCENE_RESAMPLE_SET_LAYOUT + HANDLE_AT)
+    for at in [SCENE_FS_TRI_VERT, SCENE_DEPTH_FRAG, SCENE_DEPTH_STENCIL_FRAG, SCENE_STENCIL_BITS_FRAG] { motion_drop_module(this + at + HANDLE_AT) }
+    scene_clear(this)
+}
+
+/// A new proxy for one level of `original`. Without memory, unused textures go and it is tried again.
+@cold priv fn scene_make(this: u64, id: u32, original: u64, level: u32) -> u64 needs { MotionSys } {
+    let proxy = guest.Kernel.calloc(1, PROXY_BYTES)
+    if proxy == 0 { guest.halt("no memory for the scene's targets") }
+    let uid = guest.r64(original + IMAGE_IMAGE_UID)
+    guest.w32(proxy + PROXY_SOURCE, id)
+    guest.w32(proxy + PROXY_LEVEL, level)
+    guest.w64(proxy + PROXY_UID, uid)
+    guest.w64(proxy + PROXY_IMAGE + UNIQUE_IMAGE_DEVICE, device())
+    guest.w64(proxy + PROXY_IMAGE + UNIQUE_IMAGE_ALLOCATOR, allocator())
+    let size = scene_proxy_size(this, original, level)
+    let info = vk.get<vk.ImageCreateInfo>(guest.r64(original + IMAGE_BACKING) + BACKING_IMAGE + UNIQUE_IMAGE_IMAGE_CI)
+    info.p_next = 0
+    info.extent = vk.Extent3D { width: size.width, height: size.height, depth: 1 }
+    info.mip_levels = 1
+    let r = MotionRoom { at: SCENE_ROOM_2 }
+    let at = r.put(info)
+    if MotionHost.image_create(proxy + PROXY_IMAGE, at, 0) == 0 {
+        let freed: u64 = 0
+        let created = false
+        for want in [64u64 << 20, 256 << 20, 1024 << 20] {
+            freed += MotionHost.reclaim(this, want)
+            created = MotionHost.image_create(proxy + PROXY_IMAGE, at, 0) != 0
+            if created { break }
+        }
+        guest.say("GPU: video memory full: ${freed >> 20} MiB of unused textures freed for a ${size.width}x${size.height} scene target${if created { "" } else { ", not enough" }}")
+        if !created { guest.halt("Failed allocating image with error ErrorOutOfDeviceMemory") }
+    }
+    scene_insert(this, scene_key(uid, level), proxy)
+    MotionHost.track(this, uid)
+    proxy
+}
+
+/// The proxy of a key if it was one of the last, else 0. A draw has up to six targets, mostly those of the draw before.
+@inline fn scene_recent(this: u64, key: u64) -> u64 needs { std.Unsafe } {
+    let at = this + SCENE_RECENT
+    let end = at + RECENT * 16
+    while at != end && (guest.r64(at) != key || guest.r64(at + 8) == 0) { at += 16 }
+    if at != end { guest.r64(at + 8) } else { 0 }
+}
+
+/// The proxy of one level, with the image's current content.
+@inline fn scene_get(this: u64, id: u32, original: u64, level: u32) -> u64 needs { MotionSys } {
+    let key = scene_key(guest.r64(original + IMAGE_IMAGE_UID), level)
+    let proxy = scene_recent(this, key)
+    if proxy == 0 { proxy = scene_get_new(this, id, original, level, key) }
+    if !scene_proxy_valid(proxy + PROXY_STATE) { scene_copy(this, proxy, original, false) }
+    proxy
+}
+@cold priv fn scene_get_new(this: u64, id: u32, original: u64, level: u32, key: u64) -> u64 needs { MotionSys } {
+    let proxy = scene_find(this, key)
+    guest.w8(original + IMAGE_SCENE_PROXY, 1)
+    if proxy == 0 { proxy = scene_make(this, id, original, level) }
+    let next = guest.r32(this + SCENE_RECENT_NEXT)
+    let at = this + SCENE_RECENT + (next % RECENT.to_u32()).to_u64() * 16
+    guest.w32(this + SCENE_RECENT_NEXT, (next + 1) % RECENT.to_u32())
+    guest.w64(at, key)
+    guest.w64(at + 8, proxy)
+    proxy
+}
+
+/// The proxy's view for `info`, as if that said `storage`; 0 when there is none yet.
+@inline fn scene_view_known(proxy: u64, info: u64, storage: bool) -> u64 needs { std.Unsafe } {
+    let kind: u8 = if storage { 1 } else { 0 }
+    let v = guest.r64(proxy + PROXY_VIEWS)
+    let end = v + guest.r64(proxy + PROXY_VIEWS + LIST_COUNT) * PROXY_VIEW_BYTES
+    while v != end {
+        if guest.r64(v + 8) == guest.r64(info + 8) && guest.r64(v + 16) == guest.r64(info + 16) && guest.r64(v + 24) == guest.r64(info + 24)
+            && guest.r64(v + 32) == guest.r64(info + 32) && guest.r64(v + 40) == guest.r64(info + 40) && guest.r64(v) == guest.r64(info)
+            && guest.r8(v + VIEW_IS_STORAGE) == kind { return guest.r64(v + VIEW_BYTES) }
+        v += PROXY_VIEW_BYTES
+    }
+    0
+}
+@inline fn scene_view(proxy: u64, original: u64, info: u64, storage: bool) -> u64 needs { MotionSys } {
+    let known = scene_view_known(proxy, info, storage)
+    if known != 0 { known } else { scene_view_new(proxy, original, info, if storage { 1 } else { 0 }) }
+}
+@cold priv fn scene_view_new(proxy: u64, original: u64, info: u64, kind: u8) -> u64 needs { MotionSys } {
+    let depth = scene_is_depth(original)
+    // Attachments show the stencil too, samples of a depth image only the depth.
+    let aspect = if !depth { vk.IMAGE_ASPECT_COLOR_BIT } else if kind != 0 { guest.r32(original + IMAGE_ASPECT_MASK) } else { vk.IMAGE_ASPECT_DEPTH_BIT }
+    let view = motion_view(vk.ImageViewCreateInfo {
+        image: guest.r64(proxy + PROXY_IMAGE + UNIQUE_IMAGE_IMAGE), view_type: vk.IMAGE_VIEW_TYPE_2D
+        format: if depth { scene_format(original) } else { guest.r32(info + VIEW_FORMAT) }
+        components: vk.get<vk.ComponentMapping>(info + VIEW_MAPPING), subresource_range: motion_whole(aspect)
+    }, SCENE_ROOM_2)
+    let v = scene_append(proxy + PROXY_VIEWS, PROXY_VIEW_BYTES)
+    let _ = guest.Kernel.copy(v, info, VIEW_BYTES)
+    guest.w8(v + VIEW_IS_STORAGE, kind)
+    guest.w64(v + VIEW_BYTES, view)
+    view
+}
+
+/// What SceneTargets::Target has: image, view, layout, usage.
+priv fn scene_target(out: u64, proxy: u64, view: u64) needs { std.Unsafe } {
+    guest.w64(out, guest.r64(proxy + PROXY_IMAGE + UNIQUE_IMAGE_IMAGE))
+    guest.w64(out + 8, view)
+    guest.w32(out + 16, guest.r32(proxy + PROXY_LAYOUT))
+    guest.w32(out + 20, guest.r32(proxy + PROXY_IMAGE + IMAGE_CI_USAGE))
+}
+
+/// `scene_attachment` when nothing is to be done for it, as mostly. False: ask that.
+fn scene_attached(this: u64, original: u64, info: u64, out: u64) -> bool needs { std.Unsafe } {
+    let proxy = scene_recent(this, scene_key(guest.r64(original + IMAGE_IMAGE_UID), guest.r32(info + VIEW_RANGE_BASE_LEVEL)))
+    if proxy == 0 || !scene_proxy_valid(proxy + PROXY_STATE) { return false }
+    if guest.r32(proxy + PROXY_LAYOUT) != (if scene_is_depth(original) { vk.IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL } else { vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL }) { return false }
+    let view = scene_view_known(proxy, info, true)
+    if view == 0 { return false }
+    scene_proxy_written(proxy + PROXY_STATE)
+    scene_target(out, proxy, view)
+    true
+}
+
+/// The proxy to draw into.
+fn scene_attachment(this: u64, id: u32, original: u64, info: u64, out: u64) needs { MotionSys } {
+    let proxy = scene_get(this, id, original, guest.r32(info + VIEW_RANGE_BASE_LEVEL))
+    let depth = scene_is_depth(original)
+    let layout = if depth { vk.IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL } else { vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL }
+    // Draws that follow each other stay in one render pass.
+    if guest.r32(proxy + PROXY_LAYOUT) != layout {
+        let stages = if depth { vk.PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | vk.PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT } else { vk.PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT }
+        let access = if depth { vk.ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | vk.ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT } else { vk.ACCESS_2_COLOR_ATTACHMENT_READ_BIT | vk.ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT }
+        scene_transition(this, proxy, guest.r32(original + IMAGE_ASPECT_MASK), layout, stages, access)
+    }
+    scene_proxy_written(proxy + PROXY_STATE)
+    scene_target(out, proxy, scene_view(proxy, original, info, true))
+}
+
+fn scene_read(this: u64, id: u32, original: u64, info: u64, stages: u64, access: u64, out: u64) needs { MotionSys } {
+    let proxy = scene_get(this, id, original, 0)
+    scene_transition(this, proxy, guest.r32(original + IMAGE_ASPECT_MASK), vk.IMAGE_LAYOUT_GENERAL, stages, access)
+    scene_target(out, proxy, scene_view(proxy, original, info, guest.r8(info + VIEW_IS_STORAGE) != 0))
+}
+
+/// The proxy that has the image's current content for sampling these levels, or 0. Mipmapped targets have a proxy for
+/// each level, so only a view of one level can use them.
+fn scene_current(this: u64, image: u64, level: u32, levels: u32) -> u64 needs { std.Unsafe } {
+    if guest.r8(this + SCENE_COPYING) != 0 || guest.r8(image + IMAGE_SCENE_PROXY) == 0 || scene_is_depth(image) || levels != 1 { return 0 }
+    let proxy = scene_find(this, scene_key(guest.r64(image + IMAGE_IMAGE_UID), level))
+    if proxy == 0 || !scene_proxy_valid(proxy + PROXY_STATE) { 0 } else { proxy }
+}
+
+/// `scene_sample`: 0 for the native image, 1 for a proxy that is ready, 2 when that is to be asked.
+fn scene_sampled(this: u64, image: u64, info: u64, out: u64) -> u32 needs { std.Unsafe } {
+    let proxy = scene_current(this, image, guest.r32(info + VIEW_RANGE_BASE_LEVEL), guest.r32(info + VIEW_RANGE_EXTENT_LEVELS))
+    if proxy == 0 { return 0 }
+    let view = scene_view_known(proxy, info, guest.r8(info + VIEW_IS_STORAGE) != 0)
+    if view == 0 || guest.r32(proxy + PROXY_LAYOUT) != vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL { return 2 }
+    scene_target(out, proxy, view)
+    1
+}
+
+/// Brings a proxy into the layout for sampling.
+priv fn scene_to_sample(this: u64, proxy: u64, image: u64) needs { MotionSys } {
+    if guest.r32(proxy + PROXY_LAYOUT) == vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL { return }
+    scene_transition(this, proxy, guest.r32(image + IMAGE_ASPECT_MASK), vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        vk.PIPELINE_STAGE_2_VERTEX_SHADER_BIT | vk.PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, vk.ACCESS_2_SHADER_SAMPLED_READ_BIT)
+}
+
+fn scene_sample(this: u64, image: u64, info: u64, out: u64) -> bool needs { MotionSys } {
+    let proxy = scene_current(this, image, guest.r32(info + VIEW_RANGE_BASE_LEVEL), guest.r32(info + VIEW_RANGE_EXTENT_LEVELS))
+    if proxy == 0 { return false }
+    scene_to_sample(this, proxy, image)
+    scene_target(out, proxy, scene_view(proxy, image, info, guest.r8(info + VIEW_IS_STORAGE) != 0))
+    true
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_scene_open")
+pub fn scene_open_c(this: u64, code: u64, stencil_export: u32) { provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { scene_open(this, code, stencil_export != 0) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_scene_close")
+pub fn scene_close_c(this: u64) { provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { scene_close(this) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_scene_eligible")
+pub fn scene_eligible_c(this: u64, image: u64) -> u32 { provide { std.Unsafe } { provide { vk.Os } { if scene_eligible(this, image) { 1 } else { 0 } } } }
+/// Width, and height above it.
+@target(os: "windows")
+@c_fn("bb_gpu_scene_proxy_size")
+pub fn scene_proxy_size_c(this: u64, image: u64, level: u32) -> u64 {
+    provide { std.Unsafe } { let s = scene_proxy_size(this, image, level); s.width.to_u64() | (s.height.to_u64() << 32) }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_scene_set_size")
+pub fn scene_set_size_c(this: u64, width: u32, height: u32) -> u32 {
+    provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { if scene_set_size(this, width, height) { 1 } else { 0 } } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_scene_resolve_all")
+pub fn scene_resolve_all_c(this: u64) { provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { scene_resolve_all(this) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_scene_native")
+pub fn scene_native_c(this: u64, image: u64, access: u64) { provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { scene_native(this, image, access) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_scene_attachment")
+pub fn scene_attachment_c(this: u64, id: u32, original: u64, info: u64, out: u64) {
+    provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { scene_attachment(this, id, original, info, out) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_scene_attached")
+pub fn scene_attached_c(this: u64, original: u64, info: u64, out: u64) -> u32 { provide { std.Unsafe } { if scene_attached(this, original, info, out) { 1 } else { 0 } } }
+@target(os: "windows")
+@c_fn("bb_gpu_scene_sampled")
+pub fn scene_sampled_c(this: u64, image: u64, info: u64, out: u64) -> u32 { provide { std.Unsafe } { scene_sampled(this, image, info, out) } }
+@target(os: "windows")
+@c_fn("bb_gpu_scene_read")
+pub fn scene_read_c(this: u64, id: u32, original: u64, info: u64, stages: u64, access: u64, out: u64) {
+    provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { scene_read(this, id, original, info, stages, access, out) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_scene_current")
+pub fn scene_current_c(this: u64, image: u64, level: u32, levels: u32) -> u32 { provide { std.Unsafe } { if scene_current(this, image, level, levels) != 0 { 1 } else { 0 } } }
+/// For a view of the proxy that the caller still has: the layout to sample it in.
+@target(os: "windows")
+@c_fn("bb_gpu_scene_prepare")
+pub fn scene_prepare_c(this: u64, image: u64, level: u32) -> u32 {
+    provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } {
+        let proxy = scene_find(this, scene_key(guest.r64(image + IMAGE_IMAGE_UID), level))
+        if proxy != 0 { scene_to_sample(this, proxy, image) }
+        vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_scene_sample")
+pub fn scene_sample_c(this: u64, image: u64, info: u64, out: u64) -> u32 {
+    provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { if scene_sample(this, image, info, out) { 1 } else { 0 } } }
+}

@@ -19,6 +19,8 @@ const HANG_LONG: u64 = HANG + 32
 const HANG_IMAGE: u64 = HANG + 40
 const HANG_IMAGE_SIZE: u64 = HANG + 48
 const HANG_STARTED: u64 = HANG + 56
+/// The last WAIT_REG_MEM that the GPU thread looked at: its queue + 1 (0: none yet), then the packet's words 1 to 5.
+const HANG_WAIT: u64 = HANG + 64
 const HANG_PROCESS: u64 = 0xffff_ffff_ffff_ffff
 
 @target(os: "windows")
@@ -105,6 +107,7 @@ priv fn hang_two(v: u16) -> str { if v < 10 { "0$v" } else { "$v" } }
     let shown = guest.load64(HANG_LAST)
     let quiet = hang_seconds(hang_ticks() - shown)
     let text = "${t[0]}-${hang_two(t[1])}-${hang_two(t[3])} ${hang_two(t[4])}:${hang_two(t[5])}:${hang_two(t[6])} $reason; ${guest.r64(HANG_FLIPS)} frames shown, the last ${hang_fixed(quiet, 1)} s ago; eboot at 0x${std.text.fmt_hex_u64(guest.r64(HANG_IMAGE), 1)}\n"
+    text.push(hang_wait())
     text.push(hang_threads(guest.r64(HANG_IMAGE), guest.r64(HANG_IMAGE_SIZE)))
     // GENERIC_WRITE, others may read and write, CREATE_ALWAYS
     let file = HangOs.create(guest.wide("$folder/$name"), 0x4000_0000, 3, 0, 2, 0x80, 0)
@@ -167,6 +170,36 @@ pub fn hang_watch(_arg: u64) -> u32 {
         }
     } }
     0
+}
+
+/// The GPU thread looks whether the wait of `packet` is over.
+@inline pub fn hang_note_wait(queue: u32, packet: u64) needs { std.Unsafe } {
+    guest.w64(HANG_WAIT + 8, guest.r64(packet + 4))
+    guest.w64(HANG_WAIT + 16, guest.r64(packet + 12))
+    guest.w32(HANG_WAIT + 24, guest.r32(packet + 20))
+    guest.w32(HANG_WAIT, queue + 1)
+}
+
+/// What the GPU last waited for and what is there now, a line; empty without a wait for memory. When frames stop
+/// with a wait that is not over, the GPU thread is in it.
+pub fn hang_wait() -> str needs { HangSys } {
+    let queue = guest.load32(HANG_WAIT)
+    let how = guest.r32(HANG_WAIT + 8)
+    if queue == 0 || how & 0x10 == 0 { return "" }
+    let at = (guest.r32(HANG_WAIT + 16).to_u64() << 32) | (guest.r32(HANG_WAIT + 12) & 0xffff_fffc).to_u64()
+    let want = guest.r32(HANG_WAIT + 20)
+    let mask = guest.r32(HANG_WAIT + 24)
+    let value = [0u64]
+    let got: u64 = 0
+    let known = bridge.Win.read_memory(HANG_PROCESS, at, mut value[0..1], 4, mut got) != 0
+    let v = value[0].to_u32()
+    let over = match how & 7 {
+        0 => true, 1 => v & mask < want, 2 => v & mask <= want, 3 => v & mask == want,
+        4 => v & mask != want, 5 => v & mask >= want, _ => v & mask > want,
+    }
+    let sign = ["always", "<", "<=", "==", "!=", ">=", ">", "?"][(how & 7).to_u64()]
+    let now = if known { "now 0x${std.text.fmt_hex_u64(value[0], 1)}, ${if over { "over" } else { "NOT over" }}" } else { "which cannot be read" }
+    "last GPU wait: queue ${queue - 1}, 0x${std.text.fmt_hex_u64(at, 1)} & 0x${std.text.fmt_hex_u64(mask.to_u64(), 1)} $sign 0x${std.text.fmt_hex_u64(want.to_u64(), 1)}, $now; graphics ${if gnm_held() { "held until the GPU is idle" } else { "not held" }}\n"
 }
 
 // ---- the threads ----
@@ -344,6 +377,10 @@ pub fn hang_flip_c() { provide { std.Unsafe } { provide { guest.Os, bridge.Win, 
 pub fn hang_image_c(image: u64, size: u64) { provide { std.Unsafe } { provide { guest.Os } { guest.store64(HANG_IMAGE, image); guest.store64(HANG_IMAGE_SIZE, size) } } }
 
 @target(os: "windows")
+@c_fn("bb_gpu_hang_wait")
+pub fn hang_wait_c(queue: u32, packet: u64) { provide { std.Unsafe } { hang_note_wait(queue, packet) } }
+
+@target(os: "windows")
 @c_fn("bb_gpu_process_memory")
 pub fn process_memory_c(out: u64) { provide { std.Unsafe } { provide { guest.Os, bridge.Win, HangOs } { process_memory(out) } } }
 
@@ -351,6 +388,7 @@ pub fn process_memory_c(out: u64) { provide { std.Unsafe } { provide { guest.Os,
 pub shareable extern service HangOwn {
     @c_symbol("bb_gpu_hang_flip") fn flip() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_hang_image") fn image() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_hang_wait") fn wait() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_process_memory") fn memory() -> std.ffi.CFn<u64>;
 }
 
@@ -361,6 +399,7 @@ pub fn hang_ports() -> Vec<guest.Port> needs { guest.Sys, HangOwn } {
     [
         guest.Port { name: "gpu_hang_flip", at: HangOwn.flip().raw() }
         guest.Port { name: "gpu_hang_image", at: HangOwn.image().raw() }
+        guest.Port { name: "gpu_hang_wait", at: HangOwn.wait().raw() }
         guest.Port { name: "gpu_process_memory", at: HangOwn.memory().raw() }
     ]
 }

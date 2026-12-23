@@ -5,7 +5,7 @@
 #include "pipelines.h"
 
 namespace Vulkan {
-struct CopyDoors { // DOOR_... in gpu/shader_hle.blood
+struct CopyDoors { // HLE_DOOR_... in gpu/shader_hle.blood
     u64 (*mapped)(u64 address, u64 size);                            // MemoryManager::ClampRangeSize
     u64 (*obtain)(void *r, u64 address, u32 size, u32 written, u64 *offset); // BufferCache::ObtainBuffer
     void (*copy)(void *r, u64 src, u64 dst, const void *copies, u64 count);  // Runtime::CopyBuffer

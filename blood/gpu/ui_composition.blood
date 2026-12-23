@@ -1,0 +1,102 @@
+/// How the game's UI is laid over the upscaled scene: ui_composition.h. For the rasterizer and the upscaler, once they
+/// are Blood; their C++ still has the header inlined.
+namespace gpu
+
+const UI_CANVAS: u64 = V_CAMERA + 0xff00
+
+pub const UI_BACKGROUND_NONE: u32 = 0
+pub const UI_BACKGROUND_COPY: u32 = 1
+pub const UI_BACKGROUND_TEMPORAL: u32 = 2
+
+/// What lies under the UI. It must not need the scene's depth, its camera or an upscaler that runs.
+pub fn ui_background(scaled: bool, ui_draw: bool, scene_ready: bool, fsr_active: bool) -> u32 {
+    if !scaled || !ui_draw { UI_BACKGROUND_NONE } else if scene_ready && fsr_active { UI_BACKGROUND_TEMPORAL } else { UI_BACKGROUND_COPY }
+}
+
+/// `WIDTHxHEIGHT` as C's sscanf reads "%ux%u", without what is 0.
+pub fn ui_canvas_read(text: str) -> Option<(u32, u32)> {
+    let b = std.bytes.of_str(text)
+    let at = 0u64
+    let w = ui_number(b, mut at) ?? 0
+    if at >= b.len() || b[at] != 'x' { return .None }
+    at += 1
+    let h = ui_number(b, mut at) ?? 0
+    if w == 0 || h == 0 { .None } else { .Some((w, h)) }
+}
+@overflow(wrap) priv fn ui_number(b: [u8], mut at: u64) -> Option<u32> {
+    while at < b.len() && (b[at] == 32 || b[at] >= 9 && b[at] <= 13) { at += 1 }
+    let minus = at < b.len() && b[at] == '-'
+    if at < b.len() && (b[at] == '-' || b[at] == '+') { at += 1 }
+    let from = at
+    let v = 0u32
+    while at < b.len() && b[at] >= '0' && b[at] <= '9' { v = v * 10 + (b[at] - '0').to_u32(); at += 1 }
+    if at == from { .None } else { .Some(if minus { 0 - v } else { v }) }
+}
+
+/// The game's UI coordinates: 1920x1080, or wider for ultrawide outputs (BB_UI_RES).
+pub fn ui_canvas() -> (u32, u32) needs { guest.Sys } {
+    if guest.r32(UI_CANVAS + 4) == 0 {
+        let c = ui_canvas_read(guest.env("BB_UI_RES") ?? "") ?? (1920u32, 1080u32)
+        guest.w32(UI_CANVAS, c.0)
+        guest.store32(UI_CANVAS + 4, c.1)
+    }
+    (guest.r32(UI_CANVAS), guest.r32(UI_CANVAS + 4))
+}
+
+@inline priv fn ui_size(v: f32) -> f32 { std.f32.abs(v) }
+fn ui_viewport_is(width: f32, height: f32, target_width: f32, target_height: f32) -> bool {
+    ui_size(ui_size(width) - target_width) < 0.5 && ui_size(ui_size(height) - target_height) < 0.5
+}
+
+/// The UI's viewport has the output's size, larger than the 1920x1080 stage both ways, and Scaleform draws the stage
+/// scaled up to it: text and shapes for the output's pixels.
+pub fn ui_stage_scale() -> f32 needs { guest.Sys } {
+    let c = ui_canvas()
+    let x = c.0.to_f32() / 1920.0
+    let y = c.1.to_f32() / 1080.0
+    let least = if y < x { y } else { x }
+    if least > 1.0 { least } else { 1.0 }
+}
+pub fn ui_sharp() -> bool needs { guest.Sys } { ui_stage_scale() > 1.0 }
+
+/// A UI movie's viewport: the UI's, and with sharp UI also the stage's own 1920x1080.
+pub fn ui_native_viewport(width: f32, height: f32) -> bool needs { guest.Sys } {
+    let c = ui_canvas()
+    ui_viewport_is(width, height, c.0.to_f32(), c.1.to_f32()) || ui_sharp() && ui_viewport_is(width, height, 1920.0, 1080.0)
+}
+
+/// Scaleform's shaders, the first stencil pass and the title menu's highlight included. The viewport alone would also
+/// match every fullscreen pass at 1080p.
+pub fn ui_movie_shader(hash: u64) -> bool {
+    match hash {
+        0x34e8a281 | 0x81d336ce | 0x09957251 | 0x24042a9b | 0xa400228b | 0xbb4d5f8c | 0xe94b5b06 | 0x9951d199 | 0x44072322 | 0xa334a845 => true,
+        _ => false,
+    }
+}
+
+pub fn ui_scale(guest_width: u32, guest_height: u32, output_width: u32, output_height: u32, native_coordinates: bool) -> (f32, f32) needs { guest.Sys } {
+    let from = if native_coordinates { ui_canvas() } else { (guest_width, guest_height) }
+    (output_width.to_f32() / from.0.to_f32(), output_height.to_f32() / from.1.to_f32())
+}
+
+/// The scale of one draw into a UI pass's image of the output's size, from its viewport as the registers have it.
+/// Without sharp UI the UI's viewport and window space are in UI coordinates, all else in the guest target's pixels.
+/// With it, the stage's own viewport is scaled up; one inside the UI's (an icon's rectangle) and window space are in
+/// the UI's pixels; only one over the whole guest target is in the target's.
+pub fn ui_draw_scale(width: f32, height: f32, window_space: bool, native_ui: bool, guest_width: u32, guest_height: u32, output_width: u32, output_height: u32) -> (f32, f32) needs { guest.Sys } {
+    if !ui_sharp() {
+        return ui_scale(guest_width, guest_height, output_width, output_height, native_ui && (ui_native_viewport(width, height) || window_space))
+    }
+    let canvas = ui_canvas()
+    let ui_w = canvas.0.to_f32()
+    let ui_h = canvas.1.to_f32()
+    let w = ui_size(width)
+    let h = ui_size(height)
+    let target = ui_size(w - guest_width.to_f32()) < 8.0 && ui_size(h - guest_height.to_f32()) < 8.0
+    let stage = !window_space && ui_viewport_is(w, h, 1920.0, 1080.0)
+    let inner = !window_space && !target && w >= 1.0 && h >= 1.0 && w <= ui_w + 0.5 && h <= ui_h + 0.5
+    if !native_ui || !(stage || inner || window_space || ui_viewport_is(w, h, ui_w, ui_h)) {
+        return ui_scale(guest_width, guest_height, output_width, output_height, false)
+    }
+    (output_width.to_f32() / (if stage { 1920.0 } else { ui_w }), output_height.to_f32() / (if stage { 1080.0 } else { ui_h }))
+}

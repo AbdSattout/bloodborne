@@ -7,7 +7,7 @@
 
 namespace Vulkan {
 
-// Blood has the numbers: JOB_... in gpu/pipelines.blood.
+// Blood has the numbers: PIPE_JOB_... in gpu/pipelines.blood.
 struct PipelineJob {
     VkDevice device;
     VkPipelineCache cache;
@@ -61,7 +61,7 @@ inline void FillStage(PipelineJob &job, u32 i, const Shader::Info *stage) {
     job.flat[i] = stage ? stage->FlatUserData().data() : nullptr;
 }
 
-// One call of GetVertexInputs: INPUTS_... in Blood.
+// One call of GetVertexInputs: PIPE_INPUTS_... in Blood.
 struct VertexInputsJob {
     const Shader::Gcn::VertexAttribute *attributes;
     const u32 *user_data;
