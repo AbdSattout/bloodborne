@@ -1,0 +1,830 @@
+/// libSceAjm: audio decoder batches. A batch is a list of chunks in the SDK's format; the builder
+/// functions are imports, but games may also write chunks themselves. Batches run at submission: decoding
+/// one takes well under a millisecond, so waiting always finds it complete. ATRAC9 is decoded by
+/// LibAtrac9, which is linked into bbhost.dll. Replaces src/runtime_ajm.c.
+namespace runtime
+
+const AJM: u64 = guest.V_AJM
+/// Held during every call. It also guards the frame buffers below.
+const AJM_LOCK: u64 = AJM
+/// Lines `BB_AUDIO_TRACE=1` may still print, plus 1. 0 until the variable is read.
+const AJM_TRACE: u64 = AJM + 8
+const AJM_JOBS: u64 = AJM + 16
+const AJM_FRAMES: u64 = AJM + 24
+const AJM_BATCHES: u64 = AJM + 32
+/// Contexts by id from 1.
+const AJM_CONTEXTS: u64 = AJM + 64
+/// A byte for each batch that is not yet waited for.
+const AJM_BATCH_USED: u64 = AJM + 0x200
+/// One decoded frame: at most 256 samples of 8 channels, as decoded and as the game wants it.
+const AJM_PCM: u64 = AJM + 0x1000
+const AJM_CONVERTED: u64 = AJM + 0x2000
+const AJM_PCM_SAMPLES: u32 = 2048
+
+const AJM_INVALID_CONTEXT: u32 = 0x8093_0002
+const AJM_INVALID_INSTANCE: u32 = 0x8093_0003
+const AJM_INVALID_BATCH: u32 = 0x8093_0004
+const AJM_INVALID_PARAMETER: u32 = 0x8093_0005
+const AJM_OUT_OF_RESOURCES: u32 = 0x8093_0007
+const AJM_ALREADY_REGISTERED: u32 = 0x8093_0009
+const AJM_NOT_REGISTERED: u32 = 0x8093_000A
+const AJM_WRONG_REVISION: u32 = 0x8093_000B
+const AJM_MALFORMED_BATCH: u32 = 0x8093_0011
+// What a job reports.
+const JOB_NOT_INITIALIZED: u32 = 0x1
+const JOB_INVALID_PARAMETER: u32 = 0x4
+const JOB_PARTIAL_INPUT: u32 = 0x8
+const JOB_NOT_ENOUGH_ROOM: u32 = 0x10
+const JOB_CODEC_ERROR: u32 = 0x4000_0000
+const JOB_FATAL: u32 = 0x8000_0000
+
+const AJM_STATISTICS: u32 = 0x8_0000
+const AJM_MAX_INSTANCES: u32 = 0x3fff
+const AJM_MAX_CONTEXTS: u32 = 8
+const AJM_MAX_BATCHES: u32 = 256
+const AJM_CODECS: u32 = 24
+const AJM_ATRAC9: u32 = 1
+
+// A chunk is a word (kind: 6 bits, value: 20 bits) and a size; those of buffers end with an address.
+const CHUNK_JOB: u32 = 0
+const CHUNK_INPUT: u32 = 1
+const CHUNK_INPUT_CONTROL: u32 = 2
+const CHUNK_CONTROL_FLAGS: u32 = 3
+const CHUNK_RUN_FLAGS: u32 = 4
+const CHUNK_RETURN_ADDRESS: u32 = 6
+const CHUNK_INLINE: u32 = 7
+const CHUNK_OUTPUT: u32 = 17
+const CHUNK_OUTPUT_CONTROL: u32 = 18
+
+// Job flags: version 3 bits, codec 8, run 2, control 3, reserved 29, sideband 3.
+const RUN_CODEC_INFO: u64 = 0x800
+const RUN_MULTIPLE_FRAMES: u64 = 0x1000
+const CONTROL_RESET: u64 = 0x2000
+const CONTROL_INITIALIZE: u64 = 0x4000
+const CONTROL_RESAMPLE: u64 = 0x8000
+const SIDEBAND_GAPLESS: u64 = 0x2000_0000_0000
+const SIDEBAND_FORMAT: u64 = 0x4000_0000_0000
+const SIDEBAND_STREAM: u64 = 0x8000_0000_0000
+
+const FORMAT_S16: u32 = 0
+const FORMAT_S32: u32 = 1
+const FORMAT_FLOAT: u32 = 2
+
+// A context: a word for each codec that is registered, then the instances from 0, which is not used.
+const C_INSTANCES: u64 = 96
+const C_BYTES: u64 = C_INSTANCES + 0x4000 * I_BYTES
+// An instance.
+const I_USED: u64 = 0
+const I_FORMAT: u64 = 4
+const I_LOOP: u64 = 8
+const I_CODEC_FLAGS: u64 = 12
+const I_DECODER: u64 = 16
+const I_CONFIG: u64 = 24
+const I_READY: u64 = 28
+/// Atrac9CodecInfo, as LibAtrac9 fills it in.
+const I_INFO: u64 = 32
+const I_CHANNELS: u64 = I_INFO
+const I_RATE: u64 = I_INFO + 8
+const I_SUPERFRAME_BYTES: u64 = I_INFO + 12
+const I_SUPERFRAME_FRAMES: u64 = I_INFO + 16
+const I_FRAME_SAMPLES: u64 = I_INFO + 20
+/// Bytes left of the current superframe, and frames decoded from it.
+const I_REMAIN: u64 = 64
+const I_FRAMES: u64 = 68
+/// Gapless playback as set, and what is left of it: samples to play in all, samples to skip first, and
+/// samples skipped.
+const I_GAPLESS_SET: u64 = 72
+const I_GAPLESS: u64 = 80
+const I_PLAYED: u64 = 88
+const I_BYTES: u64 = 96
+const G_TOTAL: u64 = 0
+const G_SKIP: u64 = 4
+const G_SKIPPED: u64 = 6
+
+@target(os: "windows")
+pub shareable extern service At9 {
+    fn open() -> u64 = "Atrac9GetHandle";
+    fn release(decoder: u64) = "Atrac9ReleaseHandle";
+    fn init(decoder: u64, config: u64) -> i32 = "Atrac9InitDecoder";
+    fn info(decoder: u64, out: u64) -> i32 = "Atrac9GetCodecInfo";
+    fn decode(decoder: u64, input: u64, pcm: u64, mut used: i32) -> i32 = "Atrac9Decode";
+}
+
+/// `BB_AUDIO_TRACE=1` prints the first 400 decoder configurations and jobs with a non-zero result.
+priv fn ajm_trace() -> bool needs { guest.Sys } {
+    if guest.r64(AJM_TRACE) == 0 {
+        let e = guest.env("BB_AUDIO_TRACE") ?? ""
+        guest.w64(AJM_TRACE, if e.starts_with("1") { 401 } else { 1 })
+    }
+    if guest.r64(AJM_TRACE) == 1 { return false }
+    guest.w64(AJM_TRACE, guest.r64(AJM_TRACE) - 1)
+    true
+}
+
+/// As C's %#x.
+priv fn ajm_hex(v: u64) -> str { if v == 0 { "0" } else { "0x${std.text.fmt_hex_u64(v, 1)}" } }
+
+priv fn sample_bytes(format: u32) -> u32 { if format == FORMAT_S16 { 2 } else { 4 } }
+
+// Batch builders. Each writes at `p` and returns the end of what it wrote.
+
+priv fn put_chunk(p: u64, kind: u32, value: u64, size: u64) -> u64 needs { std.Unsafe } {
+    guest.w32(p, kind | ((value.to_u32() & 0xf_ffff) << 6))
+    guest.w32(p + 4, size.to_u32())
+    p + 8
+}
+
+priv fn put_buffer(p: u64, kind: u32, at: u64, size: u64) -> u64 needs { std.Unsafe } {
+    guest.w64(put_chunk(p, kind, 0, size), at)
+    p + 16
+}
+
+priv fn put_return(p: u64, at: u64) -> u64 needs { std.Unsafe } {
+    if at == 0 { p } else { put_buffer(p, CHUNK_RETURN_ADDRESS, at, 0) }
+}
+
+priv fn finish_job(start: u64, end: u64, instance: u32) -> u64 needs { std.Unsafe } {
+    let _ = put_chunk(start, CHUNK_JOB, instance.to_u64(), end - start - 8)
+    end
+}
+
+@target(os: "windows")
+@c_fn("bb_ajm_job_control")
+pub fn ajm_job_control(buffer: u64, instance: u32, flags: u64, input: u64, input_size: u64, out: u64, out_size: u64, return_address: u64) -> u64 {
+    provide { std.Unsafe } {
+        let p = put_return(buffer + 8, return_address)
+        p = put_buffer(p, CHUNK_INPUT_CONTROL, input, input_size)
+        let f = flags & (if instance == AJM_STATISTICS { 0xC001_8007 } else { 0x6000_0000_E7FF })
+        p = put_chunk(p, CHUNK_CONTROL_FLAGS, f >> 32, f)
+        p = put_buffer(p, CHUNK_OUTPUT_CONTROL, out, out_size)
+        finish_job(buffer, p, instance)
+    }
+}
+
+const RUN_FLAGS: u64 = 0xE000_0000_1FFF
+
+@target(os: "windows")
+@c_fn("bb_ajm_job_run")
+pub fn ajm_job_run(buffer: u64, instance: u32, flags: u64, input: u64, input_size: u64, out: u64, out_size: u64, sideband: u64, sideband_size: u64, return_address: u64) -> u64 {
+    provide { std.Unsafe } {
+        let p = put_return(buffer + 8, return_address)
+        p = put_buffer(p, CHUNK_INPUT, input, input_size)
+        p = put_chunk(p, CHUNK_RUN_FLAGS, (flags & RUN_FLAGS) >> 32, flags & RUN_FLAGS)
+        p = put_buffer(p, CHUNK_OUTPUT, out, out_size)
+        p = put_buffer(p, CHUNK_OUTPUT_CONTROL, sideband, sideband_size)
+        finish_job(buffer, p, instance)
+    }
+}
+
+/// `inputs` and `outs` are arrays of an address and a size.
+@target(os: "windows")
+@c_fn("bb_ajm_job_run_split")
+pub fn ajm_job_run_split(buffer: u64, instance: u32, flags: u64, inputs: u64, input_count: u64, outs: u64, out_count: u64, sideband: u64, sideband_size: u64, return_address: u64) -> u64 {
+    provide { std.Unsafe } {
+        let p = put_return(buffer + 8, return_address)
+        for i in 0..input_count { p = put_buffer(p, CHUNK_INPUT, guest.r64(inputs + i * 16), guest.r64(inputs + i * 16 + 8)) }
+        p = put_chunk(p, CHUNK_RUN_FLAGS, (flags & RUN_FLAGS) >> 32, flags & RUN_FLAGS)
+        for i in 0..out_count { p = put_buffer(p, CHUNK_OUTPUT, guest.r64(outs + i * 16), guest.r64(outs + i * 16 + 8)) }
+        p = put_buffer(p, CHUNK_OUTPUT_CONTROL, sideband, sideband_size)
+        finish_job(buffer, p, instance)
+    }
+}
+
+@target(os: "windows")
+@c_fn("bb_ajm_job_inline")
+pub fn ajm_job_inline(buffer: u64, data: u64, size: u64, address: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let padded = size.wrapping_add(7) & 0xffff_fff8
+        let p = put_chunk(buffer, CHUNK_INLINE, 0, padded)
+        let _ = guest.Kernel.copy(p, data, size)
+        if address != 0 { guest.w64(address, p) }
+        p + padded
+    } }
+}
+
+// Decoding.
+
+@derive(Copy)
+priv struct Span { at: u64 = 0, size: u64 = 0 }
+
+/// The first `n` bytes of `s`, which then begins after them. 0 when it is shorter.
+priv fn Span.take(mut s: Span, n: u64) -> u64 {
+    if s.at == 0 || s.size < n { return 0 }
+    s.size -= n
+    s.at += n
+    s.at - n
+}
+
+/// What a job's chunks say.
+@derive(Copy)
+priv struct Job {
+    flags: u64 = 0
+    has_flags: bool = false
+    inputs: u64 = 0
+    outs: u64 = 0
+    /// Where the next sample goes: which of `out`, and how far into it.
+    current: u64 = 0
+    offset: u64 = 0
+    input_control: Span = Span {}
+    output_control: Span = Span {}
+    input: [Span; 16] = [Span {}; 16]
+    out: [Span; 16] = [Span {}; 16]
+}
+
+priv fn read_span(p: u64) -> Span needs { std.Unsafe } { Span { at: guest.r64(p + 8), size: guest.r32(p + 4).to_u64() } }
+
+/// False for a chunk that does not belong in a job.
+priv fn Job.parse(mut j: Job, at: u64, size: u64) -> bool needs { std.Unsafe } {
+    let p = at
+    while p < at + size {
+        let word = guest.r32(p)
+        let kind = word & 0x3f
+        if kind == CHUNK_CONTROL_FLAGS || kind == CHUNK_RUN_FLAGS {
+            j.flags = (((word >> 6) & 0xf_ffff).to_u64() << 32) | guest.r32(p + 4).to_u64()
+            j.has_flags = true
+            p += 8
+            continue
+        }
+        if kind == CHUNK_INPUT {
+            if j.inputs == 16 { return false }
+            j.input[j.inputs] = read_span(p)
+            j.inputs += 1
+        }
+        else if kind == CHUNK_OUTPUT {
+            if j.outs == 16 { return false }
+            j.out[j.outs] = read_span(p)
+            j.outs += 1
+        }
+        else if kind == CHUNK_INPUT_CONTROL { j.input_control = read_span(p) }
+        else if kind == CHUNK_OUTPUT_CONTROL { j.output_control = read_span(p) }
+        else if kind != CHUNK_RETURN_ADDRESS { return false }
+        p += 16
+    }
+    j.has_flags
+}
+
+/// Bytes the output still has room for.
+priv fn Job.room(j: Job) -> u64 {
+    let room: u64 = 0
+    for i in j.current..j.outs { room += j.out[i].size }
+    room - j.offset
+}
+
+priv fn Job.write(mut j: Job, data: u64, size: u64) needs { guest.Kernel } {
+    let done: u64 = 0
+    while done < size && j.current < j.outs {
+        let o = j.out[j.current]
+        let n = std.num.min(o.size - j.offset, size - done)
+        let _ = guest.Kernel.copy(o.at.wrapping_add(j.offset), data + done, n)
+        done += n
+        j.offset += n
+        if j.offset == o.size { j.current += 1; j.offset = 0 }
+    }
+}
+
+priv fn at9_reset(n: u64) needs { guest.Sys, At9 } {
+    if guest.r64(n + I_DECODER) != 0 { At9.release(guest.r64(n + I_DECODER)) }
+    let d = At9.open()
+    guest.w64(n + I_DECODER, d)
+    let ready = At9.init(d, n + I_CONFIG) == 0
+    guest.w32(n + I_READY, if ready { 1 } else { 0 })
+    if ready { let _ = At9.info(d, n + I_INFO) }
+    guest.w32(n + I_FRAMES, 0)
+    guest.w32(n + I_REMAIN, guest.r32(n + I_SUPERFRAME_BYTES))
+    if ajm_trace() {
+        guest.say("Audio trace: ATRAC9 init ${if ready { "ok" } else { "FAILED" }}: ${guest.ri32(n + I_CHANNELS)} ch, ${guest.ri32(n + I_RATE)} Hz, frame ${guest.ri32(n + I_FRAME_SAMPLES)} samples, ${guest.ri32(n + I_SUPERFRAME_FRAMES)} frames/superframe, superframe ${guest.ri32(n + I_SUPERFRAME_BYTES)} bytes, format ${guest.r32(n + I_FORMAT)}, flags ${ajm_hex(guest.r32(n + I_CODEC_FLAGS).to_u64())}")
+    }
+}
+
+priv fn gapless_reset(n: u64) needs { std.Unsafe } {
+    guest.w32(n + I_GAPLESS + G_TOTAL, guest.r32(n + I_GAPLESS_SET + G_TOTAL))
+    guest.w16(n + I_GAPLESS + G_SKIP, guest.r16(n + I_GAPLESS_SET + G_SKIP))
+    guest.w16(n + I_GAPLESS + G_SKIPPED, 0)
+}
+
+/// All samples of a gapless stream are played.
+priv fn gapless_end(n: u64) -> bool needs { std.Unsafe } {
+    guest.r32(n + I_GAPLESS_SET + G_TOTAL) != 0 && guest.r32(n + I_GAPLESS + G_TOTAL) == 0
+}
+
+/// How many of the next frame's samples are skipped, and how many are played.
+priv fn next_skip(n: u64) -> u32 needs { std.Unsafe } {
+    std.num.min(guest.r16(n + I_GAPLESS + G_SKIP).to_u32(), guest.r32(n + I_FRAME_SAMPLES))
+}
+priv fn next_samples(n: u64) -> u32 needs { std.Unsafe } {
+    let samples = guest.r32(n + I_FRAME_SAMPLES) - next_skip(n)
+    if guest.r32(n + I_GAPLESS_SET + G_TOTAL) != 0 { std.num.min(samples, guest.r32(n + I_GAPLESS + G_TOTAL)) } else { samples }
+}
+
+/// Bytes of one sample of every channel.
+priv fn all_channels(n: u64) -> u64 needs { std.Unsafe } {
+    guest.r32(n + I_CHANNELS).to_u64() * sample_bytes(guest.r32(n + I_FORMAT)).to_u64()
+}
+
+/// Decodes the frame at `input` into AJM_PCM and moves past it. Returns the decoder's error.
+@overflow(wrap)
+priv fn at9_decode(n: u64, mut input: Span) -> i32 needs { std.Unsafe, At9 } {
+    let used: i32 = 0
+    let e = At9.decode(guest.r64(n + I_DECODER), input.at, AJM_PCM, mut used)
+    if e != 0 { return e }
+    input.at += used.to_u64()
+    input.size -= used.to_u64()
+    guest.w32(n + I_REMAIN, guest.r32(n + I_REMAIN) - used.to_u32())
+    0
+}
+
+/// Leaves the padding at a superframe's end, so that the next one starts aligned.
+priv fn next_superframe(n: u64, mut input: Span) needs { std.Unsafe } {
+    let skip = std.num.min(guest.r32(n + I_REMAIN).to_u64(), input.size)
+    input.at = input.at.wrapping_add(skip)
+    input.size -= skip
+    guest.w32(n + I_REMAIN, guest.r32(n + I_SUPERFRAME_BYTES))
+    guest.w32(n + I_FRAMES, 0)
+}
+
+/// Writes the 16-bit samples at `from` in the format the game wants at AJM_CONVERTED: one channel after
+/// the other when they are not `interleaved`.
+@overflow(wrap)
+priv fn convert(from: u64, samples: u64, channels: u64, format: u32, interleaved: bool) needs { std.Unsafe } {
+    if interleaved {
+        let count = samples * channels
+        if format == FORMAT_S32 { for i in 0..count { guest.wi32(AJM_CONVERTED + i * 4, guest.r16(from + i * 2).to_i16().to_i32() << 16) } }
+        else { for i in 0..count { guest.wf32(AJM_CONVERTED + i * 4, guest.r16(from + i * 2).to_i16().to_f32() / 32768.0) } }
+        return
+    }
+    let step = channels * 2
+    for c in 0..channels {
+        let to = AJM_CONVERTED + c * samples * sample_bytes(format).to_u64()
+        let first = from + c * 2
+        if format == FORMAT_S16 { for i in 0..samples { guest.w16(to + i * 2, guest.r16(first + i * step)) } }
+        else if format == FORMAT_S32 { for i in 0..samples { guest.wi32(to + i * 4, guest.r16(first + i * step).to_i16().to_i32() << 16) } }
+        else { for i in 0..samples { guest.wf32(to + i * 4, guest.r16(first + i * step).to_i16().to_f32() / 32768.0) } }
+    }
+}
+
+@derive(Copy)
+priv struct Decoded { flags: u32 = 0, samples: u32 = 0, internal: i32 = 0 }
+
+/// Decodes one frame to the job's output.
+@overflow(wrap)
+priv fn at9_frame(n: u64, mut input: Span, mut j: Job) -> Decoded needs { guest.Sys, At9 } {
+    let channels = guest.r32(n + I_CHANNELS)
+    let frame = guest.r32(n + I_FRAME_SAMPLES)
+    if frame * channels > AJM_PCM_SAMPLES { return Decoded { flags: JOB_CODEC_ERROR | JOB_FATAL } }
+    let e = at9_decode(n, mut input)
+    if e != 0 { return Decoded { flags: JOB_CODEC_ERROR | JOB_FATAL, internal: e } }
+    guest.w64(AJM_FRAMES, guest.r64(AJM_FRAMES) + 1)
+    let g = n + I_GAPLESS
+    let format = guest.r32(n + I_FORMAT)
+    let skip = next_skip(n)
+    let samples = std.num.min(next_samples(n).to_u64(), j.room() / all_channels(n))
+    guest.w16(g + G_SKIP, guest.r16(g + G_SKIP) - skip.to_u16())
+    let from = AJM_PCM + skip.to_u64() * channels.to_u64() * 2
+    let interleaved = (guest.r32(n + I_CODEC_FLAGS) & 0x100) == 0
+    if interleaved && format == FORMAT_S16 { j.write(from, samples * all_channels(n)) }
+    else {
+        convert(from, samples, channels.to_u64(), format, interleaved)
+        j.write(AJM_CONVERTED, samples * all_channels(n))
+    }
+    guest.w16(g + G_SKIPPED, guest.r16(g + G_SKIPPED) + (frame - samples.to_u32()).to_u16())
+    if guest.r32(n + I_GAPLESS_SET + G_TOTAL) != 0 { guest.w32(g + G_TOTAL, guest.r32(g + G_TOTAL) - samples.to_u32()) }
+    let whole = guest.r32(n + I_SUPERFRAME_FRAMES)
+    guest.w32(n + I_FRAMES, guest.r32(n + I_FRAMES) + 1)
+    if guest.r32(n + I_FRAMES) % whole == 0 { next_superframe(n, mut input) }
+    else if gapless_end(n) {
+        // The decoder has to see the rest of the superframe too.
+        while guest.r32(n + I_FRAMES) % whole != 0 && input.size != 0 {
+            if at9_decode(n, mut input) != 0 { break }
+            guest.w32(n + I_FRAMES, guest.r32(n + I_FRAMES) + 1)
+        }
+        next_superframe(n, mut input)
+    }
+    Decoded { samples: samples.to_u32() }
+}
+
+/// Reads the header of a .at9 file and leaves `input` at its data, or at its end when the header lies.
+priv fn parse_riff(n: u64, mut input: Span) needs { guest.Sys, At9 } {
+    let end = input.at + input.size
+    let p = input.at + 12
+    while p + 8 <= end {
+        let tag = guest.r32(p)
+        let length = guest.r32(p + 4).to_u64()
+        p += 8
+        // "data", "fmt " and "fact"
+        if tag == 0x6174_6164 { break }
+        if tag == 0x2074_6d66 && length >= 52 && p + 52 <= end {
+            guest.w32(n + I_CONFIG, guest.r32(p + 44))
+            at9_reset(n)
+        } else if tag == 0x7463_6166 && length >= 12 && p + 12 <= end {
+            guest.w32(n + I_GAPLESS_SET + G_TOTAL, guest.r32(p))
+            guest.w16(n + I_GAPLESS_SET + G_SKIP, guest.r32(p + 4).to_u16())
+            gapless_reset(n)
+        }
+        p += length
+    }
+    input.at = std.num.min(p, end)
+    input.size = end - input.at
+}
+
+/// New gapless settings in the middle of a stream: what is already played or skipped stays so. Returns
+/// the job's result flags.
+@overflow(wrap)
+priv fn gapless_change(n: u64, total: u32, skip: u16) -> u32 needs { std.Unsafe } {
+    let set = n + I_GAPLESS_SET
+    let left = n + I_GAPLESS
+    let flags: u32 = 0
+    if total != 0 || skip == 0 {
+        let played = guest.r32(set + G_TOTAL) - guest.r32(left + G_TOTAL)
+        if total >= played {
+            guest.w32(left + G_TOTAL, total - played)
+            guest.w32(set + G_TOTAL, total)
+        } else { flags = JOB_INVALID_PARAMETER }
+    }
+    if skip != 0 || total == 0 {
+        let skipped = guest.r16(set + G_SKIP).to_u32() - guest.r16(left + G_SKIP).to_u32()
+        if skip.to_u32() >= skipped {
+            guest.w16(left + G_SKIP, (skip.to_u32() - skipped).to_u16())
+            guest.w16(set + G_SKIP, skip)
+        } else { flags = JOB_INVALID_PARAMETER }
+    }
+    flags
+}
+
+priv fn channel_mask(channels: u32) -> u32 {
+    match channels { 1 => 4, 2 => 3, 4 => 0x33, 6 => 0x60f, 8 => 0x63f, _ => 0 }
+}
+
+priv fn run_job(context: u64, id: u32, mut j: Job) needs { guest.Sys, At9 } {
+    guest.w64(AJM_JOBS, guest.r64(AJM_JOBS) + 1)
+    let side = j.output_control
+    let result = side.take(8)
+    if result != 0 { guest.w64(result, 0) }
+    if id == AJM_STATISTICS {
+        if side.at != 0 { let _ = guest.Kernel.fill(side.at, 0, side.size) }
+        return
+    }
+    let n = context + C_INSTANCES + (id & AJM_MAX_INSTANCES).to_u64() * I_BYTES
+    if (id & AJM_MAX_INSTANCES) == 0 || guest.r32(n + I_USED) == 0 {
+        if result != 0 { guest.w32(result, JOB_FATAL | JOB_INVALID_PARAMETER) }
+        return
+    }
+    let f = j.flags
+    let flags: u32 = 0
+    if (f & CONTROL_RESET) != 0 {
+        guest.w64(n + I_PLAYED, 0)
+        gapless_reset(n)
+        if guest.r32(n + I_READY) != 0 { at9_reset(n) }
+    }
+    let control = j.input_control
+    // The output format was fixed when the instance was made.
+    if (f & SIDEBAND_FORMAT) != 0 { let _ = control.take(24) }
+    if (f & SIDEBAND_GAPLESS) != 0 {
+        let g = control.take(8)
+        if g != 0 { flags = flags | gapless_change(n, guest.r32(g + G_TOTAL), guest.r16(g + G_SKIP)) }
+    }
+    if (f & CONTROL_RESAMPLE) != 0 { let _ = control.take(8) }
+    if (f & CONTROL_INITIALIZE) != 0 {
+        let c = control.take(8)
+        if c != 0 { guest.w32(n + I_CONFIG, guest.r32(c)); at9_reset(n) }
+    }
+
+    let input = j.input[0]
+    let joined: u64 = 0
+    if j.inputs > 1 {
+        input.size = 0
+        for i in 0..j.inputs { input.size += j.input[i].size }
+        joined = guest.Kernel.malloc(input.size + 1)
+        input.at = joined
+        let at = joined
+        for i in 0..j.inputs {
+            let _ = guest.Kernel.copy(at, j.input[i].at, j.input[i].size)
+            at += j.input[i].size
+        }
+    }
+    let input_bytes = input.size
+    let room = j.room()
+    let frames: u32 = 0
+    let internal: i32 = 0
+    while input_bytes != 0 {
+        if guest.r32(n + I_LOOP) != 0 && gapless_end(n) { gapless_reset(n); guest.w64(n + I_PLAYED, 0) }
+        // A .at9 file begins with "RIFF".
+        if (guest.r32(n + I_CODEC_FLAGS) & 1) != 0 && input.size >= 4 && guest.r32(input.at) == 0x4646_4952 {
+            parse_riff(n, mut input)
+            guest.w64(n + I_PLAYED, 0)
+        }
+        if guest.r32(n + I_READY) == 0 { flags = flags | JOB_NOT_INITIALIZED; break }
+        if !gapless_end(n) && j.room() < next_samples(n).to_u64() * all_channels(n) { flags = flags | JOB_NOT_ENOUGH_ROOM }
+        if input.size < guest.r32(n + I_REMAIN).to_u64() { flags = flags | JOB_PARTIAL_INPUT }
+        if flags != 0 { break }
+        let d = at9_frame(n, mut input, mut j)
+        guest.w64(n + I_PLAYED, guest.r64(n + I_PLAYED) + d.samples.to_u64())
+        frames += 1
+        internal = d.internal
+        if d.flags != 0 { flags = flags | d.flags; break }
+        if (f & RUN_MULTIPLE_FRAMES) == 0 { break }
+    }
+    if joined != 0 { guest.Kernel.free(joined) }
+    let used = input_bytes.wrapping_sub(input.size)
+    let written = room - j.room()
+    if flags != 0 && ajm_trace() {
+        guest.say("Audio trace: Ajm job instance $id flags ${ajm_hex(f)} -> result ${ajm_hex(flags.to_u64())} internal $internal; input $used/$input_bytes used, output $written/$room written, frames $frames")
+    }
+    if result != 0 { guest.w32(result, flags); guest.wi32(result + 4, internal) }
+
+    // What the job asked to be told, in the SDK's order.
+    let superframe = guest.r32(n + I_SUPERFRAME_BYTES)
+    let superframe_frames = guest.r32(n + I_SUPERFRAME_FRAMES)
+    let frame = guest.r32(n + I_FRAME_SAMPLES)
+    if (f & SIDEBAND_STREAM) != 0 {
+        let s = side.take(16)
+        if s != 0 { guest.w32(s, used.to_u32()); guest.w32(s + 4, written.to_u32()); guest.w64(s + 8, guest.r64(n + I_PLAYED)) }
+    }
+    if (f & SIDEBAND_FORMAT) != 0 {
+        let s = side.take(24)
+        if s != 0 {
+            let channels = guest.r32(n + I_CHANNELS)
+            let rate = guest.r32(n + I_RATE)
+            let samples = superframe_frames.to_u64() * frame.to_u64()
+            guest.w32(s, channels)
+            guest.w32(s + 4, channel_mask(channels))
+            guest.w32(s + 8, rate)
+            guest.w32(s + 12, guest.r32(n + I_FORMAT))
+            guest.w32(s + 16, if samples == 0 { 0 } else { (rate.to_u64() * superframe.to_u64() * 8 / samples).to_u32() })
+            guest.w32(s + 20, 0)
+        }
+    }
+    if (f & SIDEBAND_GAPLESS) != 0 {
+        let s = side.take(8)
+        if s != 0 { guest.w64(s, guest.r64(n + I_GAPLESS)) }
+    }
+    if (f & RUN_MULTIPLE_FRAMES) != 0 {
+        let s = side.take(8)
+        if s != 0 { guest.w64(s, frames.to_u64()) }
+    }
+    if (f & RUN_CODEC_INFO) != 0 {
+        let s = side.take(16)
+        if s != 0 {
+            guest.w32(s, superframe)
+            guest.w32(s + 4, superframe_frames)
+            guest.w32(s + 8, guest.r32(n + I_REMAIN))
+            guest.w32(s + 12, frame)
+        }
+    }
+}
+
+// The calls.
+
+/// 0 for an id that is not in use.
+priv fn ajm_context(id: u32) -> u64 needs { std.Unsafe } {
+    if id != 0 && id <= AJM_MAX_CONTEXTS { guest.r64(AJM_CONTEXTS + id.to_u64() * 8) } else { 0 }
+}
+
+@target(os: "windows")
+@c_fn("bb_ajm_initialize")
+pub fn ajm_initialize(reserved: i64, out: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if out == 0 || reserved != 0 { return AJM_INVALID_PARAMETER }
+        guest.Kernel.lock(AJM_LOCK)
+        defer guest.Kernel.unlock(AJM_LOCK)
+        let id: u32 = 1
+        while ajm_context(id) != 0 { id += 1 }
+        if id > AJM_MAX_CONTEXTS { return AJM_OUT_OF_RESOURCES }
+        let c = guest.Kernel.calloc(1, C_BYTES)
+        if c == 0 { return AJM_OUT_OF_RESOURCES }
+        guest.w64(AJM_CONTEXTS + id.to_u64() * 8, c)
+        guest.w32(out, id)
+        guest.say("Runtime: Ajm context initialized (ATRAC9 via LibAtrac9)")
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_ajm_finalize")
+pub fn ajm_finalize(id: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, At9 } {
+        guest.Kernel.lock(AJM_LOCK)
+        defer guest.Kernel.unlock(AJM_LOCK)
+        let c = ajm_context(id)
+        if c == 0 { return AJM_INVALID_CONTEXT }
+        for i in 1..=AJM_MAX_INSTANCES {
+            let d = guest.r64(c + C_INSTANCES + i.to_u64() * I_BYTES + I_DECODER)
+            if d != 0 { At9.release(d) }
+        }
+        guest.Kernel.free(c)
+        guest.w64(AJM_CONTEXTS + id.to_u64() * 8, 0)
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_ajm_module_register")
+pub fn ajm_module_register(id: u32, codec: u32, reserved: i64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if reserved != 0 || codec >= AJM_CODECS { return AJM_INVALID_PARAMETER }
+        guest.Kernel.lock(AJM_LOCK)
+        defer guest.Kernel.unlock(AJM_LOCK)
+        let c = ajm_context(id)
+        if c == 0 { return AJM_INVALID_CONTEXT }
+        if guest.r32(c + codec.to_u64() * 4) != 0 { return AJM_ALREADY_REGISTERED }
+        guest.w32(c + codec.to_u64() * 4, 1)
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_ajm_module_unregister")
+pub fn ajm_module_unregister(id: u32, codec: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        guest.Kernel.lock(AJM_LOCK)
+        defer guest.Kernel.unlock(AJM_LOCK)
+        let c = ajm_context(id)
+        if c == 0 { return AJM_INVALID_CONTEXT }
+        if codec >= AJM_CODECS { return AJM_INVALID_PARAMETER }
+        if guest.r32(c + codec.to_u64() * 4) == 0 { return AJM_NOT_REGISTERED }
+        guest.w32(c + codec.to_u64() * 4, 0)
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_ajm_instance_create")
+pub fn ajm_instance_create(id: u32, codec: u32, flags: u64, out: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if out == 0 || codec >= AJM_CODECS { return AJM_INVALID_PARAMETER }
+        if (flags & 7) == 0 { return AJM_WRONG_REVISION }
+        if codec != AJM_ATRAC9 { guest.halt("Ajm codec $codec (0=MP3, 2=AAC) is not implemented") }
+        guest.Kernel.lock(AJM_LOCK)
+        defer guest.Kernel.unlock(AJM_LOCK)
+        if ajm_trace() { guest.say("Audio trace: Ajm instance create codec $codec flags ${ajm_hex(flags)}") }
+        let c = ajm_context(id)
+        if c == 0 { return AJM_INVALID_CONTEXT }
+        if guest.r32(c + codec.to_u64() * 4) == 0 { return AJM_NOT_REGISTERED }
+        let format = ((flags >> 7) & 7).to_u32()
+        for i in 1..=AJM_MAX_INSTANCES {
+            let n = c + C_INSTANCES + i.to_u64() * I_BYTES
+            if guest.r32(n + I_USED) != 0 { continue }
+            if format > FORMAT_FLOAT { return AJM_INVALID_PARAMETER }
+            guest.w32(n + I_USED, 1)
+            guest.w32(n + I_FORMAT, format)
+            guest.w32(n + I_LOOP, ((flags >> 10) & 1).to_u32())
+            guest.w32(n + I_CODEC_FLAGS, (flags >> 32).to_u32())
+            guest.w32(out, i | (codec << 14))
+            return 0
+        }
+        AJM_OUT_OF_RESOURCES
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_ajm_instance_destroy")
+pub fn ajm_instance_destroy(id: u32, instance: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, At9 } {
+        guest.Kernel.lock(AJM_LOCK)
+        defer guest.Kernel.unlock(AJM_LOCK)
+        let c = ajm_context(id)
+        if c == 0 { return AJM_INVALID_CONTEXT }
+        let i = instance & AJM_MAX_INSTANCES
+        let n = c + C_INSTANCES + i.to_u64() * I_BYTES
+        if i == 0 || guest.r32(n + I_USED) == 0 { return AJM_INVALID_INSTANCE }
+        if guest.r64(n + I_DECODER) != 0 { At9.release(guest.r64(n + I_DECODER)) }
+        let _ = guest.Kernel.fill(n, 0, I_BYTES)
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_ajm_instance_codec")
+pub fn ajm_instance_codec(instance: u32) -> u32 { (instance >> 14) & 0x1f }
+
+@target(os: "windows")
+@c_fn("bb_ajm_batch_start")
+pub fn ajm_batch_start(id: u32, buffer: u64, size: u32, _priority: i32, error: u64, out: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, At9 } {
+        if (size & 7) != 0 { return AJM_MALFORMED_BATCH }
+        guest.Kernel.lock(AJM_LOCK)
+        defer guest.Kernel.unlock(AJM_LOCK)
+        let c = ajm_context(id)
+        if c == 0 { return AJM_INVALID_CONTEXT }
+        let slot: u32 = 0
+        while slot < AJM_MAX_BATCHES && guest.r8(AJM_BATCH_USED + slot.to_u64()) != 0 { slot += 1 }
+        if slot == AJM_MAX_BATCHES { return AJM_OUT_OF_RESOURCES }
+        let p = buffer
+        let end = buffer + size.to_u64()
+        while p < end {
+            let word = guest.r32(p)
+            let chunk = guest.r32(p + 4).to_u64()
+            let at = p
+            p += 8 + chunk
+            if (word & 0x3f) == CHUNK_INLINE { continue }
+            let j = Job {}
+            if (word & 0x3f) != CHUNK_JOB || p > end || !j.parse(at + 8, chunk) {
+                if error != 0 {
+                    guest.w32(error, AJM_MALFORMED_BATCH)
+                    guest.w64(error + 8, at)
+                    guest.w32(error + 16, (at - buffer).to_u32())
+                    guest.w64(error + 24, 0)
+                }
+                return AJM_MALFORMED_BATCH
+            }
+            run_job(c, (word >> 6) & 0xf_ffff, mut j)
+        }
+        guest.w8(AJM_BATCH_USED + slot.to_u64(), 1)
+        guest.w64(AJM_BATCHES, guest.r64(AJM_BATCHES) + 1)
+        guest.w32(out, slot + 1)
+        0
+    } }
+}
+
+/// 0 for a batch nobody has waited for yet.
+priv fn batch_error(id: u32, batch: u32) -> u32 needs { std.Unsafe } {
+    if ajm_context(id) == 0 { return AJM_INVALID_CONTEXT }
+    if batch == 0 || batch > AJM_MAX_BATCHES || guest.r8(AJM_BATCH_USED + batch.to_u64() - 1) == 0 { return AJM_INVALID_BATCH }
+    0
+}
+
+@target(os: "windows")
+@c_fn("bb_ajm_batch_wait")
+pub fn ajm_batch_wait(id: u32, batch: u32, _timeout: u32, _error: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        guest.Kernel.lock(AJM_LOCK)
+        defer guest.Kernel.unlock(AJM_LOCK)
+        let e = batch_error(id, batch)
+        if e == 0 { guest.w8(AJM_BATCH_USED + batch.to_u64() - 1, 0) }
+        e
+    } }
+}
+
+/// The batch ran when it was submitted, so there is nothing to cancel.
+@target(os: "windows")
+@c_fn("bb_ajm_batch_cancel")
+pub fn ajm_batch_cancel(id: u32, batch: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        guest.Kernel.lock(AJM_LOCK)
+        defer guest.Kernel.unlock(AJM_LOCK)
+        batch_error(id, batch)
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_ajm_error_dump")
+pub fn ajm_error_dump() -> u32 { 0 }
+
+@target(os: "windows")
+@c_fn("bb_ajm_memory_register")
+pub fn ajm_memory_register(id: u32, _at: u64, _pages: u64) -> u32 {
+    provide { std.Unsafe } { if ajm_context(id) != 0 { 0 } else { AJM_INVALID_CONTEXT } }
+}
+
+@target(os: "windows")
+@c_fn("bb_ajm_report")
+pub fn ajm_report() {
+    provide { std.Unsafe } { provide { guest.Os } {
+        guest.say("Runtime: Ajm batches=${guest.r64(AJM_BATCHES)}, jobs=${guest.r64(AJM_JOBS)}, ATRAC9 frames decoded=${guest.r64(AJM_FRAMES)}")
+    } }
+}
+
+@target(os: "windows")
+pub shareable extern service AjmOwn {
+    @c_symbol("bb_ajm_initialize") fn initialize() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_ajm_finalize") fn finalize() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_ajm_module_register") fn module_register() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_ajm_module_unregister") fn module_unregister() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_ajm_instance_create") fn instance_create() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_ajm_instance_destroy") fn instance_destroy() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_ajm_instance_codec") fn instance_codec() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_ajm_job_control") fn job_control() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_ajm_job_run") fn job_run() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_ajm_job_run_split") fn job_run_split() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_ajm_job_inline") fn job_inline() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_ajm_batch_start") fn batch_start() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_ajm_batch_wait") fn batch_wait() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_ajm_batch_cancel") fn batch_cancel() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_ajm_error_dump") fn error_dump() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_ajm_memory_register") fn memory_register() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_ajm_report") fn report() -> std.ffi.CFn<u64>;
+}
+
+pub fn ajm_imports() -> Vec<guest.Import> needs { AjmOwn } {
+    [
+        guest.Import { name: "sceAjmInitialize", sig: "ii", at: AjmOwn.initialize().raw() }
+        guest.Import { name: "sceAjmFinalize", sig: "i", at: AjmOwn.finalize().raw() }
+        guest.Import { name: "sceAjmModuleRegister", sig: "iii", at: AjmOwn.module_register().raw() }
+        guest.Import { name: "sceAjmModuleUnregister", sig: "ii", at: AjmOwn.module_unregister().raw() }
+        guest.Import { name: "sceAjmInstanceCreate", sig: "iiii", at: AjmOwn.instance_create().raw() }
+        guest.Import { name: "sceAjmInstanceDestroy", sig: "ii", at: AjmOwn.instance_destroy().raw() }
+        guest.Import { name: "sceAjmInstanceCodecType", sig: "i", at: AjmOwn.instance_codec().raw() }
+        guest.Import { name: "sceAjmBatchJobControlBufferRa", sig: "iiiiiiii", at: AjmOwn.job_control().raw() }
+        guest.Import { name: "sceAjmBatchJobRunBufferRa", sig: "iiiiiiiiii", at: AjmOwn.job_run().raw() }
+        guest.Import { name: "sceAjmBatchJobRunSplitBufferRa", sig: "iiiiiiiiii", at: AjmOwn.job_run_split().raw() }
+        guest.Import { name: "sceAjmBatchJobInlineBuffer", sig: "iiii", at: AjmOwn.job_inline().raw() }
+        guest.Import { name: "sceAjmBatchStartBuffer", sig: "iiiiii", at: AjmOwn.batch_start().raw() }
+        guest.Import { name: "sceAjmBatchWait", sig: "iiii", at: AjmOwn.batch_wait().raw() }
+        guest.Import { name: "sceAjmBatchCancel", sig: "ii", at: AjmOwn.batch_cancel().raw() }
+        guest.Import { name: "sceAjmBatchErrorDump", sig: "", at: AjmOwn.error_dump().raw() }
+        guest.Import { name: "sceAjmMemoryRegister", sig: "iii", at: AjmOwn.memory_register().raw() }
+    ]
+}
+
+pub fn ajm_ports() -> Vec<guest.Port> needs { AjmOwn } {
+    [guest.Port { name: "runtime_ajm_report", at: AjmOwn.report().raw() }]
+}
