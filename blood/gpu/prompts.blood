@@ -1,0 +1,439 @@
+/// Button prompts that follow the input device: shim/bbport_prompts.cpp. The game's button pictures are found in its
+/// memory as the texture cache uploads them, and their pixels are swapped between the game's PlayStation icons,
+/// keyboard and mouse icons drawn from input.ini, and Xbox and Switch buttons (gpu/prompt_icons.blood) whenever the
+/// device in use changes (bbport.ini button_prompts).
+///
+/// A picture has an id: 0 to 19 a KG_* icon (its 1 KiB at the entry's base), 20 to 22 a sprite of the HUD atlas at the
+/// base (its blocks, gathered row by row).
+namespace gpu
+
+/// What the prompts show: the keyboard and mouse, or a kind of controller.
+pub const DEVICE_KEYBOARD: u32 = 0
+pub const DEVICE_PLAYSTATION: u32 = 1
+pub const DEVICE_XBOX: u32 = 2
+pub const DEVICE_SWITCH: u32 = 3
+
+const PROMPT_IDS: u32 = 23
+
+/// Entries, pictures, atlases and the buttons' places. Never held while the game's memory is written: a write to a
+/// page that the texture cache protects faults into it.
+const PROMPTS_LOCK: u64 = V_PROMPTS + 0
+/// Of what the trace has seen.
+const PROMPTS_TRACE_LOCK: u64 = V_PROMPTS + 8
+/// The device last used, plus one; 0 before any was.
+const PROMPTS_DEVICE: u64 = V_PROMPTS + 16
+/// Something to write: a new picture, a device or binding change.
+const PROMPTS_DIRTY: u64 = V_PROMPTS + 20
+/// The device that the game's memory shows, ^ PlayStation (window thread).
+const PROMPTS_SHOWN: u64 = V_PROMPTS + 24
+/// The keyboard's and the pads' pictures are drawn.
+const PROMPTS_READY: u64 = V_PROMPTS + 28
+// PROMPTS_FONT is at 32 (prompt_icons.blood).
+/// 0 not known yet, 1 off, 2 on.
+const PROMPTS_TRACE: u64 = V_PROMPTS + 36
+/// The pictures in the game's memory, a list: base, id, and the hash of what is there now (ours or the game's);
+/// anything else there means that the game reused the memory.
+const PROMPTS_ENTRIES: u64 = V_PROMPTS + 64
+const ENTRY_BYTES: u64 = 24
+/// The HUD atlases already looked at, a list.
+const PROMPTS_ATLASES: u64 = V_PROMPTS + 96
+/// The hashes that the trace has printed, a list.
+const PROMPTS_SEEN: u64 = V_PROMPTS + 128
+/// The address of the pictures: SETS of PROMPT_IDS, 1 KiB each.
+const PROMPTS_PICTURES: u64 = V_PROMPTS + 160
+/// Which pictures of a set there are, a bit for each.
+const PROMPTS_HAVE: u64 = V_PROMPTS + 168
+/// For each icon, the icon whose button its action is bound to now (-1: its own).
+const PROMPTS_SOURCE: u64 = V_PROMPTS + 256
+
+/// The game's own, from its memory: what is recognised by its hash is the same wherever it is.
+const SET_GAME: u32 = 0
+const SET_KEYBOARD: u32 = 1
+/// Plus the pad; nothing for an icon that stays the game's own.
+const SET_PADS: u32 = 2
+const SETS: u32 = 5
+
+/// What the glue has for this piece, beside the font.
+@target(os: "windows")
+pub shareable extern service PromptsC {
+    /// XXH3-64.
+    fn hash(at: u64, bytes: u64) -> u64 = "bb_gpu_prompts_hash";
+    /// Where the setting is: 0 auto, 1 PlayStation, 2 keyboard, 3 Xbox, 4 Switch.
+    fn setting() -> u64 = "bb_gpu_prompts_setting";
+    fn mapped(at: u64, bytes: u64) -> i32 = "bb_gpu_prompts_mapped";
+    /// The texture cache forgets what it has of these bytes.
+    fn invalidate(at: u64, bytes: u64) = "bb_gpu_prompts_invalidate";
+    fn file_open(path: u64, mode: u64) -> u64 = "fopen";
+    fn file_write(from: u64, size: u64, n: u64, file: u64) -> u64 = "fwrite";
+    fn file_close(file: u64) -> i32 = "fclose";
+}
+pub bundle Prompts = { guest.Sys, PromptsC, PromptFont }
+
+/// Room for one more item in a list (address, count, room) and its address.
+priv fn prompts_more(list: u64, bytes: u64) -> u64 needs { guest.Sys } {
+    let n = guest.r64(list + 8)
+    if n == guest.r64(list + 16) {
+        let room = if n == 0 { 64u64 } else { n * 2 }
+        let at = guest.Kernel.calloc(room, bytes)
+        if at == 0 { guest.halt("no memory for the button prompts") }
+        if n != 0 { let _ = guest.Kernel.copy(at, guest.r64(list), n * bytes) }
+        guest.Kernel.free(guest.r64(list))
+        guest.w64(list, at)
+        guest.w64(list + 16, room)
+    }
+    guest.w64(list + 8, n + 1)
+    guest.r64(list) + n * bytes
+}
+/// Adds a number to a list, or says that it is there.
+priv fn prompts_first(list: u64, v: u64) -> bool needs { guest.Sys } {
+    for i in 0..guest.r64(list + 8) { if guest.r64(guest.r64(list) + i * 8) == v { return false } }
+    guest.w64(prompts_more(list, 8), v)
+    true
+}
+
+/// The place of a picture, with the lock.
+priv fn prompts_picture(set: u32, id: u32) -> u64 needs { guest.Sys } {
+    if guest.r64(PROMPTS_PICTURES) == 0 {
+        let at = guest.Kernel.calloc((SETS * PROMPT_IDS).to_u64(), PROMPT_BYTES)
+        if at == 0 { guest.halt("no memory for the button prompts") }
+        guest.w64(PROMPTS_PICTURES, at)
+    }
+    guest.r64(PROMPTS_PICTURES) + (set * PROMPT_IDS + id).to_u64() * PROMPT_BYTES
+}
+priv fn prompts_have(set: u32, id: u32) -> bool needs { std.Unsafe } { (guest.r32(PROMPTS_HAVE + set.to_u64() * 4) >> id) & 1 != 0 }
+/// Marks a picture as there and gives its place.
+priv fn prompts_keep(set: u32, id: u32) -> u64 needs { guest.Sys } {
+    let at = PROMPTS_HAVE + set.to_u64() * 4
+    guest.w32(at, guest.r32(at) | (1 << id))
+    prompts_picture(set, id)
+}
+
+/// The bytes of a picture, in pieces of 16.
+priv fn prompts_bytes(id: u32) -> u64 { if id < PROMPT_ICONS { PROMPT_BYTES } else { HUD_BLOCKS.to_u64() * 16 } }
+/// Where the piece is from the base: in a row, or the block of the sprite's area in the atlas's tiled layout.
+priv fn prompts_piece(id: u32, piece: u32) -> u64 {
+    if id < PROMPT_ICONS { return piece.to_u64() * 16 }
+    let across = HUD_AREA_W / 4
+    prompt_block_at(HUD_X[(id - PROMPT_ICONS).to_u64()] / 4 + piece % across, HUD_Y / 4 + piece / across, HUD_WIDTH)
+}
+priv fn prompts_gather(base: u64, id: u32, to: u64) needs { guest.Sys } {
+    if id < PROMPT_ICONS { let _ = guest.Kernel.copy(to, base, PROMPT_BYTES); return }
+    for p in 0u32..HUD_BLOCKS { let _ = guest.Kernel.copy(to + p.to_u64() * 16, base + prompts_piece(id, p), 16) }
+}
+/// The bytes that a picture touches, from its base: to check that they are mapped and to invalidate them.
+pub fn prompts_range(id: u32) -> (u64, u64) {
+    if id < PROMPT_ICONS { return (0, PROMPT_BYTES) }
+    let lo = prompts_piece(id, 0)
+    let hi = lo
+    for p in 1u32..HUD_BLOCKS { lo = std.num.min(lo, prompts_piece(id, p)); hi = std.num.max(hi, prompts_piece(id, p)) }
+    (lo, hi + 16 - lo)
+}
+
+/// An entry is told from others by its base and its sprite: all icons are the same there.
+priv fn prompts_place(id: u32) -> u32 { if id < PROMPT_ICONS { 0 } else { id } }
+/// The entry's address, or 0.
+priv fn prompts_entry(base: u64, id: u32) -> u64 needs { std.Unsafe } {
+    for i in 0..guest.r64(PROMPTS_ENTRIES + 8) {
+        let e = guest.r64(PROMPTS_ENTRIES) + i * ENTRY_BYTES
+        if guest.r64(e) == base && prompts_place(guest.r32(e + 8)) == prompts_place(id) { return e }
+    }
+    0
+}
+priv fn prompts_in_memory(id: u32) -> bool needs { std.Unsafe } {
+    for i in 0..guest.r64(PROMPTS_ENTRIES + 8) { if guest.r32(guest.r64(PROMPTS_ENTRIES) + i * ENTRY_BYTES + 8) == id { return true } }
+    false
+}
+
+/// Remembers the picture at `base` if it is the game's `id`.
+priv fn prompts_find(base: u64, id: u32) needs { Prompts } {
+    let bytes = prompts_bytes(id)
+    let copy = guest.Kernel.calloc(1, PROMPT_BYTES)
+    if copy == 0 { return }
+    prompts_gather(base, id, copy)
+    if PromptsC.hash(copy, bytes) == PROMPT_HASH[id.to_u64()] {
+        guest.Kernel.lock(PROMPTS_LOCK)
+        if prompts_entry(base, id) == 0 {
+            let _ = guest.Kernel.copy(prompts_keep(SET_GAME, id), copy, bytes)
+            let e = prompts_more(PROMPTS_ENTRIES, ENTRY_BYTES)
+            guest.w64(e, base)
+            guest.w32(e + 8, id)
+            guest.w64(e + 16, PROMPT_HASH[id.to_u64()])
+            let _ = guest.swap32(PROMPTS_DIRTY, 1)
+        }
+        guest.Kernel.unlock(PROMPTS_LOCK)
+    }
+    guest.Kernel.free(copy)
+}
+
+/// GPU thread, before a texture is read from the game's memory: remembers the game's button pictures, its KG_* icons
+/// (menus and their messages) and the Circle, Cross and L3 in the HUD atlas (prompts in the world). Never writes the
+/// game's memory itself.
+pub fn prompts_upload(at: u64, bytes: u64, width: u32, height: u32, levels: u32, bits: u32) needs { Prompts } {
+    if prompts_tracing() && bytes <= 256 * 256 * 4 { prompts_trace(at, bytes, width, height, levels, bits) }
+    if levels != 1 || bits != 128 { return }
+    if width == PROMPT_SIZE && height == PROMPT_SIZE && bytes == PROMPT_BYTES {
+        let hash = PromptsC.hash(at, PROMPT_BYTES)
+        for id in 0u32..PROMPT_ICONS { if PROMPT_HASH[id.to_u64()] == hash { prompts_find(at, id) } }
+        return
+    }
+    // An atlas that is too small for its sprites is none.
+    let last = prompts_range(PROMPT_IDS - 1)
+    if width == HUD_WIDTH && height == HUD_HEIGHT && bytes >= last.0 + last.1 {
+        guest.Kernel.lock(PROMPTS_LOCK)
+        let first = prompts_first(PROMPTS_ATLASES, at)
+        guest.Kernel.unlock(PROMPTS_LOCK)
+        if first { for id in PROMPT_ICONS..PROMPT_IDS { prompts_find(at, id) } }
+    }
+}
+
+priv fn prompts_tracing() -> bool needs { guest.Sys } {
+    if guest.r32(PROMPTS_TRACE) == 0 {
+        let on = if guest.env("BB_PROMPT_TRACE") is .Some(v) { v.starts_with("1") } else { false }
+        guest.w32(PROMPTS_TRACE, if on { 2 } else { 1 })
+    }
+    guest.r32(PROMPTS_TRACE) == 2
+}
+/// BB_PROMPT_TRACE=1 logs every small texture once and saves its bytes, to find icons drawn from other textures.
+priv fn prompts_trace(at: u64, bytes: u64, width: u32, height: u32, levels: u32, bits: u32) needs { Prompts } {
+    let h = PromptsC.hash(at, bytes)
+    guest.Kernel.lock(PROMPTS_TRACE_LOCK)
+    if prompts_first(PROMPTS_SEEN, h) {
+        let hash = std.text.fmt_hex_u64(h, 16)
+        guest.say("Prompts trace: ${width}x$height levels $levels bits $bits, $bytes bytes at 0x${std.text.fmt_hex_u64(at, 1)}, hash $hash")
+        let name = guest.cstr("prompt-trace-${width}x$height-$hash.bin")
+        let mode = guest.cstr("wb")
+        let file = PromptsC.file_open(name, mode)
+        if file != 0 { let _ = PromptsC.file_write(at, 1, bytes, file); let _ = PromptsC.file_close(file) }
+        guest.Kernel.free(name)
+        guest.Kernel.free(mode)
+    }
+    guest.Kernel.unlock(PROMPTS_TRACE_LOCK)
+}
+
+/// Window thread: an input event from the keyboard or mouse, or a controller of that kind.
+pub fn prompts_input(device: u32) needs { guest.Sys } {
+    if guest.swap32(PROMPTS_DEVICE, device + 1) != device + 1 { let _ = guest.swap32(PROMPTS_DIRTY, 1) }
+}
+/// Window thread: a controller of that kind is connected. Before any input, the prompts are the controller's then;
+/// without one, keyboard and mouse.
+pub fn prompts_connected(device: u32) needs { guest.Sys } {
+    if guest.cas32(PROMPTS_DEVICE, 0, device + 1) == 0 { let _ = guest.swap32(PROMPTS_DIRTY, 1) }
+}
+
+/// The controller buttons that an icon shows by default.
+const PROMPT_BUTTONS: [str; 15] = ["cross", "circle", "square", "triangle", "l1", "r1", "l2", "r2", "l3", "r3", "options",
+    "back", "share", "pad_up", "pad_down"]
+const PROMPT_BUTTON_ICONS: [u32; 15] = [ICON_CANCEL, ICON_OK, ICON_R_L, ICON_R_U, ICON_L1, ICON_R1, ICON_L2, ICON_R2, ICON_L3, ICON_R3,
+    ICON_START, ICON_TP_L, ICON_TP_L, ICON_L_U, ICON_L_D]
+
+/// The texts of C++ at `list`.
+priv fn prompts_c_text(list: u64, i: u32) -> Vec<u8> needs { guest.Sys } {
+    let at = guest.r64(list + i.to_u64() * 8)
+    if at == 0 { return [] }
+    guest.bytes(at, guest.Kernel.strlen(at))
+}
+
+/// Pad thread (input.ini load and F8): the controller button each icon's action is bound to ("circle", "l2"; "" for
+/// none). An icon whose action is on another button shows that button on a controller.
+pub fn prompts_configure_pad(buttons: u64, count: i32) needs { guest.Sys } {
+    if count != 20 { return }
+    let source: Vec<i32> = []
+    for i in 0u32..PROMPT_ICONS {
+        let button = prompts_c_text(buttons, i)
+        let shows: i32 = -1
+        for k in 0u64..15 { if shows < 0 && prompt_is(button, PROMPT_BUTTONS[k]) { shows = PROMPT_BUTTON_ICONS[k].to_i32() } }
+        source.push(if shows == i.to_i32() { -1 } else { shows })
+    }
+    guest.Kernel.lock(PROMPTS_LOCK)
+    for i in 0u64..20 {
+        if guest.ri32(PROMPTS_SOURCE + i * 4) != source[i] { let _ = guest.swap32(PROMPTS_DIRTY, 1) }
+        guest.wi32(PROMPTS_SOURCE + i * 4, source[i])
+    }
+    guest.Kernel.unlock(PROMPTS_LOCK)
+}
+
+/// Pad thread (input.ini load and F8): what each icon shows on keyboard and mouse, one string for an icon ("e",
+/// "lshift+leftbutton", "w a s d", "mouse", "" for nothing).
+pub fn prompts_configure(inputs: u64, count: i32) needs { Prompts } {
+    if !prompts_font() || count != 20 { return }
+    let drawn: Vec<Vec<u8>> = []
+    for i in 0u32..PROMPT_ICONS { drawn.push(prompt_draw(prompts_c_text(inputs, i))) }
+    let pictures: Vec<Vec<u8>> = []
+    for i in 0u64..20 { pictures.push(prompt_encode(drawn[i])) }
+    for s in 0u64..3 { pictures.push(prompt_encode_area(drawn[HUD_ICON[s].to_u64()], HUD_AREA_W, HUD_AREA_H)) }
+    guest.Kernel.lock(PROMPTS_LOCK)
+    if guest.r32(PROMPTS_READY) == 0 { prompts_draw_pads() }
+    for id in 0u32..PROMPT_IDS { guest.put_bytes(prompts_keep(SET_KEYBOARD, id), pictures[id.to_u64()]) }
+    guest.w32(PROMPTS_READY, 1)
+    let _ = guest.swap32(PROMPTS_DIRTY, 1)
+    guest.Kernel.unlock(PROMPTS_LOCK)
+}
+
+/// The controllers' pictures: they do not depend on the bindings, drawn once.
+priv fn prompts_draw_pads() needs { Prompts } {
+    for pad in PAD_XBOX..PAD_PLAYSTATION + 1 {
+        for icon in 0u32..PROMPT_ICONS {
+            let .Some(pixels) = prompt_draw_pad(icon, pad) else { continue }
+            guest.put_bytes(prompts_keep(SET_PADS + pad, icon), prompt_encode(pixels))
+            for s in 0u32..HUD_SPRITES {
+                if HUD_ICON[s.to_u64()] == icon { guest.put_bytes(prompts_keep(SET_PADS + pad, PROMPT_ICONS + s), prompt_encode_area(pixels, HUD_AREA_W, HUD_AREA_H)) }
+            }
+        }
+    }
+}
+
+/// The device whose prompts to show.
+priv fn prompts_want() -> u32 needs { Prompts } {
+    match guest.load32(PromptsC.setting()) {
+        1 => DEVICE_PLAYSTATION, 2 => DEVICE_KEYBOARD, 3 => DEVICE_XBOX, 4 => DEVICE_SWITCH,
+        _ => {
+            // Nothing used yet: keyboard.
+            let used = guest.load32(PROMPTS_DEVICE)
+            if used == 0 { DEVICE_KEYBOARD } else { used - 1 }
+        }
+    }
+}
+
+/// Puts the picture that `id` shows on `want` at `to`; false when it is the game's own.
+priv fn prompts_choose(want: u32, id: u32, to: u64) -> bool needs { Prompts } {
+    let bytes = prompts_bytes(id)
+    if want == DEVICE_KEYBOARD { let _ = guest.Kernel.copy(to, prompts_picture(SET_KEYBOARD, id), bytes); return true }
+    // A controller: each icon as its own button, or the one its action is bound to now.
+    let own = if id < PROMPT_ICONS { id } else { HUD_ICON[(id - PROMPT_ICONS).to_u64()] }
+    let source = guest.ri32(PROMPTS_SOURCE + own.to_u64() * 4)
+    let from = if source < 0 { own } else { source.to_u32() }
+    let pad = if want == DEVICE_XBOX { PAD_XBOX } else { PAD_SWITCH }
+    let set = SET_PADS + pad
+    if id < PROMPT_ICONS {
+        if want == DEVICE_PLAYSTATION || !prompts_have(set, from) {
+            if from == own { return false }
+            // A rebound action: the game's picture of its button when one is in memory (a menu loads only the buttons
+            // its guide shows), else ours.
+            set = if prompts_in_memory(from) { SET_GAME } else { SET_PADS + PAD_PLAYSTATION }
+            if !prompts_have(set, from) { return false }
+        }
+        let _ = guest.Kernel.copy(to, prompts_picture(set, from), bytes)
+        return true
+    }
+    if from == own {
+        if want == DEVICE_PLAYSTATION || !prompts_have(set, id) { return false }
+        let _ = guest.Kernel.copy(to, prompts_picture(set, id), bytes)
+        return true
+    }
+    if want == DEVICE_PLAYSTATION {
+        // The atlas has only Circle, Cross and L3.
+        for s in 0u32..HUD_SPRITES {
+            if HUD_ICON[s.to_u64()] == from && prompts_in_memory(PROMPT_ICONS + s) {
+                let _ = guest.Kernel.copy(to, prompts_picture(SET_GAME, PROMPT_ICONS + s), bytes)
+                return true
+            }
+        }
+        pad = PAD_PLAYSTATION
+    }
+    let .Some(pixels) = prompt_draw_pad(from, pad) else { return false }
+    guest.put_bytes(to, prompt_encode_area(pixels, HUD_AREA_W, HUD_AREA_H))
+    true
+}
+
+@derive(Copy) struct PromptEntry { base: u64, id: u32, written: u64 }
+
+/// Window thread, every PollEvents: writes the icons that should change (outside every renderer lock: a write to a
+/// tracked page faults into the texture cache).
+pub fn prompts_apply() needs { Prompts } {
+    let want = prompts_want()
+    let dirty = guest.swap32(PROMPTS_DIRTY, 0) != 0
+    if !dirty && want == guest.r32(PROMPTS_SHOWN) ^ DEVICE_PLAYSTATION { return }
+    guest.w32(PROMPTS_SHOWN, want ^ DEVICE_PLAYSTATION)
+
+    guest.Kernel.lock(PROMPTS_LOCK)
+    let n = guest.r64(PROMPTS_ENTRIES + 8)
+    if n == 0 || (want != DEVICE_PLAYSTATION && guest.r32(PROMPTS_READY) == 0) { guest.Kernel.unlock(PROMPTS_LOCK); return }
+    let entries: Vec<PromptEntry> = []
+    let wanted: u32 = 0
+    for i in 0..n {
+        let e = guest.r64(PROMPTS_ENTRIES) + i * ENTRY_BYTES
+        entries.push(PromptEntry { base: guest.r64(e), id: guest.r32(e + 8), written: guest.r64(e + 16) })
+        wanted |= 1 << guest.r32(e + 8)
+    }
+    // What each picture becomes, and room for what is there.
+    let targets = guest.Kernel.calloc(PROMPT_IDS.to_u64() + 1, PROMPT_BYTES)
+    if targets == 0 { guest.halt("no memory for the button prompts") }
+    let there = targets + PROMPT_IDS.to_u64() * PROMPT_BYTES
+    for id in 0u32..PROMPT_IDS {
+        if (wanted >> id) & 1 == 0 { continue }
+        let to = targets + id.to_u64() * PROMPT_BYTES
+        if !prompts_choose(want, id, to) { let _ = guest.Kernel.copy(to, prompts_picture(SET_GAME, id), prompts_bytes(id)) }
+    }
+    guest.Kernel.unlock(PROMPTS_LOCK)
+
+    // Written without any lock. A hash of 0: the entry is gone.
+    let written: Vec<PromptEntry> = []
+    for e in entries {
+        let bytes = prompts_bytes(e.id)
+        let range = prompts_range(e.id)
+        let same = PromptsC.mapped(e.base + range.0, range.1) != 0
+        if same { prompts_gather(e.base, e.id, there); same = PromptsC.hash(there, bytes) == e.written }
+        // Unmapped, or the game put something else there.
+        if !same { written.push(PromptEntry { written: 0, ..e }); continue }
+        let target = targets + e.id.to_u64() * PROMPT_BYTES
+        let hash = PromptsC.hash(target, bytes)
+        if hash == e.written { continue }
+        for p in 0u32..(bytes / 16).to_u32() { let _ = guest.Kernel.copy(e.base + prompts_piece(e.id, p), target + p.to_u64() * 16, 16) }
+        PromptsC.invalidate(e.base + range.0, range.1)
+        written.push(PromptEntry { written: hash, ..e })
+    }
+    guest.Kernel.free(targets)
+    guest.Kernel.lock(PROMPTS_LOCK)
+    for w in written {
+        let e = prompts_entry(w.base, w.id)
+        if e == 0 { continue }
+        if w.written != 0 { guest.w64(e + 16, w.written); continue }
+        let left = guest.r64(PROMPTS_ENTRIES + 8) - 1
+        guest.w64(PROMPTS_ENTRIES + 8, left)
+        let _ = guest.Kernel.copy(e, e + ENTRY_BYTES, guest.r64(PROMPTS_ENTRIES) + left * ENTRY_BYTES - e)
+    }
+    guest.Kernel.unlock(PROMPTS_LOCK)
+}
+
+// What C++ still calls (host/ported_gpu/prompts.cpp).
+@target(os: "windows")
+@c_fn("bb_gpu_prompts_configure")
+pub fn prompts_configure_c(inputs: u64, count: i32) { provide { std.Unsafe } { provide { guest.Os, PromptsC, PromptFont } { prompts_configure(inputs, count) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_prompts_configure_pad")
+pub fn prompts_configure_pad_c(buttons: u64, count: i32) { provide { std.Unsafe } { provide { guest.Os } { prompts_configure_pad(buttons, count) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_prompts_input")
+pub fn prompts_input_c(device: u32) { provide { std.Unsafe } { provide { guest.Os } { prompts_input(device) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_prompts_connected")
+pub fn prompts_connected_c(device: u32) { provide { std.Unsafe } { provide { guest.Os } { prompts_connected(device) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_prompts_upload")
+pub fn prompts_upload_c(at: u64, bytes: u64, width: u32, height: u32, levels: u32, bits: u32) {
+    provide { std.Unsafe } { provide { guest.Os, PromptsC, PromptFont } { prompts_upload(at, bytes, width, height, levels, bits) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_prompts_apply")
+pub fn prompts_apply_c() { provide { std.Unsafe } { provide { guest.Os, PromptsC, PromptFont } { prompts_apply() } } }
+
+@target(os: "windows")
+pub shareable extern service PromptsOwn {
+    @c_symbol("bb_gpu_prompts_configure") fn configure() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_prompts_configure_pad") fn configure_pad() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_prompts_input") fn input() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_prompts_connected") fn connected() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_prompts_upload") fn upload() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_prompts_apply") fn apply() -> std.ffi.CFn<u64>;
+}
+
+pub fn prompts_ports() -> Vec<guest.Port> needs { PromptsOwn } {
+    [
+        guest.Port { name: "gpu_prompts_configure", at: PromptsOwn.configure().raw() }
+        guest.Port { name: "gpu_prompts_configure_pad", at: PromptsOwn.configure_pad().raw() }
+        guest.Port { name: "gpu_prompts_input", at: PromptsOwn.input().raw() }
+        guest.Port { name: "gpu_prompts_connected", at: PromptsOwn.connected().raw() }
+        guest.Port { name: "gpu_prompts_upload", at: PromptsOwn.upload().raw() }
+        guest.Port { name: "gpu_prompts_apply", at: PromptsOwn.apply().raw() }
+    ]
+}
