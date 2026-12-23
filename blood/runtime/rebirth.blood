@@ -1,0 +1,418 @@
+/// Rebirth at the Doll (scripts/rebirth.py, game 1.09): the Doll's "Rebirth" choice puts a character back
+/// to its origin's attributes and level for 5 Insight, and the levels it had are then bought again for
+/// free in the level-up screen. An attribute stays at what the equipped weapons need (BB_REBIRTH_WEAPONS):
+/// the game breaks when a weapon is used below its requirements. Once a level is bought the rebirth is
+/// kept, and the levels not bought yet stay free; before that, the next choice in the Doll's list undoes it.
+///
+/// The patched game calls in through sceSystemServiceLaunchWebBrowser (services.blood). What is still
+/// free is kept per character in <user>/rebirth.txt: "key target", and while the rebirth can still be undone
+/// " | attributes level insight reborn-level old-target". A rebirth that could not be saved is refused, since
+/// nothing would give the levels back. The target last read or written is kept in memory, so pricing a level
+/// does not open the file. Replaces src/runtime_rebirth.c.
+namespace runtime
+
+const REBIRTH: u64 = guest.V_SERVICES + 0x4000
+const REBIRTH_LOCK: u64 = REBIRTH
+const REBIRTH_IMAGE: u64 = REBIRTH + 8
+/// The weapons' requirements: once read, 1, how many, and an array of { id: u32, 4 needs: u8 }.
+const WEAPONS_READ: u64 = REBIRTH + 16
+const WEAPON_COUNT: u64 = REBIRTH + 24
+const WEAPON_LIST: u64 = REBIRTH + 32
+/// The target of the character last asked about: valid, target, key.
+const KNOWN: u64 = REBIRTH + 0x100
+/// What the last level priced came to, for the log: target, free, key.
+const LOGGED: u64 = REBIRTH + 0x200
+/// The character before the rebirth that can still be undone: `Before`, then its key.
+const BEFORE: u64 = REBIRTH + 0x300
+const BEFORE_KEY: u64 = BEFORE + 48
+
+const GAME_DATA_MAN: u64 = 0x553_b130
+/// Of the player's data: the save's layout, 0x40 bytes further in.
+const PLAYER_INSIGHT: u64 = 0x84
+const PLAYER_LEVEL: u64 = 0x90
+const PLAYER_NAME: u64 = 0xa8
+const PLAYER_ORIGIN: u64 = 0xce
+/// The equipped weapons: left 1, right 1, left 2, right 2.
+const PLAYER_WEAPONS: u64 = 0x2a4
+const PLAYER_BYTES: u64 = 0x2b4
+const REBIRTH_INSIGHT: u32 = 5
+const MAX_WEAPONS: u64 = 2048
+/// Vitality, Endurance, Strength, Skill, Bloodtinge, Arcane.
+const ATTRIBUTE: [u64; 6] = [0x40, 0x48, 0x58, 0x60, 0x68, 0x70]
+/// Each origin's level and attributes (CharaInitParam rows 3000-3008).
+const ORIGINS: [u32; 63] = [
+    10, 11, 10, 12, 10, 9, 8,  // Milquetoast
+    10, 14, 11, 11, 10, 7, 7,  // Lone Survivor
+    10, 9, 14, 9, 13, 6, 9,    // Troubled Childhood
+    10, 12, 11, 15, 9, 6, 7,   // Violent Past
+    10, 9, 12, 9, 15, 7, 8,    // Professional
+    10, 10, 10, 14, 13, 7, 6,  // Military Veteran
+    10, 7, 8, 9, 13, 14, 9,    // Noble Scion
+    10, 10, 12, 10, 9, 5, 14,  // Cruel Fate
+    4, 10, 9, 10, 9, 7, 9,     // Waste of Skin
+]
+
+@target(os: "windows")
+pub shareable extern service RebirthHost {
+    fn user_dir() -> u64 = "runtime_file_user_dir";
+    /// MEMORY_BASIC_INFORMATION: base, allocation, protection, size, then the state's 32 bits.
+    fn query(at: u64, @ptr mut info: [u64], bytes: u64) -> u64 = "VirtualQuery";
+}
+
+bundle RebirthOs = { guest.Sys, TextFile, RebirthHost }
+
+@derive(Copy)
+struct Before {
+    active: bool = false
+    attributes: [u32; 6] = [0, 0, 0, 0, 0, 0]
+    level: u32 = 0
+    insight: u32 = 0
+    reborn_level: u32 = 0
+    target: u32 = 0
+}
+
+/// A character's line in rebirth.txt.
+@derive(Copy)
+struct Line { target: u32 = 0, undo: Before = Before {} }
+
+/// Whether all of `at..at + n` is memory, protected or not: the graphics side takes pages away for a while
+/// and the fault handler gives them back.
+priv fn is_memory(at: u64, n: u64) -> bool needs { RebirthOs } {
+    if at < 0x1_0000 || at > 0x7fff_ffff_0000 { return false }
+    let p = at
+    while p < at + n {
+        let info: [u64; 6] = [0u64; 6]
+        if RebirthHost.query(p, mut info[0..6], 48) == 0 || (info[4] & 0xffff_ffff) != 0x1000 { return false }
+        p = info[0] + info[3]
+    }
+    true
+}
+
+/// The player's data, or 0 outside a game.
+priv fn player() -> u64 needs { RebirthOs } {
+    let image = guest.r64(REBIRTH_IMAGE)
+    if image == 0 { return 0 }
+    let manager = guest.r64(image + GAME_DATA_MAN)
+    if !is_memory(manager, 16) { return 0 }
+    let data = guest.r64(manager + 8)
+    if is_memory(data, PLAYER_BYTES) { data } else { 0 }
+}
+
+/// "<origin>:<name as UTF-16 hex>": who a target belongs to.
+priv fn character_key(p: u64) -> str needs { guest.Sys } {
+    let key = "${guest.r8(p + PLAYER_ORIGIN)}:"
+    for i in 0..16 {
+        let unit = guest.r16(p + PLAYER_NAME + i * 2)
+        if unit == 0 { break }
+        // Low byte first, as it lies in memory.
+        key.push(std.text.fmt_hex_u64((unit & 0xff).to_u64(), 2))
+        key.push(std.text.fmt_hex_u64((unit >> 8).to_u64(), 2))
+    }
+    key
+}
+
+priv fn put_key(at: u64, key: str) needs { guest.Sys } {
+    guest.put_bytes(at, std.bytes.of_str(key).view_of())
+    guest.w8(at + key.len(), 0)
+}
+
+priv fn load_weapons() needs { RebirthOs } {
+    guest.w64(WEAPONS_READ, 1)
+    guest.w64(WEAPON_LIST, guest.Kernel.calloc(MAX_WEAPONS, 8))
+    let path = guest.env("BB_REBIRTH_WEAPONS") ?? ""
+    if path == "" || guest.r64(WEAPON_LIST) == 0 { return }
+    let .Some(data) = textfile_read(path) else { return }
+    let at: u64 = 0
+    let n: u64 = 0
+    while n < MAX_WEAPONS {
+        let row: [u64; 5] = [0u64; 5]
+        for i in 0..5 {
+            let .Some(v) = textfile_number(data, mut at) else { return }
+            row[i] = (v & 0xffff_ffff).to_u64()
+        }
+        let weapon = guest.r64(WEAPON_LIST) + n * 8
+        guest.w32(weapon, row[0].to_u32())
+        for i in 0..4 { guest.w8(weapon + 4 + i, (row[i + 1] & 255).to_u8()) }
+        n += 1
+        guest.w64(WEAPON_COUNT, n)
+    }
+}
+
+/// Where the requirements (Strength, Skill, Bloodtinge, Arcane) of a weapon are: its own, or its base
+/// weapon's, as an id's last four digits are upgrade and variant. 0: none.
+priv fn weapon_needs(id: u32) -> u64 needs { RebirthOs } {
+    if guest.r64(WEAPONS_READ) == 0 { load_weapons() }
+    for wanted in [id, id - id % 10_000] {
+        for i in 0..guest.r64(WEAPON_COUNT) {
+            let weapon = guest.r64(WEAPON_LIST) + i * 8
+            if guest.r32(weapon) == wanted { return weapon + 4 }
+        }
+    }
+    0
+}
+
+priv fn targets_path() -> str needs { RebirthOs } { "${guest.text(RebirthHost.user_dir())}/rebirth.txt" }
+
+priv fn is_line_of(line: [u8], key: str) -> bool {
+    line.len() > key.len() && line[key.len()] == ' ' && line[0..key.len()].eq(std.bytes.of_str(key).view_of())
+}
+
+/// `key`'s line in the file, empty when it has none. Nothing when the file cannot be read.
+priv fn read_line(path: str, key: str) -> Option<Line> needs { RebirthOs } {
+    let .Some(data) = textfile_read(path) else { return .None }
+    let found = Line {}
+    let at: u64 = 0
+    while at < data.len() {
+        let end = textfile_line(data, at, 256)
+        let line: Vec<u8> = data.slice(at, end)
+        at = end
+        if !is_line_of(line, key) { continue }
+        let i = key.len() + 1
+        found = Line { target: ((textfile_number(line, mut i) ?? 0) & 0xffff_ffff).to_u32() }
+        i = key.len()
+        while i + 3 <= line.len() && !line[i..i + 3].eq(b" | ") { i += 1 }
+        i += 3
+        let v: [u32; 10] = [0u32; 10]
+        let n: u64 = 0
+        while n < 10 && i < line.len() {
+            let .Some(x) = textfile_number(line, mut i) else { break }
+            v[n] = (x & 0xffff_ffff).to_u32()
+            n += 1
+        }
+        if n == 10 {
+            found.undo = Before { active: true, attributes: [v[0], v[1], v[2], v[3], v[4], v[5]], level: v[6], insight: v[7], reborn_level: v[8], target: v[9] }
+        }
+    }
+    .Some(found)
+}
+
+/// `key`'s line from rebirth.txt. Without that file, the rebirth.txt.new that 1.9.5's betas left when
+/// replacing it failed is the latest.
+priv fn saved_line(key: str) -> Line needs { RebirthOs } {
+    let path = targets_path()
+    if read_line(path, key) is .Some(line) { return line }
+    read_line("$path.new", key) ?? Line {}
+}
+
+priv fn set_known(key: str, target: u32) needs { guest.Sys } {
+    guest.w32(KNOWN, 1)
+    guest.w32(KNOWN + 4, target)
+    put_key(KNOWN + 8, key)
+}
+
+/// The target level for `key`, 0 for none.
+priv fn read_target(key: str) -> u32 needs { RebirthOs } {
+    if guest.r32(KNOWN) != 0 && guest.text(KNOWN + 8) == key { return guest.r32(KNOWN + 4) }
+    let target = saved_line(key).target
+    set_known(key, target)
+    target
+}
+
+/// `temp` becomes `path`; tried for two seconds while another program (an antivirus, a sync client) has
+/// either open.
+priv fn replace_file(temp: str, path: str) -> bool needs { RebirthOs } {
+    for _ in 0..40 {
+        // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+        if TextFile.move_over(guest.wide(temp), guest.wide(path), 9) != 0 { return true }
+        guest.Kernel.sleep(50)
+    }
+    false
+}
+
+/// Sets `key`'s target, or with 0 removes it, with the rebirth that can still be undone if `undo` is active.
+/// The other characters' lines stay. False: it could not be saved, and the file is as it was.
+priv fn write_line(key: str, target: u32, undo: Before) -> bool needs { RebirthOs } {
+    let path = targets_path()
+    let temp = "$path.new"
+    let old: Vec<u8> = match textfile_read(path) {
+        .Some(data) => data,
+        .None => textfile_read(temp) ?? [],
+    }
+    let lines: Vec<u8> = []
+    let at: u64 = 0
+    while at < old.len() {
+        let end = textfile_line(old, at, 256)
+        let line = old.slice(at, end)
+        if !is_line_of(line, key) { lines.append_move(move line) }
+        at = end
+    }
+    if target != 0 {
+        let line = "$key $target"
+        if undo.active {
+            line.push(" |")
+            for a in undo.attributes { line.push(" $a") }
+            line.push(" ${undo.level} ${undo.insight} ${undo.reborn_level} ${undo.target}")
+        }
+        line.push("\n")
+        lines.append_move(std.bytes.of_str(line))
+    }
+    if !textfile_write(temp, lines, false) || !replace_file(temp, path) {
+        let _ = TextFile.delete(guest.wide(temp))
+        guest.say("Runtime: rebirth: $path could not be saved")
+        return false
+    }
+    set_known(key, target)
+    true
+}
+
+priv fn get_before() -> Before needs { guest.Sys } {
+    let v: [u32; 11] = [0u32; 11]
+    for i in 0..11 { v[i] = guest.r32(BEFORE + i * 4) }
+    Before { active: v[0] != 0, attributes: [v[1], v[2], v[3], v[4], v[5], v[6]], level: v[7], insight: v[8], reborn_level: v[9], target: v[10] }
+}
+
+priv fn set_before(b: Before, key: str) needs { guest.Sys } {
+    guest.w32(BEFORE, if b.active { 1 } else { 0 })
+    for i in 0..6 { guest.w32(BEFORE + 4 + i * 4, b.attributes[i]) }
+    guest.w32(BEFORE + 28, b.level)
+    guest.w32(BEFORE + 32, b.insight)
+    guest.w32(BEFORE + 36, b.reborn_level)
+    guest.w32(BEFORE + 40, b.target)
+    put_key(BEFORE_KEY, key)
+}
+
+@target(os: "windows")
+@c_fn("bb_rebirth_set_image")
+pub fn rebirth_set_image(base: u64) { provide { std.Unsafe } { guest.w64(REBIRTH_IMAGE, base) } }
+
+/// 1: open the level-up screen (reborn now, or levels still to regain from an earlier rebirth, which
+/// costs nothing more); 2: nothing to reset; 0: not enough Insight. rebirth.py's patch turns bit 0 and
+/// bit 1 into the flags the Doll's script reads.
+@target(os: "windows")
+@c_fn("bb_rebirth")
+pub fn rebirth() -> i32 {
+    provide { std.Unsafe } { provide { guest.Os, TextFile, RebirthHost } {
+        guest.Kernel.lock(REBIRTH_LOCK)
+        defer guest.Kernel.unlock(REBIRTH_LOCK)
+        let p = player()
+        if p == 0 || guest.r8(p + PLAYER_ORIGIN) >= 9 { return 0 }
+        let origin = guest.r8(p + PLAYER_ORIGIN).to_u64() * 7
+        let insight = guest.r32(p + PLAYER_INSIGHT)
+        let level = guest.r32(p + PLAYER_LEVEL)
+        let key = character_key(p)
+        let target = read_target(key)
+        if level < target {
+            guest.say("Runtime: rebirth: levels $level to $target still free to regain")
+            return 1
+        }
+        // The origin's attributes, but from Strength on not below the equipped weapons' needs, nor above
+        // what the character has. Each point kept is a level kept.
+        let undo = Before { active: true, level: level, insight: insight, target: target }
+        let reborn: [u32; 6] = [0u32; 6]
+        let new_level = ORIGINS[origin]
+        for i in 0..6 {
+            let base = ORIGINS[origin + i + 1]
+            let had = guest.r32(p + ATTRIBUTE[i])
+            undo.attributes[i] = had
+            let keep = base
+            if i >= 2 {
+                for slot in 0..4 {
+                    let needs = weapon_needs(guest.r32(p + PLAYER_WEAPONS + slot * 4))
+                    if needs == 0 { continue }
+                    let need = guest.r8(needs + i - 2).to_u32()
+                    if need > keep { keep = std.num.min(need, had) }
+                }
+            }
+            reborn[i] = std.num.max(keep, base)
+            new_level += reborn[i] - base
+        }
+        undo.reborn_level = new_level
+        if level <= new_level {
+            guest.say("Runtime: rebirth: already the origin's level $new_level (with the weapons' needs)")
+            return 2
+        }
+        if insight < REBIRTH_INSIGHT {
+            guest.say("Runtime: rebirth refused: Insight $insight (needs $REBIRTH_INSIGHT)")
+            return 0
+        }
+        let free_to = std.num.max(target, level)
+        if !write_line(key, free_to, undo) {
+            guest.say("Runtime: rebirth refused: its free levels could not be saved")
+            return 0
+        }
+        set_before(undo, key)
+        for i in 0..6 { guest.w32(p + ATTRIBUTE[i], reborn[i]) }
+        guest.w32(p + PLAYER_LEVEL, new_level)
+        guest.w32(p + PLAYER_INSIGHT, insight - REBIRTH_INSIGHT)
+        guest.say("Runtime: rebirth: level $level -> $new_level (origin ${ORIGINS[origin]}, the rest for the equipped weapons), levels up to $free_to free, Insight $insight -> ${insight - REBIRTH_INSIGHT}")
+        1
+    } }
+}
+
+/// A choice in the Doll's list (the level-up screen a rebirth opened is closed by then): no level bought
+/// means no rebirth. The rebirth may be from before a restart.
+@target(os: "windows")
+@c_fn("bb_rebirth_closed")
+pub fn rebirth_closed() {
+    provide { std.Unsafe } { provide { guest.Os, TextFile, RebirthHost } {
+        guest.Kernel.lock(REBIRTH_LOCK)
+        defer guest.Kernel.unlock(REBIRTH_LOCK)
+        let p = player()
+        if p != 0 {
+            let key = character_key(p)
+            let before = get_before()
+            if !before.active || guest.text(BEFORE_KEY) != key { before = saved_line(key).undo }
+            let level = guest.r32(p + PLAYER_LEVEL)
+            if before.active && level == before.reborn_level {
+                // The Insight spent comes back; what was gained or used since stays so.
+                let insight = guest.r32(p + PLAYER_INSIGHT).wrapping_add(REBIRTH_INSIGHT)
+                for i in 0..6 { guest.w32(p + ATTRIBUTE[i], before.attributes[i]) }
+                guest.w32(p + PLAYER_LEVEL, before.level)
+                guest.w32(p + PLAYER_INSIGHT, insight)
+                let _ = write_line(key, before.target, Before {})
+                guest.say("Runtime: rebirth cancelled (no level bought): level ${before.level} back, Insight $insight")
+            } else if before.active {
+                // A level was bought, or the save is from before the rebirth: nothing to undo any more.
+                let _ = write_line(key, read_target(key), Before {})
+                guest.say("Runtime: rebirth kept (level $level)")
+            }
+        }
+        guest.w32(BEFORE, 0)
+    } }
+}
+
+/// Whether the level-up screen gives `level` -> `level` + 1 for free.
+@target(os: "windows")
+@c_fn("bb_rebirth_free_level")
+pub fn rebirth_free_level(level: i32) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os, TextFile, RebirthHost } {
+        guest.Kernel.lock(REBIRTH_LOCK)
+        defer guest.Kernel.unlock(REBIRTH_LOCK)
+        let p = player()
+        if p == 0 || guest.r8(p + PLAYER_ORIGIN) >= 9 || level < 0 { return 0 }
+        let key = character_key(p)
+        let target = read_target(key)
+        if target == 0 { return 0 }
+        let free: u32 = if level.to_u32() < target { 1 } else { 0 }
+        if guest.r32(LOGGED) != target || guest.r32(LOGGED + 4) != free || guest.text(LOGGED + 8) != key {
+            guest.say("Runtime: rebirth: level ${level.to_u32() + 1} ${if free != 0 { "free" } else { "costs Blood Echoes" }} (free up to level $target)")
+            guest.w32(LOGGED, target)
+            guest.w32(LOGGED + 4, free)
+            put_key(LOGGED + 8, key)
+        }
+        // Every level is bought again: the target is no longer needed, and not tried again while the
+        // screen prices levels when the file cannot be written now.
+        if guest.r32(p + PLAYER_LEVEL) >= target {
+            if !write_line(key, 0, Before {}) { guest.w32(KNOWN + 4, 0) }
+            guest.say("Runtime: rebirth: every level regained ($target)")
+        }
+        free.to_i32()
+    } }
+}
+
+@target(os: "windows")
+pub shareable extern service RebirthOwn {
+    @c_symbol("bb_rebirth_set_image") fn set_image() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rebirth") fn rebirth() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rebirth_closed") fn closed() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rebirth_free_level") fn free_level() -> std.ffi.CFn<u64>;
+}
+
+pub fn rebirth_ports() -> Vec<guest.Port> needs { RebirthOwn } {
+    [
+        guest.Port { name: "runtime_rebirth_set_image", at: RebirthOwn.set_image().raw() }
+        guest.Port { name: "runtime_rebirth", at: RebirthOwn.rebirth().raw() }
+        guest.Port { name: "runtime_rebirth_closed", at: RebirthOwn.closed().raw() }
+        guest.Port { name: "runtime_rebirth_free_level", at: RebirthOwn.free_level().raw() }
+    ]
+}

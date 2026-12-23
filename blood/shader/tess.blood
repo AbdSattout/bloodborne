@@ -1,0 +1,377 @@
+/// Hull and domain shaders (hull_shader_transform.cpp). They get control points through the memory a group
+/// shares, laid out by the game: inputs of all patches, outputs of all patches, then values per patch. Here an
+/// access becomes one to attributes, whose index is made from the address. The sizes and places come from a
+/// buffer of constants, and which of the three regions an access goes to from the constants its address uses:
+/// those that skip a region. They become 0, since a shader here only sees its own patch.
+namespace shader
+
+// The buffer of constants (TessellationDataConstantBuffer), by word.
+priv const TESS_LS_STRIDE: u32 = 0
+priv const TESS_CP_STRIDE: u32 = 1
+priv const TESS_NUM_PATCH: u32 = 2
+priv const TESS_OUTPUT_BASE: u32 = 3
+priv const TESS_PATCH_BASE: u32 = 5
+priv const TESS_WORDS: u32 = 9
+// The regions: how many constants of the kinds above an address has.
+priv const REGION_INPUT: u32 = 0
+priv const REGION_OUTPUT: u32 = 1
+priv const REGION_PATCH: u32 = 2
+
+/// The game's shader runs once and leaves the control points as they are.
+pub fn SwTessControl.passes_through(t: SwTessControl) -> bool { t.hs_output_base == 0 && t.ls_stride == t.hs_output_cp_stride && t.num_threads == 1 }
+
+pub fn pass_tessellation(mut u: Unit) needs { GuestMemory } fails { Missing } {
+    match u.info.sw_stage {
+        sw.TessellationControl => {
+            tess_prepare(mut u)?
+            for k in 0..u.ir.order.len() {
+                let i = u.ir.blocks[u.ir.order[k]].first
+                while i != NIL { tess_control(mut u, i)?; i = u.ir.insts[i].next }
+            }
+            if u.runtime.sw_tcs.passes_through() { tess_copy_points(mut u)? }
+        }
+        sw.TessellationEval => {
+            tess_prepare(mut u)?
+            for k in 0..u.ir.order.len() {
+                let i = u.ir.blocks[u.ir.order[k]].first
+                while i != NIL { tess_evaluation(mut u, i)?; i = u.ir.insts[i].next }
+            }
+        }
+        _ => {}
+    }
+}
+/// The instruction a value names if it is an `o`.
+priv fn tess_made_by(ir: Ir, v: Value, o: u32) -> u32 { if ir.op_of(v) == o && v.is_inst() { v.inst() } else { NIL } }
+priv fn tess_is_lds(o: u32) -> bool { match o { op.LoadSharedU32 | op.LoadSharedU64 | op.WriteSharedU32 | op.WriteSharedU64 => true, _ => false } }
+
+// Before either
+
+/// Where the descriptor a ReadConstBuffer reads is: the register pair with its table, 104 for none, and the word there.
+priv fn tess_sharp(ir: Ir, i: u32) -> Option<(u32, u32)> {
+    let handle = tess_made_by(ir, ir.arg(i, 0), op.CompositeConstructU32x4)
+    if handle == NIL { return .None }
+    let data = tess_made_by(ir, ir.arg(handle, 0), op.GetUserData)
+    if data != NIL && ir.arg(data, 0).is_imm() { return .Some((sreg.Max, ir.arg(data, 0).u())) }
+    let load = tess_made_by(ir, ir.arg(handle, 0), op.ReadConst)
+    if load == NIL || !ir.arg(load, 1).is_imm() { return .None }
+    let table = tess_made_by(ir, ir.arg(load, 0), op.CompositeConstructU32x2)
+    if table == NIL { return .None }
+    let base = tess_made_by(ir, ir.arg(table, 0), op.GetUserData)
+    if base == NIL || !ir.arg(base, 0).is_imm() { return .None }
+    .Some((ir.arg(base, 0).u(), ir.arg(load, 1).u()))
+}
+/// The nearest ReadConstBuffer an address is made from, breadth first, last arguments first.
+priv fn tess_find_read(mut ir: Ir, address: Value) -> u32 {
+    if address.is_imm() { return NIL }
+    // Serves as the queue and as the list of those seen.
+    ir.stack.clear()
+    ir.stack.push(address.inst())
+    let at: u64 = 0
+    while at < ir.stack.len() {
+        let i = ir.stack[at]
+        at += 1
+        if ir.insts[i].op == op.ReadConstBuffer { ir.stack.clear(); return i }
+        let n = ir.num_args(i)
+        while n > 0 {
+            n -= 1
+            let a = ir.arg(i, n)
+            if a.is_inst() && !ir.stack.contains(a.inst()) { ir.stack.push(a.inst()) }
+        }
+    }
+    ir.stack.clear()
+    NIL
+}
+priv fn tess_find_constants(mut u: Unit) fails { Missing } {
+    for k in 0..u.ir.order.len() {
+        let i = u.ir.blocks[u.ir.order[k]].first
+        while i != NIL {
+            if tess_is_lds(u.ir.insts[i].op) {
+                let read = tess_find_read(mut u.ir, u.ir.arg(i, 0))
+                if read != NIL {
+                    let .Some(at) = tess_sharp(u.ir, read) else { fail Missing { what: "tessellation: constants from an unknown place" } }
+                    if u.info.tess_consts_dword_offset != 0xffff_ffff && (u.info.tess_consts_dword_offset != at.1 || u.info.tess_consts_ptr_base != at.0) {
+                        fail Missing { what: "tessellation: constants from two places" }
+                    }
+                    u.info.tess_consts_ptr_base = at.0
+                    u.info.tess_consts_dword_offset = at.1
+                    // One in each block is enough.
+                    break
+                }
+            }
+            i = u.ir.insts[i].next
+        }
+    }
+    if u.info.tess_consts_dword_offset == 0xffff_ffff { fail Missing { what: "tessellation: no constants" } }
+}
+priv fn tess_read_constants(mut u: Unit) -> [u32; 9] needs { GuestMemory } fails { Missing } {
+    let b = BufferSharp {}
+    u.read_table(u.info.tess_consts_ptr_base, u.info.tess_consts_dword_offset, mut b.w)?
+    let address = b.w[0].to_u64() | (b.w[1] & 0xff).to_u64() << 32
+    let c: [u32; 9] = [0; 9]
+    // No buffer reads as zeros.
+    if address >= 0x10000 { u.memory.read(address, mut c)? }
+    if u.runtime.sw_stage == sw.TessellationControl {
+        u.runtime.sw_tcs.hs_output_cp_stride = c[TESS_CP_STRIDE]
+        u.runtime.sw_tcs.ls_stride = c[TESS_LS_STRIDE]
+        u.runtime.sw_tcs.hs_output_base = c[TESS_OUTPUT_BASE]
+    } else if u.runtime.sw_stage == sw.TessellationEval { u.runtime.sw_tes.hs_output_cp_stride = c[TESS_CP_STRIDE] }
+    c
+}
+/// Adds `by` to the flags of every access whose address is made from `slot`'s value. `ir.scratch` has for each
+/// instruction, when it is a phi, the last walk (`walk`) that came through, and behind those the argument the
+/// first one came in by.
+priv fn tess_walk(mut ir: Ir, slot: u32, by: u32, walk: u32, ambiguous: bool) fails { Missing } {
+    let i = ir.slots[slot].user
+    let operand = ir.slots[slot].operand
+    let o = ir.insts[i].op
+    let unclear = ambiguous
+    if tess_is_lds(o) && operand == 0 {
+        if unclear { fail Missing { what: "tessellation: an address in several regions" } }
+        ir.insts[i].flags = ir.insts[i].flags & 0xffff_ffff_0000_0000 | (ir.insts[i].flags & 0xffff_ffff) + by.to_u64()
+        return ()
+    }
+    if o == op.Phi {
+        let first = i.to_u64() + ir.insts.len()
+        // A loop: this walk has been here.
+        if ir.scratch[i] == walk { return () }
+        if ir.scratch[i] == 0 { ir.scratch[first] = operand } else if ir.scratch[first] != operand { unclear = true }
+        ir.scratch[i] = walk
+    }
+    let use_ = ir.insts[i].uses
+    while use_ != NIL { tess_walk(mut ir, use_, by, walk, unclear)?; use_ = ir.slots[use_].next }
+}
+priv fn tess_prepare(mut u: Unit) needs { GuestMemory } fails { Missing } {
+    tess_find_constants(mut u)?
+    let constants = tess_read_constants(mut u)?
+    let control = u.info.sw_stage == sw.TessellationControl
+    fill(mut u.ir.scratch, u.ir.insts.len() * 2, 0)
+    let walk: u32 = 1
+    for k in 0..u.ir.order.len() {
+        let i = u.ir.blocks[u.ir.order[k]].first
+        while i != NIL {
+            if u.ir.insts[i].op == op.ReadConstBuffer {
+                if tess_sharp(u.ir, i) is .Some(at) {
+                    if at.0 == u.info.tess_consts_ptr_base && at.1 == u.info.tess_consts_dword_offset { tess_constant(mut u.ir, i, constants, control, mut walk)? }
+                }
+            }
+            i = u.ir.insts[i].next
+        }
+    }
+    if control {
+        for k in 0..u.ir.order.len() {
+            let i = u.ir.blocks[u.ir.order[k]].first
+            while i != NIL { tess_unpack_ids(mut u, i); i = u.ir.insts[i].next }
+        }
+    }
+    pass_const_prop(mut u)?
+}
+/// A read of the constants: `i` becomes the number.
+priv fn tess_constant(mut ir: Ir, i: u32, constants: [u32; 9], control: bool, mut walk: u32) fails { Missing } {
+    let index = ir.arg(i, 1)
+    if !index.is_imm() || index.u() >= TESS_WORDS { fail Missing { what: "tessellation: an unknown constant" } }
+    match index.u() {
+        TESS_LS_STRIDE => {
+            if !control { fail Missing { what: "tessellation: the inputs' stride in a domain shader" } }
+            ir.replace_uses(i, imm(constants[TESS_LS_STRIDE]))
+        }
+        TESS_CP_STRIDE => { ir.replace_uses(i, imm(constants[TESS_CP_STRIDE])) }
+        TESS_NUM_PATCH | TESS_OUTPUT_BASE | TESS_PATCH_BASE => {
+            let slot = ir.insts[i].uses
+            while slot != NIL { tess_walk(mut ir, slot, if index.u() == TESS_PATCH_BASE { 2 } else { 1 }, walk, false)?; slot = ir.slots[slot].next }
+            walk += 1
+            ir.replace_uses(i, imm(0))
+        }
+        // Read when the shader runs.
+        _ => {}
+    }
+}
+/// The second register of a hull shader has the patch's number in its group in bits 0 to 7, the control point's behind.
+priv fn tess_unpack_ids(mut u: Unit, i: u32) {
+    if u.ir.insts[i].op != op.BitFieldUExtract { return () }
+    let from = tess_made_by(u.ir, u.ir.arg(i, 0), op.GetAttributeU32)
+    if from == NIL || u.ir.arg(from, 0) != val_attr(attr.PackedHullInvocationInfo) { return () }
+    let offset = u.ir.arg(i, 1)
+    let count = u.ir.arg(i, 2)
+    if offset == imm(0) && count == imm(8) { u.ir.replace_uses(i, imm(0)); return () }
+    if offset != imm(8) || count != imm(5) { return () }
+    // Where the game runs the shader once, the point's number is 0 for all it does per patch.
+    if u.runtime.sw_tcs.passes_through() { u.ir.replace_uses(i, imm(0)); return () }
+    u.ir.at_inst(i)
+    let id = u.ir.get_attribute_u(attr.InvocationId, 0)
+    u.ir.replace_uses(i, id)
+}
+
+// Addresses
+
+priv fn tess_region(u: Unit, i: u32) -> u32 fails { Missing } {
+    let n = (u.ir.insts[i].flags & 0xffff_ffff).to_u32()
+    if n == 0 { return REGION_INPUT }
+    // No region of outputs then: one constant skips the inputs already.
+    if u.info.sw_stage == sw.TessellationControl && u.runtime.sw_tcs.passes_through() {
+        if n > 1 { fail Missing { what: "tessellation: region $n of a shader that passes through" } }
+        return REGION_PATCH
+    }
+    if n > 2 { fail Missing { what: "tessellation: region $n" } }
+    n
+}
+priv fn tess_divides(ir: Ir, v: Value, stride: u32) -> bool {
+    if v == imm(stride) { return true }
+    match ir.op_of(v) {
+        op.BitFieldUExtract | op.BitFieldSExtract => ir.arg(v.inst(), 1) == imm(0) && ir.arg(v.inst(), 2) == imm(24) && tess_divides(ir, ir.arg(v.inst(), 0), stride)
+        op.IMul32 => tess_divides(ir, ir.arg(v.inst(), 0), stride) || tess_divides(ir, ir.arg(v.inst(), 1), stride)
+        _ => false
+    }
+}
+/// The terms of a sum `stride` does not divide, to `ir.stack`; whether there were others.
+priv fn tess_terms(mut ir: Ir, v: Value, stride: u32) -> bool {
+    if ir.op_of(v) == op.IAdd32 {
+        let a = tess_terms(mut ir, ir.arg(v.inst(), 0), stride)
+        let b = tess_terms(mut ir, ir.arg(v.inst(), 1), stride)
+        return a || b
+    }
+    if tess_divides(ir, v, stride) { return true }
+    // A term is an instruction or a number.
+    ir.stack.push(v.ty)
+    ir.stack.push(v.u())
+    false
+}
+/// Attribute and component of an address within a control point.
+priv fn tess_place(mut ir: Ir, address: Value, stride: u32) -> (Value, Value) {
+    let rest = address
+    ir.stack.clear()
+    if tess_terms(mut ir, address, stride) {
+        rest = imm(0)
+        let k: u64 = 0
+        while k < ir.stack.len() { rest = ir.iadd(rest, Value { ty: ir.stack[k], bits: ir.stack[k + 1].to_u64() }); k += 2 }
+    }
+    ir.stack.clear()
+    let offset = ir.emit(op.UMod32, [rest, imm(stride)])
+    let index = ir.shr(offset, imm(4))
+    (index, ir.shr(ir.band(offset, imm(15)), imm(2)))
+}
+/// The C++ adds the word's number to the address, which counts bytes; so does this.
+priv fn tess_plus(mut ir: Ir, address: Value, word: u32) -> Value { if word > 0 { ir.iadd(address, imm(word)) } else { address } }
+/// A component of a control point: `o` says of the shader's inputs or its outputs.
+priv fn tess_read(mut ir: Ir, o: u32, address: Value, stride: u32, word: u32) -> Value {
+    let at = tess_plus(mut ir, address, word)
+    let point = ir.emit(op.UDiv32, [at, imm(stride)])
+    let place = tess_place(mut ir, at, stride)
+    ir.emit(o, [point, place.0, place.1])
+}
+/// Component `address` + `word` of the values per patch.
+priv fn tess_patch(address: Value, word: u32) -> Value fails { Missing } {
+    if !address.is_imm() { fail Missing { what: "tessellation: an unknown place in the patch" } }
+    let n = (address.u() >> 2).to_u64() + word.to_u64()
+    if n >= 120 { fail Missing { what: "tessellation: component $n of the patch" } }
+    val_patch(patch.Component0 + n)
+}
+
+// Hull shaders
+
+priv fn tess_control(mut u: Unit, i: u32) fails { Missing } {
+    let o = u.ir.insts[i].op
+    match o {
+        op.StoreBufferU32 | op.StoreBufferU32x2 | op.StoreBufferU32x3 | op.StoreBufferU32x4 => { tess_store_factors(mut u, i, o - op.StoreBufferU32 + 1)? }
+        op.WriteSharedU32 | op.WriteSharedU64 => {
+            let pair = o == op.WriteSharedU64
+            u.ir.at_inst(i)
+            let address = u.ir.arg(i, 0)
+            let data = if pair { u.ir.emit(op.UnpackUint2x32, [u.ir.arg(i, 1)]) } else { u.ir.arg(i, 1) }
+            let area = tess_region(u, i)?
+            if area == REGION_INPUT { fail Missing { what: "tessellation: a write to the inputs" } }
+            for n in 0..if pair { 2u32 } else { 1u32 } {
+                let part = if pair { u.ir.extract(data, n) } else { data }
+                let v = u.ir.u_to_f(part)
+                if area == REGION_PATCH { let _ = u.ir.emit(op.SetPatch, [tess_patch(address, n)?, v]); continue }
+                // Of the point whose number the shader runs for.
+                let at = tess_plus(mut u.ir, address, n)
+                let place = tess_place(mut u.ir, at, u.runtime.sw_tcs.hs_output_cp_stride)
+                let _ = u.ir.emit(op.SetTcsGenericAttribute, [v, place.0, place.1])
+            }
+            u.ir.invalidate(i)
+        }
+        op.LoadSharedU32 | op.LoadSharedU64 => {
+            let area = tess_region(u, i)?
+            if area == REGION_PATCH { fail Missing { what: "tessellation: a hull shader reads of the patch" } }
+            let (read, stride) = if area == REGION_OUTPUT { (op.ReadTcsGenericOuputAttribute, u.runtime.sw_tcs.hs_output_cp_stride) } else { (op.GetTessGenericAttribute, u.runtime.sw_tcs.ls_stride) }
+            u.ir.at_inst(i)
+            let address = u.ir.arg(i, 0)
+            let v = u.ir.f_to_u(tess_read(mut u.ir, read, address, stride, 0))
+            if o == op.LoadSharedU64 {
+                let high = u.ir.f_to_u(tess_read(mut u.ir, read, address, stride, 1))
+                v = u.ir.emit(op.PackUint2x32, [u.ir.construct([v, high])])
+            }
+            u.ir.replace_uses(i, v)
+        }
+        _ => {}
+    }
+}
+/// How finely the patch is divided: written to a buffer that only the driver knows, here to what is built in.
+priv fn tess_store_factors(mut u: Unit, i: u32, count: u32) fails { Missing } {
+    let address = tess_made_by(u.ir, u.ir.arg(i, 1), op.CompositeConstructU32x3)
+    if address == NIL { fail Missing { what: "tessellation: a store without an address" } }
+    let base = tess_made_by(u.ir, u.ir.arg(address, 2), op.GetAttributeU32)
+    if base == NIL || u.ir.arg(base, 0) != val_attr(attr.TessFactorsBufferBase) { return () }
+    let voffset = u.ir.arg(address, 1)
+    if u.ir.arg(address, 0) != imm(0) || !voffset.is_imm() { fail Missing { what: "tessellation: factors at an unknown place" } }
+    let first = ((flag(u.ir.insts[i].flags, BUF_OFFSET).to_u64() + voffset.u().to_u64() & 0xffff_ffff) >> 2).to_u32()
+    // An isoline has 2; a triangle its edges, then the inside; a quad its edges, then 2 for the inside.
+    let kind = u.runtime.sw_tcs.tess_type
+    let limit = match kind { tess_type.Isoline => 2u32, tess_type.Triangle => 4, tess_type.Quad => 6, _ => 0 }
+    if first >= limit || first + count > limit { fail Missing { what: "tessellation: factor ${first} of type $kind" } }
+    let data = u.ir.arg(i, 2)
+    u.ir.at_inst(i)
+    u.ir.invalidate(i)
+    let parts = data.inst()
+    if count > 1 {
+        let composed = match u.ir.op_of(data) { op.CompositeConstructU32x2 => 2u32, op.CompositeConstructU32x3 => 3, op.CompositeConstructU32x4 => 4, _ => 0 }
+        if composed < count { fail Missing { what: "tessellation: factors from an unknown vector" } }
+    }
+    for n in 0..count {
+        let v = if count == 1 { data } else { u.ir.arg(parts, n) }
+        let cast = tess_made_by(u.ir, v, op.BitCastU32F32)
+        let factor = if cast != NIL { u.ir.arg(cast, 0) } else { u.ir.u_to_f(v) }
+        let to = if kind == tess_type.Triangle && first + n == 3 { patch.TessellationLodInteriorU } else { (first + n).to_u64() }
+        let _ = u.ir.emit(op.SetPatch, [val_patch(to), factor])
+    }
+}
+/// Where the game leaves the control points where they are, each run copies its own.
+priv fn tess_copy_points(mut u: Unit) fails { Missing } {
+    let entry = u.ir.order[0]
+    let i = u.ir.blocks[entry].first
+    while i != NIL && u.ir.insts[i].op != op.Prologue { i = u.ir.insts[i].next }
+    // Behind the prologue and the instruction after it, which sets EXEC.
+    if i == NIL || u.ir.insts[i].next == NIL { fail Missing { what: "tessellation: no prologue" } }
+    u.ir.at(entry, u.ir.insts[u.ir.insts[i].next].next)
+    let point = u.ir.get_attribute_u(attr.InvocationId, 0)
+    for index in 0..vectors_of(u.runtime.sw_tcs.ls_stride) {
+        for comp in 0..4u32 {
+            let v = u.ir.emit(op.GetTessGenericAttribute, [point, imm(index), imm(comp)])
+            let _ = u.ir.emit(op.SetTcsGenericAttribute, [v, imm(index), imm(comp)])
+        }
+    }
+}
+/// How many vectors of 16 bytes hold `bytes`.
+pub fn vectors_of(bytes: u32) -> u32 { bytes / 16 + bit(bytes % 16 != 0) }
+
+// Domain shaders
+
+priv fn tess_evaluation(mut u: Unit, i: u32) fails { Missing } {
+    let o = u.ir.insts[i].op
+    if o != op.LoadSharedU32 && o != op.LoadSharedU64 { return () }
+    let area = tess_region(u, i)?
+    if area == REGION_INPUT { fail Missing { what: "tessellation: a domain shader reads the hull shader's inputs" } }
+    u.ir.at_inst(i)
+    let v = tess_input(mut u, i, area, 0)?
+    if o == op.LoadSharedU64 {
+        let high = tess_input(mut u, i, area, 1)?
+        v = u.ir.emit(op.PackUint2x32, [u.ir.construct([v, high])])
+    }
+    u.ir.replace_uses(i, v)
+}
+priv fn tess_input(mut u: Unit, i: u32, area: u32, word: u32) -> Value fails { Missing } {
+    let address = u.ir.arg(i, 0)
+    let v = if area == REGION_PATCH { u.ir.emit(op.GetPatch, [tess_patch(address, word)?]) }
+        else { tess_read(mut u.ir, op.GetTessGenericAttribute, address, u.runtime.sw_tes.hs_output_cp_stride, word) }
+    u.ir.f_to_u(v)
+}

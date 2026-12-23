@@ -1,0 +1,112 @@
+/// What a shader hands on: colors and depth to the targets, positions and parameters to the next stage
+/// (frontend/translate/export.cpp, ir/position.h).
+namespace shader
+
+/// The largest finite number of a color format, for the guard that keeps NaN and infinity out of float targets
+/// (Profile.rt_nan_guard); 0 for formats without it.
+priv fn float_limit(format: u32) -> f32 {
+    match format {
+        data_format.Format16 | data_format.Format16_16 | data_format.Format16_16_16_16 => 65504.0
+        data_format.Format10_11_11 | data_format.Format11_11_10 => 64512.0
+        data_format.Format5_9_9_9 => 65408.0
+        data_format.Format32 | data_format.Format32_32 | data_format.Format32_32_32 | data_format.Format32_32_32_32 => f32.from_bits(0x7f7f_ffff)
+        _ => 0.0
+    }
+}
+priv fn Unit.compressed_format(mut u: Unit, format: u32) -> u32 {
+    match format {
+        export_format.ABGR_FP16 => number_format.Float
+        export_format.ABGR_UNORM16 => number_format.Unorm
+        export_format.ABGR_SNORM16 => number_format.Snorm
+        export_format.ABGR_UINT16 => number_format.Uint
+        export_format.ABGR_SINT16 => number_format.Sint
+        _ => { u.ir.miss("export: compressed format $format"); number_format.Float }
+    }
+}
+/// The four components an export gives; NONE for those it leaves out.
+priv fn Unit.exported(mut u: Unit, i: GcnInst, format: u32, mask: u32) -> [Value; 4] {
+    let out: [Value; 4] = [NONE, NONE, NONE, NONE]
+    if i.ctl(CTL_EXP_COMPR) != 0 {
+        let number = u.compressed_format(format)
+        for n in 0..2u32 {
+            if i.ctl(CTL_EXP_EN) >> n * 2 & 1 == 0 { continue }
+            let both = u.ir.unpack_2x16(number, u.ir.get_vreg(i.src[n].code))
+            out[n * 2] = u.ir.extract(both, 0)
+            out[n * 2 + 1] = u.ir.extract(both, 1)
+        }
+        return out
+    }
+    let on = mask & match format {
+        export_format.R_32 => 1u32
+        export_format.GR_32 => 3
+        export_format.AR_32 => 9
+        export_format.ABGR_32 => 15
+        _ => { u.ir.miss("export: format $format"); 0 }
+    }
+    for n in 0..4u32 { if on >> n & 1 != 0 { out[n] = u.ir.get_vreg_f(i.src[n].code) } }
+    out
+}
+priv fn Unit.export_color(mut u: Unit, i: GcnInst, target: u32) {
+    u.info.mrt_mask |= 1u32 << target
+    // With two sources for blending, target 1 is the second one of target 0.
+    let c = u.runtime.fs.color_buffers[if u.runtime.fs.dual_source_blending && target == 1 { 0 } else { target }]
+    let mask = i.ctl(CTL_EXP_EN)
+    if c.export_format == export_format.Zero || mask == 0 { return () }
+    let parts = u.exported(i, c.export_format, mask)
+    let small = match c.data_format { data_format.Format8 | data_format.Format8_8 | data_format.Format8_8_8_8 => true, _ => false }
+    let normal = match c.num_format { number_format.Unorm | number_format.Snorm | number_format.Srgb => true, _ => false }
+    let limit = if u.profile.rt_nan_guard && c.num_format == number_format.Float { float_limit(c.data_format) } else { 0.0f32 }
+    for n in 0..4u32 {
+        let from = c.swizzle[n]
+        let part = parts[if from >= comp_swizzle.Red { from - comp_swizzle.Red } else { n }]
+        if part == NONE { continue }
+        let v = u.ir.write_conversion(part, c.num_conversion)
+        if u.profile.needs_unorm_fixup && small && normal { v = u.ir.fsub(v, immf(1.0f32 / 127500.0)) }
+        if limit > 0.0 {
+            let inside = u.ir.fclamp(v, immf(-limit), immf(limit))
+            v = u.ir.select(u.ir.fis_nan(v), immf(0.0), inside)
+        }
+        u.ir.set_attribute(target.to_u64(), v, n)
+    }
+}
+priv fn Unit.export_depth(mut u: Unit, i: GcnInst) {
+    if i.ctl(CTL_EXP_EN) == 0 { return () }
+    let parts = u.exported(i, u.runtime.fs.z_export_format, i.ctl(CTL_EXP_EN) & u.runtime.fs.mrtz_mask)
+    let to: [u64; 4] = [attr.Depth, attr.StencilRef, attr.SampleMask, attr.Null]
+    // The compressed form has no fourth part; the C++ does not even take it out of its register.
+    if i.ctl(CTL_EXP_COMPR) != 0 && i.ctl(CTL_EXP_EN) & 4 != 0 { u.ir.miss("export: compressed sample mask"); return () }
+    for n in 0..4u32 { if parts[n] != NONE { u.ir.set_attribute(to[n], parts[n], 0) } }
+}
+/// Position 1 to 3 hold clip distances, the point size and others, as the registers of the stage say.
+pub fn Unit.export_position(mut u: Unit, a: u64, comp: u32, v: Value) {
+    if a == attr.Position0 { u.ir.set_attribute(a, v, comp); return () }
+    let at = (a - attr.Position1).to_u32() * 4 + comp
+    let to = if u.info.hw_stage == hw.Geometry { u.runtime.gs.outputs[at] } else { u.runtime.vs.outputs[at] }
+    let last = to == output.PointSize || to == output.RenderTargetIndex || to == output.ViewportIndex
+    // The stage behind this one would have to set these; nobody passes them on yet.
+    if last && u.info.hw_stage != hw.Geometry && u.info.sw_stage == sw.Vertex && u.runtime.sw_vs.tess_emulated_primitive { return () }
+    match to {
+        output.None => {}
+        output.PointSize => { u.ir.set_attribute(attr.PointSize, v, 0) }
+        output.RenderTargetIndex => { u.ir.set_attribute(attr.RenderTargetIndex, v, 0) }
+        output.ViewportIndex => { u.ir.set_attribute(attr.ViewportIndex, v, 0) }
+        _ => {
+            if to >= output.ClipDist0 && to <= output.ClipDist7 { u.ir.set_attribute(attr.ClipDistance, v, to - output.ClipDist0) }
+            else if to >= output.CullDist0 && to <= output.CullDist7 { u.ir.set_attribute(attr.CullDistance, v, to - output.CullDist0) }
+            else { u.ir.miss("export: output $to") }
+        }
+    }
+}
+pub fn Unit.t_export(mut u: Unit, i: GcnInst) {
+    if u.info.hw_stage == hw.Fragment && i.ctl(CTL_EXP_VM) != 0 { let _ = u.ir.emit(op.DiscardCond, [u.ir.not(u.ir.emit(op.GetExec, []))]) }
+    let target = i.ctl(CTL_EXP_TARGET)
+    let a = target.to_u64()
+    if a <= attr.RenderTarget7 { u.export_color(i, target); return () }
+    if a == attr.Depth { u.export_depth(i); return () }
+    if i.ctl(CTL_EXP_COMPR) != 0 { u.ir.miss("export: compressed, to no target"); return () }
+    for n in 0..4u32 {
+        if i.ctl(CTL_EXP_EN) >> n & 1 == 0 { continue }
+        let v = u.ir.get_vreg_f(i.src[n].code)
+        if a >= attr.Position0 && a <= attr.Position3 { u.export_position(a, n, v) } else { u.ir.set_attribute(a, v, n) }
+    }
+}

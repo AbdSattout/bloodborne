@@ -1,0 +1,124 @@
+/// Masks of lanes back to one lane's condition (inverse_ballot_elimination_pass.cpp, expression_elimination.h).
+namespace shader
+
+/// What the stage keeps from one shader to the next.
+pub struct BallotState { priv work: Vec<u32> = [], priv seen: Vec<u32> = [], priv made: Vec<Value> = [] }
+
+/// In each block, the same Ballot, UnpackUint2x32 or bit cast only once.
+pub fn Ir.local_cse(mut ir: Ir, block: u32, mut seen: Vec<u32>) {
+    seen.clear()
+    let i = ir.first_non_phi(block)
+    while i != NIL {
+        let o = ir.insts[i].op
+        let next = ir.insts[i].next
+        if o == op.Ballot || o == op.UnpackUint2x32 || o == op.BitCastU32F32 || o == op.BitCastF32U32 {
+            let a = ir.arg(i, 0)
+            let same = NIL
+            for s in seen { if ir.insts[s].op == o && ir.arg(s, 0) == a { same = s; break } }
+            if same == NIL { seen.push(i) } else { ir.replace_uses(i, val(same)) }
+        }
+        i = next
+    }
+}
+/// A vector made of another one's components is that one.
+priv fn ballot_fold_vector(mut ir: Ir, i: u32, extract: u32) {
+    let from = NONE
+    for n in 0..ir.num_args(i) {
+        let a = ir.arg(i, n)
+        if ir.op_of(a) != extract || ir.arg(a.inst(), 1).u() != n { return () }
+        let v = ir.arg(a.inst(), 0)
+        if from == NONE { from = v } else if from != v { return () }
+    }
+    ir.replace_uses(i, from)
+}
+priv fn ballot_simplify(mut ir: Ir, i: u32) {
+    match ir.insts[i].op {
+        op.PackUint2x32 => { let a = ir.arg(i, 0); if ir.op_of(a) == op.UnpackUint2x32 { ir.replace_uses(i, ir.arg(a.inst(), 0)) } }
+        op.CompositeConstructU32x2 => { ballot_fold_vector(mut ir, i, op.CompositeExtractU32x2) }
+        op.CompositeConstructU32x3 => { ballot_fold_vector(mut ir, i, op.CompositeExtractU32x3) }
+        op.CompositeConstructU32x4 => { ballot_fold_vector(mut ir, i, op.CompositeExtractU32x4) }
+        _ => {}
+    }
+}
+/// `v` of every lane as this lane's bit, for the stage to look at later.
+priv fn ballot_ask(mut ir: Ir, mut work: Vec<u32>, v: Value) -> Value {
+    let r = ir.emit(op.InverseBallot, [v])
+    work.push(r.inst())
+    r
+}
+/// The operation that makes mask `mask`, on conditions; NONE when there is none.
+priv fn ballot_condition(mut ir: Ir, mut work: Vec<u32>, mask: u32) -> Value {
+    ir.at_inst(mask)
+    match ir.insts[mask].op {
+        op.Phi => {
+            let block = ir.insts[mask].block
+            let phi = ir.insert(block, mask, op.Phi, [], ty.U1.to_u64())
+            for n in 0..ir.num_args(mask) {
+                let from = ir.phi_block(mask, n)
+                ir.at(from, NIL)
+                ir.add_phi_arg(phi, from, ballot_ask(mut ir, mut work, ir.arg(mask, n)))
+            }
+            val(phi)
+        }
+        op.SelectU64 => {
+            let a = ballot_ask(mut ir, mut work, ir.arg(mask, 1))
+            let b = ballot_ask(mut ir, mut work, ir.arg(mask, 2))
+            ir.select(ir.arg(mask, 0), a, b)
+        }
+        op.BitwiseNot64 => { let a = ballot_ask(mut ir, mut work, ir.arg(mask, 0)); ir.not(a) }
+        op.BitwiseAnd64 | op.BitwiseOr64 | op.BitwiseXor64 => {
+            let o = match ir.insts[mask].op { op.BitwiseAnd64 => op.LogicalAnd, op.BitwiseOr64 => op.LogicalOr, _ => op.LogicalXor }
+            let a = ballot_ask(mut ir, mut work, ir.arg(mask, 0))
+            let b = ballot_ask(mut ir, mut work, ir.arg(mask, 1))
+            ir.emit(o, [a, b])
+        }
+        _ => NONE
+    }
+}
+pub fn pass_inverse_ballot(mut u: Unit) fails { Missing } {
+    u.ballot.work.clear()
+    for k in 0..u.ir.order.len() {
+        let block = u.ir.order[k]
+        u.ir.local_cse(block, mut u.ballot.seen)
+        let i = u.ir.blocks[block].first
+        while i != NIL {
+            ballot_simplify(mut u.ir, i)
+            if u.ir.insts[i].op == op.InverseBallot { u.ballot.work.push(i) }
+            i = u.ir.insts[i].next
+        }
+    }
+    // What was made for a mask, by the mask's number.
+    u.ballot.made.clear()
+    while u.ballot.work.len() > 0 {
+        let i = u.ballot.work[u.ballot.work.len() - 1]
+        u.ballot.work.truncate(u.ballot.work.len() - 1)
+        if u.ir.insts[i].op == op.Void { continue }
+        let v = u.ir.arg(i, 0)
+        if v.is_imm() {
+            if v.bits != 0 && v.bits != 0xffff_ffff_ffff_ffff { fail Missing { what: "inverse_ballot: of some lanes" } }
+            u.ir.replace_uses(i, imm1(v.bits != 0))
+            continue
+        }
+        let mask = v.inst()
+        match u.ir.insts[mask].op {
+            op.Ballot => { u.ir.replace_uses(i, u.ir.arg(mask, 0)); continue }
+            op.UndefU64 => { u.ir.replace_uses(i, val(u.ir.insert(u.ir.insts[mask].block, mask, op.UndefU1, [], 0))); continue }
+            _ => {}
+        }
+        while u.ballot.made.len() <= mask.to_u64() { u.ballot.made.push(NONE) }
+        let is = u.ballot.made[mask]
+        if is == NONE {
+            is = ballot_condition(mut u.ir, mut u.ballot.work, mask)
+            if is == NONE { continue }
+            u.ballot.made[mask] = is
+        }
+        // Its uses change under way.
+        u.ballot.seen.clear()
+        let slot = u.ir.insts[mask].uses
+        while slot != NIL {
+            if u.ir.insts[u.ir.slots[slot].user].op == op.InverseBallot { u.ballot.seen.push(u.ir.slots[slot].user) }
+            slot = u.ir.slots[slot].next
+        }
+        for n in 0..u.ballot.seen.len() { u.ir.replace_uses(u.ballot.seen[n], is) }
+    }
+}

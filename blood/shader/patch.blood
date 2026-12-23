@@ -1,0 +1,585 @@
+/// Descriptors become numbers of bindings (resource_patching_pass.cpp).
+namespace shader
+
+/// What the stage keeps from one shader to the next: the uses of an append's result.
+pub struct PatchState { priv users: Vec<u32> = [], priv operands: Vec<u32> = [] }
+
+/// No place in the flattened user data.
+const NOWHERE: u32 = 0xffff
+
+/// An S#: 4 words.
+@derive(Copy) pub struct SamplerSharp { pub w: [u32; 4] = [0; 4] }
+@inline pub fn SamplerSharp.unnormalized(s: SamplerSharp) -> bool { s.w[0] >> 15 & 1 != 0 }
+@inline pub fn SamplerSharp.degamma(s: SamplerSharp) -> bool { s.w[0] >> 20 & 1 != 0 }
+pub fn SamplerResource.sharp(r: SamplerResource, flat: [u32]) -> SamplerSharp {
+    let s = SamplerSharp {}
+    for i in 0..4u32 { if !sharp_word(flat, r.load_mask >> i & 1 != 0, r.offsets[i], r.immediates[i], mut s.w[i]) { s = SamplerSharp {}; break } }
+    // In the first word: clamp x, y, z and the anisotropy ratio, 3 bits each, and from bit 16 on its threshold, 3.
+    match r.post_op {
+        post_op.DisableAnisoIfSingleLod => {
+            let at = r.post_op_tsharp_dw3_off.to_u64()
+            if at < flat.len() && flat[at] >> 12 & 0xff == 0 { s.w[0] &= ~(7u32 << 9) }
+        }
+        post_op.ForceRepeatXyzClamp => { s.w[0] &= ~0x1ffu32 }
+        post_op.ForceLastTexelXyClamp => { s.w[0] = s.w[0] & ~0x1ffu32 | 2 | 2 << 3 }
+        post_op.ClearAnisoRatioAndThreshold => { s.w[0] &= ~(7u32 << 9 | 7 << 16) }
+        _ => {}
+    }
+    s
+}
+
+// First: every descriptor once in the lists of `Info`
+
+/// Where the word an instruction loads is in the flattened user data.
+priv fn patch_place(ir: Ir, v: Value) -> u32 fails { Missing } {
+    if v.is_imm() { fail Missing { what: "patch: a constant where a loaded word should be" } }
+    let x = ir.insts[v.inst()]
+    if x.op == op.GetUserData { return ir.arg(v.inst(), 0).u() & 0xffff }
+    let at = if x.op == op.ReadConstBuffer { flag(x.flags, BUF_FLAT_OFFSET) } else { (x.flags & 0xffff).to_u32() }
+    if at == 0 { NOWHERE } else { at }
+}
+/// A descriptor's words: constants, or places and a bit in the mask.
+priv fn patch_words(ir: Ir, s: Sharp, mut constants: [u32], mut places: [u32], mut mask: u32) fails { Missing } {
+    if s.num_dwords.to_u64() > constants.len() { fail Missing { what: "patch: a descriptor of too many words" } }
+    for i in 0..s.num_dwords {
+        let v = s.dwords[i]
+        if v.is_imm() { constants[i] = v.u(); continue }
+        places[i] = patch_place(ir, v)?
+        mask |= 1u32 << i
+    }
+}
+priv fn patch_room(have: u64, most: u64) fails { Missing } { if have >= most { fail Missing { what: "patch: more than $most descriptors of a kind" } } }
+priv fn patch_add_buffer(mut info: Info, r: BufferResource) -> u32 fails { Missing } {
+    for k in 0..info.buffers.len() {
+        let b = info.buffers[k]
+        if b.immediates == r.immediates && b.offsets == r.offsets && b.load_mask == r.load_mask && b.post_op == r.post_op
+            && b.post_op_dw1_mask == r.post_op_dw1_mask && b.buffer_type == r.buffer_type {
+            info.buffers[k].used_types |= r.used_types
+            info.buffers[k].is_written = b.is_written || r.is_written
+            info.buffers[k].is_formatted = b.is_formatted || r.is_formatted
+            return k.to_u32()
+        }
+    }
+    patch_room(info.buffers.len(), 40)?
+    info.buffers.push(r)
+    info.buffers.len().to_u32() - 1
+}
+priv fn patch_same_image(a: ImageResource, b: ImageResource) -> bool {
+    a.immediates == b.immediates && a.offsets == b.offsets && a.load_mask == b.load_mask && a.is_array == b.is_array
+        && a.mip_fallback_mode == b.mip_fallback_mode && a.constant_mip_index == b.constant_mip_index && a.post_op == b.post_op
+}
+priv fn patch_add_image(mut info: Info, move r: ImageResource) -> u32 fails { Missing } {
+    for k in 0..info.images.len() {
+        if patch_same_image(info.images[k], r) {
+            if r.is_atomic { info.images[k].is_atomic = true }
+            if r.is_written { info.images[k].is_written = true }
+            if r.needs_native { info.images[k].needs_native = true }
+            return k.to_u32()
+        }
+    }
+    patch_room(info.images.len(), 64)?
+    info.images.push(move r)
+    info.images.len().to_u32() - 1
+}
+priv fn patch_add_sampler(mut info: Info, r: SamplerResource) -> u32 fails { Missing } {
+    for k in 0..info.samplers.len() {
+        let s = info.samplers[k]
+        if s.immediates == r.immediates && s.offsets == r.offsets && s.load_mask == r.load_mask && s.post_op == r.post_op
+            && s.post_op_tsharp_dw3_off == r.post_op_tsharp_dw3_off && s.is_depth == r.is_depth { return k.to_u32() }
+    }
+    patch_room(info.samplers.len(), 16)?
+    info.samplers.push(r)
+    info.samplers.len().to_u32() - 1
+}
+/// The types a buffer is accessed as.
+priv fn patch_buffer_types(o: u32, p: Profile) -> u32 {
+    match o {
+        op.LoadBufferU8 | op.StoreBufferU8 => ty.U8
+        op.LoadBufferU16 | op.StoreBufferU16 => ty.U16
+        op.LoadBufferU64 | op.StoreBufferU64 | op.BufferAtomicIAdd64 | op.BufferAtomicSMax64 | op.BufferAtomicSMin64 | op.BufferAtomicUMax64 | op.BufferAtomicUMin64 => ty.U64
+        op.BufferAtomicFMax32 | op.BufferAtomicFMin32 => if p.supports_buffer_fp32_atomic_min_max { ty.F32 } else { ty.U32 }
+        op.LoadBufferFormatF32 | op.StoreBufferFormatF32 => ty.U32 | ty.F32 | ty.U16 | ty.U8
+        _ => ty.U32
+    }
+}
+priv fn patch_buffer(mut ir: Ir, mut info: Info, p: Profile, r: Resource) fails { Missing } {
+    let o = ir.insts[r.user].op
+    let b = BufferResource { used_types: patch_buffer_types(o, p), is_written: is_buffer_store(o), is_formatted: o == op.LoadBufferFormatF32 || o == op.StoreBufferFormatF32,
+        post_op: r.sharps[0].post_op }
+    if b.post_op == post_op.BitwiseOrDw1WithImm { b.post_op_dw1_mask = r.sharps[0].post_data.u() }
+    patch_words(ir, r.sharps[0], mut b.immediates, mut b.offsets, mut b.load_mask)?
+    let binding = patch_add_buffer(mut info, b)?
+    ir.set_arg(r.user, 0, imm(binding))
+}
+/// Which argument of an image's coordinates is the level.
+priv fn patch_level_at(view: u32) -> u32 fails { Missing } {
+    match view {
+        image_type.Color1D => 1
+        image_type.Color1DArray | image_type.Color2D => 2
+        image_type.Color2DArray | image_type.Color3D => 3
+        _ => { fail Missing { what: "patch: a level of an image with samples" } }
+    }
+}
+priv fn patch_image(mut ir: Ir, mut info: Info, p: Profile, flat: [u32], r: Resource) fails { Missing } {
+    let i = r.user
+    let o = ir.insts[i].op
+    let flags = ir.insts[i].flags
+    let depth = flag(flags, TEX_DEPTH) != 0
+    let atomic = is_image_atomic(o)
+    let written = o == op.ImageWrite || atomic
+    let sampled = (o == op.ImageSampleRaw || o == op.ImageQueryLod) && flag(flags, TEX_OFFSET) == 0 && flag(flags, TEX_UNNORMALIZED) == 0
+    let x = ImageResource { is_depth: depth, is_atomic: atomic, is_array: flag(flags, TEX_ARRAY) != 0, is_written: written, is_r128: flag(flags, TEX_R128) != 0,
+        needs_native: !sampled, post_op: r.sharps[0].post_op }
+    patch_words(ir, r.sharps[0], mut x.immediates, mut x.offsets, mut x.load_mask)?
+    let image = x.sharp(flat)
+    if flag(flags, TEX_LOD) != 0 && written && !p.supports_image_load_store_lod {
+        // A constant level is bound alone; for others all are, as an array.
+        let level = ir.part(ir.arg(i, 1).inst(), patch_level_at(image.view_type(x.is_array))?)?
+        if level.is_imm() {
+            x.mip_fallback_mode = mip_fallback.ConstantIndex
+            x.constant_mip_index = level.u() & 0xff
+        } else { x.mip_fallback_mode = mip_fallback.DynamicIndex }
+    }
+    if image.data() >= data_format.FormatFmask8_S2_F1 && image.data() <= data_format.FormatFmask64_S16_F8 {
+        if written { fail Missing { what: "patch: a write to an FMask" } }
+        patch_fmask(mut ir, mut info, r, image)?
+        return ()
+    }
+    let binding = patch_add_image(mut info, move x)?
+    if o == op.ImageSampleRaw {
+        let s = SamplerResource { post_op: r.sharps[1].post_op, post_op_tsharp_dw3_off: NOWHERE, is_depth: depth }
+        patch_words(ir, r.sharps[1], mut s.immediates, mut s.offsets, mut s.load_mask)?
+        if s.post_op == post_op.DisableAnisoIfSingleLod { s.post_op_tsharp_dw3_off = patch_place(ir, r.sharps[1].post_data)? }
+        binding |= patch_add_sampler(mut info, s)? << 16
+    }
+    ir.set_arg(i, 0, imm(binding))
+}
+/// Which sample has which colour: here always its own.
+priv fn patch_fmask(mut ir: Ir, mut info: Info, r: Resource, image: ImageSharp) fails { Missing } {
+    let i = r.user
+    ir.at_inst(i)
+    match ir.insts[i].op {
+        op.ImageRead | op.ImageSampleRaw => {
+            let x = ir.u_to_f(imm(0x7654_3210))
+            let y = ir.u_to_f(imm(0xfedc_ba98))
+            let both = ir.construct([x, y])
+            ir.replace_uses(i, both)
+        }
+        op.ImageQueryLod => { ir.replace_uses(i, imm(1)) }
+        op.ImageQueryDimensions => {
+            let size = ir.construct([imm(image.w[2] & 0x3fff), imm(image.w[2] >> 14 & 0x3fff), imm(1), imm(1)])
+            ir.replace_uses(i, size)
+            let at = patch_place(ir, r.sharps[0].dwords[0])?
+            for x in info.fmasks { if x == at { return () } }
+            patch_room(info.fmasks.len(), 8)?
+            info.fmasks.push(at)
+        }
+        _ => { fail Missing { what: "patch: this use of an FMask" } }
+    }
+}
+
+// Then: the instructions' other arguments, now that all is known about what they use
+
+/// An access's address is in elements of 1 << this many bytes.
+priv fn patch_address_shift(o: u32, data: u32) -> u32 {
+    match o {
+        op.LoadBufferU8 | op.StoreBufferU8 => 0
+        op.LoadBufferU16 | op.StoreBufferU16 => 1
+        op.LoadBufferU64 | op.StoreBufferU64 | op.BufferAtomicIAdd64 | op.BufferAtomicSMax64 | op.BufferAtomicSMin64 | op.BufferAtomicUMax64 | op.BufferAtomicUMin64 => 3
+        op.LoadBufferFormatF32 | op.StoreBufferFormatF32 => match data {
+            data_format.Format8_8 | data_format.Format16 => 1
+            data_format.Format8_8_8_8 | data_format.Format16_16 | data_format.Format10_11_11 | data_format.Format2_10_10_10 | data_format.Format16_16_16_16 => 2
+            data_format.Format32 | data_format.Format32_32 | data_format.Format32_32_32 | data_format.Format32_32_32_32 => 2
+            _ => 0
+        }
+        _ => 2
+    }
+}
+@overflow(wrap) priv fn patch_buffer_address(mut ir: Ir, compute: bool, i: u32, b: BufferSharp) -> Value fails { Missing } {
+    let flags = ir.insts[i].flags
+    let inst_offset = flag(flags, BUF_OFFSET)
+    let typed = flag(flags, BUF_DATA_FORMAT)
+    let shift = patch_address_shift(ir.insts[i].op, if typed != 0 { remap_data(typed) } else { b.data() })
+    let mask = (1u32 << shift) - 1
+    let stride = b.stride()
+    // The index, the offset in a vector register, the offset in a scalar one.
+    let parts = ir.arg(i, 1).inst()
+    if parts == NIL || ir.insts[parts].op != op.CompositeConstructU32x3 { fail Missing { what: "patch: a buffer's address in another form" } }
+    let has_index = flag(flags, BUF_INDEX) != 0
+    let has_voffset = flag(flags, BUF_VOFFSET) != 0
+    let soffset = ir.arg(parts, 2)
+    ir.at_inst(i)
+    if has_index && !has_voffset && soffset.is_imm() && !b.swizzled() && !b.add_tid() && stride & mask == 0 {
+        let all = soffset.u() + inst_offset
+        if all & mask == 0 { return ir.iadd(ir.imul(ir.arg(parts, 0), imm(stride >> shift)), imm(all >> shift)) }
+    }
+    let index = imm(0)
+    if has_index { index = ir.iadd(index, ir.arg(parts, 0)) }
+    if b.add_tid() {
+        if !compute { fail Missing { what: "patch: a buffer's address by thread outside of compute" } }
+        let lane = ir.emit(op.LaneId, [])
+        index = ir.iadd(index, lane)
+    }
+    let offset = ir.iadd(imm(inst_offset), soffset)
+    if has_voffset { offset = ir.iadd(offset, ir.arg(parts, 1)) }
+    let at = if b.swizzled() {
+        let per_group = imm(b.index_stride())
+        let size = imm(b.element_size())
+        let index_high = ir.emit(op.UDiv32, [index, per_group])
+        let index_low = ir.emit(op.UMod32, [index, per_group])
+        let offset_high = ir.emit(op.UDiv32, [offset, size])
+        let offset_low = ir.emit(op.UMod32, [offset, size])
+        let high = ir.imul(ir.iadd(ir.imul(index_high, imm(stride)), ir.imul(offset_high, size)), per_group)
+        let low = ir.iadd(ir.imul(index_low, size), offset_low)
+        ir.iadd(high, low)
+    } else { ir.iadd(ir.imul(index, imm(stride)), offset) }
+    ir.shr(at, imm(shift))
+}
+
+/// What `patch_coord` has to know of a sample instruction.
+@derive(Copy) struct Sampled { msaa: bool, unnormalized: bool, size: Value }
+/// Register `n` of a sample's address: 4 in each of three vectors, and one more.
+priv fn patch_register(ir: Ir, i: u32, n: u32) -> Value fails { Missing } {
+    if n > 12 { fail Missing { what: "patch: a sample with too many registers" } }
+    if n == 12 { ir.arg(i, 5) } else { ir.part(ir.arg(i, 2 + n / 4).inst(), n % 4)? }
+}
+/// A coordinate as the graphics card wants it: from 0 to 1, but in texels for an image with samples.
+priv fn patch_coord(mut ir: Ir, s: Sampled, coord: Value, dim: u32) -> Value {
+    if s.msaa == s.unnormalized { return if s.msaa { ir.f_to_i(false, coord) } else { coord } }
+    let size = ir.i_to_f(32, 32, false, ir.extract(s.size, dim))
+    if s.msaa { ir.f_to_i(false, ir.fmul(coord, size)) } else { ir.fdiv(coord, size) }
+}
+/// Six bits of a sample's offset, with a sign.
+priv fn patch_offset(mut ir: Ir, v: Value, at: u32) -> Value {
+    if !v.is_imm() { return ir.bit_extract(v, imm(at), imm(6), true) }
+    let x = v.u() >> at & 0x3f
+    imm(if x & 0x20 != 0 { x | 0xffff_ffc0 } else { x })
+}
+priv fn patch_sample(mut ir: Ir, info: Info, flat: [u32], i: u32) fails { Missing } {
+    let handle = ir.arg(i, 0)
+    let flags = ir.insts[i].flags
+    let sampler = info.samplers[handle.u() >> 16].sharp(flat)
+    let image = info.images[handle.u() & 0xffff].sharp(flat)
+    let view = image.view_type(info.images[handle.u() & 0xffff].is_array)
+    let depth = flag(flags, TEX_DEPTH) != 0
+    ir.at_inst(i)
+    // The next register; which there are depends on the flags.
+    let r: u32 = 0
+
+    let offset = NONE
+    if flag(flags, TEX_OFFSET) != 0 {
+        let v = patch_register(ir, i, r)?
+        r += 1
+        if v.is_inst() {
+            if ir.op_of(v) != op.BitCastF32U32 { fail Missing { what: "patch: a sample's offset is a float" } }
+            v = ir.arg(v.inst(), 0)
+        }
+        offset = match view {
+            image_type.Color1D | image_type.Color1DArray => patch_offset(mut ir, v, 0)
+            image_type.Color2D | image_type.Color2DMsaa | image_type.Color2DArray => {
+                let x = patch_offset(mut ir, v, 0)
+                let y = patch_offset(mut ir, v, 8)
+                ir.construct([x, y])
+            }
+            image_type.Color3D => {
+                let x = patch_offset(mut ir, v, 0)
+                let y = patch_offset(mut ir, v, 8)
+                let z = patch_offset(mut ir, v, 16)
+                ir.construct([x, y, z])
+            }
+            _ => { fail Missing { what: "patch: a sample's offset in this type of image" } }
+        }
+    }
+    let bias = NONE
+    if flag(flags, TEX_BIAS) != 0 { bias = patch_register(ir, i, r)?; r += 1 }
+    let dref = NONE
+    if depth { dref = patch_register(ir, i, r)?; r += 1 }
+    let derivatives = flag(flags, TEX_DERIVATIVES) != 0
+    let dx = NONE
+    let dy = NONE
+    if derivatives {
+        match view {
+            image_type.Color1D | image_type.Color1DArray => {
+                dx = patch_register(ir, i, r)?
+                dy = patch_register(ir, i, r + 1)?
+                r += 2
+            }
+            image_type.Color2D | image_type.Color2DMsaa | image_type.Color2DArray => {
+                dx = ir.construct([patch_register(ir, i, r)?, patch_register(ir, i, r + 1)?])
+                dy = ir.construct([patch_register(ir, i, r + 2)?, patch_register(ir, i, r + 3)?])
+                r += 4
+            }
+            image_type.Color3D => {
+                dx = ir.construct([patch_register(ir, i, r)?, patch_register(ir, i, r + 1)?, patch_register(ir, i, r + 2)?])
+                dy = ir.construct([patch_register(ir, i, r + 3)?, patch_register(ir, i, r + 4)?, patch_register(ir, i, r + 5)?])
+                r += 6
+            }
+            _ => { fail Missing { what: "patch: derivatives in this type of image" } }
+        }
+    }
+
+    let s = Sampled { msaa: view == image_type.Color2DMsaa || view == image_type.Color2DMsaaArray, unnormalized: sampler.unnormalized() || flag(flags, TEX_UNNORMALIZED) != 0, size: NONE }
+    if s.msaa != s.unnormalized { s.size = ir.emit_flags(op.ImageQueryDimensions, flags, [handle, imm(0), imm1(false)]) }
+    let coords = NONE
+    let x = patch_coord(mut ir, s, patch_register(ir, i, r)?, 0)
+    match view {
+        image_type.Color1D => { coords = x; r += 1 }
+        image_type.Color1DArray | image_type.Color2D | image_type.Color2DMsaa => {
+            let y = patch_coord(mut ir, s, patch_register(ir, i, r + 1)?, 1)
+            coords = ir.construct([x, y])
+            r += 2
+        }
+        image_type.Color2DArray => {
+            let y = patch_coord(mut ir, s, patch_register(ir, i, r + 1)?, 1)
+            let face = patch_register(ir, i, r + 2)?
+            if image.raw_type() == image_type.Cube {
+                // The game's cube instructions give 1 to 2, and a face that counts by 8 for each cube of an array.
+                x = ir.fsub(x, immf(1.0))
+                y = ir.fsub(y, immf(1.0))
+                let cube = ir.ffloor(ir.fdiv(face, immf(8.0)))
+                face = ir.fma(cube, immf(-2.0), face)
+            }
+            coords = ir.construct([x, y, face])
+            r += 3
+        }
+        image_type.Color3D => {
+            let y = patch_coord(mut ir, s, patch_register(ir, i, r + 1)?, 1)
+            let z = patch_coord(mut ir, s, patch_register(ir, i, r + 2)?, 2)
+            coords = ir.construct([x, y, z])
+            r += 3
+        }
+        _ => { fail Missing { what: "patch: a sample of this type of image" } }
+    }
+
+    let has_lod = flag(flags, TEX_LOD) != 0
+    let has_clamp = flag(flags, TEX_LOD_CLAMP) != 0
+    if has_lod && has_clamp { fail Missing { what: "patch: a sample with a level and a least level" } }
+    let explicit = has_lod || flag(flags, TEX_LEVEL0) != 0
+    let lod = if has_lod { patch_register(ir, i, r)? } else if explicit { immf(0.0) } else { NONE }
+    let clamp = if has_clamp { patch_register(ir, i, r)? } else { NONE }
+
+    let texel = if s.msaa { ir.emit_flags(op.ImageRead, flags, [handle, coords, NONE, imm(0)]) }
+        else if flag(flags, TEX_GATHER) != 0 {
+            if depth { ir.emit_flags(op.ImageGatherDref, flags, [handle, coords, offset, dref]) }
+            else { ir.emit_flags(op.ImageGather, flags, [handle, coords, offset]) }
+        }
+        else if derivatives { ir.emit_flags(op.ImageGradient, flags, [handle, coords, dx, dy, offset, clamp]) }
+        else if depth {
+            if explicit { ir.emit_flags(op.ImageSampleDrefExplicitLod, flags, [handle, coords, dref, lod, offset]) }
+            else { ir.emit_flags(op.ImageSampleDrefImplicitLod, flags, [handle, coords, dref, bias, offset]) }
+        }
+        else if explicit { ir.emit_flags(op.ImageSampleExplicitLod, flags, [handle, coords, lod, offset]) }
+        else { ir.emit_flags(op.ImageSampleImplicitLod, flags, [handle, coords, bias, offset]) }
+    let converted = ir.read_conversion_4(texel, number_conversion_of(image.raw_number(), image.raw_data()))
+    // As in the C++, on the texel and not on what the conversion made of it.
+    if sampler.degamma() && image.number() != number_format.Srgb {
+        let c = [ir.extract(texel, 0), ir.extract(texel, 1), ir.extract(texel, 2), ir.extract(texel, 3)]
+        for k in 0..3u32 { c[k] = ir.gamma_to_linear(c[k]) }
+        converted = ir.construct(c)
+    }
+    ir.replace_uses(i, converted)
+}
+/// What undoes `s`: where each component a shader writes belongs in the texel.
+priv fn patch_inverse(s: [u32; 4]) -> [u32; 4] {
+    let r: [u32; 4] = [comp_swizzle.Zero; 4]
+    for n in 0..4u32 { for k in 0..4u32 { if s[k] == comp_swizzle.Red + n { r[n] = comp_swizzle.Red + k; break } } }
+    r
+}
+/// Image instructions without a sampler.
+priv fn patch_texels(mut ir: Ir, info: Info, flat: [u32], i: u32) fails { Missing } {
+    let o = ir.insts[i].op
+    let handle = ir.arg(i, 0)
+    let flags = ir.insts[i].flags
+    let binding = handle.u() & 0xffff
+    let image = info.images[binding].sharp(flat)
+    let stored = info.images[binding].is_written
+    let view = image.view_type(info.images[binding].is_array)
+    let msaa = view == image_type.Color2DMsaa || view == image_type.Color2DMsaaArray
+    let body = ir.arg(i, 1).inst()
+    ir.at_inst(i)
+    let coords = NONE
+    // Behind the coordinates: the level, or the sample.
+    let last = NONE
+    match view {
+        image_type.Color1D => { coords = ir.part(body, 0)?; last = ir.part(body, 1)? }
+        image_type.Color1DArray | image_type.Color2D => { coords = ir.construct([ir.part(body, 0)?, ir.part(body, 1)?]); last = ir.part(body, 2)? }
+        image_type.Color2DMsaa => {
+            coords = ir.construct([ir.part(body, 0)?, ir.part(body, 1)?])
+            last = ir.part(body, 2)?
+            if flag(flags, TEX_LOD) != 0 {
+                // Level 0 is all there is; the sample comes behind it.
+                if last != imm(0) { fail Missing { what: "patch: a level of an image with samples" } }
+                flags = with_flag(flags, TEX_LOD, 0)
+                last = ir.part(body, 3)?
+            }
+        }
+        image_type.Color2DArray | image_type.Color2DMsaaArray | image_type.Color3D => {
+            coords = ir.construct([ir.part(body, 0)?, ir.part(body, 1)?, ir.part(body, 2)?])
+            last = ir.part(body, 3)?
+        }
+        _ => { fail Missing { what: "patch: this type of image" } }
+    }
+    let has_lod = flag(flags, TEX_LOD) != 0
+    if has_lod && msaa { fail Missing { what: "patch: a level of an image with samples" } }
+    let lod = if has_lod && info.images[binding].mip_fallback_mode != mip_fallback.ConstantIndex { last } else { NONE }
+    let sample = if msaa { last } else { NONE }
+    let conversion = number_conversion_of(image.raw_number(), image.raw_data())
+    // The graphics card moves the components of a sampled image, but not those of a storage image.
+    if o == op.ImageRead {
+        let texel = ir.emit_flags(op.ImageRead, flags, [handle, coords, lod, sample])
+        if stored { texel = ir.swizzle(texel, image.swizzle()) }
+        let converted = ir.read_conversion_4(texel, conversion)
+        ir.replace_uses(i, converted)
+        return ()
+    }
+    ir.set_arg(i, 1, coords)
+    if o != op.ImageWrite { return () }
+    ir.set_arg(i, 2, lod)
+    ir.set_arg(i, 3, sample)
+    let texel = ir.arg(i, 4)
+    if stored { texel = ir.swizzle(texel, patch_inverse(image.swizzle())) }
+    let converted = ir.write_conversion_4(texel, conversion)
+    ir.set_arg(i, 4, converted)
+}
+
+// The global data share: a buffer all shaders have
+
+/// `x` of v_mbcnt_{lo,hi}_u32_b32 `exec`, `x`; NONE when `v` is something else.
+priv fn patch_counted(ir: Ir, v: Value, high: bool, exec: Value) -> Value {
+    if ir.op_of(v) != op.MaskedBitCount32 { return NONE }
+    let i = v.inst()
+    let half = ir.arg(i, 0)
+    if ir.arg(i, 2).b() != high || ir.op_of(half) != op.CompositeExtractU32x2 || ir.arg(half.inst(), 1).u() != bit(high) { return NONE }
+    let both = ir.arg(half.inst(), 0)
+    if ir.op_of(both) != op.UnpackUint2x32 { return NONE }
+    let mask = ir.arg(both.inst(), 0)
+    if ir.op_of(mask) != op.Ballot || ir.arg(mask.inst(), 0) != exec && !high { return NONE }
+    ir.arg(i, 1)
+}
+/// The only use of `i` by an instruction `a` or `b`: a slot.
+priv fn patch_only_use(ir: Ir, i: u32, a: u32, b: u32) -> u32 fails { Missing } {
+    let found = NIL
+    let slot = ir.insts[i].uses
+    while slot != NIL {
+        let o = ir.insts[ir.slots[slot].user].op
+        if o == a || o == b {
+            if found != NIL { fail Missing { what: "patch: an append's lane is used twice" } }
+            found = slot
+        }
+        slot = ir.slots[slot].next
+    }
+    if found == NIL { fail Missing { what: "patch: an append's lane is not used" } }
+    found
+}
+/// On the PS4 an append is one for all lanes, and the shader adds each lane's number to its result, or subtracts it
+/// from a consume's. In Vulkan each lane does its own, so that number goes. Its forms, with vX the result:
+///   v_mbcnt_hi_u32_b32 vY, exec_hi, vX; v_mbcnt_lo_u32_b32 idx, exec_lo, vY
+///   v_mbcnt_hi_u32_b32 vY, exec_hi, 0; v_mbcnt_lo_u32_b32 vZ, exec_lo, vY; then vX + vZ, vX - vZ - 1 or vX - 1 - vZ
+priv fn patch_lane_number(mut s: PatchState, mut ir: Ir, i: u32) fails { Missing } {
+    let exec = ir.arg(i, 1)
+    // The uses change under way.
+    s.users.clear()
+    s.operands.clear()
+    let slot = ir.insts[i].uses
+    while slot != NIL {
+        s.users.push(ir.slots[slot].user)
+        s.operands.push(ir.slots[slot].operand)
+        slot = ir.slots[slot].next
+    }
+    for k in 0..s.users.len() {
+        let user = s.users[k]
+        let operand = s.operands[k]
+        match ir.insts[user].op {
+            op.MaskedBitCount32 => {
+                if ir.insts[i].op != op.DataAppend || patch_counted(ir, val(user), true, exec) != val(i) { fail Missing { what: "patch: an append's lane in another form" } }
+                let index = ir.slots[patch_only_use(ir, user, op.MaskedBitCount32, op.MaskedBitCount32)?].user
+                if patch_counted(ir, val(index), false, exec) != val(user) { fail Missing { what: "patch: an append's lane in another form" } }
+                ir.replace_uses(index, val(i))
+            }
+            op.IAdd32 | op.ISub32 => {
+                let other = ir.arg(user, 1 - operand)
+                if other.is_imm() {
+                    if other.u() != 1 && !(other.u() == 0xffff_ffff && ir.insts[i].op == op.DataConsume) { fail Missing { what: "patch: an append with another number added" } }
+                    let use = patch_only_use(ir, user, op.IAdd32, op.ISub32)?
+                    user = ir.slots[use].user
+                    operand = ir.slots[use].operand
+                }
+                let lane = ir.arg(user, 1 - operand)
+                let high = patch_counted(ir, lane, false, exec)
+                if high.is_imm() || patch_counted(ir, high, true, exec) != imm(0) { fail Missing { what: "patch: an append's lane in another form" } }
+                ir.replace_uses(lane.inst(), imm(0))
+            }
+            _ => {}
+        }
+    }
+}
+priv fn patch_data_ring(mut s: PatchState, mut ir: Ir, mut info: Info, i: u32) fails { Missing } {
+    let binding = patch_add_buffer(mut info, BufferResource { used_types: ty.U32, buffer_type: buffer_type.GdsBuffer, is_written: true })?
+    let handle = imm(binding)
+    let o = ir.insts[i].op
+    ir.at_inst(i)
+    if o == op.DataAppend || o == op.DataConsume {
+        patch_lane_number(mut s, mut ir, i)?
+        let count = ir.emit(if o == op.DataAppend { op.BufferAtomicIAdd32 } else { op.BufferAtomicISub32 }, [handle, ir.arg(i, 0), imm(1)])
+        ir.replace_uses(i, count)
+        return ()
+    }
+    let offset = ir.arg(i, 0)
+    // As in the C++ all three, whichever is used.
+    let by2 = ir.shr(offset, imm(1))
+    let by4 = ir.shr(offset, imm(2))
+    let by8 = ir.shr(offset, imm(3))
+    let types = ty.U32
+    // What takes the place of the result; NONE for a store.
+    let made = match o {
+        op.SharedAtomicIAdd32 => ir.emit(op.BufferAtomicIAdd32, [handle, by4, ir.arg(i, 1)])
+        op.SharedAtomicIAdd64 => ir.emit(op.BufferAtomicIAdd64, [handle, by8, ir.arg(i, 1)])
+        op.SharedAtomicISub32 => ir.emit(op.BufferAtomicISub32, [handle, by4, ir.arg(i, 1)])
+        op.SharedAtomicSMin32 => ir.emit(op.BufferAtomicSMin32, [handle, by4, ir.arg(i, 1)])
+        op.SharedAtomicUMin32 => ir.emit(op.BufferAtomicUMin32, [handle, by4, ir.arg(i, 1)])
+        op.SharedAtomicSMax32 => ir.emit(op.BufferAtomicSMax32, [handle, by4, ir.arg(i, 1)])
+        op.SharedAtomicUMax32 => ir.emit(op.BufferAtomicUMax32, [handle, by4, ir.arg(i, 1)])
+        op.SharedAtomicInc32 => ir.emit(op.BufferAtomicInc32, [handle, by4])
+        op.SharedAtomicDec32 => ir.emit(op.BufferAtomicDec32, [handle, by4])
+        op.SharedAtomicAnd32 => ir.emit(op.BufferAtomicAnd32, [handle, by4, ir.arg(i, 1)])
+        op.SharedAtomicOr32 => ir.emit(op.BufferAtomicOr32, [handle, by4, ir.arg(i, 1)])
+        op.SharedAtomicXor32 => ir.emit(op.BufferAtomicXor32, [handle, by4, ir.arg(i, 1)])
+        op.SharedAtomicCmpSwap32 => ir.emit(op.BufferAtomicCmpSwap32, [handle, by4, ir.arg(i, 1), ir.arg(i, 2)])
+        op.LoadSharedU16 => { types = ty.U16; ir.emit(op.LoadBufferU16, [handle, by2]) }
+        op.LoadSharedU32 => ir.emit(op.LoadBufferU32, [handle, by4])
+        op.LoadSharedU64 => { types = ty.U64; ir.emit(op.LoadBufferU64, [handle, by8]) }
+        op.WriteSharedU16 => { types = ty.U16; let _ = ir.emit(op.StoreBufferU16, [handle, by2, ir.arg(i, 1)]); NONE }
+        op.WriteSharedU32 => { let _ = ir.emit(op.StoreBufferU32, [handle, by4, ir.arg(i, 1)]); NONE }
+        op.WriteSharedU64 => { types = ty.U64; let _ = ir.emit(op.StoreBufferU64, [handle, by8, ir.arg(i, 1)]); NONE }
+        _ => { fail Missing { what: "patch: ${op.NAME[o]} of the global data share" } }
+    }
+    info.buffers[binding].used_types |= types
+    if made.is_none() { ir.invalidate(i) } else { ir.replace_uses(i, made) }
+}
+
+/// Turns `u.resources` into `u.info.buffers`, `images`, `samplers`, and the instructions' descriptors into numbers in
+/// those; then addresses and coordinates into what the graphics card takes.
+pub fn pass_patch(mut u: Unit) fails { Missing } {
+    for k in 0..u.resources.len() {
+        let o = u.ir.insts[u.resources[k].user].op
+        if is_buffer(o) { patch_buffer(mut u.ir, mut u.info, u.profile, u.resources[k])? }
+        else if is_image(o) { patch_image(mut u.ir, mut u.info, u.profile, u.flat, u.resources[k])? }
+    }
+    for k in 0..u.resources.len() {
+        let i = u.resources[k].user
+        let x = u.ir.insts[i]
+        if is_buffer(x.op) {
+            // The address of a constant buffer's word is made with the SPIR-V.
+            if x.op == op.ReadConstBuffer { continue }
+            let b = u.info.buffers[u.ir.arg(i, 0).u()].sharp(u.flat, u.pgm_base)
+            let address = patch_buffer_address(mut u.ir, u.info.sw_stage == sw.Compute, i, b)?
+            u.ir.set_arg(i, 1, address)
+        } else if is_image(x.op) {
+            match x.op {
+                op.ImageQueryDimensions => {}
+                op.ImageSampleRaw => { patch_sample(mut u.ir, u.info, u.flat, i)? }
+                _ => { patch_texels(mut u.ir, u.info, u.flat, i)? }
+            }
+        } else if is_data_ring(x) { patch_data_ring(mut u.patch, mut u.ir, mut u.info, i)? }
+    }
+}
