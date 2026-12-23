@@ -1,6 +1,8 @@
 // The sockets between players for net/objects_socket.blood (`PeerSock` there says what each function does), as long as
 // their transport is C++.
 #include "port_net.h"
+#include "core/libraries/net/net_p2p.h"
+#include "core/libraries/net/net_p2p_ioctl.h"
 #include "core/net/guest_net.h"
 #include "core/net/p2p_codec.h"
 #include "core/net/p2p_transport.h"
@@ -32,7 +34,20 @@ void Tell(const P2P::Endpoint &from, sockaddr_storage *address) { *address = fro
 s64 Result(const P2P::IoResult &io) { return io.error == Error::Ok ? s64(io.bytes) : -s64(io.error); }
 } // namespace
 
+namespace Core::Net {
+void SetP2PTransport(int family, std::shared_ptr<P2P::Transport> transport) {
+    std::scoped_lock lock{transports_mutex};
+    transports[family == AF_INET6].swap(transport);
+}
+} // namespace Core::Net
+
 extern "C" {
+u32 host_p2p_start() { return Libraries::Net::EnsureP2PTransport(); }
+u32 host_p2p_ports() { return u32(Libraries::Net::GetP2PBoundPort()) << 16 | Libraries::Net::GetP2PConfiguredPort(); }
+u32 host_p2p_keys(u64 command, void *data) {
+    using namespace Libraries::Net;
+    return P2PKeyIoctl(*GetP2PKeyring(), htons(GetP2PBoundPort()), command, data);
+}
 Peer *host_p2p_new(s32 family, u32 stream, u64 *handles, u32 *error) {
     std::shared_ptr<P2P::Transport> transport;
     {
@@ -116,8 +131,7 @@ u32 host_p2p_local(u32 start) {
         transport = P2P::Transport::Create(AF_INET, P2P::Endpoint::IPv4("127.0.0.1", 0), std::make_unique<P2P::FramingCodec>(std::make_shared<P2P::Keyring>()), {}, &e);
     }
     const u32 port = transport ? transport->BoundPort() : 0;
-    std::scoped_lock lock{transports_mutex};
-    transports[0].swap(transport);
+    SetP2PTransport(AF_INET, std::move(transport));
     return port;
 }
 }

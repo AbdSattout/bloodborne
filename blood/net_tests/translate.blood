@@ -9,21 +9,49 @@ priv fn translate_room() -> Room needs { Os, std.Unsafe } {
     Room { game: at, host: at + 1024, blood: at + 2048, original: at + 3072, length: at + 4096, length2: at + 4104, scratch: at + 5120 }
 }
 
-/// Blood's function of this name, as the C++ calls it.
-priv fn translate_own(name: str) -> u64 needs { Os, std.Unsafe } {
-    for p in net.translate_ports() { if p.name == name { return p.at } }
-    guest.halt("Blood gives no $name")
-    0
+/// Blood's answers in the form of the original's doors.
+priv fn translate_number(which: u32, v: i32, w: i32) -> i32 {
+    match which {
+        0 => net.to_host_family(v),
+        1 => net.to_guest_family(v).to_i32(),
+        2 => net.to_guest_type(v, w != 0),
+        3 => if net.reserved_port((v & 0xffff).to_u16()) { 1 } else { 0 },
+        4 => if net.reserved_p2p_port((v & 0xffff).to_u16()) { 1 } else { 0 },
+        5 => net.default_send_buffer(v),
+        6 => net.default_receive_buffer(v),
+        7 => net.to_host_events(v.to_u32()).to_i32(),
+        8 => net.to_guest_events(v.to_u32()).to_i32(),
+        _ => net.to_guest_errno(v.to_u32()).to_i32(),
+    }
+}
+priv fn translate_kind(family: i32, kind: i32, protocol: i32, out: u64) -> u32 needs { Os, std.Unsafe } {
+    let k = net.to_host_kind(family, kind, protocol)
+    guest.wi32(out, k.family)
+    guest.wi32(out + 4, k.kind)
+    guest.wi32(out + 8, k.protocol)
+    guest.w32(out + 12, if k.p2p { 1 } else { 0 })
+    k.errno
+}
+priv fn translate_flags(flags: u32, out: u64) -> u32 needs { Os, std.Unsafe } {
+    let f = net.to_host_flags(flags)
+    guest.w32(out, f.host)
+    guest.w32(out + 4, f.unsupported)
+    let bits: u32 = 0
+    for on in [f.signature, f.crypto, f.waitall, f.peeklen, f.peek, f.dontwait] { bits = bits * 2 + (if on { 1 } else { 0 }) }
+    bits
+}
+priv fn translate_option(level: i32, name: i32) -> u64 {
+    let how: u64 = match net.to_host_option(level, name) { .None => 0, .Int => 1, .Linger => 2, .Raw => 3 }
+    if how == 0 { 0 } else { (net.to_host_option_name(level, name).to_u64() << 32) | how }
 }
 
 priv fn translate_numbers(mut t: Test, mut r: Random) needs { Os, std.Unsafe } {
     let door = t.original("ref_translate_number")
-    let own = translate_own("net_number")
     for which in 0u32..10 {
         for i in 0..70_000u32 {
             let v = if i < 66_000 { i.to_i32() } else { r.next().to_i32() }
             for w in 0i32..2 {
-                t.same("number $which of $v, $w", Ref.call(own, which.to_u64(), v.to_u64(), w.to_u64(), 0, 0) & 0xffff_ffff, Ref.call(door, which.to_u64(), v.to_u64(), w.to_u64(), 0, 0) & 0xffff_ffff)
+                t.same("number $which of $v, $w", translate_number(which, v, w).to_u32().to_u64(), Ref.call(door, which.to_u64(), v.to_u64(), w.to_u64(), 0, 0) & 0xffff_ffff)
                 if which != 2 { break }
             }
         }
@@ -53,7 +81,7 @@ priv fn translate_names(mut t: Test, m: Room, mut r: Random) needs { Os, std.Uns
             translate_text(mut t, m, 4, level.to_u64(), name.to_u64(), net.option_text(level, name))
             guest.w64(m.original, 0)
             let o = Ref.call(t.original("ref_translate_option"), level.to_u64(), name.to_u64(), m.original, 0, 0)
-            t.same("option $level, $name", Ref.call(translate_own("net_option"), level.to_u64(), name.to_u64(), 0, 0, 0), o)
+            t.same("option $level, $name", translate_option(level, name), o)
             if o != 0 { t.same("level $level", level.to_u32().to_u64(), guest.r32(m.original).to_u64()) }
         }
     }
@@ -65,20 +93,19 @@ priv fn translate_kinds(mut t: Test, m: Room, mut r: Random) needs { Os, std.Uns
             for protocol in -2i32..45 {
                 let _ = guest.Kernel.fill(m.blood, 0, 16)
                 let _ = guest.Kernel.fill(m.original, 0, 16)
-                let b = Ref.call(translate_own("net_kind"), family.to_u64(), kind.to_u64(), protocol.to_u64(), m.blood, 0)
+                let b = translate_kind(family, kind, protocol, m.blood)
                 let o = Ref.call(t.original("ref_translate_kind"), family.to_u64(), kind.to_u64(), protocol.to_u64(), m.original, 0)
-                t.same("kind $family, $kind, $protocol", b & 0xffff_ffff, o & 0xffff_ffff)
+                t.same("kind $family, $kind, $protocol", b.to_u64(), o & 0xffff_ffff)
                 t.same_bytes("kind $family, $kind, $protocol", guest.bytes(m.blood, 16), guest.bytes(m.original, 16))
             }
         }
     }
-    let own_flags = translate_own("net_flags")
     for i in 0u32..100_000 {
         let bit = 1u32 << (i & 31)
         let flags = if i < 32 { bit } else { r.next() & r.next() }
-        let b = Ref.call(own_flags, flags.to_u64(), m.blood, 0, 0, 0)
+        let b = translate_flags(flags, m.blood)
         let o = Ref.call(t.original("ref_translate_flags"), flags.to_u64(), m.original, 0, 0, 0)
-        t.same("flags $flags", b & 0xffff_ffff, o & 0xffff_ffff)
+        t.same("flags $flags", b.to_u64(), o & 0xffff_ffff)
         t.same("flags $flags for Windows", guest.r64(m.blood), guest.r64(m.original))
     }
 }
@@ -98,7 +125,6 @@ priv fn translate_addresses(mut t: Test, m: Room, mut r: Random) needs { Os, std
     let from_host = t.original("ref_translate_from_host")
     let to_peer = t.original("ref_translate_to_peer")
     let from_peer = t.original("ref_translate_from_peer")
-    let own_peer = translate_own("net_to_peer")
     for i in 0..30_000 {
         translate_address(mut r, m.game, [1, 2, 28], false)
         let n = if r.below(3) == 0 { [16u32, 28, 106][r.below(3).to_u64()] } else { r.below(140) }
@@ -113,8 +139,8 @@ priv fn translate_addresses(mut t: Test, m: Room, mut r: Random) needs { Os, std
         for stream in [false, true] {
             for a in [m.blood, m.original] { let _ = guest.Kernel.fill(a, 0x55, 256) }
             let flag = if stream { 1u64 } else { 0 }
-            let port = Ref.call(own_peer, at, n.to_u64(), flag, m.blood, 0)
-            t.same("player's address $i", port, Ref.call(to_peer, at, n.to_u64(), flag, m.original, 0))
+            let to = net.to_peer_address(at, n, stream, m.blood)
+            t.same("player's address $i", (to.errno.to_u64() << 32) | to.port.to_u64(), Ref.call(to_peer, at, n.to_u64(), flag, m.original, 0))
             t.same_bytes("player's address $i", guest.bytes(m.blood, 128), guest.bytes(m.original, 128))
         }
 
@@ -144,7 +170,6 @@ priv fn translate_addresses(mut t: Test, m: Room, mut r: Random) needs { Os, std
 priv fn translate_log_lines(mut t: Test, m: Room, mut r: Random) needs { Os, std.Unsafe } {
     let fail = t.original("ref_translate_fail")
     let traffic = t.original("ref_translate_traffic")
-    let own = translate_own("net_failure")
     for e in [35i32, 9, 22, 61, 13, 4, 220, 236, 237, 92, 0, 300, -1] {
         for which in 0u64..3 {
             for turn in 0u32..(if e == 9 { 2001u32 } else { 18u32 }) {
@@ -152,7 +177,7 @@ priv fn translate_log_lines(mut t: Test, m: Room, mut r: Random) needs { Os, std
                 let line = Ref.call(fail, e.to_u64(), which, m.game, m.host, 0)
                 let theirs = log_caught(l)
                 let l2 = log_catch()
-                let _ = Ref.call(own, e.to_u64(), m.game, m.host, line & 0xffff_ffff, 0)
+                net.log_failure("ref_translate_fail", e, "translate.cpp", (line & 0xffff_ffff).to_u32())
                 t.same_text("failure $e in $which, turn $turn", log_caught(l2), theirs)
             }
         }
