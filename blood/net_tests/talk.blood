@@ -1,0 +1,271 @@
+/// A small shadNet server that plays a script and notes what it hears, for every piece that talks to one. It listens on
+/// 127.0.0.1 only, on a port that Windows picks. (`serve` in loopback.blood is for bytes that are no packets.)
+///
+/// How to use it:
+///
+///     let answers = sign_in()                                     // Login, GetToken, GetServerFeatures, SetClientVersion
+///     answers.push(Answer { command: 34, body: blob(reply.encode()) })
+///     let s = talk(Talk { answers: move answers })
+///     ... connect Blood or C++ to 127.0.0.1, port s.port, and let it ask ...
+///     s.push(0, net.packet(net.PACKET_NOTIFICATION, 6, 0, blob(n.encode())))   // a notification, whenever you like
+///     let _ = s.wait(0, 5, 2000)                                  // until the first connection has sent 5 packets
+///     for p in s.end()[0] { ... p.command, p.number, p.body ... } // what the first connection sent
+///
+/// - It greets each connection with `greeting`, then answers each request by its command: error byte, then `body`; the
+///   number is the request's. A command that is not in the list gets error 2 (Invalid), as from a server that lacks it.
+/// - Several answers for one command are given one after the other, across all connections; the last one again and again.
+/// - `after` is sent behind the answer: notifications, or anything else. `silent` sends only that. `close` then ends the
+///   connection. `raw` leaves the error byte out: `body` is all there is.
+/// - `part` cuts what is sent into pieces of so many bytes.
+/// - Connections are served at the same time, each by a thread, and counted from 0 in the order they came.
+/// - `end` waits until every client has closed its connection, so close them first.
+/// To compare Blood with C++, run each against a server of its own with the same script and compare what they heard.
+namespace net_tests
+
+pub struct Answer {
+    pub command: u16,
+    pub error: u8 = 0,
+    pub body: Vec<u8> = [],
+    pub after: Vec<u8> = [],
+    pub silent: bool = false,
+    pub close: bool = false,
+    pub raw: bool = false,
+}
+pub struct Talk {
+    pub answers: Vec<Answer> = [],
+    pub greeting: Vec<u8> = hello(),
+    pub part: u64 = 0x7fff_ffff,
+}
+/// What a server says first.
+pub fn hello() -> Vec<u8> { net.packet(net.PACKET_SERVER_INFO, 0, 0, [1u8, 0, 0, 0]) }
+/// A packet that a client sent.
+pub struct Heard { pub kind: u8, pub command: u16, pub number: u64, pub body: Vec<u8> }
+pub struct Talker { priv job: u64, pub port: u16 }
+
+/// As most bodies are: the length, then the message.
+pub fn blob(message: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(message.len() + 4)
+    b.push_u32_le(message.len().to_u32())
+    b.push_bytes(message)
+    b
+}
+
+/// The answers that sign anybody in, as account 77 with rooms and trophies on.
+pub fn sign_in() -> Vec<Answer> {
+    [
+        Answer { command: 0, body: blob(net.LoginReply { avatar_url: "http://127.0.0.1/a.png", user_id: 77 }.encode()) },
+        Answer { command: 39, body: blob(net.GetTokenReply { token: "a token", user_id: 77, npid: "Tester" }.encode()) },
+        Answer { command: 12, body: blob(net.ServerFeaturesReply { matching2_enabled: true, trophies_enabled: true }.encode()) },
+        Answer { command: 13 },
+    ]
+}
+
+@target(os: "windows")
+pub shareable extern service TalkOwn {
+    @c_symbol("bb_net_test_talk") fn listener() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_test_talk_one") fn one() -> std.ffi.CFn<u64>;
+}
+
+const T_SOCKET: u64 = 0
+const T_THREAD: u64 = 8
+const T_PART: u64 = 16
+/// Bytes and their number.
+const T_GREETING: u64 = 24
+const T_ANSWERS: u64 = 40
+const T_ANSWER_COUNT: u64 = 48
+const T_LOCK: u64 = 56
+const T_COUNT: u64 = 64
+const T_LINES: u64 = 128
+
+const TALK_MOST: u64 = 64
+/// A connection.
+const L_SOCKET: u64 = 0
+const L_JOB: u64 = 8
+const L_THREAD: u64 = 16
+/// For who sends, and for the list of packets.
+const L_LOCK: u64 = 24
+const L_FIRST: u64 = 32
+const L_LAST: u64 = 40
+const L_HEARD: u64 = 48
+const L_BYTES: u64 = 64
+
+const A_COMMAND: u64 = 0
+const A_ERROR: u64 = 4
+const A_USED: u64 = 8
+const A_FLAGS: u64 = 12
+const A_BODY: u64 = 16
+const A_AFTER: u64 = 32
+const A_BYTES: u64 = 48
+const A_SILENT: u32 = 1
+const A_CLOSE: u32 = 2
+const A_RAW: u32 = 4
+
+priv fn talk_put(at: u64, b: [u8]) needs { guest.Sys } {
+    let to = guest.Kernel.calloc(1, b.len() + 1)
+    guest.put_bytes(to, b)
+    guest.w64(at, to)
+    guest.w64(at + 8, b.len())
+}
+priv fn talk_bytes(at: u64) -> Vec<u8> needs { guest.Sys } { guest.bytes(guest.r64(at), guest.r64(at + 8)) }
+
+pub fn talk(script: Talk) -> Talker needs { Os, std.Unsafe } {
+    let (s, port) = loopback(net.SOCK_STREAM)
+    if net.Sock.listen(s, 16) != 0 { guest.halt("cannot listen on 127.0.0.1") }
+    let job = guest.Kernel.calloc(1, T_LINES + TALK_MOST * L_BYTES)
+    guest.w64(job + T_SOCKET, s)
+    guest.w64(job + T_PART, script.part)
+    talk_put(job + T_GREETING, script.greeting)
+    let answers = guest.Kernel.calloc(script.answers.len() + 1, A_BYTES)
+    guest.w64(job + T_ANSWERS, answers)
+    guest.w64(job + T_ANSWER_COUNT, script.answers.len())
+    for i in 0..script.answers.len() {
+        let a = script.answers[i]
+        let at = answers + i * A_BYTES
+        guest.w32(at + A_COMMAND, a.command.to_u32())
+        guest.w32(at + A_ERROR, a.error.to_u32())
+        guest.w32(at + A_FLAGS, (if a.silent { A_SILENT } else { 0 }) | (if a.close { A_CLOSE } else { 0 }) | (if a.raw { A_RAW } else { 0 }))
+        talk_put(at + A_BODY, a.body)
+        talk_put(at + A_AFTER, a.after)
+    }
+    guest.w64(job + T_THREAD, Ref.thread(0, 0, TalkOwn.listener(), job, 0, 0))
+    Talker { job: job, port: port }
+}
+
+priv fn talk_line(job: u64, i: u64) -> u64 { job + T_LINES + i * L_BYTES }
+
+/// Until connection `i` has sent `n` packets; false when that takes longer than `ms`.
+pub fn Talker.wait(t: Talker, i: u64, n: u64, ms: u32) -> bool needs { guest.Sys } {
+    for _ in 0..ms {
+        if guest.load64(talk_line(t.job, i) + L_HEARD) >= n { return true }
+        guest.Kernel.sleep(1)
+    }
+    false
+}
+
+/// Sends bytes to connection `i`, which must be there already.
+pub fn Talker.push(t: Talker, i: u64, bytes: [u8]) needs { guest.Sys, net.Sock } { talk_send(t.job, talk_line(t.job, i), bytes) }
+
+/// Ends connection `i` from the server's side.
+pub fn Talker.hang_up(t: Talker, i: u64) needs { guest.Sys, net.Sock } { let _ = net.Sock.shutdown(guest.r64(talk_line(t.job, i) + L_SOCKET), 1) }
+
+/// Every connection's packets. The server is gone then.
+pub fn Talker.end(t: Talker) -> Vec<Vec<Heard>> needs { Os, std.Unsafe } {
+    let _ = net.Sock.close(guest.r64(t.job + T_SOCKET))
+    if guest.Kernel.wait(guest.r64(t.job + T_THREAD), 20_000) != 0 { guest.halt("the tests' shadNet server does not end") }
+    let _ = guest.Kernel.close(guest.r64(t.job + T_THREAD))
+    let all: Vec<Vec<Heard>> = []
+    for i in 0..guest.r64(t.job + T_COUNT) {
+        let l = talk_line(t.job, i)
+        if guest.Kernel.wait(guest.r64(l + L_THREAD), 20_000) != 0 { guest.halt("a client of the tests' shadNet server did not close its connection") }
+        let _ = guest.Kernel.close(guest.r64(l + L_THREAD))
+        let packets: Vec<Heard> = []
+        let n = guest.r64(l + L_FIRST)
+        while n != 0 {
+            let b = talk_bytes(n + 8)
+            let p = net.Packet.read(b)
+            packets.push(Heard { kind: p.kind, command: p.command, number: p.number, body: b[net.PACKET_HEADER..b.len()].to_vec() })
+            let next = guest.r64(n)
+            guest.Kernel.free(guest.r64(n + 8))
+            guest.Kernel.free(n)
+            n = next
+        }
+        all.push(move packets)
+    }
+    for i in 0..guest.r64(t.job + T_ANSWER_COUNT) {
+        guest.Kernel.free(guest.r64(guest.r64(t.job + T_ANSWERS) + i * A_BYTES + A_BODY))
+        guest.Kernel.free(guest.r64(guest.r64(t.job + T_ANSWERS) + i * A_BYTES + A_AFTER))
+    }
+    guest.Kernel.free(guest.r64(t.job + T_ANSWERS))
+    guest.Kernel.free(guest.r64(t.job + T_GREETING))
+    guest.Kernel.free(t.job)
+    all
+}
+
+priv fn talk_send(job: u64, l: u64, b: [u8]) needs { guest.Sys, net.Sock } {
+    let part = guest.r64(job + T_PART)
+    guest.Kernel.lock(l + L_LOCK)
+    let sent: u64 = 0
+    while sent < b.len() {
+        let n = std.num.min(part, b.len() - sent)
+        if !net.sock_write(guest.r64(l + L_SOCKET), b[sent..sent + n]) { break }
+        sent += n
+        if sent < b.len() { guest.Kernel.sleep(1) }
+    }
+    guest.Kernel.unlock(l + L_LOCK)
+}
+
+@target(os: "windows")
+@c_fn("bb_net_test_talk")
+pub fn talk_listener(job: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, net.Sock, bridge.Spawn, TalkOwn, Ref } {
+        for i in 0..TALK_MOST {
+            let c = net.Sock.accept(guest.r64(job + T_SOCKET), 0, 0)
+            if c == net.NO_SOCKET { return 0 }
+            // Small packets at once, so that a test does not wait for Nagle.
+            let _ = net.Sock.set_option(c, 6, 1, [1u32], 4)
+            let l = talk_line(job, i)
+            guest.w64(l + L_SOCKET, c)
+            guest.w64(l + L_JOB, job)
+            guest.w64(l + L_THREAD, Ref.thread(0, 0, TalkOwn.one(), l, 0, 0))
+            guest.store64(job + T_COUNT, i + 1)
+        }
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_net_test_talk_one")
+pub fn talk_one(l: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, net.Sock } {
+        let job = guest.r64(l + L_JOB)
+        let c = guest.r64(l + L_SOCKET)
+        talk_send(job, l, talk_bytes(job + T_GREETING))
+        while net.sock_read(c, net.PACKET_HEADER) is .Some(head) {
+            let p = net.Packet.read(head)
+            if !p.sound() { guest.complain("  the client sent a packet of ${p.size} bytes"); break }
+            let whole: Vec<u8> = head.clone()
+            if p.size.to_u64() > net.PACKET_HEADER {
+                if net.sock_read(c, p.size.to_u64() - net.PACKET_HEADER) is .Some(body) { whole.push_bytes(body) } else { break }
+            }
+            let n = guest.Kernel.calloc(1, 24)
+            talk_put(n + 8, whole)
+            guest.Kernel.lock(l + L_LOCK)
+            if guest.r64(l + L_FIRST) == 0 { guest.w64(l + L_FIRST, n) } else { guest.w64(guest.r64(l + L_LAST), n) }
+            guest.w64(l + L_LAST, n)
+            guest.Kernel.unlock(l + L_LOCK)
+            let _ = guest.add64(l + L_HEARD, 1)
+            if !talk_answer(job, l, p) { break }
+        }
+        // What the client still says is read, so that closing does not throw away what was sent.
+        let _ = net.Sock.shutdown(c, 1)
+        let rest: [u8; 256] = [0u8; 256]
+        while net.Sock.recv(c, mut rest[0..256], 256, 0) > 0 {}
+        let _ = net.Sock.close(c)
+        0
+    } }
+}
+
+/// False when the connection is to end.
+priv fn talk_answer(job: u64, l: u64, p: net.Packet) -> bool needs { guest.Sys, net.Sock } {
+    let a: u64 = 0
+    guest.Kernel.lock(job + T_LOCK)
+    for i in 0..guest.r64(job + T_ANSWER_COUNT) {
+        let at = guest.r64(job + T_ANSWERS) + i * A_BYTES
+        if guest.r32(at + A_COMMAND) != p.command.to_u32() { continue }
+        a = at
+        if guest.r32(at + A_USED) == 0 { guest.w32(at + A_USED, 1); break }
+    }
+    guest.Kernel.unlock(job + T_LOCK)
+    if a == 0 { talk_send(job, l, net.packet(net.PACKET_REPLY, p.command, p.number, [2u8])); return true }
+    let flags = guest.r32(a + A_FLAGS)
+    let b: Vec<u8> = []
+    if flags & A_SILENT == 0 {
+        let body: Vec<u8> = []
+        if flags & A_RAW == 0 { body.push((guest.r32(a + A_ERROR) & 255).to_u8()) }
+        body.push_bytes(talk_bytes(a + A_BODY))
+        b.push_bytes(net.packet(net.PACKET_REPLY, p.command, p.number, body))
+    }
+    b.push_bytes(talk_bytes(a + A_AFTER))
+    talk_send(job, l, b)
+    flags & A_CLOSE == 0
+}

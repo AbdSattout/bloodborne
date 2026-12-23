@@ -34,9 +34,15 @@ in the launcher, and before it a real evening of two people playing: no test her
 | `net/layout_game.blood` | where the fields of the 162 structures lie that cross to the game (`NET_...`, `CTL_...`, `HTTP_...`, `NP_...`, `M2_...` for matching, `SIG_...`, `SCORE_...`, `WEB_...`), from the compiler, by `tools/layout.py net/layouts/game.txt` |
 | `net/packet.blood`, `net/sock.blood` | shadNet's packet header; Windows' sockets with what a client needs |
 | `net/probe.blood` | the example, a whole file moved: `shadnet/server_probe.cpp`, with `host/ported_net/probe.cpp`, `net_tests/probe.blood`, `net_tests/ref/probe.cpp` |
+| `net/http.blood`, `net/http_send.blood`, `net/http_url.blood` | piece 8: the game's 24 `sceHttp` and 2 `sceSsl` functions over WinHTTP. `host/ported_net/http.cpp` only keeps empty `RegisterLib`s |
+| `net/web_api.blood` | piece 9: the game's 17 `sceNpWebApi` functions over piece 8. `host/ported_net/web_api.cpp` asks `NpHandler` for the token and brings the server's events in; it goes with piece 11 |
+| `net/client.blood` | piece 10, the connection to the shadNet server, whole; `host/ported_net/client.cpp` keeps the class and its callbacks. Other pieces use `client_submit` and its like |
+| `net/score.blood` | piece 13, the game's 14 functions for score boards and their replies. `host/ported_net/score.cpp` is the way to `NpHandler` and back: piece 11 must call `score_fail` where it fails a user's requests, and give `SCORE_STATE` and the following three in Blood |
+| `net_tests/talk.blood` | the shadNet server of the tests: plays a script, notes what it hears, serves several at once. Its header says how to use it |
 | `net/codec.blood`, `net/stream.blood`, `net/transport.blood`, `net/transport_p2p.blood` | pieces 1, 2 and 7: packets and keys, streams, the UDP socket between players with everything on it. `guest_net.cpp` still sees classes (`host/ported_net/transport.cpp`); they go with piece 4 |
 | `net/pc.blood`, `net/netctl.blood`, `net/resolver.blood` | piece 5: this PC's addresses, `sceNetCtl`, names to addresses |
 | `net/manager.blood`, `net/auth.blood`, `net/lookup.blood` | piece 12: the player's account, the ticket for the game's web server, who a name is. They ask `NpHandler`, in C++, through `host/ported_net/manager.cpp` |
+| `net/rooms.blood`, `net/room_requests.blood`, `net/room_answers.blood`, `net/room_contexts.blood` | pieces 16 to 18: the game's 27 matching functions, what goes to the server and comes back, the trees for the game's callbacks and the thread that calls them. They ask client and signaling through the table in `host/ported_net/np_matching2.cpp`; the rooms themselves are still the original's maps (`net/room_cache.blood`), because signaling's glue walks them |
 | `net_tests/shadnet.blood` | a small shadNet server on 127.0.0.1: both sides can sign in, and look players up |
 | `net_tests/` | Blood and C++ on the same input in one process, with servers on 127.0.0.1 (`loopback.blood`); compares results and log lines |
 | `host/quick.sh netref`, `tools/cut.py`, `host/CMakeLists.txt` | know `host/ported_net/`, and give its files the compiler flags of `bbnet` |
@@ -269,11 +275,30 @@ so no DLL would go, and a new version could only be tested with a real router.
 - Blood logs a name that is not UTF-8 with replacement signs; the lookup gets the bytes as they are.
 - An answer to `sceNpLookupNpId` that comes when the request is aborted, deleted or its context gone is dropped; the
   original writes it to the game's memory all the same.
+- Rooms: a message from another player in a room is not logged with its content (`BuildRoomMessagePayload`); the first
+  line of `SetRoomDataInternal` and `SetRoomDataExternal` says `caller=0x0`. An answer to "where is this player" that comes
+  after the 5 s is dropped, where the original keeps it for ever. An answer that is faster than the note of its request
+  is not lost. No context without parameters or NP ID: an error, where the original crashes. Lists of more than 65,536,
+  or without an address, count as empty.
 - `probe` answers at once when a server refuses the connection; the original waited out its 3 s.
+- HTTP: the type of a body is said once, not twice. WinHTTP resolves `/../` and `/./` in a path, turns `\` into `/` and
+  drops tabs; it says `Connection: Keep-Alive` and never `Expect: 100-continue`. A `Content-Length` of the game's gives way
+  to the real one. A header that cannot be sent fails at once instead of after 120 s. A server that cuts the TLS handshake
+  counts as "could not connect" (2), not as an SSL error (8). Only Windows' certificates count: the built-in ISRG roots and
+  `BB_WINDOWS_TRUST` are gone. `BB_HOST_ROUTES` needs Windows 10 21H1.
+- Web API: deleting a request that is unknown or in use no longer leaves the library locked for ever. A failed question for
+  the status leaves the game's variable alone. An event name of more than 64 letters or with a zero in it is dropped.
+  Invitations are logged but not kept: nobody read them. What only firmware 4.00 and later does is left out.
+- The client answers at once too: it gives up on a server that refuses after 15 s instead of 47 s. It refuses a greeting of
+  more than 8 MiB. A web API event with a length of 2 GB or more crashed the original; here the field is empty.
+- Scores: the original puts a request on its list after sending it; an answer that is faster is lost and the game waits
+  for ever (seen once in some thousand calls on loopback). Blood adds it first. An answer to a request that the game has
+  given up is no longer written to the game's memory; an answer to another question than the one asked is refused, where
+  the original wrote to address 0; and `sceNpScoreRecordGameData` refuses more than 256 MiB.
 - `transport` keeps at most 8,192 datagrams for a socket (the original only counts bytes, so empty ones had no end), and 4,096
   addresses behind the relay. An address in `BB_P2P_ADDRESS` that is none leaves the players' network off.
-- Blood's `proto` refuses a message with a number of more than 64 bits, or a field number of more than 29; protobuf drops the
-  upper bits. No encoder writes such.
+- Blood's `proto` refuses a message with a number of more than 64 bits, a field number of more than 29, or a field of the
+  wrong kind; protobuf drops the upper bits, or keeps the field as unknown. No encoder writes such.
 
 ## Seen on the way
 
