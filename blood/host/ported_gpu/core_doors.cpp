@@ -81,8 +81,8 @@ const u32 *bb_gpu_shader_code(u32 which, u64 *bytes) noexcept {
 u32 bb_gpu_guest_read(void *to, u64 from, u64 bytes) noexcept { return BbGuest::Read(to, from, bytes); }
 const char *bb_gpu_shader_build() noexcept { return BB_SHADER_BUILD; }
 // Lets a shader's walker read its tables where they may be gone: a fault comes back here (src/probe.c), 0 then. A walker
-// keeps nothing that would have to be cleaned up.
-[[gnu::noinline]] u32 bb_gpu_walk(void (*walker)(const u32 *user, u32 *flat), const u32 *user, u32 *flat) noexcept {
+// keeps nothing that would have to be cleaned up. Its arguments are where the PS4 has them, not where Windows does.
+[[gnu::noinline]] u32 bb_gpu_walk(void PS4_SYSV_ABI (*walker)(const u32 *user, u32 *flat), const u32 *user, u32 *flat) noexcept {
     sigjmp_buf recover;
     if (sigsetjmp(recover, 0)) {
         runtime_fault_recover = nullptr;
