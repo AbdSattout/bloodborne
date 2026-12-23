@@ -7,8 +7,8 @@ for the translator, `shader/spv_image.blood` for SPIR-V).
 
 ## State
 
-42 of the 402 golden shaders go the whole way from the game's code to byte-identical SPIR-V with nothing from the C++
-(`test.sh --chain`; the smallest is `000000007cde8e5f_0`). Every stage is also tested alone, on what the C++ made
+All 402 golden shaders go the whole way from the game's code to byte-identical SPIR-V with nothing from the C++
+except what their tables pointed to (`test.sh --chain`; the smallest is `000000007cde8e5f_0`). Every stage is also tested alone, on what the C++ made
 until then:
 
 | Stage | Equal of 402 | Missing |
@@ -18,9 +18,9 @@ until then:
 | ssa, const_prop, shared_*, clip_*, phi_simplify, inverse_ballot, intrinsics, lower_phis, structure, ssa_repair, dead_code, wave64, collect, and those that run twice | 402 | |
 | tessellation, ring | 402 | |
 | read_lane, buffer_format | 402 | |
-| discover, patch | 402 | |
-| flatten | 43, those with nothing to do | the stage |
-| spirv | 343 | motion vectors 53, atomics 5, one packed format |
+| discover, flatten, patch | 402 | |
+| spirv | 402 | |
+| aux, the pipelines' own shaders | all 6 | |
 
 Nothing differs anywhere: what is not there says so.
 
@@ -83,7 +83,7 @@ the number of shaders.
 
 One flat namespace: private helpers start with their file's name (`phi_fold`). Stages follow in `Unit.run`.
 
-Speed: on 402 shaders the stages done take about 350 to 380 ms, the whole C++ 490 to 780 ms. `ssa` is the largest.
+Speed: on 402 shaders the stages take about 350 to 380 ms the first time and 143 ms warm (`--time 5`), the whole C++ 490 to 780 ms. `ssa` is the largest.
 
 ## What this game uses
 
@@ -130,12 +130,14 @@ FMasks, number conversions, offsets or atomics; those were compared with the C++
 instructions and descriptors, up to this stage. `sharp.blood` has V# and T#, `patch.blood` S#.
 Test: `--stage discover` (compares the list too), `--stage patch` (gets the C++'s list and flat table).
 
-**5. Tables.** `flatten.blood`, and `x86.blood` if it helps. From `ir/passes/{flatten_extended_userdata_pass.cpp,srt.h}`
+**5. Tables: done.** `flatten.blood`, `x86.blood`. From `ir/passes/{flatten_extended_userdata_pass.cpp,srt.h}`
 and the value numbering it uses: 1,000 lines. Makes the list of pointers to follow, offsets in the instructions, and
 `u.walker`, the machine code C++ runs before draws, byte for byte as Xbyak writes it (the test compares it with
-`out.walker`). Also `fetch_flat` for `memory.live`: the same walk done in Blood, null and bad pointers as zeros.
+`out.walker`). For `memory.live` the pass does the same walk itself and fills `u.flat`; null and bad pointers read as zeros.
 Where the C++ sorts by a block's address, the reference has blocks in the order
-they were made. About 500 lines. Test: `--stage flatten`.
+they were made. Test: `--stage flatten`, and `blood test shader/flatten_tests.blood` for arithmetic on offsets and tables in tables,
+which the golden shaders hardly have. Those were also compared with the C++ on golden shaders with changed instructions.
+Never run: the walk over pages the GPU wrote (`guest_page` in `memory.blood`).
 
 **6. Tessellation and geometry: done.** `tess.blood`, `lower.blood` (ring of a geometry shader), `copy_shader.blood`,
 `spv_stages.blood`. From `ir/passes/{hull_shader_transform,ring_access_elimination}.cpp`, `frontend/copy_shader.cpp`,
@@ -145,10 +147,13 @@ Test: `--stage tessellation`, `ring`, and `spirv` (stages 1 to 4). Only 9 shader
 The golden ones are quads whose hull shader leaves the control points as they are, and points that become triangle strips.
 Ported but never compared: hull shaders that write control points, isolines, triangles, other primitives of a geometry shader.
 
-**7. The rest of SPIR-V.** `spv_motion.blood`, `spv_atomic.blood`, `spv_lib.blood`, `spv_aux.blood`. From
+**7. The rest of SPIR-V: done.** `spv_motion.blood`, `spv_atomic.blood`, `spv_lib.blood`, `spv_aux.blood`. From
 `motion_{storage,varyings}.h`, the motion parts of `backend/spirv/{spirv_emit_context,emit_spirv_special}.cpp`,
-`emit_spirv_{atomic,shared_memory,quad_rect,discard_frag}.cpp`, `DefineFunctions`: 1,400 lines. About 700 lines.
-Test: `--stage spirv`, `--stage aux`. No golden shader makes kinds 1 and 3 of the auxiliary ones.
+`emit_spirv_{atomic,shared_memory,quad_rect,discard_frag}.cpp`, `DefineFunctions`: 1,400 lines.
+Test: `--stage spirv`, `--stage aux`. What no golden shader has was compared with the C++ on about 1,300 golden shaders with
+changed instructions, settings and profiles, and 210 auxiliary ones: motion vectors in storage buffers, shared memory, most
+atomics, direct memory access, packed floats, AMD's cube instruction, kinds 1 and 3. `Missing`, as in the C++: append,
+consume, increment and decrement of images.
 
 **8. The connection.** `entry.blood`, `host/ported_gpu/{bb_shader_blood,vk_pipeline_cache,emit_spirv_quad_rect,
 emit_spirv_discard_frag}.cpp`. Below. Test: the game, by `game.sh`, with an empty pipeline cache.
