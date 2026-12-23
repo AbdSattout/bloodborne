@@ -37,7 +37,8 @@ Files are named sections of 32-bit words. The structures are written field by fi
 `shader/image.blood`.
 
 More shaders: `BB_SHADER_CAPTURE=<folder>` (off by default) makes the game write each shader it translates. The
-pipeline cache must be empty, since cached shaders are not translated. The build has to have
+pipeline cache must be empty, since cached shaders are not translated. The hooks (`gpu/shim/bb_shader_*` and a few
+lines elsewhere) are not in the tree: `git apply blood/shader/ref/capture.patch` first. The build has to have
 `shader/ref/build.sh objects` in `BB_GPU_OBJECTS` for `host/quick.sh`. Then make the stages:
 
     # in the MSYS2 shell (.local/toolchain/sh.sh "..."), from the checkout

@@ -9,7 +9,6 @@
 #include <utility>
 #include <boost/container/small_vector.hpp>
 
-#include "bb_shader_capture.h"
 #include "bbport_settings.h"
 #include "common/assert.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
@@ -170,13 +169,10 @@ GraphicsPipeline::GraphicsPipeline(
                 sdata.tcs = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
                     is_quad_list ? AuxShaderType::QuadListTCS : AuxShaderType::RectListTCS,
                     fs_info);
-                BbShader::CaptureAux(is_quad_list ? 1 : 0,
-                                     runtime_infos[u32(Shader::SwStage::Fragment)], sdata.tcs);
             }
             if (!infos[u32(Shader::SwStage::TessellationEval)]) {
                 sdata.tes = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
                     AuxShaderType::PassthroughTES, fs_info);
-                BbShader::CaptureAux(2, runtime_infos[u32(Shader::SwStage::Fragment)], sdata.tes);
             }
         }
     }
@@ -185,8 +181,6 @@ GraphicsPipeline::GraphicsPipeline(
     if (clip_discard) {
         const auto& vs = runtime_infos[static_cast<u32>(Shader::SwStage::Vertex)].hw.vs;
         sdata.fragment = Shader::Backend::SPIRV::EmitDiscardFragmentShader(vs.outputs);
-        BbShader::CaptureAux(3, runtime_infos[static_cast<u32>(Shader::SwStage::Vertex)],
-                             sdata.fragment);
     }
 
     if (deferred) {
