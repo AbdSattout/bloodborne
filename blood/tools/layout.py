@@ -7,7 +7,8 @@ C++ still uses too.
 The list has `#include "..."` lines, then a class and its prefix on each line: `VideoCore::ImageInfo INFO`. That gives
 INFO_BYTES (its size) and INFO_GUEST_ADDRESS, INFO_RESOURCES_LEVELS and so on; bit fields also have .._BIT and .._BITS. Types of
 std, Vulkan-Hpp and other libraries are one field, as are classes with a prefix of their own; the comment names the
-C++ type. A class belongs in one list only. The compiler itself says where
+C++ type. A class with `-` for its prefix is one field too, without
+constants of its own. A class belongs in one list only. The compiler itself says where
 they are (-fdump-record-layouts-complete), private or not. BUILT is a checkout's blood folder with a full build."""
 import os, pathlib, re, subprocess, sys, tempfile
 here = pathlib.Path(__file__).resolve().parent.parent
@@ -36,6 +37,7 @@ for block in r.stdout.split("*** Dumping AST Record Layout\n"):
     if m: found.setdefault(m[1], block.splitlines()[1:])
 
 listed = {c for c, _ in classes}
+classes = [(c, p) for c, p in classes if p != "-"]
 out = [f"/// Made by tools/layout.py from gpu/layouts/{listing.name}: do not edit.", "namespace gpu", ""]
 def snake(n):
     n = n.rstrip("_")

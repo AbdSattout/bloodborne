@@ -1,0 +1,359 @@
+/// What command buffers do besides drawing: write fences and other words the game waits for, copy with the DMA engine,
+/// report flips. In a graphics buffer these run in order with the draws, so on the draw recording thread while that is
+/// in use (`in_order`); a WaitRegMem on such a fence does not wait for that thread, since the value is known
+/// (`fences_meet`). From amdgpu/liverpool.cpp and `SignalFence` in amdgpu/pm4_cmds.h.
+///
+/// A packet is handed over as its bytes, and `run_...` gets those.
+namespace gpu
+
+// Bits of bbport_toggles.h.
+const OFF_ASYNC_FENCES: u64 = 0x4_0000
+const OFF_TASKS: u64 = 1 << 38
+const OFF_PENDING_FENCES: u64 = 1 << 39
+const OFF_RECORDER_FENCES: u64 = 1 << 41
+const OFF_MEMORY_WRITES: u64 = 1 << 42
+const OFF_ZPASS_IN_ORDER: u64 = 1 << 58
+
+// Sources of BB_WRITE_LOG.
+const NOTE_WRITE_DATA: u32 = 1
+const NOTE_FENCE_INTENT: u32 = 3
+const NOTE_WRITE_DATA_INTENT: u32 = 4
+const NOTE_EOS_INTENT: u32 = 5
+
+/// Runs `task(rasterizer, bytes at data)` in order with the draws: now, or later on the draw recording thread, with a
+/// copy of the bytes. True when it is later.
+@inline priv fn in_order(r: u64, task: u64, data: u64, bytes: u64, off: u64) -> bool needs { std.Unsafe, CpOs } { CpOs.c5(cpx(CPX_IN_ORDER), r, task, data, bytes, off) != 0 }
+
+// ---- fences known before they are written ----
+
+// An entry of CPV_FENCES: where, what, how many bytes, and the draw pipe's place behind which it is written.
+const CPE_ADDRESS: u64 = 0
+const CPE_DATA: u64 = 8
+const CPE_SIZE: u64 = 16
+const CPE_PLACE: u64 = 24
+const CPE_BYTES: u64 = 32
+
+@inline priv fn pipe_head(r: u64) -> u64 needs { std.Unsafe, CpOs } { CpOs.c1(cpx(CPX_PIPE_HEAD), r) }
+@inline priv fn pipe_reached(r: u64, place: u64) -> bool needs { std.Unsafe, CpOs } { CpOs.c2(cpx(CPX_PIPE_REACHED), r, place) != 0 }
+
+@overflow(wrap) priv fn fence_note(r: u64, address: u64, data: u64, bytes: u64, place: u64, source: u32) needs { CpSys } {
+    let e = ring_push(CPV_FENCES, CPE_BYTES)
+    guest.w64(e + CPE_ADDRESS, address)
+    guest.w64(e + CPE_DATA, data)
+    guest.w64(e + CPE_SIZE, bytes)
+    guest.w64(e + CPE_PLACE, place)
+    write_note(2, address, e + CPE_DATA, bytes, source)
+    let _ = CpOs.c3(cpx(CPX_PENDING_WRITE), r, address, bytes)
+}
+
+/// Forgets those that are written.
+priv fn fences_forget(r: u64) needs { CpSys } {
+    while ring_count(CPV_FENCES) != 0 && pipe_reached(r, guest.r64(ring_at(CPV_FENCES, 0, CPE_BYTES) + CPE_PLACE)) { ring_pop(CPV_FENCES) }
+}
+
+priv fn fences_note_eop(r: u64, at: u64) needs { CpSys } {
+    let place = pipe_head(r)
+    fences_forget(r)
+    let bytes = eop_bytes(at)
+    if bytes != 0 { fence_note(r, packet_address(at + 8), eop_data(at), bytes, place, NOTE_FENCE_INTENT) }
+    let _ = eop_interrupt(at)
+}
+
+priv fn fences_note_eos(r: u64, at: u64) needs { CpSys } {
+    let place = pipe_head(r)
+    fences_forget(r)
+    if eos_is_fence(at) { fence_note(r, packet_address(at + 8), guest.r32(at + 16).to_u64(), 4, place, NOTE_EOS_INTENT) }
+}
+
+/// Whether a fence not yet written satisfies the WaitRegMem at `at`. The latest counts.
+@overflow(wrap) priv fn fences_meet(r: u64, at: u64) -> bool needs { CpSys } {
+    let address = wait_address(at)
+    let i = ring_count(CPV_FENCES)
+    while i > 0 {
+        i -= 1
+        let e = ring_at(CPV_FENCES, i, CPE_BYTES)
+        // Written already: memory has it, or what came later.
+        if pipe_reached(r, guest.r64(e + CPE_PLACE)) { break }
+        let from = guest.r64(e + CPE_ADDRESS)
+        if address >= from && address + 4 <= from + guest.r64(e + CPE_SIZE) {
+            return wait_value(at, ((guest.r64(e + CPE_DATA) >> ((address - from) * 8)) & 0xffff_ffff).to_u32())
+        }
+    }
+    false
+}
+
+// ---- end of pipe, end of shader ----
+
+/// The bytes an EventWriteEop writes.
+priv fn eop_bytes(at: u64) -> u64 needs { guest.Sys } {
+    match guest.r32(at + 12) >> 29 {
+        0 => 0,
+        1 => 4,
+        2 | 3 | 4 => 8,
+        _ => { unreachable("pm4_cmds.h:491 SignalFence", ""); 0 }
+    }
+}
+/// What it writes: its words, or the time or the GPU's counter now.
+@overflow(wrap) priv fn eop_data(at: u64) -> u64 needs { std.Unsafe, CpOs } {
+    match guest.r32(at + 12) >> 29 {
+        1 => guest.r32(at + 16).to_u64(),
+        2 => guest.r32(at + 16).to_u64() | guest.r32(at + 20).to_u64() << 32,
+        3 => CpOs.c1(cpx(CPX_CLOCK), 0),
+        _ => CpOs.c1(cpx(CPX_CLOCK), 1),
+    }
+}
+priv fn eop_interrupt(at: u64) -> bool needs { guest.Sys } {
+    let info = guest.r32(at + 12)
+    match (info >> 24) & 3 {
+        0 => false,
+        1 => { if info >> 29 != 0 { assert_failed("pm4_cmds.h:501 SignalFence", "") }; true }
+        2 => true,
+        _ => { unreachable("pm4_cmds.h:508 SignalFence", ""); false }
+    }
+}
+
+/// Writes the fence of the EventWriteEop at `at` and interrupts.
+priv fn eop_signal(at: u64) needs { guest.Sys, CpOs } {
+    let bytes = eop_bytes(at)
+    if bytes != 0 { let _ = CpOs.c3(cpx(CPX_FENCE), packet_address(at + 8), eop_data(at), bytes) }
+    if eop_interrupt(at) { cp_irq(IRQ_EOP) }
+}
+
+priv fn run_eop(r: u64, at: u64) needs { guest.Sys, CpOs } {
+    let _ = CpOs.c1(cpx(CPX_DOWNLOADS), r)
+    // Copies of the game's memory on the copy threads come before the fence the game sees. BB_ASYNC_FENCES=1 writes it
+    // once they are done instead of waiting for them; measured slower (79 to 83 FPS): the game waits for these fences,
+    // and later fences cost it more than the wait here.
+    if guest.r32(CPV_ASYNC_FENCES) != 0 && !cp_off(OFF_ASYNC_FENCES) {
+        let _ = CpOs.c3(cpx(CPX_AFTER_COPIES), r, 0, at)
+    } else if CpOs.c1(cpx(CPX_RECORDING), 0) != 0 && !cp_off(OFF_RECORDER_FENCES) {
+        // The draw recording thread does not wait: the Vulkan recording thread writes the fence after the copies before.
+        let _ = CpOs.c3(cpx(CPX_AFTER_COPIES), r, 1, at)
+    } else {
+        // Labels are written in order: not before those left to the recording thread.
+        cp_wait_copies(r)
+        cp_wait_signals(r)
+        eop_signal(at)
+    }
+}
+
+priv fn eos_is_fence(at: u64) -> bool needs { guest.Sys } {
+    match guest.r32(at + 12) >> 29 {
+        2 => true,
+        1 => false,
+        _ => { unreachable("pm4_cmds.h:813 SignalFence", "Unknown command ${guest.r32(at + 12) >> 29}"); false }
+    }
+}
+
+priv fn run_eos(r: u64, at: u64) needs { guest.Sys, CpOs } {
+    cp_wait_copies(r)
+    cp_wait_signals(r)
+    let _ = CpOs.c1(cpx(CPX_DOWNLOADS), r)
+    let to = packet_address(at + 8)
+    let data = guest.r32(at + 16)
+    if eos_is_fence(at) { let _ = CpOs.c3(cpx(CPX_FENCE), to, data.to_u64(), 4); return }
+    // A word of the GPU's own memory
+    if data >> 16 != 1 { assert_failed("liverpool.cpp:381 RunEventWriteEos", "") }
+    let _ = CpOs.c1(cpx(CPX_FINISH), r)
+    guest.w32(to, (CpOs.c2(cpx(CPX_READ_GDS), r, (data & 0xffff).to_u64()) & 0xffff_ffff).to_u32())
+}
+
+/// The fence of a compute queue, whose interrupt is `pipe`.
+priv fn release_mem(r: u64, at: u64, pipe: u32) needs { guest.Sys, CpOs } {
+    let info = guest.r32(at + 8)
+    let to = guest.r64(at + 12)
+    match info >> 29 {
+        1 => guest.w32(to, guest.r32(at + 20)),
+        2 => guest.w64(to, guest.r64(at + 20)),
+        3 => guest.w64(to, CpOs.c1(cpx(CPX_CLOCK), 0)),
+        4 => guest.w64(to, CpOs.c1(cpx(CPX_CLOCK), 1)),
+        5 => {
+            let from = guest.r32(at + 20)
+            let _ = CpOs.c5(cpx(CPX_COPY), r, to, (from & 0xffff).to_u64(), (from >> 16).to_u64() * 4, 2)
+        }
+        _ => unreachable("pm4_cmds.h:978 SignalFence", ""),
+    }
+    match (info >> 24) & 7 {
+        0 => {}
+        2 | 3 => cp_irq(pipe.to_u64()),
+        _ => unreachable("pm4_cmds.h:994 SignalFence", ""),
+    }
+}
+
+// ---- writes ----
+
+@inline @overflow(wrap) priv fn write_target(at: u64) -> u64 needs { std.Unsafe } { guest.r32(at + 8).to_u64() | guest.r32(at + 12).to_u64() << 32 }
+
+/// WriteData in a graphics buffer, `words` after its header.
+@overflow(wrap) priv fn write_data(r: u64, at: u64, words: u32) needs { CpSys } {
+    write_data_check(at, 1266)
+    if guest.r32(at + 4) & 0x1_0000 != 0 { assert_failed("liverpool.cpp:1267 ProcessGraphics", "") }
+    let to = write_target(at)
+    // One word more than it writes, in the original too.
+    let bytes = (words - 2).to_u64() * 4
+    if r == 0 {
+        if words >= 2 { let _ = guest.Kernel.copy(to, at + 16, bytes) }
+        return
+    }
+    write_note(2, to, at + 16, bytes, NOTE_WRITE_DATA_INTENT)
+    if !in_order(r, CpOs.write().raw(), at, words.to_u64() * 4 + 4, OFF_MEMORY_WRITES) { return }
+    // Labels are small; larger writes are not waited for.
+    if bytes <= 8 {
+        let e = ring_push(CPV_FENCES, CPE_BYTES)
+        guest.w64(e + CPE_ADDRESS, to)
+        guest.w64(e + CPE_DATA, match bytes { 8 => guest.r32(at + 16).to_u64() | guest.r32(at + 20).to_u64() << 32, 4 => guest.r32(at + 16).to_u64(), _ => 0 })
+        guest.w64(e + CPE_SIZE, bytes)
+        guest.w64(e + CPE_PLACE, pipe_head(r))
+    }
+    let _ = CpOs.c3(cpx(CPX_PENDING_WRITE), r, to, bytes)
+}
+priv fn write_data_check(at: u64, line: u32) needs { guest.Sys } {
+    let to = (guest.r32(at + 4) >> 8) & 15
+    if to != 2 && to != 5 { assert_failed("liverpool.cpp:$line ${if line == 1266 { "ProcessGraphics" } else { "ProcessCompute" }}", "") }
+}
+
+/// The words of the WriteData at `at`. A label, one or two words, is written at once.
+@overflow(wrap) priv fn write_words(at: u64, header: u32) needs { guest.Sys } {
+    let count = (header >> 16) & 0x3fff
+    let to = write_target(at)
+    if count <= 2 { return }
+    match count {
+        3 => guest.w32(to, guest.r32(at + 16)),
+        4 => guest.w64(to, guest.r64(at + 16)),
+        _ => { let _ = guest.Kernel.copy(to, at + 16, (count - 2).to_u64() * 4) }
+    }
+}
+
+@overflow(wrap) priv fn run_write(r: u64, at: u64) needs { guest.Sys, CpOs } {
+    // Copies and fences left to the recording thread come before writes the game sees.
+    cp_wait_copies(r)
+    cp_wait_signals(r)
+    let header = guest.r32(at)
+    write_note(1, write_target(at), at + 16, (((header >> 16) & 0x3fff) - 2).to_u64() * 4, NOTE_WRITE_DATA)
+    write_words(at, header)
+}
+
+/// The flip that a patched NOP stands for.
+priv fn run_flip(r: u64) needs { std.Unsafe, CpOs } {
+    cp_wait_signals(r)
+    cp_irq(IRQ_FLIP)
+}
+
+// ---- DMA ----
+
+const DMA_MEMORY: u32 = 0
+const DMA_GDS: u32 = 1
+const DMA_DATA: u32 = 2
+
+/// Where to: memory (also through the L2 cache) or the GPU's own; 2 is none.
+@inline priv fn dma_target(at: u64) -> u32 needs { std.Unsafe } { let v = (guest.r32(at + 4) >> 20) & 3; if v == 3 { DMA_MEMORY } else { v } }
+/// Where from: the same, or the word in the packet.
+@inline priv fn dma_source(at: u64) -> u32 needs { std.Unsafe } { let v = (guest.r32(at + 4) >> 29) & 3; if v == 3 { DMA_MEMORY } else { v } }
+@inline @overflow(wrap) priv fn dma_from(at: u64) -> u64 needs { std.Unsafe } { guest.r32(at + 8).to_u64() | guest.r32(at + 12).to_u64() << 32 }
+@inline @overflow(wrap) priv fn dma_to(at: u64) -> u64 needs { std.Unsafe } { guest.r32(at + 16).to_u64() | guest.r32(at + 20).to_u64() << 32 }
+@inline priv fn dma_bytes(at: u64) -> u64 needs { std.Unsafe } { (guest.r32(at + 24) & 0x1f_ffff).to_u64() }
+
+@overflow(wrap) priv fn dma_run(r: u64, at: u64, line: u32, function: str) needs { guest.Sys, CpOs } {
+    let source = dma_source(at)
+    let target = dma_target(at)
+    let bytes = dma_bytes(at)
+    let low_to = guest.r32(at + 16).to_u64()
+    let low_from = guest.r32(at + 8).to_u64()
+    // The original's cases, among them none from the GPU's memory to itself.
+    if target == 2 || source == DMA_GDS && target == DMA_GDS {
+        unreachable("liverpool.cpp:$line $function", "WriteData src_sel = ${(guest.r32(at + 4) >> 29) & 3}, dst_sel = ${(guest.r32(at + 4) >> 20) & 3}")
+        return
+    }
+    let gds = target == DMA_GDS
+    let to = if gds { low_to } else { dma_to(at) }
+    if source == DMA_DATA {
+        let _ = CpOs.c5(cpx(CPX_FILL), r, to, bytes, low_from, if gds { 1 } else { 0 })
+    } else {
+        let _ = CpOs.c5(cpx(CPX_COPY), r, to, if source == DMA_GDS { low_from } else { dma_from(at) }, bytes, if gds { 1 } else if source == DMA_GDS { 2 } else { 0 })
+    }
+}
+
+priv fn run_dma(r: u64, at: u64) needs { guest.Sys, CpOs } {
+    if guest.r32(at + 24) & 0x800_0000 != 0 { assert_failed("liverpool.cpp:293 RunDmaData", "") }
+    dma_run(r, at, 321, "RunDmaData")
+}
+
+// ---- events ----
+
+const EVENT_NAMES: [str; 64] = [
+    "", "SampleStreamoutStats1", "SampleStreamoutStats2", "SampleStreamoutStats3", "CacheFlushTs", "ContextDone", "CacheFlush", "CsPartialFlush",
+    "VgtStreamoutSync", "", "VgtStreamoutReset", "EndOfPipeIncrDe", "EndOfPipeIbEnd", "RstPixCnt", "", "VsPartialFlush",
+    "PsPartialFlush", "FlushHsOutput", "FlushLsOutput", "", "CacheFlushAndInvTsEvent", "ZpassDone", "CacheFlushAndInvEvent", "PerfcounterStart",
+    "PerfcounterStop", "PipelineStatStart", "PipelineStatStop", "PerfcounterSample", "FlushEsOutput", "FlushGsOutput", "SamplePipelineStat", "SoVgtStreamoutFlush",
+    "SampleStreamoutStats", "ResetVtxCnt", "", "", "VgtFlush", "", "", "ScSendDbVpz",
+    "BottomOfPipeTs", "", "DbCacheFlushAndInv", "FlushAndInvDbDataTs", "FlushAndInvDbMeta", "FlushAndInvCbDataTs", "FlushAndInvCbMeta", "CsDone",
+    "PsDone", "FlushAndInvCbPixelData", "", "ThreadTraceStart", "ThreadTraceStop", "", "ThreadTraceFlush", "ThreadTraceFinish",
+    "PixelPipeStatControl", "PixelPipeStatDump", "PixelPipeStatReset", "", "", "", "", "",
+]
+const EVENT_INDEX_NAMES: [str; 16] = ["Other", "ZpassDone", "SamplePipelineStat", "SampleStreamoutStatSx", "CsVsPsPartialFlush", "EopReserved", "EosReserved", "CacheFlush", "", "", "", "", "", "", "", ""]
+
+const EVENT_PIXEL_DUMP: u32 = 57
+/// Every query sees more pixels than the one before.
+const PIXELS_MORE: u64 = 0x2ff_ffff
+
+/// EventWrite. Of all events only the dump of the occlusion counters does something here (and the stream-out flush, a
+/// register: pm4.blood).
+@overflow(wrap) priv fn event_write(cp: u64, r: u64, at: u64) needs { CpSys } {
+    let v = guest.r32(at + 4)
+    let event = v & 0x3f
+    let index = (v >> 8) & 15
+    if log_on(LOG_DEBUG) { log(LOG_DEBUG, "Render", "liverpool.cpp:1204 ProcessGraphics", "Encountered EventWrite: event_type = ${EVENT_NAMES[event.to_u64()]}, event_index = ${EVENT_INDEX_NAMES[index.to_u64()]}") }
+    if event != EVENT_PIXEL_DUMP || index != 1 { return }
+    // `struct ZpassDump`: where, what goes to every render backend's place, and how many pairs of counters there are.
+    let dump = CPV_ARGS
+    let to = guest.r32(at + 8).to_u64() | guest.r32(at + 12).to_u64() << 32
+    let pairs = guest.r32(cp + CP_NUM_COUNTER_PAIRS)
+    let pixels = guest.r64(cp + CP_PIXEL_COUNTER)
+    guest.w64(dump, to)
+    guest.w64(dump + 8, pixels | 0x8000_0000_0000_0000)
+    guest.w64(dump + 16, pairs.to_u64())
+    guest.w64(cp + CP_PIXEL_COUNTER, pixels + PIXELS_MORE)
+    // In order with the game's own writes (WriteData, DMA), which run on the draw recording thread. Written at once, a
+    // dump overtook one before it, which then landed on the results: the query never completed, and its object stayed in
+    // a list the game copies into a heap of 256 KiB every frame, until that ran out after about 28 minutes.
+    if r != 0 && !cp_off(OFF_ZPASS_IN_ORDER) {
+        if in_order(r, CpOs.zpass().raw(), dump, 24, OFF_MEMORY_WRITES) { let _ = CpOs.c3(cpx(CPX_PENDING_WRITE), r, to, pairs.to_u64() * 16) }
+    } else { zpass_write(dump) }
+}
+
+@overflow(wrap) priv fn zpass_write(dump: u64) needs { std.Unsafe } {
+    let to = guest.r64(dump)
+    let v = guest.r64(dump + 8)
+    for i in 0..guest.r32(dump + 16).to_u64() { guest.w64(to + i * 16, v) }
+}
+
+priv fn run_zpass(r: u64, dump: u64) needs { std.Unsafe, CpOs } {
+    // Copies left to the recording thread come before writes the game sees.
+    cp_wait_copies(r)
+    zpass_write(dump)
+}
+
+// ---- for C++, and for the draw recording thread ----
+
+@target(os: "windows")
+@c_fn("bb_gpu_run_eop")
+pub fn run_eop_c(r: u64, at: u64) { provide { std.Unsafe } { provide { guest.Os, CpOs } { run_eop(r, at) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_run_eos")
+pub fn run_eos_c(r: u64, at: u64) { provide { std.Unsafe } { provide { guest.Os, CpOs } { run_eos(r, at) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_run_dma")
+pub fn run_dma_c(r: u64, at: u64) { provide { std.Unsafe } { provide { guest.Os, CpOs } { run_dma(r, at) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_run_flip")
+pub fn run_flip_c(r: u64, _at: u64) { provide { std.Unsafe } { provide { CpOs } { run_flip(r) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_run_write")
+pub fn run_write_c(r: u64, at: u64) { provide { std.Unsafe } { provide { guest.Os, CpOs } { run_write(r, at) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_run_zpass")
+pub fn run_zpass_c(r: u64, at: u64) { provide { std.Unsafe } { provide { CpOs } { run_zpass(r, at) } } }
+/// For the fences that are written after copies.
+@target(os: "windows")
+@c_fn("bb_gpu_eop_signal")
+pub fn eop_signal_c(at: u64) { provide { std.Unsafe } { provide { guest.Os, CpOs } { eop_signal(at) } } }

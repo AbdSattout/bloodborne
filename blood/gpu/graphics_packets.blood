@@ -1,0 +1,605 @@
+/// Graphics command buffers, and those of the constant engine, which fills tables in memory beside them. Called by the
+/// command thread for the first submission of the graphics queue, again and again until it is done: a packet that has
+/// to wait leaves its opcode in its frame, and is only tested again. From `ProcessGraphics` and `ProcessCeUpdate` of
+/// amdgpu/liverpool.cpp. What a packet writes to the registers is in pm4.blood.
+///
+/// Per packet nothing is called but that, unless it draws, writes to memory or waits. The draw recording thread may
+/// still be at work on earlier draws meanwhile; packets that cannot stand that wait for it first (`graphics_rare`).
+namespace gpu
+
+pub const OP_SET_BASE: u32 = 0x11
+pub const OP_DISPATCH_DIRECT: u32 = 0x15
+pub const OP_DISPATCH_INDIRECT: u32 = 0x16
+pub const OP_SET_PREDICATION: u32 = 0x20
+pub const OP_COND_EXEC: u32 = 0x22
+pub const OP_DRAW_INDIRECT: u32 = 0x24
+pub const OP_DRAW_INDEX_INDIRECT: u32 = 0x25
+pub const OP_CONTEXT_CONTROL: u32 = 0x28
+pub const OP_DRAW_INDIRECT_MULTI: u32 = 0x2c
+pub const OP_INDIRECT_BUFFER_CONST: u32 = 0x33
+pub const OP_STRMOUT_BUFFER_UPDATE: u32 = 0x34
+pub const OP_WRITE_DATA: u32 = 0x37
+pub const OP_DRAW_INDEX_INDIRECT_MULTI: u32 = 0x38
+pub const OP_MEM_SEMAPHORE: u32 = 0x39
+pub const OP_WAIT_REG_MEM: u32 = 0x3c
+pub const OP_INDIRECT_BUFFER: u32 = 0x3f
+pub const OP_COPY_DATA: u32 = 0x40
+pub const OP_PFP_SYNC_ME: u32 = 0x42
+pub const OP_EVENT_WRITE_EOP: u32 = 0x47
+pub const OP_EVENT_WRITE_EOS: u32 = 0x48
+pub const OP_RELEASE_MEM: u32 = 0x49
+pub const OP_DMA_DATA: u32 = 0x50
+pub const OP_ACQUIRE_MEM: u32 = 0x58
+pub const OP_REWIND: u32 = 0x59
+pub const OP_SET_QUEUE_REG: u32 = 0x78
+pub const OP_WRITE_CONST_RAM: u32 = 0x81
+pub const OP_DUMP_CONST_RAM: u32 = 0x83
+pub const OP_INCREMENT_CE_COUNTER: u32 = 0x84
+pub const OP_INCREMENT_DE_COUNTER: u32 = 0x85
+pub const OP_WAIT_ON_CE_COUNTER: u32 = 0x86
+pub const OP_WAIT_ON_DE_COUNTER_DIFF: u32 = 0x88
+pub const OP_GET_LOD_STATS: u32 = 0x8e
+pub const OP_DRAW_INDEX_INDIRECT_COUNT_MULTI: u32 = 0x9d
+
+/// Payloads of a NOP that mean something.
+const NOP_MARKER_PUSH: u32 = 0x6875_0001
+const NOP_MARKER_POP: u32 = 0x6875_0002
+const NOP_COLOR_MARKER_PUSH: u32 = 0x6875_000e
+const NOP_PATCHED_FLIP: u32 = 0x6875_0776
+
+// What became of a packet, or of a frame.
+/// Go on with the packet after it.
+const STEP_NEXT: u32 = 0
+/// It waits: give way to the other queues.
+const STEP_WAIT: u32 = 1
+/// Another frame is to be read: a buffer this one calls.
+const STEP_FRAME: u32 = 2
+/// The frame's place has been set already.
+const STEP_MOVED: u32 = 3
+
+/// Reads on in submission `t`. True when it is done.
+@overflow(wrap) priv fn graphics_run(cp: u64, t: u64) -> bool needs { CpSys } {
+    if guest.r64(t + CPT_STARTED) == 0 { graphics_start(cp, t) }
+    loop {
+        let f = guest.r64(t + CPT_FRAME)
+        let wait = guest.r64(f + CPF_WAIT).to_u32()
+        if wait != 0 {
+            if !graphics_ready(cp, guest.r64(f + CPF_AT), wait) { return false }
+            guest.w64(f + CPF_WAIT, 0)
+            wait_over(cp)
+            graphics_after(f)
+        }
+        match graphics_packets(cp, t, f) {
+            STEP_WAIT => return false,
+            STEP_FRAME => continue,
+            _ => {}
+        }
+        let up = frame_close(f)
+        if up == 0 { break }
+        guest.w64(t + CPT_FRAME, up)
+        graphics_after(up)
+    }
+    graphics_end(cp, t)
+    true
+}
+
+@overflow(wrap) priv fn graphics_start(cp: u64, t: u64) needs { CpSys } {
+    guest.w64(t + CPT_STARTED, 1)
+    let f = t + CPT_TOP
+    if guest.r64(t + CPT_SEQ) != NO_SEQ { prep_begin(guest.r64(t + CPT_SEQ), cp + CP_REGS, guest.r64(cp + CP_GFX_REG_CHECKSUM)) }
+    if guest.r32(CPV_STATS) != 0 { dcb_scan(guest.r64(f + CPF_START), guest.r64(f + CPF_END), 0) }
+    constants_reset(cp)
+    // At once, so that the constants are there.
+    if guest.r64(t + CPT_CONSTANTS) != 0 { constants_run(cp, t) }
+    if guest.r64(t + CPT_CHECK) != 0 { graphics_check(t, true) }
+}
+
+@cold @overflow(wrap) priv fn graphics_check(t: u64, start: bool) needs { guest.Sys } {
+    let f = t + CPT_TOP
+    let words = (guest.r64(f + CPF_END) - guest.r64(f + CPF_START)) / 4
+    dcb_compare(guest.r64(t + CPT_CHECK), words, guest.r64(f + CPF_START), words, start, guest.r64(t + CPT_SUBMITTED), guest.r64(t + CPT_AHEAD).to_u32())
+}
+
+@overflow(wrap) priv fn graphics_end(cp: u64, t: u64) needs { CpSys } {
+    while guest.r64(t + CPT_CONSTANTS) != 0 {
+        // The draw engine is done, so the increments the constant engine waits for were in a part that a garbage header
+        // cut off, here or in a nested buffer. The flag ends the wait also for a garbage difference of 0, which no
+        // count can satisfy.
+        if guest.r8(cp + CP_CBLOCK + CP_CE_CE_WAITS_FOR_DE) != 0 {
+            guest.w32(cp + CP_CBLOCK + CP_CE_DE_COUNT, guest.r32(cp + CP_CBLOCK + CP_CE_CE_COUNT))
+            guest.w8(cp + CP_CBLOCK + CP_CE_CE_WAITS_FOR_DE, 0)
+        }
+        constants_run(cp, t)
+    }
+    if guest.r64(t + CPT_CHECK) != 0 { graphics_check(t, false) }
+    if guest.r64(t + CPT_SEQ) == NO_SEQ { return }
+    // Prepared draws live until the recording thread is past them.
+    let _ = CpOs.c1(cpx(CPX_RETIRE), guest.r64(cp + CP_RASTERIZER))
+    prep_end()
+    if cpx(CPX_COUNT) != 0 { let _ = guest.add64(cpx(CPX_SUBMISSIONS), 1) }
+}
+
+/// The packet after the one at `at`, which has the header `header`; when that says it is longer than the rest, where to
+/// go on after garbage.
+@inline @overflow(wrap) priv fn graphics_next(f: u64, at: u64, header: u32, end: u64) -> u64 needs { guest.Sys } {
+    let next = at + pm4_words(header).to_u64() * 4 + 4
+    if next > end { graphics_too_long(f, at, header, end) } else { next }
+}
+
+@cold @overflow(wrap) priv fn graphics_too_long(f: u64, at: u64, header: u32, end: u64) -> u64 needs { guest.Sys } {
+    packet_too_long(pm4_words(header).to_u64() + 1, (end - at) / 4)
+    graphics_kept(f, at)
+}
+@cold priv fn packet_too_long(words: u64, left: u64) needs { guest.Sys } {
+    log_error("Lib.GnmDriver", "liverpool.cpp:71 NextPacket", ": packet length exceeds remaining submission size. Packet dword count=$words, remaining submission dwords=$left")
+}
+
+/// Goes on after the packet the frame is at, whose wait is over or whose buffer is done.
+priv fn graphics_after(f: u64) needs { guest.Sys } {
+    let at = guest.r64(f + CPF_AT)
+    guest.w64(f + CPF_AT, graphics_next(f, at, guest.r32(at), guest.r64(f + CPF_END)))
+}
+
+/// Where to go on after garbage at `at`: at the end, but a submit-and-flip buffer ends with 64 words that
+/// PatchFlipRequest made the surface lock (WriteData), the flip marker (Nop, PatchedFlip) and its label or end-of-pipe
+/// event. Dropped with the rest, the flip that waits in VideoOut would never get its interrupt. From
+/// shim/bbport_flip_tail.h.
+@cold @overflow(wrap) priv fn graphics_kept(f: u64, at: u64) -> u64 needs { std.Unsafe } {
+    let end = guest.r64(f + CPF_END)
+    if end - guest.r64(f + CPF_START) < 256 { return end }
+    let tail = end - 256
+    let lock = guest.r32(tail)
+    let nop = guest.r32(tail + 20)
+    if at >= tail || pm4_type(lock) != 3 || pm4_opcode(lock) != OP_WRITE_DATA || pm4_type(nop) != 3 || pm4_opcode(nop) != OP_NOP || guest.r32(tail + 24) != NOP_PATCHED_FLIP { return end }
+    tail
+}
+
+// How many of each kind of garbage have been reported: 16 are.
+const CPV_GARBAGE: u64 = CPV + 0x60
+const CPV_GARBAGE_TYPE: u64 = CPV + 0x64
+const CPV_GARBAGE_CONSTANTS: u64 = CPV + 0x68
+
+/// A word that is no packet: a command buffer the game was already using again. The rest of the buffer is dropped, and
+/// the submission ends as others do. Returns where to go on.
+@cold @overflow(wrap) priv fn graphics_garbage(t: u64, f: u64, at: u64, header: u32, count: u64, line: u32) -> u64 needs { guest.Sys } {
+    let start = guest.r64(f + CPF_START)
+    let kept = graphics_kept(f, at)
+    if guest.r32(count) < 16 {
+        guest.w32(count, guest.r32(count) + 1)
+        log_warning("Render", "liverpool.cpp:$line ProcessGraphics", "PM4 header ${pm4_header(header)} (type ${pm4_type(header)}) at +${pm4_place(at - start)}: rest of the buffer dropped${if kept == guest.r64(f + CPF_END) { "" } else { ", its flip kept" }}")
+        let copy = guest.r64(t + CPT_CHECK)
+        if copy != 0 && f == t + CPT_TOP { guest.say("DCB check: dropped at +${dcb_hex(at - start)} of ${dcb_place(start)}: ${dcb_word(guest.r32(copy + at - start))} when submitted") }
+    }
+    kept
+}
+// As fmt's "{:#x}" and "{:#010x}": 0 has its prefix there too.
+priv fn pm4_place(v: u64) -> str { "0x${std.text.fmt_hex_u64(v, 1)}" }
+priv fn pm4_header(v: u32) -> str { "0x${std.text.fmt_hex_u64(v.to_u64(), 8)}" }
+
+/// Reads packets of frame `f` until one waits, calls another buffer, or the end.
+@overflow(wrap) priv fn graphics_packets(cp: u64, t: u64, f: u64) -> u32 needs { CpSys } {
+    let r = guest.r64(cp + CP_RASTERIZER)
+    let end = guest.r64(f + CPF_END)
+    let at = guest.r64(f + CPF_AT)
+    let counts = cpx(CPX_COUNT) != 0
+    let checksum = cp + CP_GFX_REG_CHECKSUM
+    while at < end {
+        cp_commands(cp)
+        if counts { let _ = guest.add64(cpx(CPX_PACKETS), 1) }
+        guest.w64(CPV_AT, at)
+        let header = guest.r32(at)
+        if pm4_type(header) != 3 {
+            // Type 2 is padding.
+            at = if pm4_type(header) == 2 { at + 4 } else { graphics_garbage(t, f, at, header, CPV_GARBAGE_TYPE, 825) }
+            continue
+        }
+        guest.w64(checksum, pm4_apply(cp + CP_REGS, at, guest.r64(checksum), cp + CP_PIPE_DIRTY))
+        match pm4_opcode(header) {
+            OP_SET_SH_REG => {
+                let offset = guest.r32(at + 4) & 0xffff
+                if offset >= CS_FIRST && offset <= CS_LAST { compute_registers(queue_program(cp, 0), at, offset, header, 989) }
+            }
+            OP_SET_CONTEXT_REG => {
+                let offset = guest.r32(at + 4) & 0xffff
+                if offset >= 0x318 && offset <= 0x388 || offset == 0x10 { target_extent(cp, at, offset, header, end) }
+            }
+            OP_SET_UCONFIG_REG | OP_SET_CONFIG_REG | OP_CLEAR_STATE | OP_INDEX_TYPE | OP_INDEX_BASE | OP_NUM_INSTANCES | OP_INDEX_BUFFER_SIZE | OP_CONTEXT_CONTROL | OP_ACQUIRE_MEM | OP_PFP_SYNC_ME => {}
+            OP_NOP => if (header >> 16) & 0x3fff != 0 && guest.r32(at + 4) >> 16 == 0x6875 { graphics_marker(cp, r, at, header) },
+            OP_DRAW_INDEX_2 => graphics_draw(t, f, r, at, 1, 0),
+            OP_DRAW_INDEX_OFFSET_2 => graphics_draw(t, f, r, at, 3, guest.r32(at + 8).to_u64()),
+            OP_DRAW_INDEX_AUTO => graphics_draw(t, f, r, at, 0, 0),
+            OP_INCREMENT_DE_COUNTER => guest.w32(cp + CP_CBLOCK + CP_CE_DE_COUNT, guest.r32(cp + CP_CBLOCK + CP_CE_DE_COUNT) + 1),
+            _ => {
+                let step = graphics_rare(cp, t, f, r, at, header)
+                if step == STEP_WAIT || step == STEP_FRAME { return step }
+                if step == STEP_MOVED {
+                    at = guest.r64(f + CPF_AT)
+                    continue
+                }
+            }
+        }
+        // Read again: something may have written to it meanwhile.
+        at = graphics_next(f, at, guest.r32(at), end)
+    }
+    STEP_NEXT
+}
+
+/// `what`: bit 0 for one with indices, bit 1 for DrawIndexOffset2. Draws of nested buffers are not prepared.
+@inline priv fn graphics_draw(t: u64, f: u64, r: u64, at: u64, what: u64, first: u64) needs { CpSys } {
+    if r == 0 { return }
+    let prepared = if f == t + CPT_TOP { prep_next() } else { 0 }
+    let _ = CpOs.c5(cpx(CPX_DRAW), r, what, first, prepared, at)
+}
+
+/// Registers of a compute program, which belongs to its queue: SetShReg of `offset` and up.
+@overflow(wrap) priv fn compute_registers(program: u64, at: u64, offset: u32, header: u32, line: u32) needs { guest.Sys } {
+    let count = pm4_words(header) - 1
+    if count > CS_LAST - CS_FIRST {
+        assert_failed("liverpool.cpp:$line ${if line == 989 { "ProcessGraphics" } else { "ProcessCompute" }}", "")
+        return
+    }
+    let first = offset - CS_FIRST
+    // What would lie behind the program is left out.
+    for i in 0..std.num.min(count, CS_LAST - offset) { guest.w32(program + (first + i).to_u64() * 4, guest.r32(at + 8 + i.to_u64() * 4)) }
+}
+
+/// The game puts the size of a render or depth target into a NOP after its registers. The hardware's registers have only
+/// pitch and slices, from which one gets too large a surface.
+@overflow(wrap) priv fn target_extent(cp: u64, at: u64, offset: u32, header: u32, end: u64) needs { guest.Sys } {
+    let count = (header >> 16) & 0x3fff
+    let payload = at + 8
+    if offset == 0x10 {
+        guest.w32(cp + CP_LAST_DB_EXTENT, if count == 8 { extent_hint(payload + 80, end, 971, "DB") } else { 0 })
+        return
+    }
+    let from = offset - 0x318
+    if from % 15 == 0 {
+        let hint = if count == 0xe || count == 0xd || count == 0xb { extent_hint(payload + count.to_u64() * 4, end, 940, "CB") } else { 0 }
+        guest.w32(cp + CP_LAST_CB_EXTENT + (from / 15).to_u64() * 4, hint)
+    } else if from % 15 == 7 && count == 4 {
+        guest.w32(cp + CP_LAST_CB_EXTENT + (from / 15).to_u64() * 4, extent_hint(payload + 16, end, 963, "CB"))
+    }
+}
+@overflow(wrap) priv fn extent_hint(at: u64, end: u64, line: u32, what: str) -> u32 needs { guest.Sys } {
+    // Cut off by the end of the buffer.
+    if at + 8 > end { return 0 }
+    if guest.r32(at) != 0xc000_1000 { assert_failed("liverpool.cpp:$line ProcessGraphics", "NOP hint is missing in $what setup sequence") }
+    guest.r32(at + 4)
+}
+
+@cold @overflow(wrap) priv fn graphics_marker(cp: u64, r: u64, at: u64, header: u32) needs { CpSys } {
+    let bytes = ((header >> 16) & 0x3fff).to_u64() * 2
+    let what = guest.r32(at + 4)
+    if what == NOP_PATCHED_FLIP {
+        // Nothing says that the GPU itself reports flips on a NOP; it is taken to. After the writes before it (the
+        // buffer's label), which may still be waiting for the draw recording thread.
+        if r != 0 { let _ = in_order(r, CpOs.flip().raw(), at, 4, OFF_MEMORY_WRITES) } else { cp_irq(IRQ_FLIP) }
+        return
+    }
+    if guest.r8(cp + CP_GUEST_MARKERS_ENABLED) == 0 { return }
+    match what {
+        NOP_MARKER_PUSH => { let _ = CpOs.c5(cpx(CPX_MARKER), r, 0, at + 8, bytes, 0) }
+        NOP_COLOR_MARKER_PUSH => { let _ = CpOs.c5(cpx(CPX_MARKER), r, 1, at + 8, bytes, guest.r32(at + 8 + bytes).to_u64()) }
+        NOP_MARKER_POP => { let _ = CpOs.c5(cpx(CPX_MARKER), r, 2, 0, 0, 0) }
+        _ => {}
+    }
+}
+
+/// Every packet that `graphics_packets` does not know itself.
+@overflow(wrap) priv fn graphics_rare(cp: u64, t: u64, f: u64, r: u64, at: u64, header: u32) -> u32 needs { CpSys } {
+    let op = pm4_opcode(header)
+    match op {
+        OP_EVENT_WRITE => event_write(cp, r, at),
+        OP_EVENT_WRITE_EOP => {
+            if r == 0 { eop_signal(at) } else if in_order(r, CpOs.eop().raw(), at, 24, OFF_TASKS) { fences_note_eop(r, at) }
+        }
+        OP_EVENT_WRITE_EOS => { if r != 0 && in_order(r, CpOs.eos().raw(), at, 20, OFF_TASKS) { fences_note_eos(r, at) } }
+        OP_WRITE_DATA => write_data(r, at, pm4_words(header)),
+        OP_DMA_DATA => {
+            // To 0x3022C it does nothing here.
+            if guest.r32(at + 16) != 0x3022c && r != 0 && in_order(r, CpOs.dma().raw(), at, 28, OFF_MEMORY_WRITES) && dma_target(at) == DMA_MEMORY {
+                let _ = CpOs.c3(cpx(CPX_PENDING_WRITE), r, dma_to(at), dma_bytes(at))
+            }
+        }
+        OP_WAIT_REG_MEM => return graphics_wait(cp, f, r, at),
+        OP_DISPATCH_DIRECT => {
+            let program = queue_program(cp, guest.r32(cp + CP_CURR_QID).to_u64())
+            dispatch_size(program, at)
+            if r != 0 && guest.r32(program + CS_DISPATCH_INITIATOR) & 1 != 0 { let _ = CpOs.c3(cpx(CPX_DISPATCH), r, NO_SEQ, at) }
+        }
+        OP_DISPATCH_INDIRECT => {
+            let program = queue_program(cp, guest.r32(cp + CP_CURR_QID).to_u64())
+            if r != 0 && guest.r32(program + CS_DISPATCH_INITIATOR) & 1 != 0 {
+                let _ = CpOs.c5(cpx(CPX_DISPATCH_INDIRECT), r, guest.r64(cp + CP_INDIRECT_ARGS_ADDR), guest.r32(at + 4).to_u64(), NO_SEQ, at)
+            }
+        }
+        OP_DRAW_INDIRECT => draw_indirect(cp, r, at, 0, false, 16, 1, 0),
+        OP_DRAW_INDIRECT_MULTI => draw_indirect(cp, r, at, 1, false, guest.r32(at + 20), guest.r32(at + 16), 0),
+        OP_DRAW_INDEX_INDIRECT => draw_indirect(cp, r, at, 2, true, 20, 1, 0),
+        OP_DRAW_INDEX_INDIRECT_MULTI => draw_indirect(cp, r, at, 3, true, guest.r32(at + 20), guest.r32(at + 16), 0),
+        OP_DRAW_INDEX_INDIRECT_COUNT_MULTI => draw_indirect(cp, r, at, 4, true, guest.r32(at + 32), guest.r32(at + 20), if (guest.r32(at + 16) >> 30) & 1 != 0 { guest.r64(at + 24) } else { 0 }),
+        OP_SET_BASE => {
+            if guest.r32(at + 4) & 15 != 1 { assert_failed("liverpool.cpp:1196 ProcessGraphics", "") }
+            guest.w64(cp + CP_INDIRECT_ARGS_ADDR, packet_address(at + 8))
+        }
+        OP_INDIRECT_BUFFER => {
+            guest.w64(f + CPF_AT, at)
+            let nested = frame_nested(f, packet_address(at + 4), (guest.r32(at + 12) & 0xf_ffff).to_u64())
+            guest.w64(t + CPT_FRAME, nested)
+            if guest.r32(CPV_STATS) != 0 { dcb_scan(guest.r64(nested + CPF_START), guest.r64(nested + CPF_END), guest.r64(nested + CPF_DEPTH)) }
+            constants_reset(cp)
+            return STEP_FRAME
+        }
+        OP_WAIT_ON_CE_COUNTER => {
+            // A submission without a buffer for the constant engine has none to wait for, nor has a nested buffer.
+            let c = cp + CP_CBLOCK
+            if f == t + CPT_TOP && guest.r32(c + CP_CE_CE_COUNT) <= guest.r32(c + CP_CE_DE_COUNT) {
+                guest.w64(CPV_DOING, CPD_CONSTANTS)
+                while guest.load32(c + CP_CE_CE_COUNT) <= guest.r32(c + CP_CE_DE_COUNT) && guest.r64(t + CPT_CONSTANTS) != 0 { constants_run(cp, t) }
+                guest.w64(CPV_DOING, CPD_NOTHING)
+            }
+        }
+        _ => {
+            // These may write to memory: not before earlier draws, nor before fences left for later.
+            if r != 0 {
+                cp_drain(r, op.to_u64(), 849)
+                cp_wait_signals(r)
+            }
+            return graphics_alone(cp, t, f, r, at, header)
+        }
+    }
+    STEP_NEXT
+}
+
+/// The packets for which the draw recording thread has run dry.
+@cold @overflow(wrap) priv fn graphics_alone(cp: u64, t: u64, f: u64, r: u64, at: u64, header: u32) -> u32 needs { CpSys } {
+    let first = guest.r32(at + 4)
+    match pm4_opcode(header) {
+        OP_MEM_SEMAPHORE => { if !semaphore_step(at) { return graphics_waits(cp, f, at, OP_MEM_SEMAPHORE) } }
+        OP_REWIND => { if r != 0 && guest.load32(at + 4) >> 31 == 0 { return graphics_waits(cp, f, at, OP_REWIND) } }
+        OP_COND_EXEC => {
+            if guest.r32(at + 8) >> 28 != 0 { log_warning("Render", "liverpool.cpp:1404 ProcessGraphics", "IT_COND_EXEC used a reserved command") }
+            if guest.r8((first & 0xffff_fffc).to_u64() | (guest.r32(at + 8) & 0xffff).to_u64() << 32) == 0 {
+                let skip = (pm4_words(header) + 1 + (guest.r32(at + 12) & 0x3fff)).to_u64()
+                let end = guest.r64(f + CPF_END)
+                let next = at + skip * 4
+                if next > end {
+                    packet_too_long(skip, (end - at) / 4)
+                    next = end
+                }
+                guest.w64(f + CPF_AT, next)
+                return STEP_MOVED
+            }
+        }
+        OP_SET_PREDICATION => log_warning("Render", "liverpool.cpp:1000 ProcessGraphics", "Unimplemented IT_SET_PREDICATION"),
+        OP_COPY_DATA => log_warning("Render", "liverpool.cpp:1291 ProcessGraphics",
+            "unhandled IT_COPY_DATA src_sel = ${first & 15}, dst_sel = ${(first >> 8) & 15}, count_sel = ${(first >> 16) & 1}, wr_confirm = ${(first >> 20) & 1}, engine_sel = ${first >> 30}"),
+        OP_STRMOUT_BUFFER_UPDATE => {
+            let sources = ["BufferOffset", "VgtStrmoutBufferFilledSize", "SrcAddress", "None"]
+            log_warning("Render.Vulkan", "liverpool.cpp:1394 ProcessGraphics", "Unimplemented IT_STRMOUT_BUFFER_UPDATE, update_memory = ${first & 1}, source_select = ${sources[((first >> 1) & 3).to_u64()]}, buffer_select = ${(first >> 8) & 3}")
+        }
+        OP_GET_LOD_STATS => log_warning("Render.Vulkan", "liverpool.cpp:1398 ProcessGraphics", "Unimplemented IT_GET_LOD_STATS"),
+        // A garbage word can also look like a packet.
+        _ => {
+            guest.w64(f + CPF_AT, graphics_garbage(t, f, at, header, CPV_GARBAGE, 1426))
+            return STEP_MOVED
+        }
+    }
+    STEP_NEXT
+}
+
+/// 48 bits in two words.
+@inline @overflow(wrap) priv fn packet_address(at: u64) -> u64 needs { std.Unsafe } { guest.r32(at).to_u64() | (guest.r32(at + 4) & 0xffff).to_u64() << 32 }
+
+@inline priv fn dispatch_size(program: u64, at: u64) needs { std.Unsafe } {
+    guest.w32(program + CS_DIM_X, guest.r32(at + 4))
+    guest.w32(program + CS_DIM_Y, guest.r32(at + 8))
+    guest.w32(program + CS_DIM_Z, guest.r32(at + 12))
+    guest.w32(program + CS_DISPATCH_INITIATOR, guest.r32(at + 16))
+}
+
+/// `which` of the five opcodes, for the marker a capture shows.
+priv fn draw_indirect(cp: u64, r: u64, at: u64, which: u64, indexed: bool, stride: u32, most: u32, count: u64) needs { CpSys } {
+    if r == 0 { return }
+    // `struct CpIndirect` in command_world.h
+    guest.w64(CPV_ARGS, which)
+    guest.w64(CPV_ARGS + 8, at)
+    guest.w64(CPV_ARGS + 16, if indexed { 1 } else { 0 })
+    guest.w64(CPV_ARGS + 24, guest.r64(cp + CP_INDIRECT_ARGS_ADDR))
+    guest.w64(CPV_ARGS + 32, guest.r32(at + 4).to_u64())
+    guest.w64(CPV_ARGS + 40, stride.to_u64())
+    guest.w64(CPV_ARGS + 48, most.to_u64())
+    guest.w64(CPV_ARGS + 56, count)
+    guest.w64(CPV_ARGS + 64, (guest.r32(at + 8) & 0xffff).to_u64())
+    guest.w64(CPV_ARGS + 72, (guest.r32(at + 12) & 0xffff).to_u64())
+    let _ = CpOs.c2(cpx(CPX_DRAW_INDIRECT), r, CPV_ARGS)
+}
+
+// ---- waiting ----
+
+/// The packet at `at` waits: its frame is told, and the queue gives way.
+@cold priv fn graphics_waits(cp: u64, f: u64, at: u64, op: u32) -> u32 needs { guest.Sys } {
+    guest.w64(f + CPF_AT, at)
+    guest.w64(f + CPF_WAIT, op.to_u64())
+    wait_note(cp, op, at, guest.r64(f + CPF_START))
+    STEP_WAIT
+}
+
+/// Whether the wait of the packet at `at` is over.
+priv fn graphics_ready(cp: u64, at: u64, op: u32) -> bool needs { CpSys } {
+    match op {
+        OP_MEM_SEMAPHORE => semaphore_step(at),
+        OP_REWIND => guest.load32(at + 4) >> 31 != 0,
+        _ => {
+            let r = guest.r64(cp + CP_RASTERIZER)
+            while !wait_test(cp, at) {
+                // The value may come from a fence the draw recording thread has yet to write: it is to catch up first.
+                if r == 0 || CpOs.c1(cpx(CPX_PIPE_IDLE), r) != 0 { return false }
+                cp_drain(r, OP_WAIT_REG_MEM.to_u64(), 1349)
+            }
+            true
+        }
+    }
+}
+
+@overflow(wrap) priv fn graphics_wait(cp: u64, f: u64, r: u64, at: u64) -> u32 needs { CpSys } {
+    // The emulator itself writes the display's labels, when the picture is shown. Without other submissions to go on
+    // with the thread can sleep until then.
+    let label = wait_address(at)
+    let port = guest.r64(cp + CP_VO_PORT)
+    if label >= port + PORT_BUFFER_LABELS && label <= port + PORT_BUFFER_LABELS + 15 * 8 && guest.load32(cp + CP_NUM_SUBMITS).to_u64() == guest.load64(queue_ring(0) + CPR_COUNT) {
+        if r != 0 { cp_drain(r, OP_WAIT_REG_MEM.to_u64(), 1331) }
+        guest.Kernel.lock(port + PORT_VO_MUTEX)
+        if !wait_test(cp, at) {
+            wait_note(cp, OP_WAIT_REG_MEM, at, guest.r64(f + CPF_START))
+            guest.w64(CPV_DOING, CPD_LABEL)
+            while !wait_test(cp, at) { let _ = guest.Kernel.sleep_on(port + PORT_VO_CV, port + PORT_VO_MUTEX, 0xffff_ffff, 0) }
+            guest.w64(CPV_DOING, CPD_NOTHING)
+            wait_over(cp)
+        }
+        guest.Kernel.unlock(port + PORT_VO_MUTEX)
+        return STEP_NEXT
+    }
+    // A fence handed to the draw recording thread counts as written: that thread runs everything in order.
+    if guest.r32(at + 4) & 0x10 != 0 && !cp_off(OFF_PENDING_FENCES) && fences_meet(r, at) { return STEP_NEXT }
+    if graphics_ready(cp, at, OP_WAIT_REG_MEM) { STEP_NEXT } else { graphics_waits(cp, f, at, OP_WAIT_REG_MEM) }
+}
+
+@inline @overflow(wrap) priv fn wait_address(at: u64) -> u64 needs { std.Unsafe } { guest.r32(at + 12).to_u64() << 32 | (guest.r32(at + 8) & 0xffff_fffc).to_u64() }
+
+/// Whether the memory or the register the WaitRegMem at `at` is about has the value it wants.
+@inline @overflow(wrap) priv fn wait_test(cp: u64, at: u64) -> bool needs { guest.Sys } {
+    // Every look is noted, for the snapshots of a hang.
+    hang_note_wait(guest.r32(cp + CP_CURR_QID), at)
+    if guest.load32(at + 4) & 0x10 != 0 { return wait_value(at, guest.load32(wait_address(at))) }
+    let reg = guest.r32(at + 8) & 0xffff
+    wait_value(at, if reg < REGS { guest.load32(cp + CP_REGS + reg.to_u64() * 4) } else { 0 })
+}
+
+@inline priv fn wait_value(at: u64, there: u32) -> bool needs { guest.Sys } {
+    let v = there & guest.load32(at + 20)
+    let wanted = guest.load32(at + 16)
+    match guest.r32(at + 4) & 7 {
+        3 => v == wanted,
+        0 => true,
+        1 => v < wanted,
+        2 => v <= wanted,
+        4 => v != wanted,
+        5 => v >= wanted,
+        6 => v > wanted,
+        _ => { unreachable("pm4_cmds.h:729 TestValue", ""); true }
+    }
+}
+
+@inline @overflow(wrap) priv fn semaphore_address(at: u64) -> u64 needs { std.Unsafe } { (guest.r32(at + 4) & 0xffff_fff8).to_u64() | (guest.r32(at + 8) & 0xff).to_u64() << 32 }
+
+/// MemSemaphore: signals, or takes one if there is one. False when it has to wait.
+@overflow(wrap) priv fn semaphore_step(at: u64) -> bool needs { guest.Sys } {
+    let s = semaphore_address(at)
+    let how = guest.r32(at + 8)
+    if how >> 29 == 6 {
+        guest.w64(s, if (how >> 20) & 1 == 0 { guest.r64(s) + 1 } else { 1 })
+        return true
+    }
+    if guest.load64(s) == 0 { return false }
+    guest.w64(s, guest.r64(s) - 1)
+    true
+}
+
+// ---- the constant engine ----
+
+@inline @overflow(wrap) priv fn constants_reset(cp: u64) needs { std.Unsafe } {
+    guest.w32(cp + CP_CBLOCK + CP_CE_CE_COUNT, 0)
+    guest.w32(cp + CP_CBLOCK + CP_CE_DE_COUNT, 0)
+    guest.w32(cp + CP_CBLOCK + CP_CE_CE_COMPARE_COUNT, 0)
+}
+
+/// Reads on in the submission's buffer for the constant engine until that waits for the draw engine, or is done.
+@overflow(wrap) priv fn constants_run(cp: u64, t: u64) needs { CpSys } {
+    let c = cp + CP_CBLOCK
+    let r = guest.r64(cp + CP_RASTERIZER)
+    let f = guest.r64(t + CPT_CONSTANTS)
+    let at = guest.r64(f + CPF_AT)
+    if guest.r64(f + CPF_WAIT) != 0 {
+        if constants_wait(c, guest.r64(f + CPF_DIFFERENCE).to_u32()) { return }
+        guest.w64(f + CPF_WAIT, 0)
+        guest.w8(c + CP_CE_CE_WAITS_FOR_DE, 0)
+        at = constants_next(f, at)
+    }
+    loop {
+        while at < guest.r64(f + CPF_END) {
+            cp_commands(cp)
+            let header = guest.r32(at)
+            match if pm4_type(header) == 3 { pm4_opcode(header) } else { 0 } {
+                OP_NOP => {}
+                OP_WRITE_CONST_RAM => {
+                    let offset = (guest.r32(at + 4) & 0xffff).to_u64()
+                    let bytes = ((header >> 16) & 0x3fff).to_u64() * 4
+                    if offset < CPV_CONSTANTS_BYTES { let _ = guest.Kernel.copy(CPV_CONSTANTS + offset, at + 8, std.num.min(bytes, CPV_CONSTANTS_BYTES - offset)) }
+                }
+                OP_DUMP_CONST_RAM => {
+                    // Earlier draws on the recording thread may still read constants there.
+                    if r != 0 { cp_drain(r, DRAIN_CONSTANTS, 473) }
+                    let offset = (guest.r32(at + 4) & 0xffff).to_u64()
+                    let bytes = (guest.r32(at + 8) & 0x7fff).to_u64() * 4
+                    let to = guest.r32(at + 16).to_u64() << 32 | guest.r32(at + 12).to_u64()
+                    if offset < CPV_CONSTANTS_BYTES { let _ = guest.Kernel.copy(to, CPV_CONSTANTS + offset, std.num.min(bytes, CPV_CONSTANTS_BYTES - offset)) }
+                }
+                OP_INCREMENT_CE_COUNTER => guest.w32(c + CP_CE_CE_COUNT, guest.r32(c + CP_CE_CE_COUNT) + 1),
+                OP_WAIT_ON_DE_COUNTER_DIFF => {
+                    let difference = guest.r32(at + 4)
+                    guest.w8(c + CP_CE_CE_WAITS_FOR_DE, 1)
+                    if constants_wait(c, difference) {
+                        guest.w64(f + CPF_DIFFERENCE, difference.to_u64())
+                        guest.w64(f + CPF_WAIT, OP_WAIT_ON_DE_COUNTER_DIFF.to_u64())
+                        guest.w64(f + CPF_AT, at)
+                        return
+                    }
+                    guest.w8(c + CP_CE_CE_WAITS_FOR_DE, 0)
+                }
+                OP_INDIRECT_BUFFER_CONST => {
+                    guest.w64(f + CPF_AT, at)
+                    f = frame_nested(f, packet_address(at + 4), (guest.r32(at + 12) & 0xf_ffff).to_u64())
+                    guest.w64(t + CPT_CONSTANTS, f)
+                    at = guest.r64(f + CPF_AT)
+                    continue
+                }
+                _ => {
+                    constants_garbage(f, at, header)
+                    at = guest.r64(f + CPF_END)
+                    continue
+                }
+            }
+            at = constants_next(f, at)
+        }
+        f = frame_close(f)
+        guest.w64(t + CPT_CONSTANTS, f)
+        if f == 0 { return }
+        at = constants_next(f, guest.r64(f + CPF_AT))
+    }
+}
+
+/// Whether the constant engine is `difference` or more ahead of the draw engine: that count cannot wrap below zero. The
+/// flag is taken away to end the wait (`graphics_end`).
+@inline @overflow(wrap) priv fn constants_wait(c: u64, difference: u32) -> bool needs { std.Unsafe } {
+    let ce = guest.r32(c + CP_CE_CE_COUNT)
+    let de = guest.r32(c + CP_CE_DE_COUNT)
+    guest.r8(c + CP_CE_CE_WAITS_FOR_DE) != 0 && ce >= de && ce - de >= difference
+}
+
+@overflow(wrap) priv fn constants_next(f: u64, at: u64) -> u64 needs { guest.Sys } {
+    let words = pm4_words(guest.r32(at)).to_u64() + 1
+    let end = guest.r64(f + CPF_END)
+    if at + words * 4 > end {
+        packet_too_long(words, (end - at) / 4)
+        return end
+    }
+    at + words * 4
+}
+
+/// Ends the constant buffer: it costs the constants of one submission.
+@cold @overflow(wrap) priv fn constants_garbage(f: u64, at: u64, header: u32) needs { guest.Sys } {
+    if guest.r32(CPV_GARBAGE_CONSTANTS) >= 16 { return }
+    guest.w32(CPV_GARBAGE_CONSTANTS, guest.r32(CPV_GARBAGE_CONSTANTS) + 1)
+    log_warning("Render", "liverpool.cpp:${if pm4_type(header) == 3 { "513" } else { "451" }} ProcessCeUpdate", "PM4 header ${pm4_header(header)} (type ${pm4_type(header)}) at +${pm4_place(at - guest.r64(f + CPF_START))} of a constant buffer: rest of the buffer dropped")
+}
