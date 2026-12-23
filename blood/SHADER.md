@@ -1,0 +1,171 @@
+# The shader recompiler in Blood
+
+`shader/` turns the game's GCN shaders into SPIR-V, as `gpu/shadps4/shader_recompiler` does in C++ (38,500
+lines), and is measured by one thing: the same bytes come out. Read PORTING.md first; then this, `shader/ir.blood`,
+`shader/unit.blood`, `shader/emit.blood`, and one finished stage (`shader/phi.blood` for a pass, `shader/t_basic.blood`
+for the translator, `shader/spv_image.blood` for SPIR-V).
+
+## State
+
+17 of the 402 golden shaders go the whole way from the game's code to byte-identical SPIR-V with nothing from the C++
+(`test.sh --chain`; the smallest is `000000007cde8e5f_0`). Every stage is also tested alone, on what the C++ made
+until then:
+
+| Stage | Equal of 402 | Missing |
+| --- | --- | --- |
+| decode, cfg | 402 | |
+| translate | 52 | most arithmetic, memory instructions. The rest of the 350 is right |
+| ssa, const_prop, shared_*, clip_*, phi_simplify, inverse_ballot, intrinsics, lower_phis, structure, ssa_repair, dead_code, wave64, collect, and those that run twice | 402 | |
+| tessellation, ring, read_lane | 395, 400, 400 | the shaders that have such things |
+| discover, flatten, patch, buffer_format | those with nothing to do | the stages |
+| spirv | 332 | motion vectors 53, tessellation and geometry 11, atomics 5, one packed format |
+
+Nothing differs anywhere: what is not there says so.
+
+## Golden data
+
+`S:\dev\blood-borne\.local\golden` (never into git: it comes from the game):
+
+- `shaders/<hash>_<permutation>.shader`: 402 shaders and 6 auxiliary ones (`aux*`), captured while playing. All the
+  recompiler read (`meta code profile runtime binding userdata memory flat`) and made (`out.info out.walker
+  out.runtime out.binding out.spirv`).
+- `stages/<name>.stages`: what the C++ recompiler left after each of its 29 stages: the program, Info and
+  RuntimeInfo, besides `decode`, `cfg`, `lengths`, `resources`, `resources.9` and `spirv`.
+
+Files are named sections of 32-bit words. The structures are written field by field in the order of
+`gpu/shim/bb_shader_words.h`, which `shader/gen_record.blood` reads and writes; the program's form is described in
+`shader/image.blood`.
+
+More shaders: `BB_SHADER_CAPTURE=<folder>` (off by default) makes the game write each shader it translates. The
+pipeline cache must be empty, since cached shaders are not translated. The build has to have
+`shader/ref/build.sh objects` in `BB_GPU_OBJECTS` for `host/quick.sh`. Then make the stages:
+
+    # in the MSYS2 shell (.local/toolchain/sh.sh "..."), from the checkout
+    BB_BUILT=S:/dev/blood-borne/blood bash blood/shader/ref/build.sh replay
+    blood/out/bin/bb-shader-ref.exe <golden>/shaders --stages <golden>/stages [--only TEXT] [--dump]
+
+`--dump` prints the C++'s program after each stage. Two shaders (`2da7fe60_0`, `42f2a521_0`) come out in another order
+than in the game: there the order depended on addresses. The stages have the order Blood keeps.
+
+## Testing
+
+    bash shader/test.sh [--stage NAME] [--only TEXT] [--diff] [--chain] [--time N]    # Git Bash, 10 seconds
+
+Prints how many shaders are equal for each stage, then what is missing, most frequent first. `--diff` shows the
+first difference as text. A translator with opcodes missing is tested all the same: the C++'s translation stands in
+for those (`Lender` in `translate.blood`), every missing opcode is listed, and `differs` means that something ported
+is wrong. `--chain` uses nothing from the C++ except the flattened tables. `--time` measures the chain.
+
+`shader/ref/coverage.py <golden> gcn|ir|small` (Python in the MSYS2 shell) lists the opcodes the shaders use, with
+the number of shaders.
+
+## Design
+
+- **`Unit`** is one translation: inputs, what stages leave for each other, each stage's own state, outputs. It is kept
+  and used again: a warm translation allocates next to nothing (`--time` counts: 13 times for 17 shaders). It must stay so: working
+  lists are `Vec` fields of the stage's state struct, cleared and not made anew; text is built only for a failure.
+- **`Ir`** is one arena. Instructions, blocks and arguments are `u32` indices; `NIL` is none. Instructions of a block
+  are a linked list, so are the uses of an instruction, newest first as in the C++: several passes depend on that order.
+  An index stays valid when its instruction is unlinked. Stages get `mut u: Unit`.
+- **`Value`** is a type bit and 64 bits: an instruction, a constant or a register. `imm`, `immf`, `val`, ...
+- **Emitting**: `u.ir.at(block, before)`, then `u.ir.fadd(a, b)` and so on, or `u.ir.emit(op.X, [...])` for an
+  instruction with no choice of type. Nested calls evaluate left to right, as clang does; where C++ gives arguments
+  names first, do the same, since the order of instructions is compared.
+- **Tables** (`gen_*.blood`: opcodes of both kinds, SPIR-V numbers, enums, records) are written by `shader/ref/gen.py`
+  from the C++ `.inc` and header files. Never edit them.
+- **Errors**: `fails { Missing }` with a text that names the piece. Where C++ asserts, and where something is not
+  ported, fail; never guess. Emitters use `ir.miss("...")` instead, which the driver turns into the failure after the stage,
+  so that they need no `?`. In the game a `Missing` hands the shader to the C++.
+- **Order**: where C++ iterates over a hash map or sorts by address, `shader/ref/replay_*.h` gives the reference a fixed
+  order. SPIR-V's capability list comes from a `std::unordered_set`; `SpvSet` in `spv.blood` has its order.
+- **SPIR-V**: `Spv` has a stream for each section and gives ids in the order of the C++, hence the same bytes.
+
+One flat namespace: private helpers start with their file's name (`phi_fold`). Stages follow in `Unit.run`.
+
+Speed: on 402 shaders the stages done take about 230 to 350 ms, the whole C++ 490 to 780 ms. `ssa` is the largest.
+
+## What this game uses
+
+181 vertex, 178 fragment, 34 compute, 4 tessellation evaluation, 3 tessellation control and 2 geometry shaders.
+
+- 154 GCN opcodes of about 900: 83 vector arithmetic, 21 scalar arithmetic, 21 buffer and image, 7 data share,
+  8 scalar memory, 11 flow, 3 interpolation, export. Port these, and others only where they come for free (a comparison
+  with another sign, say); the rest stays `unknown`.
+- 134 IR opcodes after translation, 130 at the end, of 416.
+- Stages that never change anything here: clip_distance, fp64, shared_simplify, shared_storage, ssa_repair,
+  shared_barrier, wave64, interp_integer. They are ported where short, else fail when they would have work.
+- Never used: direct memory access (`uses_dma`), 64-bit atomics, image atomics, float buffer atomics, doubles.
+
+The capture is what was played so far. A shader with something else must fail with `Missing`, not come out wrong.
+
+## The parts
+
+Each part has files nobody else changes. The stubs are there with their final signatures and are called already.
+A helper several parts could use goes into your own file; a mistake in a shared file (`ir`, `emit`, `unit`, `t_operand`,
+`convert`, `spv*.blood` of the finished backend, `test.blood`) is fixed in a commit of its own. "Done" is: no
+`differs`, nothing of the part under missing, `blood check` passes, no allocations of its own in a warm run, not slower than the C++.
+
+C++ sources are in `gpu/shadps4/shader_recompiler/`.
+
+**1. Scalar arithmetic, lanes, formats.** `t_scalar.blood`, `lane.blood` (read_lane), `buffer_format.blood`.
+From `frontend/translate/scalar_alu.cpp`, `ir/passes/{readlane_elimination_pass,lower_buffer_format_to_raw}.cpp`: 1,100
+lines, 21 opcodes. `BufferResource.sharp`, `convert.blood` and `Ir.pack_*` are there. About 500 lines of Blood.
+Test: `--stage translate`, `read_lane`, `buffer_format`.
+
+**2. Vector arithmetic.** `t_vector.blood`. From `frontend/translate/vector_alu.cpp`: 2,050 lines, 83 opcodes with
+comparisons. About 700 lines. Test: `--stage translate`.
+
+**3. Memory instructions.** `t_memory.blood`, `t_share.blood`. From `frontend/translate/{vector_memory,data_share}.cpp`:
+1,100 lines, 28 opcodes (buffers, images, LDS, append and consume, quad swizzle). `Unit.scratch_vgpr` is there. About 500
+lines. Test: `--stage translate`.
+
+**4. Resources.** `discover.blood`, `patch.blood`. From `ir/passes/{resource_discover_pass,resource_patching_pass}.cpp`,
+`resource_pass.h`, `resource.h`: 1,500 lines. The most intricate part: descriptors with special forms, coordinates,
+number conversions. `sharp.blood` has V# and T#; S# belongs to this part. About 800 lines.
+Test: `--stage discover` (compares the list too), `--stage patch` (gets the C++'s list and flat table).
+
+**5. Tables.** `flatten.blood`, and `x86.blood` if it helps. From `ir/passes/{flatten_extended_userdata_pass.cpp,srt.h}`
+and the value numbering it uses: 1,000 lines. Makes the list of pointers to follow, offsets in the instructions, and
+`u.walker`, the machine code C++ runs before draws, byte for byte as Xbyak writes it (the test compares it with
+`out.walker`). Also `fetch_flat` for `memory.live`: the same walk done in Blood, null and bad pointers as zeros.
+Where the C++ sorts by a block's address, the reference has blocks in the order
+they were made. About 500 lines. Test: `--stage flatten`.
+
+**6. Tessellation and geometry.** `tess.blood`, `lower.blood` (ring of a geometry shader, with its copy shader),
+`spv_stages.blood`. From `ir/passes/{hull_shader_transform,ring_access_elimination}.cpp`, `frontend/copy_shader.cpp`,
+`frontend/tessellation.h`, and these stages' cases in `backend/spirv/{spirv_emit_context,emit_spirv,
+emit_spirv_context_get_set,emit_spirv_special}.cpp`: 1,500 lines. About 800 lines.
+Test: `--stage tessellation`, `ring`, and `spirv` (stages 1 to 4). Only 9 shaders: read the C++ with care.
+
+**7. The rest of SPIR-V.** `spv_motion.blood`, `spv_atomic.blood`, `spv_lib.blood`, `spv_aux.blood`. From
+`motion_{storage,varyings}.h`, the motion parts of `backend/spirv/{spirv_emit_context,emit_spirv_special}.cpp`,
+`emit_spirv_{atomic,shared_memory,quad_rect,discard_frag}.cpp`, `DefineFunctions`: 1,400 lines. About 700 lines.
+Test: `--stage spirv`, `--stage aux`. No golden shader makes kinds 1 and 3 of the auxiliary ones.
+
+**8. The connection.** New: `shader/entry.blood`, `gpu/shim/bb_shader_blood.{h,cpp}`, `host/ported/` as needed; it alone
+changes `vk_pipeline_cache.cpp`, `runtime/all.blood` and the loader's table. Below. Can start now, since shaders with
+something missing go to the C++. About 400 lines. Test: the game, by `game.sh`.
+
+1 to 7 do not wait for each other. The order in which they help the chain most: 2, 1, 3, 4, 5.
+
+## The connection
+
+`PipelineCache::CompileModule` is the only place that translates. In place of `TranslateProgram` and `EmitSPIRV`:
+
+1. C++ writes the inputs with the capture's code (`Capture` in `bb_shader_capture.cpp` has them all as sections, without
+   `memory` and `flat`) and calls `bb_shader_translate(unit, words, count, &out, &out_count)`, a Blood `@c_fn` that the
+   loader puts in place as for `host/port.h`. Blood has no globals: C++ keeps the `unit` that `bb_shader_open` gave it, for the
+   GPU thread, the only one that translates. Its result stays valid until the next call.
+2. Blood runs `Unit.load`, sets `memory.live`, then `Unit.translate_all`, and answers with sections `out.info`,
+   `out.runtime`, `out.binding`, `out.walker`, `out.spirv`; or `missing` with the text.
+3. C++ reads them back with the same `Fields`, registers the walker with `RegisterWalkerCode` (the pipeline cache does so
+   for cached shaders) and calls `RefreshFlatBuf`. `StageSpecialization` and the cache go on as they are.
+
+`BB_SHADER_BLOOD` chooses: `0` the C++; `1` Blood, and the C++ for what is missing, with one log line that names the
+piece; `2` both: the C++'s result is used, a difference in SPIR-V, Info, runtime, binding or walker is logged with the
+shader's hash, and its golden file is written if `BB_SHADER_CAPTURE` is set. Differences by hash order (the two shaders
+above) are expected. The auxiliary shaders in `vk_graphics_pipeline.cpp` follow the same way. `1` becomes the default
+when `2` has been quiet for a play through; the C++ goes when `missing` has been, too.
+
+A changed file under `shader_recompiler/` or `vk_pipeline_*.cpp` changes `BB_SHADER_BUILD`, and every player's
+pipeline cache is built anew once. Better in one release than in several.

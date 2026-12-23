@@ -1,0 +1,486 @@
+/// The game's machine code (GCN), decoded one instruction at a time (frontend/decode.cpp, format.cpp).
+namespace shader
+
+/// A register or constant an instruction reads or writes. `field` is a gcn.field.*, `code` the register's
+/// number or the literal's bits.
+@derive(Copy) pub struct Operand {
+    pub field: u32 = gcn.field.Undefined
+    pub ty: u32 = gcn.scalar_type.Undefined
+    pub code: u32 = 0xffff_ffff
+    /// MOD_* bits.
+    pub mods: u32 = 0
+    /// The output modifier; 0 for none.
+    pub multiplier: f32 = 0.0
+    /// Which part of the register: 0..3 a byte, 4 and 5 a half, 6 all; 7 not given.
+    pub sdwa_sel: u32 = 7
+    /// What becomes of the rest: 0 zero, 1 the sign, 2 as it was; 3 not given.
+    pub sdwa_dst: u32 = 3
+}
+pub const MOD_NEG: u32 = 1
+pub const MOD_NEG_HI: u32 = 2
+pub const MOD_ABS: u32 = 4
+pub const MOD_SEXT: u32 = 8
+/// Of a result.
+pub const MOD_CLAMP: u32 = 16
+pub const MOD_OP_SEL: u32 = 32
+pub const MOD_OP_SEL_HI: u32 = 64
+
+/// `control` is the instruction's own bits, with what the decoder adds: see `ctl_*`.
+@derive(Copy) pub struct GcnInst {
+    pub op: u32 = 0
+    pub encoding: u32 = 0
+    pub class: u32 = 0
+    pub category: u32 = 0
+    pub control: u64 = 0
+    pub length: u32 = 0
+    pub src_count: u32 = 0
+    pub dst_count: u32 = 0
+    pub src: [Operand; 4] = [Operand {}, Operand {}, Operand {}, Operand {}]
+    pub dst: [Operand; 2] = [Operand {}, Operand {}]
+}
+/// `count` bits of the control from bit `from` on.
+@inline pub fn GcnInst.bits(i: GcnInst, from: u32, count: u32) -> u32 { bits64(i.control, from, count) }
+/// The signed immediate of SOPK and SOPP.
+@inline pub fn GcnInst.simm(i: GcnInst) -> i32 { sign16(bits64(i.control, 0, 16)) }
+@inline pub fn GcnInst.has(i: GcnInst, mimg_modifier: u32) -> bool { bits64(i.control, 26 + mimg_modifier, 1) != 0 }
+// Where the fields of `control` are: from, count.
+pub const CTL_SMRD_OFFSET: (u32, u32) = (0, 8)
+pub const CTL_SMRD_IMM: (u32, u32) = (8, 1)
+pub const CTL_SMRD_COUNT: (u32, u32) = (9, 5)
+/// MUBUF and MTBUF.
+pub const CTL_BUF_OFFSET: (u32, u32) = (0, 12)
+pub const CTL_BUF_OFFEN: (u32, u32) = (12, 1)
+pub const CTL_BUF_IDXEN: (u32, u32) = (13, 1)
+pub const CTL_BUF_GLC: (u32, u32) = (14, 1)
+pub const CTL_BUF_SLC: (u32, u32) = (54, 1)
+pub const CTL_BUF_COUNT: (u32, u32) = (56, 3)
+pub const CTL_BUF_SIZE: (u32, u32) = (59, 5)
+pub const CTL_MTBUF_DFMT: (u32, u32) = (19, 4)
+pub const CTL_MTBUF_NFMT: (u32, u32) = (23, 3)
+pub const CTL_MIMG_DMASK: (u32, u32) = (8, 4)
+pub const CTL_MIMG_UNRM: (u32, u32) = (12, 1)
+pub const CTL_MIMG_GLC: (u32, u32) = (13, 1)
+pub const CTL_MIMG_DA: (u32, u32) = (14, 1)
+pub const CTL_MIMG_R128: (u32, u32) = (15, 1)
+pub const CTL_DS_OFFSET0: (u32, u32) = (0, 8)
+pub const CTL_DS_OFFSET1: (u32, u32) = (8, 8)
+pub const CTL_DS_GDS: (u32, u32) = (17, 1)
+pub const CTL_DS_DUAL: (u32, u32) = (18, 1)
+pub const CTL_DS_SIGN: (u32, u32) = (19, 1)
+pub const CTL_DS_RELATIVE: (u32, u32) = (20, 1)
+pub const CTL_DS_STRIDE: (u32, u32) = (21, 1)
+pub const CTL_DS_SIZE: (u32, u32) = (22, 4)
+pub const CTL_VINTRP_CHAN: (u32, u32) = (8, 2)
+pub const CTL_VINTRP_ATTR: (u32, u32) = (10, 6)
+pub const CTL_EXP_EN: (u32, u32) = (0, 4)
+pub const CTL_EXP_TARGET: (u32, u32) = (4, 6)
+pub const CTL_EXP_COMPR: (u32, u32) = (10, 1)
+pub const CTL_EXP_DONE: (u32, u32) = (11, 1)
+pub const CTL_EXP_VM: (u32, u32) = (12, 1)
+@inline pub fn GcnInst.ctl(i: GcnInst, at: (u32, u32)) -> u32 { bits64(i.control, at.0, at.1) }
+priv fn decode_put(mut i: GcnInst, at: (u32, u32), v: u32) {
+    let mask = (1u64 << at.1) - 1
+    i.control = i.control & ~(mask << at.0) | (v.to_u64() & mask) << at.0
+}
+
+@inline pub fn bits32(v: u32, from: u32, count: u32) -> u32 { v >> from & ((1u32 << count) - 1) }
+@inline pub fn bits64(v: u64, from: u32, count: u32) -> u32 { (v >> from & ((1u64 << count) - 1)).to_u32() }
+@inline pub fn sign16(v: u32) -> i32 { if v >= 0x8000 { v.to_i32() - 0x1_0000 } else { v.to_i32() } }
+
+/// Its encoding (gcn.enc.*).
+pub fn gcn_encoding(token: u32) -> u32 {
+    match token & 0xff80_0000 { gcn.enc.SOP1 | gcn.enc.SOPP | gcn.enc.SOPC => { return token & 0xff80_0000 }, _ => {} }
+    match token & 0xfe00_0000 { gcn.enc.VOP1 | gcn.enc.VOPC => { return token & 0xfe00_0000 }, _ => {} }
+    let e = token & 0xfc00_0000
+    match e {
+        gcn.enc.VOP3 | gcn.enc.VOP3P | gcn.enc.EXP | gcn.enc.VINTRP | gcn.enc.DS | gcn.enc.MUBUF | gcn.enc.MTBUF | gcn.enc.MIMG => { return e }
+        _ => {}
+    }
+    if token & 0xf800_0000 == gcn.enc.SMRD { return gcn.enc.SMRD }
+    if token & 0xf000_0000 == gcn.enc.SOPK { return gcn.enc.SOPK }
+    if token & 0xc000_0000 == gcn.enc.SOP2 { return gcn.enc.SOP2 }
+    if token & 0x8000_0000 == gcn.enc.VOP2 { return gcn.enc.VOP2 }
+    gcn.enc.ILLEGAL
+}
+/// VOP3's opcodes of the shorter encodings go by those encodings' names.
+priv fn decode_format(encoding: u32, o: u32) -> u32 {
+    match encoding {
+        gcn.enc.SOP1 => gcn.FORMAT_SOP1[o - gcn.OP_MAP_SOP1]
+        gcn.enc.SOPP => gcn.FORMAT_SOPP[o - gcn.OP_MAP_SOPP]
+        gcn.enc.SOPC => gcn.FORMAT_SOPC[o - gcn.OP_MAP_SOPC]
+        gcn.enc.VOP1 => gcn.FORMAT_VOP1[o - gcn.OP_MAP_VOP1]
+        gcn.enc.VOPC => gcn.FORMAT_VOPC[o - gcn.OP_MAP_VOPC]
+        gcn.enc.VOP3P => gcn.FORMAT_VOP3P[o - gcn.OP_MAP_VOP3P]
+        gcn.enc.EXP => gcn.FORMAT_EXP[o - gcn.OP_MAP_EXP]
+        gcn.enc.VINTRP => gcn.FORMAT_VINTRP[o - gcn.OP_MAP_VINTRP]
+        gcn.enc.DS => gcn.FORMAT_DS[o - gcn.OP_MAP_DS]
+        gcn.enc.MUBUF => gcn.FORMAT_MUBUF[o - gcn.OP_MAP_MUBUF]
+        gcn.enc.MTBUF => gcn.FORMAT_MTBUF[o - gcn.OP_MAP_MTBUF]
+        gcn.enc.MIMG => gcn.FORMAT_MIMG[o - gcn.OP_MAP_MIMG]
+        gcn.enc.SMRD => gcn.FORMAT_SMRD[o - gcn.OP_MAP_SMRD]
+        gcn.enc.SOPK => gcn.FORMAT_SOPK[o - gcn.OP_MAP_SOPK]
+        gcn.enc.SOP2 => gcn.FORMAT_SOP2[o - gcn.OP_MAP_SOP2]
+        gcn.enc.VOP2 => gcn.FORMAT_VOP2[o - gcn.OP_MAP_VOP2]
+        _ => {
+            let k = if o >= gcn.V_CMP_F_F32 && o <= gcn.V_CMPX_T_U64 { o - gcn.OP_MAP_VOPC + gcn.VOP3_TO_VOPC
+            } else if o >= gcn.V_CNDMASK_B32 && o <= gcn.V_LDEXP_F16 { o - gcn.OP_MAP_VOP2 + gcn.VOP3_TO_VOP2
+            } else if o >= gcn.V_NOP && o <= gcn.V_SQRT_F16 { o - gcn.OP_MAP_VOP1 + gcn.VOP3_TO_VOP1
+            } else { o - gcn.OP_MAP_VOP3 }
+            gcn.FORMAT_VOP3[k]
+        }
+    }
+}
+pub fn operand_field(code: u32) -> u32 {
+    if code <= 103 { gcn.field.ScalarGPR
+    } else if code >= 129 && code <= 192 { gcn.field.SignedConstIntPos
+    } else if code >= 193 && code <= 208 { gcn.field.SignedConstIntNeg
+    } else if code >= 256 && code <= 511 { gcn.field.VectorGPR
+    } else { code }
+}
+/// Any register or constant; vector registers count from 0.
+priv fn decode_any(code: u32) -> Operand {
+    let f = operand_field(code)
+    Operand { field: f, code: if f == gcn.field.VectorGPR { code - 256 } else { code } }
+}
+priv fn decode_scalar(code: u32) -> Operand { Operand { field: operand_field(code), code: code } }
+priv fn decode_vector(code: u32) -> Operand { Operand { field: gcn.field.VectorGPR, code: code } }
+priv fn decode_sgpr(code: u32) -> Operand { Operand { field: gcn.field.ScalarGPR, code: code } }
+priv const VCC: Operand = Operand { field: gcn.field.VccLo, ty: gcn.scalar_type.Uint64, code: gcn.field.VccLo }
+
+priv fn decode_multiplier(omod: u32) -> f32 { match omod { 1 => 2.0, 2 => 4.0, 3 => 0.5, _ => 0.0 } }
+/// These also write a carry, to a scalar register pair of its own.
+pub fn is_vop3b(o: u32) -> bool {
+    match o {
+        gcn.V_ADD_I32 | gcn.V_ADDC_U32 | gcn.V_SUB_I32 | gcn.V_SUBB_U32 | gcn.V_SUBREV_I32 | gcn.V_SUBBREV_U32
+        | gcn.V_DIV_SCALE_F32 | gcn.V_DIV_SCALE_F64 | gcn.V_MAD_U64_U32 | gcn.V_MAD_I64_I32 => true
+        _ => false
+    }
+}
+
+priv fn decode_short(mut i: GcnInst, encoding: u32, w: u32) {
+    match encoding {
+        gcn.enc.SOP1 => {
+            i.op = bits32(w, 8, 8) + gcn.OP_MAP_SOP1
+            i.src[0] = decode_scalar(bits32(w, 0, 8))
+            i.dst[0] = decode_scalar(bits32(w, 16, 7))
+            i.dst_count = 1
+        }
+        gcn.enc.SOPP => {
+            i.op = bits32(w, 16, 7) + gcn.OP_MAP_SOPP
+            i.control = (w & 0xffff).to_u64()
+        }
+        gcn.enc.SOPC => {
+            i.op = bits32(w, 16, 7) + gcn.OP_MAP_SOPC
+            i.src[0] = decode_scalar(bits32(w, 0, 8))
+            i.src[1] = decode_scalar(bits32(w, 8, 8))
+        }
+        gcn.enc.SOPK => {
+            i.op = bits32(w, 23, 5) + gcn.OP_MAP_SOPK
+            i.dst[0] = decode_scalar(bits32(w, 16, 7))
+            i.dst_count = 1
+            i.control = (w & 0xffff).to_u64()
+        }
+        gcn.enc.SOP2 => {
+            i.op = bits32(w, 23, 7) + gcn.OP_MAP_SOP2
+            i.src[0] = decode_scalar(bits32(w, 0, 8))
+            i.src[1] = decode_scalar(bits32(w, 8, 8))
+            i.dst[0] = decode_scalar(bits32(w, 16, 7))
+            i.dst_count = 1
+        }
+        gcn.enc.VOP1 => {
+            i.op = bits32(w, 9, 8) + gcn.OP_MAP_VOP1
+            i.src[0] = decode_any(bits32(w, 0, 9))
+            i.dst[0] = decode_vector(bits32(w, 17, 8))
+            i.dst_count = 1
+            if i.op == gcn.V_READFIRSTLANE_B32 {
+                i.dst[0].field = operand_field(i.dst[0].code)
+                i.dst[0].ty = gcn.scalar_type.Uint32
+            }
+        }
+        gcn.enc.VOPC => {
+            i.op = bits32(w, 17, 8) + gcn.OP_MAP_VOPC
+            i.src[0] = decode_any(bits32(w, 0, 9))
+            i.src[1] = decode_vector(bits32(w, 9, 8))
+            // As the VOP3 encoding has it.
+            i.dst[1] = VCC
+        }
+        gcn.enc.VOP2 => {
+            i.op = bits32(w, 25, 6) + gcn.OP_MAP_VOP2
+            i.src[0] = decode_any(bits32(w, 0, 9))
+            i.src[1] = decode_vector(bits32(w, 9, 8))
+            i.dst[0] = decode_vector(bits32(w, 17, 8))
+            i.dst_count = 1
+            if i.op == gcn.V_READLANE_B32 {
+                i.src[1].field = operand_field(i.src[1].code)
+                i.dst[0].field = operand_field(i.dst[0].code)
+                i.dst[0].ty = gcn.scalar_type.Uint32
+            } else if i.op == gcn.V_WRITELANE_B32 {
+                i.src[1].field = operand_field(i.src[1].code)
+            } else if is_vop3b(i.op) {
+                i.dst[1] = VCC
+            }
+        }
+        gcn.enc.SMRD => {
+            let o = bits32(w, 22, 5)
+            i.op = o + gcn.OP_MAP_SMRD
+            i.src[0] = decode_sgpr(bits32(w, 9, 6))
+            i.dst[0] = decode_sgpr(bits32(w, 15, 7))
+            i.dst_count = 1
+            i.control = w.to_u64()
+            if o <= 4 { decode_put(mut i, CTL_SMRD_COUNT, 1u32 << o)
+            } else if o >= 8 && o <= 12 { decode_put(mut i, CTL_SMRD_COUNT, 1u32 << (o - 8)) }
+            if i.ctl(CTL_SMRD_IMM) == 0 {
+                i.src[1] = decode_scalar(i.ctl(CTL_SMRD_OFFSET))
+                i.src[1].ty = gcn.scalar_type.Uint32
+            }
+        }
+        _ => {
+            i.op = bits32(w, 16, 2) + gcn.OP_MAP_VINTRP
+            i.src[0] = decode_vector(bits32(w, 0, 8))
+            i.dst[0] = decode_vector(bits32(w, 18, 8))
+            i.dst_count = 1
+            i.control = w.to_u64()
+        }
+    }
+}
+
+priv fn decode_vop3(mut i: GcnInst, w: u64) {
+    let vdst = bits64(w, 0, 8)
+    let o = bits64(w, 17, 9) + bits64(w, 16, 1) * 512
+    let compare = o <= gcn.vop3.V_CMPX_T_U64
+    i.op = if compare { o - gcn.VOP3_TO_VOPC + gcn.OP_MAP_VOPC
+    } else if o >= gcn.vop3.V_CNDMASK_B32 && o <= gcn.vop3.V_LDEXP_F16 { o - gcn.VOP3_TO_VOP2 + gcn.OP_MAP_VOP2
+    } else if o >= gcn.vop3.V_NOP && o <= gcn.vop3.V_SQRT_F16 { o - gcn.VOP3_TO_VOP1 + gcn.OP_MAP_VOP1
+    } else { o + gcn.OP_MAP_VOP3 }
+    i.src[0] = decode_any(bits64(w, 32, 9))
+    i.src[1] = decode_any(bits64(w, 41, 9))
+    i.src[2] = decode_any(bits64(w, 50, 9))
+    i.dst[0] = decode_vector(vdst)
+    let carry = is_vop3b(i.op)
+    if carry {
+        i.dst[1] = Operand { ty: gcn.scalar_type.Uint64, ..decode_scalar(bits64(w, 8, 7)) }
+    } else if compare {
+        i.dst[1] = Operand { ty: gcn.scalar_type.Uint64, ..decode_scalar(vdst) }
+    } else if o == gcn.vop3.V_READLANE_B32 || o == gcn.vop3.V_READFIRSTLANE_B32 {
+        i.dst[0].field = operand_field(vdst)
+        i.dst[0].ty = gcn.scalar_type.Uint32
+    }
+    i.dst_count = if o >= gcn.vop3.V_ADD_I32 && o <= gcn.vop3.V_DIV_SCALE_F64 { 2 } else { 1 }
+    i.control = w
+    if !carry {
+        for n in 0..3u32 { if bits64(w, 8 + n, 1) != 0 { i.src[n].mods |= MOD_ABS } }
+        if bits64(w, 11, 1) != 0 { i.dst[0].mods |= MOD_CLAMP }
+    }
+    for n in 0..3u32 {
+        if bits64(w, 61 + n, 1) != 0 { i.src[n].mods |= MOD_NEG }
+        if bits64(w, 12 + n, 1) != 0 { i.src[n].mods |= MOD_OP_SEL }
+    }
+    if bits64(w, 15, 1) != 0 { i.dst[0].mods |= MOD_OP_SEL }
+    i.dst[0].multiplier = decode_multiplier(bits64(w, 59, 2))
+}
+/// How many words, and how many bytes in all, a buffer instruction moves.
+priv fn decode_buffer_size(o: u32) -> (u32, u32) {
+    if o <= 3 { return (o + 1, (o + 1) * 4) }
+    if o <= 7 { return (o - 3, (o - 3) * 4) }
+    let n = o + gcn.OP_MAP_MUBUF
+    match n {
+        gcn.BUFFER_LOAD_UBYTE | gcn.BUFFER_LOAD_SBYTE | gcn.BUFFER_STORE_BYTE => (1, 1)
+        gcn.BUFFER_LOAD_USHORT | gcn.BUFFER_LOAD_SSHORT | gcn.BUFFER_STORE_SHORT => (1, 2)
+        gcn.BUFFER_LOAD_DWORD | gcn.BUFFER_STORE_DWORD => (1, 4)
+        gcn.BUFFER_LOAD_DWORDX2 | gcn.BUFFER_STORE_DWORDX2 => (2, 8)
+        gcn.BUFFER_LOAD_DWORDX3 | gcn.BUFFER_STORE_DWORDX3 => (3, 12)
+        gcn.BUFFER_LOAD_DWORDX4 | gcn.BUFFER_STORE_DWORDX4 => (4, 16)
+        _ => {
+            if n >= gcn.BUFFER_ATOMIC_SWAP && n <= gcn.BUFFER_ATOMIC_FMAX { (1, 4)
+            } else if n >= gcn.BUFFER_ATOMIC_SWAP_X2 && n <= gcn.BUFFER_ATOMIC_FMAX_X2 { (2, 8)
+            } else { (0xffff_ffff, 0) }
+        }
+    }
+}
+priv fn decode_long(mut i: GcnInst, encoding: u32, w: u64) {
+    match encoding {
+        gcn.enc.VOP3 => decode_vop3(mut i, w)
+        gcn.enc.VOP3P => {
+            i.op = bits64(w, 16, 7) + gcn.OP_MAP_VOP3P
+            i.src[0] = decode_any(bits64(w, 32, 9))
+            i.src[1] = decode_any(bits64(w, 41, 9))
+            i.src[2] = decode_any(bits64(w, 50, 9))
+            i.dst[0] = decode_vector(bits64(w, 0, 8))
+            i.control = w
+            let sel_hi = bits64(w, 59, 2) | bits64(w, 14, 1) << 2
+            for n in 0..3u32 {
+                if bits64(w, 61 + n, 1) != 0 { i.src[n].mods |= MOD_NEG }
+                if bits64(w, 8 + n, 1) != 0 { i.src[n].mods |= MOD_NEG_HI }
+                if bits64(w, 11 + n, 1) != 0 { i.src[n].mods |= MOD_OP_SEL }
+                if bits32(sel_hi, n, 1) != 0 { i.src[n].mods |= MOD_OP_SEL_HI }
+            }
+            if bits64(w, 15, 1) != 0 { i.dst[0].mods |= MOD_CLAMP }
+        }
+        gcn.enc.MUBUF | gcn.enc.MTBUF => {
+            i.src[0] = decode_vector(bits64(w, 32, 8))
+            i.src[1] = decode_vector(bits64(w, 40, 8))
+            i.src[2] = decode_sgpr(bits64(w, 48, 5))
+            i.src[3] = decode_scalar(bits64(w, 56, 8))
+            i.control = w
+            if encoding == gcn.enc.MUBUF {
+                let o = bits64(w, 18, 7)
+                i.op = o + gcn.OP_MAP_MUBUF
+                let size = decode_buffer_size(o)
+                if size.0 != 0xffff_ffff {
+                    decode_put(mut i, CTL_BUF_COUNT, size.0)
+                    decode_put(mut i, CTL_BUF_SIZE, size.1)
+                }
+            } else {
+                let o = bits64(w, 16, 3)
+                i.op = o + gcn.OP_MAP_MTBUF
+                decode_put(mut i, CTL_BUF_COUNT, if o <= 3 { o + 1 } else { o - 3 })
+            }
+        }
+        gcn.enc.MIMG => {
+            let o = bits64(w, 18, 7)
+            i.op = o + gcn.OP_MAP_MIMG
+            i.src[0] = decode_vector(bits64(w, 32, 8))
+            i.src[2] = decode_sgpr(bits64(w, 48, 5))
+            i.src[3] = decode_sgpr(bits64(w, 53, 5))
+            i.dst[0] = decode_vector(bits64(w, 40, 8))
+            i.control = w
+            decode_put(mut i, (26, 32), gcn.MIMG_MODS[o])
+        }
+        gcn.enc.DS => {
+            i.op = bits64(w, 18, 8) + gcn.OP_MAP_DS
+            i.src[0] = decode_vector(bits64(w, 32, 8))
+            i.src[1] = decode_vector(bits64(w, 40, 8))
+            i.src[2] = decode_vector(bits64(w, 48, 8))
+            i.dst[0] = decode_vector(bits64(w, 56, 8))
+            i.dst_count = 1
+            i.control = w
+            let t = bits32(gcn.FORMAT_DS[i.op - gcn.OP_MAP_DS], 20, 4)
+            let dual = match i.op { gcn.DS_WRITE2_B32 | gcn.DS_WRXCHG2_RTN_B32 | gcn.DS_READ2_B32 | gcn.DS_WRITE2_B64 | gcn.DS_WRXCHG2_RTN_B64 | gcn.DS_READ2_B64 => true, _ => false }
+            let stride = match i.op {
+                gcn.DS_WRITE2ST64_B32 | gcn.DS_WRXCHG2ST64_RTN_B32 | gcn.DS_READ2ST64_B32 | gcn.DS_WRITE2ST64_B64 | gcn.DS_WRXCHG2ST64_RTN_B64 | gcn.DS_READ2ST64_B64 => true
+                _ => false
+            }
+            decode_put(mut i, CTL_DS_DUAL, bit(dual))
+            decode_put(mut i, CTL_DS_SIGN, bit(t == gcn.scalar_type.Sint32))
+            decode_put(mut i, CTL_DS_RELATIVE, bit(i.op >= gcn.DS_ADD_SRC2_U32 && i.op <= gcn.DS_MAX_SRC2_F64))
+            decode_put(mut i, CTL_DS_STRIDE, bit(stride))
+            decode_put(mut i, CTL_DS_SIZE, match i.op {
+                gcn.DS_WRITE_B8 | gcn.DS_READ_I8 | gcn.DS_READ_U8 => 1
+                gcn.DS_WRITE_B16 | gcn.DS_READ_I16 | gcn.DS_READ_U16 => 2
+                _ => match t { gcn.scalar_type.Sint32 | gcn.scalar_type.Uint32 => 4, gcn.scalar_type.Sint64 | gcn.scalar_type.Uint64 => 8, _ => 0 }
+            })
+        }
+        _ => {
+            i.op = gcn.EXP
+            for n in 0..4u32 { i.src[n] = decode_vector(bits64(w, 32 + n * 8, 8)) }
+            i.control = w
+        }
+    }
+}
+/// A register named by the word that follows (SDWA), with which part of it.
+priv fn decode_sdwa(mut i: GcnInst, encoding: u32, w: u32) {
+    i.src[0].field = if bits32(w, 23, 1) == 0 { gcn.field.VectorGPR } else { operand_field(bits32(w, 0, 8)) }
+    i.src[0].code = bits32(w, 0, 8)
+    i.src[1].field = if bits32(w, 31, 1) == 0 { gcn.field.VectorGPR } else { operand_field(i.src[1].code) }
+    for n in 0..2u32 {
+        let k = 16 + n * 8
+        i.src[n].sdwa_sel = bits32(w, k, 3)
+        i.src[n].mods = i.src[n].mods & ~(MOD_NEG | MOD_ABS | MOD_SEXT) | bits32(w, k + 3, 1) * MOD_SEXT | bits32(w, k + 4, 1) * MOD_NEG | bits32(w, k + 5, 1) * MOD_ABS
+    }
+    if encoding == gcn.enc.VOPC {
+        i.dst[0].field = if bits32(w, 15, 1) != 0 { gcn.field.ScalarGPR } else { gcn.field.VccLo }
+        i.dst[0].code = bits32(w, 8, 7)
+    } else {
+        i.dst[0].sdwa_sel = bits32(w, 8, 3)
+        i.dst[0].sdwa_dst = bits32(w, 11, 2)
+        i.dst[0].mods = i.dst[0].mods & ~MOD_CLAMP | bits32(w, 13, 1) * MOD_CLAMP
+        i.dst[0].multiplier = decode_multiplier(bits32(w, 14, 2))
+    }
+}
+/// The instruction at word `at`, which moves on.
+pub fn decode(code: [u32], mut at: u64) -> GcnInst fails { Missing } {
+    let token = next_word(code, mut at)
+    let encoding = gcn_encoding(token)
+    let i = GcnInst { encoding: encoding }
+    let short = match encoding {
+        gcn.enc.VOP3 | gcn.enc.VOP3P | gcn.enc.MUBUF | gcn.enc.MTBUF | gcn.enc.MIMG | gcn.enc.DS | gcn.enc.EXP => false
+        gcn.enc.ILLEGAL => fail Missing { what: "decode: no such encoding" }
+        _ => true
+    }
+    if short { decode_short(mut i, encoding, token) } else { decode_long(mut i, encoding, token.to_u64() | next_word(code, mut at).to_u64() << 32) }
+    if at > code.len() { fail Missing { what: "decode: the code ends inside an instruction" } }
+
+    let format = decode_format(encoding, i.op)
+    let read = bits32(format, 20, 4)
+    let written = bits32(format, 24, 4)
+    if read == gcn.scalar_type.Undefined || written == gcn.scalar_type.Undefined { fail Missing { what: "decode: ${gcn.NAME[i.op]} has no format" } }
+    i.class = bits32(format, 0, 8)
+    i.category = bits32(format, 8, 4)
+    i.src_count = bits32(format, 12, 4)
+    i.length = if short { 4 } else { 8 }
+    for n in 0..i.src_count { if i.src[n].ty == gcn.scalar_type.Undefined { i.src[n].ty = read } }
+    if i.dst_count == 2 && i.dst[1].ty == gcn.scalar_type.Undefined { i.dst[1].ty = gcn.scalar_type.Uint64 }
+    if i.dst_count >= 1 && i.dst[0].ty == gcn.scalar_type.Undefined { i.dst[0].ty = written }
+
+    if short {
+        // A constant in the next word.
+        if i.op == gcn.S_SETREG_IMM32_B32 || i.op == gcn.V_MADMK_F32 || i.op == gcn.V_MADAK_F32 {
+            i.src[i.src_count] = Operand { field: gcn.field.LiteralConst, ty: read, code: next_word(code, mut at) }
+            i.src_count += 1
+            i.length += 4
+        } else {
+            for n in 0..4u32 {
+                if i.src[n].field == gcn.field.LiteralConst {
+                    i.src[n].code = next_word(code, mut at)
+                    i.length += 4
+                    break
+                }
+            }
+        }
+        if i.src[0].field == gcn.field.Sdwa {
+            i.length += 4
+            let w = next_word(code, mut at)
+            match encoding {
+                gcn.enc.VOPC | gcn.enc.VOP1 | gcn.enc.VOP2 => decode_sdwa(mut i, encoding, w)
+                _ => { i.src[0].code = w }
+            }
+        }
+        if i.src[0].field == gcn.field.Dpp { fail Missing { what: "decode: DPP" } }
+        if at > code.len() { fail Missing { what: "decode: the code ends inside an instruction" } }
+    }
+    match i.op {
+        gcn.V_MAD_U64_U32 | gcn.V_ADDC_U32 => { i.src[2].ty = gcn.scalar_type.Uint64 }
+        gcn.V_MAD_I64_I32 => { i.src[2].ty = gcn.scalar_type.Sint64 }
+        gcn.IMAGE_GATHER4_C | gcn.IMAGE_GATHER4_C_O => { i.src[0].ty = gcn.scalar_type.Any }
+        _ => {}
+    }
+    i
+}
+/// All of a shader's instructions.
+pub fn decode_all(code: [u32], mut out: Vec<GcnInst>) fails { Missing } {
+    out.clear()
+    let at: u64 = 0
+    while at < code.len() { out.push(decode(code, mut at)?) }
+}
+
+// What the control flow asks
+
+/// Where a branch at byte `pc` goes.
+pub fn GcnInst.branch_target(i: GcnInst, pc: u32) -> u32 { (pc.to_i64() + i.simm().to_i64() * 4 + 4).to_u32() }
+pub fn GcnInst.is_branch(i: GcnInst) -> bool { i.op == gcn.S_BRANCH || i.op == gcn.S_SETPC_B64 }
+pub fn GcnInst.is_cond_branch(i: GcnInst) -> bool {
+    match i.op {
+        gcn.S_CBRANCH_SCC0 | gcn.S_CBRANCH_SCC1 | gcn.S_CBRANCH_VCCZ | gcn.S_CBRANCH_VCCNZ | gcn.S_CBRANCH_EXECZ | gcn.S_CBRANCH_EXECNZ => true
+        _ => false
+    }
+}
+pub fn GcnInst.is_fork(i: GcnInst) -> bool { match i.op { gcn.S_CBRANCH_I_FORK | gcn.S_CBRANCH_G_FORK | gcn.S_CBRANCH_JOIN => true, _ => false } }
+pub fn GcnInst.ends_block(i: GcnInst) -> bool { i.is_branch() || i.is_cond_branch() || i.is_fork() || i.op == gcn.S_ENDPGM }
+/// A comparison that also sets EXEC.
+pub fn GcnInst.is_cmpx(i: GcnInst) -> bool {
+    let o = i.op
+    o >= gcn.V_CMPX_F_F32 && o <= gcn.V_CMPX_T_F32 || o >= gcn.V_CMPX_F_F64 && o <= gcn.V_CMPX_T_F64
+        || o >= gcn.V_CMPSX_F_F32 && o <= gcn.V_CMPSX_T_F32 || o >= gcn.V_CMPSX_F_F64 && o <= gcn.V_CMPSX_T_F64
+        || o >= gcn.V_CMPX_F_I32 && o <= gcn.V_CMPX_CLASS_F32 || o >= gcn.V_CMPX_F_I64 && o <= gcn.V_CMPX_CLASS_F64
+        || o >= gcn.V_CMPX_F_U32 && o <= gcn.V_CMPX_T_U32 || o >= gcn.V_CMPX_F_U64 && o <= gcn.V_CMPX_T_U64
+}

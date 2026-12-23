@@ -1,0 +1,307 @@
+/// New instructions by meaning, for whichever type the values have (ir/ir_emitter.cpp): where that is
+/// C++'s `IREmitter::X` with a choice, it is here. An instruction without a choice is made directly:
+/// `ir.emit(op.FPSin, [x])`, `ir.emit_flags(op.ImageRead, info, [...])`.
+/// They go to where `ir.at` pointed last. A combination that C++ stops at is noted in `ir.missing`, which
+/// the driver looks at after every stage, so that these need no `?`.
+namespace shader
+
+pub fn Ir.miss(mut ir: Ir, what: str) { if ir.missing.is_empty() { ir.missing = what.clone() } }
+/// Turns a noted `miss` into the failure.
+pub fn Ir.check_missing(mut ir: Ir) fails { Missing } {
+    if !ir.missing.is_empty() { fail Missing { what: std.mem.take(mut ir.missing) } }
+}
+
+/// `narrow` for a 32-bit value, `wide` for a 64-bit one; op.Void for none.
+priv fn emit_pick(mut ir: Ir, v: Value, narrow: u32, wide: u32) -> u32 {
+    let o = match ir.type_of(v) {
+        ty.U32 | ty.F32 => narrow
+        ty.U64 | ty.F64 => wide
+        _ => op.Void
+    }
+    if o == op.Void { ir.miss("emit: ${op.NAME[narrow]} of a wrong type") }
+    o
+}
+priv fn emit_one(mut ir: Ir, a: Value, narrow: u32, wide: u32) -> Value {
+    let o = emit_pick(mut ir, a, narrow, wide)
+    if o == op.Void { NONE } else { ir.emit(o, [a]) }
+}
+priv fn emit_two(mut ir: Ir, a: Value, b: Value, narrow: u32, wide: u32) -> Value {
+    let o = emit_pick(mut ir, a, narrow, wide)
+    if o == op.Void { return NONE }
+    if ir.type_of(a) != ir.type_of(b) { ir.miss("emit: ${op.NAME[o]} of two types"); return NONE }
+    ir.emit(o, [a, b])
+}
+
+// Registers. A float goes in and out as its bits.
+
+pub fn Ir.f_to_u(mut ir: Ir, v: Value) -> Value { ir.emit(op.BitCastU32F32, [v]) }
+pub fn Ir.u_to_f(mut ir: Ir, v: Value) -> Value { ir.emit(op.BitCastF32U32, [v]) }
+pub fn Ir.b_to_u(mut ir: Ir, v: Value) -> Value { ir.select(v, imm(1), imm(0)) }
+/// The bits of a U32 or F32.
+pub fn Ir.bits_of(mut ir: Ir, v: Value) -> Value { if ir.type_of(v) == ty.F32 { ir.f_to_u(v) } else { v } }
+pub fn Ir.get_sreg(mut ir: Ir, r: u32) -> Value { ir.emit(op.GetScalarRegister, [val_sreg(r)]) }
+pub fn Ir.get_sreg_f(mut ir: Ir, r: u32) -> Value { let v = ir.get_sreg(r); ir.u_to_f(v) }
+pub fn Ir.get_vreg(mut ir: Ir, r: u32) -> Value { ir.emit(op.GetVectorRegister, [val_vreg(r)]) }
+pub fn Ir.get_vreg_f(mut ir: Ir, r: u32) -> Value { let v = ir.get_vreg(r); ir.u_to_f(v) }
+pub fn Ir.set_sreg(mut ir: Ir, r: u32, v: Value) {
+    if r >= sreg.Max { ir.miss("emit: no such scalar register"); return () }
+    let bits = ir.bits_of(v)
+    let _ = ir.emit(op.SetScalarRegister, [val_sreg(r), bits])
+}
+pub fn Ir.set_vreg(mut ir: Ir, r: u32, v: Value) {
+    if r >= 256 { ir.miss("emit: no such vector register"); return () }
+    let bits = ir.bits_of(v)
+    let _ = ir.emit(op.SetVectorRegister, [val_vreg(r), bits])
+}
+pub fn Ir.get_user_data(mut ir: Ir, r: u32) -> Value { ir.emit(op.GetUserData, [val_sreg(r)]) }
+/// A new made-up register of a type.
+pub fn Ir.new_virtual(mut ir: Ir, t: u32) -> Value { ir.next_reg += 1; val_virtual(ir.next_reg - 1, t) }
+pub fn Ir.get_attribute(mut ir: Ir, a: u64, comp: u32, index: u32) -> Value { ir.emit(op.GetAttribute, [val_attr(a), imm(comp), imm(index)]) }
+pub fn Ir.get_attribute_u(mut ir: Ir, a: u64, comp: u32) -> Value { ir.emit(op.GetAttributeU32, [val_attr(a), imm(comp)]) }
+pub fn Ir.set_attribute(mut ir: Ir, a: u64, v: Value, comp: u32) { let _ = ir.emit(op.SetAttribute, [val_attr(a), v, imm(comp)]) }
+/// A branch's condition (cond.*).
+pub fn Ir.condition(mut ir: Ir, c: u32) -> Value {
+    match c {
+        cond.False => imm1(false)
+        cond.True => imm1(true)
+        cond.Scc0 => { let v = ir.emit(op.GetScc, []); ir.not(v) }
+        cond.Scc1 => ir.emit(op.GetScc, [])
+        cond.Vccz => { let v = emit_vcc(mut ir); ir.not(v) }
+        cond.Vccnz => emit_vcc(mut ir)
+        cond.Execz => { let v = ir.emit(op.GetExec, []); ir.not(v) }
+        cond.Execnz => ir.emit(op.GetExec, [])
+        _ => { ir.miss("emit: condition"); NONE }
+    }
+}
+priv fn emit_vcc(mut ir: Ir) -> Value {
+    let lo = ir.emit(op.GetVccLo, [])
+    let hi = ir.emit(op.GetVccHi, [])
+    let both = ir.construct([lo, hi])
+    let mask = ir.emit(op.PackUint2x32, [both])
+    ir.emit(op.InverseBallot, [mask])
+}
+
+// Vectors
+
+/// A vector of 2 to 4 values of one type.
+pub fn Ir.construct(mut ir: Ir, e: [Value]) -> Value {
+    let t = ir.type_of(e[0])
+    for x in e { if ir.type_of(x) != t { ir.miss("emit: a vector of several types"); return NONE } }
+    let o = match (t, e.len()) {
+        (ty.U32, 2) => op.CompositeConstructU32x2
+        (ty.U32, 3) => op.CompositeConstructU32x3
+        (ty.U32, 4) => op.CompositeConstructU32x4
+        (ty.F32, 2) => op.CompositeConstructF32x2
+        (ty.F32, 3) => op.CompositeConstructF32x3
+        (ty.F32, 4) => op.CompositeConstructF32x4
+        (ty.U32x2, 2) => op.CompositeConstructU32x2x2
+        (ty.F32x2, 2) => op.CompositeConstructF32x2x2
+        _ => op.Void
+    }
+    if o == op.Void { ir.miss("emit: a vector of a wrong type"); return NONE }
+    ir.emit(o, e)
+}
+/// (extract, insert, components) for a vector's type.
+priv fn emit_vector(t: u32) -> (u32, u32, u32) {
+    match t {
+        ty.U32x2 => (op.CompositeExtractU32x2, op.CompositeInsertU32x2, 2)
+        ty.U32x3 => (op.CompositeExtractU32x3, op.CompositeInsertU32x3, 3)
+        ty.U32x4 => (op.CompositeExtractU32x4, op.CompositeInsertU32x4, 4)
+        ty.F32x2 => (op.CompositeExtractF32x2, op.CompositeInsertF32x2, 2)
+        ty.F32x3 => (op.CompositeExtractF32x3, op.CompositeInsertF32x3, 3)
+        ty.F32x4 => (op.CompositeExtractF32x4, op.CompositeInsertF32x4, 4)
+        _ => (op.Void, op.Void, 0)
+    }
+}
+pub fn Ir.extract(mut ir: Ir, vector: Value, i: u32) -> Value {
+    let k = emit_vector(ir.type_of(vector))
+    if i >= k.2 { ir.miss("emit: no such component"); return NONE }
+    ir.emit(k.0, [vector, imm(i)])
+}
+pub fn Ir.put_component(mut ir: Ir, vector: Value, v: Value, i: u32) -> Value {
+    let k = emit_vector(ir.type_of(vector))
+    if i >= k.2 { ir.miss("emit: no such component"); return NONE }
+    ir.emit(k.1, [vector, v, imm(i)])
+}
+/// `parts` (2 to 4) of two U32x4 or F32x4 in a row.
+pub fn Ir.shuffle(mut ir: Ir, a: Value, b: Value, parts: [u32]) -> Value {
+    let t = ir.type_of(a)
+    let n = parts.len()
+    if t != ir.type_of(b) || t != ty.U32x4 && t != ty.F32x4 { ir.miss("emit: shuffle of a wrong type"); return NONE }
+    for p in parts { if p.to_u64() >= n * 2 { ir.miss("emit: shuffle of a wrong component"); return NONE } }
+    let whole = t == ty.U32x4
+    match n {
+        2 => ir.emit(if whole { op.CompositeShuffleU32x2 } else { op.CompositeShuffleF32x2 }, [a, b, imm(parts[0]), imm(parts[1])])
+        3 => ir.emit(if whole { op.CompositeShuffleU32x3 } else { op.CompositeShuffleF32x3 }, [a, b, imm(parts[0]), imm(parts[1]), imm(parts[2])])
+        4 => ir.emit(if whole { op.CompositeShuffleU32x4 } else { op.CompositeShuffleF32x4 }, [a, b, imm(parts[0]), imm(parts[1]), imm(parts[2]), imm(parts[3])])
+        _ => { ir.miss("emit: shuffle"); NONE }
+    }
+}
+pub fn Ir.select(mut ir: Ir, c: Value, a: Value, b: Value) -> Value {
+    let t = ir.type_of(a)
+    if t != ir.type_of(b) { ir.miss("emit: select of two types"); return NONE }
+    let o = match t { ty.U1 => op.SelectU1, ty.U32 => op.SelectU32, ty.F32 => op.SelectF32, ty.U64 => op.SelectU64, _ => op.Void }
+    if o == op.Void { ir.miss("emit: select of a wrong type"); return NONE }
+    ir.emit(o, [c, a, b])
+}
+
+// Packed formats: `nf` is one of number_format.*
+
+priv fn emit_by_format(mut ir: Ir, nf: u32, v: Value, ops: [u32; 5]) -> Value {
+    let o = match nf {
+        number_format.Unorm => ops[0]
+        number_format.Snorm => ops[1]
+        number_format.Uint => ops[2]
+        number_format.Sint => ops[3]
+        number_format.Float => ops[4]
+        _ => op.Void
+    }
+    if o == op.Void { ir.miss("emit: pack or unpack of this number format"); return NONE }
+    ir.emit(o, [v])
+}
+pub fn Ir.pack_2x16(mut ir: Ir, nf: u32, v: Value) -> Value { emit_by_format(mut ir, nf, v, [op.PackUnorm2x16, op.PackSnorm2x16, op.PackUint2x16, op.PackSint2x16, op.PackHalf2x16]) }
+pub fn Ir.unpack_2x16(mut ir: Ir, nf: u32, v: Value) -> Value { emit_by_format(mut ir, nf, v, [op.UnpackUnorm2x16, op.UnpackSnorm2x16, op.UnpackUint2x16, op.UnpackSint2x16, op.UnpackHalf2x16]) }
+pub fn Ir.pack_4x8(mut ir: Ir, nf: u32, v: Value) -> Value { emit_by_format(mut ir, nf, v, [op.PackUnorm4x8, op.PackSnorm4x8, op.PackUint4x8, op.PackSint4x8, op.Void]) }
+pub fn Ir.unpack_4x8(mut ir: Ir, nf: u32, v: Value) -> Value { emit_by_format(mut ir, nf, v, [op.UnpackUnorm4x8, op.UnpackSnorm4x8, op.UnpackUint4x8, op.UnpackSint4x8, op.Void]) }
+pub fn Ir.pack_10_11_11(mut ir: Ir, nf: u32, v: Value) -> Value { emit_by_format(mut ir, nf, v, [op.Void, op.Void, op.Void, op.Void, op.PackUfloat10_11_11]) }
+pub fn Ir.unpack_10_11_11(mut ir: Ir, nf: u32, v: Value) -> Value { emit_by_format(mut ir, nf, v, [op.Void, op.Void, op.Void, op.Void, op.UnpackUfloat10_11_11]) }
+pub fn Ir.pack_2_10_10_10(mut ir: Ir, nf: u32, v: Value) -> Value { emit_by_format(mut ir, nf, v, [op.PackUnorm2_10_10_10, op.PackSnorm2_10_10_10, op.PackUint2_10_10_10, op.PackSint2_10_10_10, op.Void]) }
+pub fn Ir.unpack_2_10_10_10(mut ir: Ir, nf: u32, v: Value) -> Value { emit_by_format(mut ir, nf, v, [op.UnpackUnorm2_10_10_10, op.UnpackSnorm2_10_10_10, op.UnpackUint2_10_10_10, op.UnpackSint2_10_10_10, op.Void]) }
+
+// Floats
+
+pub fn Ir.fadd(mut ir: Ir, a: Value, b: Value) -> Value { emit_two(mut ir, a, b, op.FPAdd32, op.FPAdd64) }
+pub fn Ir.fsub(mut ir: Ir, a: Value, b: Value) -> Value { emit_two(mut ir, a, b, op.FPSub32, op.Void) }
+pub fn Ir.fmul(mut ir: Ir, a: Value, b: Value) -> Value { emit_two(mut ir, a, b, op.FPMul32, op.FPMul64) }
+pub fn Ir.fdiv(mut ir: Ir, a: Value, b: Value) -> Value { emit_two(mut ir, a, b, op.FPDiv32, op.FPDiv64) }
+pub fn Ir.fmin(mut ir: Ir, a: Value, b: Value) -> Value { emit_two(mut ir, a, b, op.FPMin32, op.FPMin64) }
+pub fn Ir.fmax(mut ir: Ir, a: Value, b: Value) -> Value { emit_two(mut ir, a, b, op.FPMax32, op.FPMax64) }
+pub fn Ir.fma(mut ir: Ir, a: Value, b: Value, c: Value) -> Value {
+    let o = emit_pick(mut ir, a, op.FPFma32, op.FPFma64)
+    if o == op.Void { NONE } else { ir.emit(o, [a, b, c]) }
+}
+pub fn Ir.fclamp(mut ir: Ir, a: Value, low: Value, high: Value) -> Value {
+    let o = emit_pick(mut ir, a, op.FPClamp32, op.FPClamp64)
+    if o == op.Void { NONE } else { ir.emit(o, [a, low, high]) }
+}
+pub fn Ir.fabs(mut ir: Ir, a: Value) -> Value { emit_one(mut ir, a, op.FPAbs32, op.FPAbs64) }
+pub fn Ir.fneg(mut ir: Ir, a: Value) -> Value { emit_one(mut ir, a, op.FPNeg32, op.FPNeg64) }
+pub fn Ir.fabs_neg(mut ir: Ir, a: Value, abs: bool, neg: bool) -> Value {
+    let r = if abs { ir.fabs(a) } else { a }
+    if neg { ir.fneg(r) } else { r }
+}
+pub fn Ir.frecip(mut ir: Ir, a: Value) -> Value { emit_one(mut ir, a, op.FPRecip32, op.FPRecip64) }
+pub fn Ir.frecip_sqrt(mut ir: Ir, a: Value) -> Value { emit_one(mut ir, a, op.FPRecipSqrt32, op.FPRecipSqrt64) }
+pub fn Ir.fsaturate(mut ir: Ir, a: Value) -> Value { emit_one(mut ir, a, op.FPSaturate32, op.FPSaturate64) }
+pub fn Ir.fround_even(mut ir: Ir, a: Value) -> Value { emit_one(mut ir, a, op.FPRoundEven32, op.FPRoundEven64) }
+pub fn Ir.ffloor(mut ir: Ir, a: Value) -> Value { emit_one(mut ir, a, op.FPFloor32, op.FPFloor64) }
+pub fn Ir.fceil(mut ir: Ir, a: Value) -> Value { emit_one(mut ir, a, op.FPCeil32, op.FPCeil64) }
+pub fn Ir.ftrunc(mut ir: Ir, a: Value) -> Value { emit_one(mut ir, a, op.FPTrunc32, op.FPTrunc64) }
+pub fn Ir.ffract(mut ir: Ir, a: Value) -> Value { emit_one(mut ir, a, op.FPFract32, op.FPFract64) }
+pub fn Ir.ffrexp_sig(mut ir: Ir, a: Value) -> Value { emit_one(mut ir, a, op.FPFrexpSig32, op.FPFrexpSig64) }
+pub fn Ir.ffrexp_exp(mut ir: Ir, a: Value) -> Value { emit_one(mut ir, a, op.FPFrexpExp32, op.FPFrexpExp64) }
+pub fn Ir.fis_nan(mut ir: Ir, a: Value) -> Value { emit_one(mut ir, a, op.FPIsNan32, op.FPIsNan64) }
+pub fn Ir.fis_inf(mut ir: Ir, a: Value) -> Value { emit_one(mut ir, a, op.FPIsInf32, op.FPIsInf64) }
+/// Comparisons: an ordered one is false when either is NaN, an unordered one true.
+pub fn Ir.feq(mut ir: Ir, a: Value, b: Value, ordered: bool) -> Value { if ordered { emit_two(mut ir, a, b, op.FPOrdEqual32, op.FPOrdEqual64) } else { emit_two(mut ir, a, b, op.FPUnordEqual32, op.FPUnordEqual64) } }
+pub fn Ir.fne(mut ir: Ir, a: Value, b: Value, ordered: bool) -> Value { if ordered { emit_two(mut ir, a, b, op.FPOrdNotEqual32, op.FPOrdNotEqual64) } else { emit_two(mut ir, a, b, op.FPUnordNotEqual32, op.FPUnordNotEqual64) } }
+pub fn Ir.flt(mut ir: Ir, a: Value, b: Value, ordered: bool) -> Value { if ordered { emit_two(mut ir, a, b, op.FPOrdLessThan32, op.FPOrdLessThan64) } else { emit_two(mut ir, a, b, op.FPUnordLessThan32, op.FPUnordLessThan64) } }
+pub fn Ir.fgt(mut ir: Ir, a: Value, b: Value, ordered: bool) -> Value { if ordered { emit_two(mut ir, a, b, op.FPOrdGreaterThan32, op.FPOrdGreaterThan64) } else { emit_two(mut ir, a, b, op.FPUnordGreaterThan32, op.FPUnordGreaterThan64) } }
+pub fn Ir.fle(mut ir: Ir, a: Value, b: Value, ordered: bool) -> Value { if ordered { emit_two(mut ir, a, b, op.FPOrdLessThanEqual32, op.FPOrdLessThanEqual64) } else { emit_two(mut ir, a, b, op.FPUnordLessThanEqual32, op.FPUnordLessThanEqual64) } }
+pub fn Ir.fge(mut ir: Ir, a: Value, b: Value, ordered: bool) -> Value { if ordered { emit_two(mut ir, a, b, op.FPOrdGreaterThanEqual32, op.FPOrdGreaterThanEqual64) } else { emit_two(mut ir, a, b, op.FPUnordGreaterThanEqual32, op.FPUnordGreaterThanEqual64) } }
+/// Neither is NaN.
+pub fn Ir.fordered(mut ir: Ir, a: Value, b: Value) -> Value {
+    let x = ir.fis_nan(a)
+    let nx = ir.not(x)
+    let y = ir.fis_nan(b)
+    let ny = ir.not(y)
+    ir.and(nx, ny)
+}
+pub fn Ir.funordered(mut ir: Ir, a: Value, b: Value) -> Value {
+    let x = ir.fis_nan(a)
+    let y = ir.fis_nan(b)
+    ir.or(x, y)
+}
+
+// Integers
+
+pub fn Ir.iadd(mut ir: Ir, a: Value, b: Value) -> Value { emit_two(mut ir, a, b, op.IAdd32, op.IAdd64) }
+pub fn Ir.isub(mut ir: Ir, a: Value, b: Value) -> Value { emit_two(mut ir, a, b, op.ISub32, op.ISub64) }
+pub fn Ir.imul(mut ir: Ir, a: Value, b: Value) -> Value { emit_two(mut ir, a, b, op.IMul32, op.IMul64) }
+pub fn Ir.ineg(mut ir: Ir, a: Value) -> Value { emit_one(mut ir, a, op.INeg32, op.INeg64) }
+priv fn emit_shift(mut ir: Ir, a: Value, by: Value, narrow: u32, wide: u32) -> Value {
+    if by == imm(0) { return a }
+    let o = emit_pick(mut ir, a, narrow, wide)
+    if o == op.Void { NONE } else { ir.emit(o, [a, by]) }
+}
+pub fn Ir.shl(mut ir: Ir, a: Value, by: Value) -> Value { emit_shift(mut ir, a, by, op.ShiftLeftLogical32, op.ShiftLeftLogical64) }
+pub fn Ir.shr(mut ir: Ir, a: Value, by: Value) -> Value { emit_shift(mut ir, a, by, op.ShiftRightLogical32, op.ShiftRightLogical64) }
+pub fn Ir.sar(mut ir: Ir, a: Value, by: Value) -> Value { emit_shift(mut ir, a, by, op.ShiftRightArithmetic32, op.ShiftRightArithmetic64) }
+pub fn Ir.band(mut ir: Ir, a: Value, b: Value) -> Value { emit_two(mut ir, a, b, op.BitwiseAnd32, op.BitwiseAnd64) }
+pub fn Ir.bor(mut ir: Ir, a: Value, b: Value) -> Value { emit_two(mut ir, a, b, op.BitwiseOr32, op.BitwiseOr64) }
+pub fn Ir.bxor(mut ir: Ir, a: Value, b: Value) -> Value { emit_two(mut ir, a, b, op.BitwiseXor32, op.BitwiseXor64) }
+pub fn Ir.bnot(mut ir: Ir, a: Value) -> Value { emit_one(mut ir, a, op.BitwiseNot32, op.BitwiseNot64) }
+pub fn Ir.bit_insert(mut ir: Ir, base: Value, insert: Value, offset: Value, count: Value) -> Value {
+    let o = emit_pick(mut ir, base, op.BitFieldInsert32, op.BitFieldInsert64)
+    if o == op.Void { NONE } else { ir.emit(o, [base, insert, offset, count]) }
+}
+pub fn Ir.bit_extract(mut ir: Ir, base: Value, offset: Value, count: Value, signed: bool) -> Value { ir.emit(if signed { op.BitFieldSExtract } else { op.BitFieldUExtract }, [base, offset, count]) }
+pub fn Ir.bit_count(mut ir: Ir, a: Value) -> Value { emit_one(mut ir, a, op.BitCount32, op.BitCount64) }
+pub fn Ir.find_umsb(mut ir: Ir, a: Value) -> Value { emit_one(mut ir, a, op.FindUMsb32, op.FindUMsb64) }
+pub fn Ir.find_ilsb(mut ir: Ir, a: Value) -> Value { emit_one(mut ir, a, op.FindILsb32, op.FindILsb64) }
+pub fn Ir.ieq(mut ir: Ir, a: Value, b: Value) -> Value { emit_two(mut ir, a, b, op.IEqual32, op.IEqual64) }
+pub fn Ir.ine(mut ir: Ir, a: Value, b: Value) -> Value { emit_two(mut ir, a, b, op.INotEqual32, op.INotEqual64) }
+pub fn Ir.ilt(mut ir: Ir, a: Value, b: Value, signed: bool) -> Value { if signed { emit_two(mut ir, a, b, op.SLessThan32, op.SLessThan64) } else { emit_two(mut ir, a, b, op.ULessThan32, op.ULessThan64) } }
+pub fn Ir.ile(mut ir: Ir, a: Value, b: Value, signed: bool) -> Value { if signed { emit_two(mut ir, a, b, op.SLessThanEqual32, op.SLessThanEqual64) } else { emit_two(mut ir, a, b, op.ULessThanEqual32, op.ULessThanEqual64) } }
+pub fn Ir.igt(mut ir: Ir, a: Value, b: Value, signed: bool) -> Value { if signed { emit_two(mut ir, a, b, op.SGreaterThan32, op.SGreaterThan64) } else { emit_two(mut ir, a, b, op.UGreaterThan32, op.UGreaterThan64) } }
+pub fn Ir.ige(mut ir: Ir, a: Value, b: Value, signed: bool) -> Value { if signed { emit_two(mut ir, a, b, op.SGreaterThanEqual32, op.SGreaterThanEqual64) } else { emit_two(mut ir, a, b, op.UGreaterThanEqual32, op.UGreaterThanEqual64) } }
+
+pub fn Ir.and(mut ir: Ir, a: Value, b: Value) -> Value { ir.emit(op.LogicalAnd, [a, b]) }
+pub fn Ir.or(mut ir: Ir, a: Value, b: Value) -> Value { ir.emit(op.LogicalOr, [a, b]) }
+pub fn Ir.not(mut ir: Ir, a: Value) -> Value { ir.emit(op.LogicalNot, [a]) }
+
+// Conversions: `to` and `from` are bits
+
+pub fn Ir.f_to_i(mut ir: Ir, signed: bool, v: Value) -> Value {
+    if signed { emit_one(mut ir, v, op.ConvertS32F32, op.ConvertS32F64) } else { emit_one(mut ir, v, op.ConvertU32F32, op.Void) }
+}
+pub fn Ir.i_to_f(mut ir: Ir, to: u32, from: u32, signed: bool, v: Value) -> Value {
+    let o = match (to, from, signed) {
+        (32, 32, true) => op.ConvertF32S32
+        (64, 32, true) => op.ConvertF64S32
+        (32, 16, false) => op.ConvertF32U16
+        (32, 32, false) => op.ConvertF32U32
+        (64, 32, false) => op.ConvertF64U32
+        _ => op.Void
+    }
+    if o == op.Void { ir.miss("emit: an integer to a float of these sizes"); return NONE }
+    ir.emit(o, [v])
+}
+pub fn Ir.uconvert(mut ir: Ir, to: u32, v: Value) -> Value {
+    let o = match (to, ir.type_of(v)) {
+        (8, ty.U32) => op.ConvertU8U32
+        (16, ty.U32) => op.ConvertU16U32
+        (32, ty.U8) => op.ConvertU32U8
+        (32, ty.U16) => op.ConvertU32U16
+        (64, ty.U32) => op.ConvertU64U32
+        _ => op.Void
+    }
+    if o == op.Void { ir.miss("emit: an unsigned conversion of these sizes"); return NONE }
+    ir.emit(o, [v])
+}
+pub fn Ir.sconvert(mut ir: Ir, to: u32, v: Value) -> Value {
+    let o = match (to, ir.type_of(v)) { (32, ty.U8) => op.ConvertS32S8, (32, ty.U16) => op.ConvertS32S16, _ => op.Void }
+    if o == op.Void { ir.miss("emit: a signed conversion of these sizes"); return NONE }
+    ir.emit(o, [v])
+}
+pub fn Ir.fconvert(mut ir: Ir, to: u32, v: Value) -> Value {
+    let o = match (to, ir.type_of(v)) {
+        (16, ty.F32) => op.ConvertF16F32
+        (32, ty.F16) => op.ConvertF32F16
+        (32, ty.F64) => op.ConvertF32F64
+        (64, ty.F32) => op.ConvertF64F32
+        _ => op.Void
+    }
+    if o == op.Void { ir.miss("emit: a float conversion of these sizes"); return NONE }
+    ir.emit(o, [v])
+}
