@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // The shader recompiler in Blood in place of the C++ one, for the pipeline cache (blood/SHADER.md).
 //   BB_SHADER_BLOOD=0  the C++ only
-//                   1  Blood, and the C++ for what Blood has not
+//                   1  Blood, and the C++ for what Blood has not (the default)
 //                   2  both: the C++'s result is used, and a difference is logged with the shader's hash
 //   BB_SHADER_CAPTURE=<folder> writes every shader the pipeline cache translates, with all the recompiler read and
 //   what the C++ made of it, to one file each: the golden data (1 becomes 2). They come from the game: never share them.

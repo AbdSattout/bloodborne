@@ -42,7 +42,7 @@ enum class Mode { Original, Blood, Both };
 Mode GetMode() {
     static const Mode mode = [] {
         const char* value = std::getenv("BB_SHADER_BLOOD");
-        const char which = value && *value ? *value : '0';
+        const char which = value && *value ? *value : '1';
         if (which == '0') {
             return Mode::Original;
         }
