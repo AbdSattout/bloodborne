@@ -69,8 +69,14 @@ Trace *trace;
 std::mutex log_mutex;
 bool logging;
 std::unordered_map<u64, u32> named;
+u32 names;
 // By first use in the stream.
-u32 Name(u64 handle) { return handle ? named.try_emplace(handle, u32(named.size() + 1)).first->second : 0; }
+u32 Name(u64 handle) {
+    if (!handle) return 0;
+    const auto [at, is_new] = named.try_emplace(handle, names + 1);
+    names += is_new;
+    return at->second;
+}
 template <typename... T> void Note(std::string &to, fmt::format_string<T...> f, T &&...v) { to += fmt::format(f, std::forward<T>(v)...) + "\n"; }
 #define HOOKED std::scoped_lock lock{log_mutex}; if (logging)
 
@@ -89,6 +95,26 @@ VkResult VKAPI_CALL OnView(VkDevice d, const VkImageViewCreateInfo *c, const VkA
              s.levelCount, s.baseArrayLayer, s.layerCount, usage);
     }
     return r;
+}
+// A new image may get the handle of one that is gone, sooner or later as the GPU was fast or slow.
+VkResult VKAPI_CALL OnImage(VkDevice d, const VkImageCreateInfo *c, const VkAllocationCallbacks *a, VkImage *out) {
+    const auto r = PFN_vkCreateImage(VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(d, "vkCreateImage"))(d, c, a, out);
+    std::scoped_lock lock{log_mutex};
+    named.erase(u64(*out));
+    return r;
+}
+// Images are made by the allocator, which has had its functions since the device was made: its own copy of this one
+// is found by its value and that of the next in VmaVulkanFunctions.
+void HookAllocator() {
+    const auto device = VkDevice(instance->GetDevice());
+    const auto of = [&](const char *name) { return u64(VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(device, name)); };
+    const u64 make = of("vkCreateImage"), destroy = of("vkDestroyImage");
+    auto *at = reinterpret_cast<u64 *>(instance->GetAllocator());
+    MEMORY_BASIC_INFORMATION around;
+    VirtualQuery(at, &around, sizeof(around));
+    for (auto *end = reinterpret_cast<u64 *>(static_cast<u8 *>(around.BaseAddress) + around.RegionSize) - 1; at < end; ++at)
+        if (at[0] == make && at[1] == destroy) { at[0] = u64(&OnImage); return; }
+    std::printf("the allocator's vkCreateImage was not found\n");
 }
 template <typename F> F Real(const char *name) { return F(VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(instance->GetDevice(), name)); }
 VkResult VKAPI_CALL OnSetLayout(VkDevice d, const VkDescriptorSetLayoutCreateInfo *c, const VkAllocationCallbacks *a, VkDescriptorSetLayout *out) {
@@ -395,8 +421,9 @@ void Shot(World &w, const char *name, vk::Image image, u32 width, u32 height, u3
     for (u64 i = 8; flat && i + 8 <= bytes; i += 8) flat = !std::memcmp(data, data + i, 8);
     Say(where + name + " is flat", flat);
     if (!keep.empty()) {
-        std::string file = fmt::format("{}/{}/{}{}_{}x{}_{}.raw", keep, trace == &traces[1] ? "blood" : "cpp", where, name, width, height, pixel);
-        for (auto &c : file) if (c == ' ' || c == ',') c = '_';
+        std::string file = fmt::format("{}{}_{}x{}_{}.raw", where, name, width, height, pixel);
+        for (auto &c : file) if (c == ' ' || c == ',' || c == ':') c = '_';
+        file = fmt::format("{}/{}/{}", keep, trace == &traces[1] ? "blood" : "cpp", file);
         std::filesystem::create_directories(std::filesystem::path{file}.parent_path());
         std::ofstream{file, std::ios::binary}.write(reinterpret_cast<const char *>(data), std::streamsize(bytes));
     }
@@ -573,11 +600,11 @@ void Frame(World &w, Side &s, const Case &c, int f, char kind) {
         Quiet quiet{w};
         const auto color = vk::ImageAspectFlagBits::eColor;
         const auto general = vk::ImageLayout::eGeneral;
-        const int method = v.upscaler;
         if (u.dispatched_last_frame) {
             Shot(w, "motion", vk::Image(u.motion_image), u.width, u.height, 4, color, general);
             // FSR 3.1 writes the UI image itself when scaled; FSR 4 may have an image of its own.
-            if (u.resources_taa || (u.context && u.context_hdr) || method == BbSettings::UpscalerDlss)
+            // Without DLSS, FSR 3.1 takes its place and nothing writes this one.
+            if (u.resources_taa || (u.context && u.context_hdr) || u.UseDlss())
                 Shot(w, "output", vk::Image(u.output_image), u.out_width, u.out_height, 8, color, general);
             if (u.resources_taa) Shot(w, "history", vk::Image(u.taa_history[1 - u.taa_next]), u.out_width, u.out_height, 16, color, general);
             if (u.reported_sharpen_path == decltype(u.reported_sharpen_path)(4)) Shot(w, "sharpened", vk::Image(u.direct_sharpen_image), u.out_width, u.out_height, 8, color, general);
@@ -822,24 +849,27 @@ REF void ref_up_open(u64 *out, const u64 *blood_ports, u64 *settings, u64 settin
     OWN(vkCmdPushDescriptorSetKHR, OnPushSet); OWN(vkCmdPushConstants, OnPush); OWN(vkCmdDispatch, OnDispatch); OWN(vkCmdBlitImage, OnBlit); OWN(vkCmdCopyImage, OnCopy);
     OWN(vkCmdCopyImageToBuffer, OnToBuffer); OWN(vkCmdClearColorImage, OnClear); OWN(vkCmdClearDepthStencilImage, OnClearDepth);
 #undef OWN
+    HookAllocator();
     const u64 all[] = {u64(&InstanceProc), u64(VkInstance(instance->GetInstance())), u64(VkPhysicalDevice(instance->GetPhysicalDevice())),
         u64(VkDevice(instance->GetDevice())), u64(instance->GetAllocator()), cases.size(), validation};
     std::memcpy(out, all, sizeof(all));
 }
 REF const char *ref_up_name(u64 n) { return cases[n].name; }
 
-REF void ref_up_run(u64 n, u64 blood) {
+// `slot`: whose place in the comparison the run takes.
+REF void ref_up_run(u64 n, u64 blood, u64 slot) {
     const Case &c = cases[n];
-    traces[blood] = {};
+    traces[slot] = {};
     {
         std::scoped_lock lock{log_mutex};
-        trace = &traces[blood];
+        trace = &traces[slot];
         named.clear();
+        names = 0;
     }
     BbSettings::Get().~Settings();
     new (&BbSettings::Get()) Settings;
     runtime_disabled_optimizations = 0;
-    Env("BB_DUMP_DIR", blood ? "up_test_blood" : "up_test_cpp");
+    Env("BB_DUMP_DIR", slot ? "up_test_blood" : "up_test_cpp");
     for (const auto &[name, value] : c.env) Env(name, value);
     Listen listen;
     {
@@ -881,7 +911,7 @@ REF void ref_up_run(u64 n, u64 blood) {
     trace->log += std::regex_replace(said, std::regex{"up_test_(cpp|blood)"}, "DIR");
     trace->log = std::regex_replace(trace->log, std::regex{"0x[0-9a-f]+"}, "HANDLE");
     trace = nullptr;
-    if (std::getenv("BB_TEST_TALK")) std::printf("%s", traces[blood].log.c_str());
+    if (std::getenv("BB_TEST_TALK")) std::printf("%s", traces[slot].log.c_str());
 }
 
 // Values compared, those that differ, lines of commands, the validation layer's complaints (Blood's and all).
