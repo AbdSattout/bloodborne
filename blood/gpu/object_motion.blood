@@ -1,0 +1,521 @@
+/// Motion vectors of what moves by itself: vk_object_motion.cpp. The G-buffer's vertex shaders keep the positions of
+/// each likely animated draw and read last frame's; the difference goes into an extra attachment. A draw without a
+/// match falls back to the camera's motion. motion_history.blood keeps the books.
+namespace gpu
+
+/// Frames of parameters in the ring, and draws in each: 8 words a draw. The first element is all zero: no motion.
+const OBJECT_SLOTS: u32 = 4
+const OBJECT_DRAWS: u32 = 8192
+/// Positions of a frame, vec4 each; there are two halves, this frame's and the last one's, after a reserved element.
+const OBJECT_POSITIONS: u32 = 4 << 20
+const OBJECT_STORES: u32 = 1
+const OBJECT_LOADS: u32 = 2
+
+// Images that may still be in use on the GPU wait for their tick, two at most, in the memory of the C++ deque: a
+// CachedImage and its tick each, and the deque's own size.
+const OBJECT_RETIRED: u64 = OBJECT_RETIRED_IMAGES
+const OBJECT_RETIRED_COUNT: u64 = OBJECT_RETIRED_IMAGES + 40
+const OBJECT_RETIRED_MOST: u64 = 2
+const OBJECT_RETIRED_MOST_BYTES: u64 = 128 << 20
+const OBJECT_CACHED_MOST: u64 = 3
+
+// Why there are no object vectors, by the order of MotionUi::TextId, then 7 for "switched off" and 8 for none.
+const OBJECT_NO_GPU: u32 = 0
+const OBJECT_NO_VRAM: u32 = 1
+const OBJECT_NO_FEATURES: u32 = 2
+const OBJECT_NO_LIMITS: u32 = 3
+const OBJECT_NO_BUFFERS: u32 = 4
+const OBJECT_OFF: u32 = 7
+const OBJECT_ON: u32 = 8
+
+/// Whether the positions go through storage buffers instead of addresses: Navi 21 to 24, without RDNA1, APUs and
+/// compute cards (motion_storage.h).
+pub fn motion_uses_ssbo(vendor: u32, card: u32) -> bool {
+    if vendor != 0x1002 { return false }
+    match card {
+        0x73a0 | 0x73a1 | 0x73a2 | 0x73a3 | 0x73a5 | 0x73a8 | 0x73a9 | 0x73ab | 0x73ac | 0x73ad | 0x73ae | 0x73af | 0x73bf
+        | 0x73c0 | 0x73c1 | 0x73c3 | 0x73da | 0x73db | 0x73dc | 0x73dd | 0x73de | 0x73df
+        | 0x73e0 | 0x73e1 | 0x73e2 | 0x73e3 | 0x73e8 | 0x73e9 | 0x73ea | 0x73eb | 0x73ec | 0x73ed | 0x73ef | 0x73ff
+        | 0x7420 | 0x7421 | 0x7422 | 0x7423 | 0x7424 | 0x743f => true,
+        _ => false,
+    }
+}
+
+/// A buffer into `at` (buffer, allocation) with its address and, for the host's, where it is mapped; 0 for neither.
+priv fn object_buffer(at: u64, size: u64, host: bool, copies: bool) -> (u64, u64) needs { MotionSys } {
+    let r = MotionRoom { at: MOTION_OBJECT_ROOM }
+    let usage = vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+    let how = if host {
+        vk.VmaAllocationCreateInfo { flags: vk.VMA_MAPPED | vk.VMA_HOST_SEQUENTIAL_WRITE, usage: vk.VMA_AUTO, required_flags: vk.MEMORY_PROPERTY_HOST_COHERENT_BIT }
+    } else { vk.VmaAllocationCreateInfo { usage: vk.VMA_AUTO_PREFER_DEVICE } }
+    let info = r.put(vk.VmaAllocationInfo {})
+    let buffer: [u64; 1] = [0]
+    let allocation: [u64; 1] = [0]
+    let create = r.put(vk.BufferCreateInfo { size: size, usage: if copies { usage | vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT } else { usage } })
+    if vk.Vma.create_buffer(allocator(), create, r.put(how), mut buffer, mut allocation, info) != vk.SUCCESS { return (0, 0) }
+    guest.w64(at, buffer[0])
+    guest.w64(at + 8, allocation[0])
+    (vk.get_buffer_device_address(device(), r.put(vk.BufferDeviceAddressInfo { buffer: buffer[0] })), vk.get<vk.VmaAllocationInfo>(info).p_mapped_data)
+}
+
+priv fn object_binding(i: u32) -> vk.DescriptorSetLayoutBinding {
+    vk.DescriptorSetLayoutBinding { binding: i, descriptor_type: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptor_count: 1, stage_flags: vk.SHADER_STAGE_VERTEX_BIT }
+}
+priv fn object_write(set: u64, i: u32, buffers: u64) -> vk.WriteDescriptorSet {
+    vk.WriteDescriptorSet { dst_set: set, dst_binding: i, descriptor_count: 1, descriptor_type: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, p_buffer_info: buffers + i.to_u64() * 24 }
+}
+/// The set with the parameters and the two halves of the positions, for the storage buffer path.
+priv fn object_sets(this: u64, limits: vk.PhysicalDeviceLimits) needs { MotionSys } {
+    let r = MotionRoom { at: MOTION_OBJECT_ROOM }
+    let bindings = r.put([object_binding(0), object_binding(1), object_binding(2)])
+    let layout = this + OBJECT_PARAMS_LAYOUT + HANDLE_AT
+    motion_check(vk.create_descriptor_set_layout(device(), r.put(vk.DescriptorSetLayoutCreateInfo { binding_count: 3, p_bindings: bindings }), 0, layout), "OMV parameter descriptor layout failed")
+    let size = r.put(vk.DescriptorPoolSize { r#type: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptor_count: 3 })
+    let pool = this + OBJECT_PARAMS_POOL + HANDLE_AT
+    motion_check(vk.create_descriptor_pool(device(), r.put(vk.DescriptorPoolCreateInfo { max_sets: 1, pool_size_count: 1, p_pool_sizes: size }), 0, pool), "OMV parameter descriptor pool failed")
+    motion_check(vk.allocate_descriptor_sets(device(), r.put(vk.DescriptorSetAllocateInfo { descriptor_pool: guest.r64(pool), descriptor_set_count: 1, p_set_layouts: layout }), this + OBJECT_PARAMS_SET), "OMV parameter descriptor allocation failed")
+    let half = OBJECT_POSITIONS.to_u64() * 16
+    if half % limits.min_storage_buffer_offset_alignment != 0 || half + 16 > limits.max_storage_buffer_range.to_u64() { guest.halt("OMV storage buffer limits") }
+    let positions = guest.r64(this + OBJECT_POSITIONS_BUFFER)
+    let buffers = r.put([
+        vk.DescriptorBufferInfo { buffer: guest.r64(this + OBJECT_PARAMS_BUFFER), range: (1 + OBJECT_SLOTS * OBJECT_DRAWS).to_u64() * 32 }
+        vk.DescriptorBufferInfo { buffer: positions, range: half + 16 }
+        vk.DescriptorBufferInfo { buffer: positions, offset: half, range: half + 16 }
+    ])
+    let set = guest.r64(this + OBJECT_PARAMS_SET)
+    vk.update_descriptor_sets(device(), 3, r.put([object_write(set, 0, buffers), object_write(set, 1, buffers), object_write(set, 2, buffers)]), 0, 0)
+}
+
+/// Makes the buffers where the settings and the GPU allow it. `out`: the addresses of the parameters and of the
+/// positions, for the shaders. `ssbo`: 0 or 1, or 2 to choose by the GPU. Gives why there is none, and + 16 for the
+/// storage buffer path.
+fn object_open(this: u64, wanted: bool, ssbo_wanted: u32, out: u64) -> u32 needs { MotionSys } {
+    motion_open()
+    // The pipelines keep the extra attachment and the stores to draws that are likely animated.
+    if !wanted {
+        guest.say("Object motion: off (enable in menu or BB_OBJECT_MOTION=1)")
+        return OBJECT_OFF
+    }
+    let room = MotionRoom { at: MOTION_OBJECT_ROOM }
+    let at = room.put(vk.PhysicalDeviceFeatures {})
+    vk.get_physical_device_features(physical_device(), at)
+    if vk.get<vk.PhysicalDeviceFeatures>(at).vertex_pipeline_stores_and_atomics == 0 {
+        guest.say("Object motion: vertexPipelineStoresAndAtomics unsupported, off")
+        return OBJECT_NO_FEATURES
+    }
+    vk.get_physical_device_properties(physical_device(), at)
+    let props = vk.get<vk.PhysicalDeviceProperties>(at)
+    let limits = props.limits
+    let ssbo = if ssbo_wanted == 2 { motion_uses_ssbo(props.vendor_id, props.device_id) } else { ssbo_wanted == 1 }
+    let forced = (guest.env("BB_OBJECT_MOTION") ?? "").starts_with("1")
+    if ssbo && (limits.max_vertex_output_components < 128 || limits.max_fragment_input_components < 128 || limits.max_per_stage_descriptor_storage_buffers < 3
+        || limits.max_bound_descriptor_sets < 2 || limits.max_storage_buffer_range.to_u64() < OBJECT_POSITIONS.to_u64() * 16 + 16) {
+        guest.say("Object motion: SSBO limits unsupported, off")
+        return OBJECT_NO_LIMITS
+    }
+    if props.vendor_id == 0x1002 && props.device_id < 0x7440 && !ssbo && !forced {
+        guest.say("Object motion: off on this AMD GPU (existing GPU/driver guard; BB_OBJECT_MOTION=1 turns it on)")
+        return OBJECT_NO_GPU
+    }
+    // Under 6 GB of VRAM the ~225 MiB of the history and the attachments are worth more to the textures.
+    vk.get_physical_device_memory_properties(physical_device(), at)
+    let memory = vk.get<vk.PhysicalDeviceMemoryProperties>(at)
+    let vram = 0u64
+    for i in 0..std.num.min(memory.memory_heap_count.to_u64(), 16) {
+        if memory.memory_heaps[i].flags & vk.MEMORY_HEAP_DEVICE_LOCAL_BIT != 0 { vram = std.num.max(vram, memory.memory_heaps[i].size) }
+    }
+    if props.device_type == vk.PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && vram < (6u64 << 30) - (256u64 << 20) && !forced {
+        guest.say("Object motion: off with ${vram >> 20} MiB of VRAM (under 6 GB the memory goes to textures; BB_OBJECT_MOTION=1 turns it on)")
+        return OBJECT_NO_VRAM
+    }
+    let params = object_buffer(this + OBJECT_PARAMS_BUFFER, (1 + OBJECT_SLOTS * OBJECT_DRAWS).to_u64() * 32, true, false)
+    let positions = if params.0 != 0 { object_buffer(this + OBJECT_POSITIONS_BUFFER, (1 + 2 * OBJECT_POSITIONS).to_u64() * 16, false, ssbo) } else { (0u64, 0u64) }
+    if positions.0 == 0 {
+        guest.say("Object motion: buffer creation failed, off")
+        return OBJECT_NO_BUFFERS
+    }
+    guest.w64(this + OBJECT_PARAMS_MAPPED, params.1)
+    let _ = guest.Kernel.fill(params.1, 0, 32)
+    if ssbo {
+        object_sets(this, limits)
+        guest.say("Object motion: SSBO parameters/history; bindings 0/1/2, compact I/O 24/25")
+    }
+    guest.w64(out, params.0)
+    guest.w64(out + 8, positions.0)
+    guest.w8(this + OBJECT_ENABLED, 1)
+    guest.say("Object motion: storage path ${if ssbo { "SSBO" } else { "BDA" }} (automatic GPU selection)")
+    let cache = (guest.env("BB_OBJECT_MOTION_CACHE") ?? "") == "1"
+    guest.w8(this + OBJECT_CACHE_ENABLED, if cache { 1 } else { 0 })
+    guest.say("Object motion: on ($OBJECT_POSITIONS vertices per frame)")
+    guest.say("Object motion: target cache ${if cache { "on" } else { "off" }} (BB_OBJECT_MOTION_CACHE=0|1)")
+    if ssbo { OBJECT_ON + 16 } else { OBJECT_ON }
+}
+
+/// A CachedImage's view, then its image.
+priv fn object_drop(cached: u64) needs { MotionSys } {
+    motion_drop_view(cached + CACHED_VIEW + HANDLE_AT)
+    MotionHost.image_destroy(cached + CACHED_IMAGE)
+}
+
+fn object_close(this: u64) needs { MotionSys } {
+    MotionHost.finish(guest.r64(this + OBJECT_SCHEDULER), MOTION_SITE_OBJECT_CLOSE)
+    for i in 0..guest.r64(this + OBJECT_RETIRED_COUNT) {
+        let cached = guest.r64(this + OBJECT_RETIRED + i * 16)
+        object_drop(cached)
+        guest.Kernel.free(cached)
+    }
+    // An empty deque again.
+    let _ = guest.Kernel.fill(this + OBJECT_RETIRED, 0, 48)
+    for at in [OBJECT_PARAMS_BUFFER, OBJECT_POSITIONS_BUFFER] {
+        if guest.r64(this + at) != 0 { vk.Vma.destroy_buffer(allocator(), guest.r64(this + at), guest.r64(this + at + 8)); guest.w64(this + at, 0) }
+    }
+    for i in 0..OBJECT_CACHED_MOST { object_drop(this + OBJECT_CACHED_IMAGES + i * CACHED_BYTES) }
+    motion_drop_view(this + OBJECT_VIEW + HANDLE_AT)
+    MotionHost.image_destroy(this + OBJECT_IMAGE)
+    let pool = this + OBJECT_PARAMS_POOL + HANDLE_AT
+    if guest.r64(pool) != 0 { vk.destroy_descriptor_pool(device(), guest.r64(pool), 0); guest.w64(pool, 0) }
+    motion_drop_set_layout(this + OBJECT_PARAMS_LAYOUT + HANDLE_AT)
+}
+
+@cold priv fn object_statistics(this: u64) needs { MotionSys } {
+    let h = this + OBJECT_HISTORY
+    guest.say("Object motion: ${guest.r64(h + HISTORY_STATS_DRAWS)} draws, ${guest.r64(h + HISTORY_STATS_STORED)} stored, ${guest.r64(h + HISTORY_STATS_LOADED)} with history, ${guest.r64(h + HISTORY_STATS_UNMATCHED)} unmatched, ${guest.r64(h + HISTORY_STATS_EXHAUSTED)} capacity skips, ${guest.r64(h + HISTORY_STATS_INVALID)} invalid, ${guest.r64(h + HISTORY_STATS_STILL)} still (600 frames); last frame ${guest.r32(h + HISTORY_USED)}/$OBJECT_POSITIONS vertices; index ranges ${guest.r64(this + OBJECT_INDEX_RANGES_STATS_HITS)} reused, ${guest.r64(this + OBJECT_INDEX_RANGES_STATS_SCANS)} scanned (${guest.r64(this + OBJECT_INDEX_RANGES_STATS_STALE)} found changed), ${MotionHost.ranges_size(this)} cached")
+    let _ = guest.Kernel.fill(this + OBJECT_INDEX_RANGES_STATS, 0, 24)
+    let _ = guest.Kernel.fill(h + HISTORY_STATS, 0, HISTORY_CAPACITY - HISTORY_STATS)
+}
+
+/// The start of a frame. `statistics`: BB_FRAME_STATS.
+fn object_frame(this: u64, statistics: bool) needs { MotionSys } {
+    if guest.r8(this + OBJECT_ENABLED) == 0 { return }
+    let scheduler = guest.r64(this + OBJECT_SCHEDULER)
+    object_collect(this)
+    let frame = guest.r64(this + OBJECT_FRAME)
+    if statistics && frame % 600 == 0 && guest.r64(this + OBJECT_HISTORY + HISTORY_STATS_DRAWS) != 0 { object_statistics(this) }
+    motion_next_frame(this + OBJECT_HISTORY)
+    frame += 1
+    guest.w64(this + OBJECT_FRAME, frame)
+    if frame % RANGE_UNUSED == 0 { MotionHost.ranges_trim(this) }
+    // Parameters that queued work still reads are not written over.
+    let tick = this + OBJECT_PARAMS_TICKS + frame % OBJECT_SLOTS.to_u64() * 8
+    if guest.r64(tick) != 0 {
+        MotionHost.wait(scheduler, guest.r64(tick), MOTION_SITE_FRAME_START)
+        guest.w64(tick, 0)
+    }
+    guest.w32(this + OBJECT_PARAMS_USED, 0)
+    guest.w8(this + OBJECT_WRITTEN, 0)
+    MotionHost.end_rendering(scheduler)
+    // Last frame's stores are to be seen by this frame's loads, and old reads done before their half is written.
+    MotionHost.record(scheduler, MotionOwn.frame_barrier().raw(), MOTION_OBJECT_ROOM, std.mem.size_of<vk.MemoryBarrier2>() + std.mem.size_of<vk.DependencyInfo>())
+}
+@target(os: "windows")
+@c_fn("bb_gpu_motion_frame_barrier")
+pub fn motion_frame_barrier_c(cmd: u64, data: u64) {
+    provide { std.Unsafe } { provide { vk.Os } {
+        let r = MotionRoom { at: data }
+        let shader = vk.PIPELINE_STAGE_2_VERTEX_SHADER_BIT
+        let access = vk.ACCESS_2_SHADER_READ_BIT | vk.ACCESS_2_SHADER_WRITE_BIT
+        let barrier = r.put(vk.MemoryBarrier2 { src_stage_mask: shader, src_access_mask: access, dst_stage_mask: shader, dst_access_mask: access })
+        vk.cmd_pipeline_barrier2(cmd, r.put(vk.DependencyInfo { memory_barrier_count: 1, p_memory_barriers: barrier }))
+    } }
+}
+
+/// Binds the parameters' set for the pipelines of the storage buffer path.
+fn object_bind(this: u64, layout: u64) needs { MotionSys } {
+    let set = guest.r64(this + OBJECT_PARAMS_SET)
+    if set == 0 { return }
+    guest.w64(MOTION_OBJECT_ROOM, set)
+    guest.w64(MOTION_OBJECT_ROOM + 8, layout)
+    MotionHost.record(guest.r64(this + OBJECT_SCHEDULER), MotionOwn.bind().raw(), MOTION_OBJECT_ROOM, 16)
+}
+@target(os: "windows")
+@c_fn("bb_gpu_motion_bind")
+pub fn motion_bind_c(cmd: u64, data: u64) {
+    provide { std.Unsafe } { provide { vk.Os } { vk.cmd_bind_descriptor_sets(cmd, vk.PIPELINE_BIND_POINT_GRAPHICS, guest.r64(data + 8), 1, 1, data, 0, 0) } }
+}
+
+/// The element with a draw's parameters, 0 for none. `tick`: the scheduler's current one. + OBJECT_TO_REPORT for the
+/// first draw with history through storage buffers: then `object_report` is to be called.
+@overflow(wrap) fn object_draw(this: u64, draw: u64, tick: u64) -> u32 needs { guest.Sys } {
+    let used = guest.r32(this + OBJECT_PARAMS_USED)
+    if guest.r8(this + OBJECT_ENABLED) == 0 || motion_disabled(1u64 << 29) || used >= OBJECT_DRAWS { return 0 }
+    let place = motion_prepare(this + OBJECT_HISTORY, draw)
+    let frame = guest.r64(this + OBJECT_FRAME)
+    let report = 0u32
+    if place.load != 0 && guest.r8(this + OBJECT_SSBO_HISTORY_REPORTED) == 0 && guest.r64(this + OBJECT_PARAMS_SET) != 0 {
+        guest.w8(this + OBJECT_SSBO_HISTORY_REPORTED, 1)
+        report = OBJECT_TO_REPORT
+    }
+    let flags = (if place.store != 0 { OBJECT_STORES } else { 0 }) | (if place.load != 0 { OBJECT_LOADS } else { 0 })
+    if flags == 0 { return 0 }
+    let slot = frame & (OBJECT_SLOTS - 1).to_u64()
+    let index = 1 + slot.to_u32() * OBJECT_DRAWS + used
+    guest.w32(this + OBJECT_PARAMS_USED, used + 1)
+    // Written in order: this memory may be combined on its way to the GPU.
+    let at = guest.r64(this + OBJECT_PARAMS_MAPPED) + index.to_u64() * 32
+    guest.w32(at, place.store)
+    guest.w32(at + 4, place.load)
+    guest.w32(at + 8, place.vertices)
+    guest.w32(at + 12, flags)
+    guest.w32(at + 16, place.first_vertex)
+    guest.w32(at + 20, place.first_instance)
+    guest.w32(at + 24, place.instances)
+    guest.w32(at + 28, 0)
+    guest.w64(this + OBJECT_PARAMS_TICKS + slot * 8, tick)
+    index | report
+}
+const OBJECT_TO_REPORT: u32 = 1 << 31
+fn object_report(this: u64) needs { guest.Sys } {
+    guest.say("Object motion: SSBO previous-frame history prepared (frame=${guest.r64(this + OBJECT_FRAME)})")
+}
+
+/// Frees the retired images the GPU is done with.
+fn object_collect(this: u64) needs { MotionSys } {
+    let retired = this + OBJECT_RETIRED
+    while guest.r64(this + OBJECT_RETIRED_COUNT) != 0 && MotionHost.is_free(guest.r64(this + OBJECT_SCHEDULER), guest.r64(retired + 8)) != 0 {
+        let cached = guest.r64(retired)
+        guest.w64(this + OBJECT_RETIRED_BYTES, guest.r64(this + OBJECT_RETIRED_BYTES) - guest.r64(cached + CACHED_IMAGE_SIZE_BYTES))
+        object_drop(cached)
+        guest.Kernel.free(cached)
+        guest.w64(retired, guest.r64(retired + 16))
+        guest.w64(retired + 8, guest.r64(retired + 24))
+        guest.w64(this + OBJECT_RETIRED_COUNT, guest.r64(this + OBJECT_RETIRED_COUNT) - 1)
+    }
+}
+
+/// Empties a cached target, now or once the GPU is done with it. Only so many images and bytes may wait.
+priv fn object_retire(this: u64, cached: u64) needs { MotionSys } {
+    let scheduler = guest.r64(this + OBJECT_SCHEDULER)
+    object_collect(this)
+    let bytes = guest.r64(cached + CACHED_IMAGE_SIZE_BYTES)
+    let tick = guest.r64(cached + CACHED_LAST_TICK)
+    while guest.r64(this + OBJECT_RETIRED_COUNT) != 0 && (guest.r64(this + OBJECT_RETIRED_COUNT) >= OBJECT_RETIRED_MOST || bytes + guest.r64(this + OBJECT_RETIRED_BYTES) > OBJECT_RETIRED_MOST_BYTES) {
+        MotionHost.wait(scheduler, guest.r64(this + OBJECT_RETIRED + 8), MOTION_SITE_RETIRE)
+        object_collect(this)
+    }
+    // One that is too large alone does not wait either.
+    if bytes > OBJECT_RETIRED_MOST_BYTES { MotionHost.wait(scheduler, tick, MOTION_SITE_RETIRE_LARGE) }
+    if MotionHost.is_free(scheduler, tick) != 0 { object_drop(cached) }
+    else {
+        let kept = guest.Kernel.calloc(1, CACHED_BYTES)
+        if kept == 0 { guest.halt("no memory for a motion target") }
+        motion_swap_words(kept, cached, CACHED_WIDTH / 8)
+        let n = guest.r64(this + OBJECT_RETIRED_COUNT)
+        guest.w64(this + OBJECT_RETIRED + n * 16, kept)
+        guest.w64(this + OBJECT_RETIRED + n * 16 + 8, tick)
+        guest.w64(this + OBJECT_RETIRED_COUNT, n + 1)
+        guest.w64(this + OBJECT_RETIRED_BYTES, guest.r64(this + OBJECT_RETIRED_BYTES) + bytes)
+    }
+    let _ = guest.Kernel.fill(cached + CACHED_WIDTH, 0, CACHED_BYTES - CACHED_WIDTH)
+}
+priv fn motion_swap_words(a: u64, b: u64, words: u64) needs { std.Unsafe } {
+    for w in 0..words {
+        let v = guest.r64(a + w * 8)
+        guest.w64(a + w * 8, guest.r64(b + w * 8))
+        guest.w64(b + w * 8, v)
+    }
+}
+
+/// The next number for a target's last use.
+priv fn object_use(this: u64) needs { std.Unsafe } {
+    let next = guest.r64(this + OBJECT_CACHE_CLOCK) + 1
+    guest.w64(this + OBJECT_CACHE_CLOCK, next)
+    guest.w64(this + OBJECT_IMAGE_LAST_USE, next)
+}
+
+/// The active target and a cached one trade places.
+priv fn object_trade(this: u64, cached: u64) needs { MotionSys } {
+    motion_swap_words(this + OBJECT_IMAGE, cached + CACHED_IMAGE, UNIQUE_IMAGE_BYTES / 8)
+    motion_swap_words(this + OBJECT_VIEW + HANDLE_AT, cached + CACHED_VIEW + HANDLE_AT, 1)
+    motion_swap_words(this + OBJECT_IMAGE_WIDTH, cached + CACHED_WIDTH, 1)
+    let layout = guest.r32(this + OBJECT_IMAGE_LAYOUT)
+    guest.w32(this + OBJECT_IMAGE_LAYOUT, guest.r32(cached + CACHED_LAYOUT))
+    guest.w32(cached + CACHED_LAYOUT, layout)
+    motion_swap_words(this + OBJECT_IMAGE_LAST_USE, cached + CACHED_LAST_USE, 1)
+    // An upload may submit between attaching a target and drawing into it, so its last use is not the tick of the
+    // attachment: the tick now covers all that was recorded before this change of size.
+    if guest.r64(cached + CACHED_IMAGE_IMAGE) != 0 { guest.w64(cached + CACHED_LAST_TICK, MotionHost.tick(guest.r64(this + OBJECT_SCHEDULER))) }
+    // The contents are gone after a change of size, even back to one of this frame.
+    guest.w8(this + OBJECT_WRITTEN, 0)
+}
+
+/// The motion image at this size. With BB_OBJECT_MOTION_CACHE=1 the last three other sizes are kept.
+@inline fn object_ensure(this: u64, width: u32, height: u32) needs { MotionSys } {
+    if guest.r64(this + OBJECT_IMAGE + UNIQUE_IMAGE_IMAGE) != 0 && width == guest.r32(this + OBJECT_IMAGE_WIDTH) && height == guest.r32(this + OBJECT_IMAGE_HEIGHT) {
+        if guest.r8(this + OBJECT_CACHE_ENABLED) != 0 { object_use(this) }
+    } else { object_resize(this, width, height) }
+}
+@cold priv fn object_resize(this: u64, width: u32, height: u32) needs { MotionSys } {
+    let caches = guest.r8(this + OBJECT_CACHE_ENABLED) != 0
+    let image = this + OBJECT_IMAGE + UNIQUE_IMAGE_IMAGE
+    let scheduler = guest.r64(this + OBJECT_SCHEDULER)
+    if caches {
+        for i in 0..OBJECT_CACHED_MOST {
+            let cached = this + OBJECT_CACHED_IMAGES + i * CACHED_BYTES
+            if guest.r64(cached + CACHED_IMAGE_IMAGE) != 0 && guest.r32(cached + CACHED_WIDTH) == width && guest.r32(cached + CACHED_HEIGHT) == height {
+                object_trade(this, cached)
+                object_use(this)
+                return
+            }
+        }
+        if guest.r64(image) != 0 {
+            let free = 0u64
+            let oldest = this + OBJECT_CACHED_IMAGES
+            for i in 0..OBJECT_CACHED_MOST {
+                let cached = this + OBJECT_CACHED_IMAGES + i * CACHED_BYTES
+                if guest.r64(cached + CACHED_IMAGE_IMAGE) == 0 { free = cached; break }
+                if guest.r64(cached + CACHED_LAST_USE) < guest.r64(oldest + CACHED_LAST_USE) { oldest = cached }
+            }
+            if free == 0 { object_retire(this, oldest); free = oldest }
+            object_trade(this, free)
+        }
+    }
+    if guest.r64(image) != 0 { MotionHost.finish(scheduler, MOTION_SITE_RESIZE) }
+    motion_drop_view(this + OBJECT_VIEW + HANDLE_AT)
+    guest.w32(this + OBJECT_IMAGE_LAYOUT, vk.IMAGE_LAYOUT_UNDEFINED)
+    MotionHost.image_destroy(this + OBJECT_IMAGE)
+    guest.w64(this + OBJECT_IMAGE + UNIQUE_IMAGE_DEVICE, device())
+    guest.w64(this + OBJECT_IMAGE + UNIQUE_IMAGE_ALLOCATOR, allocator())
+    let r = MotionRoom { at: MOTION_OBJECT_ROOM }
+    let info = r.put(vk.ImageCreateInfo {
+        image_type: vk.IMAGE_TYPE_2D
+        format: vk.FORMAT_R32G32B32A32_SFLOAT
+        extent: vk.Extent3D { width: width, height: height, depth: 1 }
+        mip_levels: 1
+        array_layers: 1
+        samples: vk.SAMPLE_COUNT_1_BIT
+        tiling: vk.IMAGE_TILING_OPTIMAL
+        usage: vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_TRANSFER_SRC_BIT
+        initial_layout: vk.IMAGE_LAYOUT_UNDEFINED
+    })
+    if caches {
+        while MotionHost.image_create(this + OBJECT_IMAGE, info, 0) == 0 {
+            if guest.r64(this + OBJECT_RETIRED_COUNT) == 0 {
+                // Nothing is left to free.
+                let _ = MotionHost.image_create(this + OBJECT_IMAGE, info, 1)
+                break
+            }
+            MotionHost.wait(scheduler, guest.r64(this + OBJECT_RETIRED + 8), MOTION_SITE_MEMORY)
+            object_collect(this)
+        }
+        object_use(this)
+    } else { let _ = MotionHost.image_create(this + OBJECT_IMAGE, info, 1) }
+    guest.w64(this + OBJECT_VIEW + HANDLE_AT, motion_view(vk.ImageViewCreateInfo {
+        image: guest.r64(image), view_type: vk.IMAGE_VIEW_TYPE_2D, format: vk.FORMAT_R32G32B32A32_SFLOAT, subresource_range: motion_whole(vk.IMAGE_ASPECT_COLOR_BIT)
+    }, r.at))
+    guest.w32(this + OBJECT_IMAGE_WIDTH, width)
+    guest.w32(this + OBJECT_IMAGE_HEIGHT, height)
+    guest.w8(this + OBJECT_WRITTEN, 0)
+}
+
+/// Brings the image into the layout for drawing. True when it is to be cleared: once a frame, as a read in between
+/// must not end the validity of what is there.
+@cold priv fn object_to_draw(this: u64) -> bool needs { MotionSys } {
+    let written = guest.r8(this + OBJECT_WRITTEN) != 0
+    let scheduler = guest.r64(this + OBJECT_SCHEDULER)
+    MotionHost.end_rendering(scheduler)
+    motion_record_barrier(scheduler, vk.ImageMemoryBarrier2 {
+        src_stage_mask: vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT
+        src_access_mask: vk.ACCESS_2_MEMORY_READ_BIT | vk.ACCESS_2_MEMORY_WRITE_BIT
+        dst_stage_mask: vk.PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+        dst_access_mask: vk.ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | vk.ACCESS_2_COLOR_ATTACHMENT_READ_BIT
+        old_layout: guest.r32(this + OBJECT_IMAGE_LAYOUT)
+        new_layout: vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        image: guest.r64(this + OBJECT_IMAGE + UNIQUE_IMAGE_IMAGE)
+        subresource_range: motion_whole(vk.IMAGE_ASPECT_COLOR_BIT)
+    }, MOTION_OBJECT_ROOM)
+    guest.w32(this + OBJECT_IMAGE_LAYOUT, vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+    guest.w8(this + OBJECT_WRITTEN, 1)
+    !written
+}
+
+/// Fills the RenderAttachment at `attachment` (view, layout, clear value, whether to clear) for a motion pipeline.
+fn object_attach(this: u64, attachment: u64, width: u32, height: u32) needs { MotionSys } {
+    object_ensure(this, width, height)
+    let clear = false
+    if guest.r8(this + OBJECT_WRITTEN) == 0 || guest.r32(this + OBJECT_IMAGE_LAYOUT) != vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL { clear = object_to_draw(this) }
+    object_put(this, attachment, clear)
+}
+@inline priv fn object_put(this: u64, attachment: u64, clear: bool) needs { std.Unsafe } {
+    guest.w64(attachment, guest.r64(this + OBJECT_VIEW + HANDLE_AT))
+    guest.w32(attachment + 8, vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+    guest.w32(attachment + 12, 0)
+    guest.w64(attachment + 16, 0)
+    guest.w32(attachment + 24, 0)
+    guest.w32(attachment + 28, if clear { 1 } else { 0 })
+}
+/// `object_attach` when nothing is to be done for it, as mostly. False: ask that.
+fn object_attached(this: u64, attachment: u64, width: u32, height: u32) -> bool needs { std.Unsafe } {
+    if object_image(this, width, height) == 0 || guest.r32(this + OBJECT_IMAGE_LAYOUT) != vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL { return false }
+    if guest.r8(this + OBJECT_CACHE_ENABLED) != 0 { object_use(this) }
+    object_put(this, attachment, false)
+    true
+}
+
+/// This frame's vectors at that size, or 0.
+fn object_image(this: u64, width: u32, height: u32) -> u64 needs { std.Unsafe } {
+    if guest.r8(this + OBJECT_WRITTEN) == 0 || width != guest.r32(this + OBJECT_IMAGE_WIDTH) || height != guest.r32(this + OBJECT_IMAGE_HEIGHT) { 0 }
+    else { guest.r64(this + OBJECT_IMAGE + UNIQUE_IMAGE_IMAGE) }
+}
+
+/// The view for the pass that reads the vectors, in the general layout from here on, and whether it has this frame's
+/// at that size.
+fn object_prepare_read(this: u64, cmd: u64, width: u32, height: u32) -> (u64, bool) needs { MotionSys } {
+    object_ensure(this, std.num.max(guest.r32(this + OBJECT_IMAGE_WIDTH), 1u32), std.num.max(guest.r32(this + OBJECT_IMAGE_HEIGHT), 1u32))
+    let valid = object_image(this, width, height) != 0
+    let r = MotionRoom { at: MOTION_OBJECT_ROOM }
+    motion_barrier_now(cmd, r.put(vk.ImageMemoryBarrier2 {
+        src_stage_mask: vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT
+        src_access_mask: vk.ACCESS_2_MEMORY_READ_BIT | vk.ACCESS_2_MEMORY_WRITE_BIT
+        dst_stage_mask: vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+        dst_access_mask: vk.ACCESS_2_SHADER_READ_BIT
+        old_layout: guest.r32(this + OBJECT_IMAGE_LAYOUT)
+        new_layout: vk.IMAGE_LAYOUT_GENERAL
+        image: guest.r64(this + OBJECT_IMAGE + UNIQUE_IMAGE_IMAGE)
+        subresource_range: motion_whole(vk.IMAGE_ASPECT_COLOR_BIT)
+    }))
+    guest.w32(this + OBJECT_IMAGE_LAYOUT, vk.IMAGE_LAYOUT_GENERAL)
+    (guest.r64(this + OBJECT_VIEW + HANDLE_AT), valid)
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_object_open")
+pub fn object_open_c(this: u64, wanted: u32, ssbo: u32, out: u64) -> u32 {
+    provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { object_open(this, wanted != 0, ssbo, out) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_object_close")
+pub fn object_close_c(this: u64) { provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { object_close(this) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_object_frame")
+pub fn object_frame_c(this: u64, statistics: u32) { provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { object_frame(this, statistics != 0) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_object_draw")
+pub fn object_draw_c(this: u64, draw: u64, tick: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { object_draw(this, draw, tick) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_object_report")
+pub fn object_report_c(this: u64) { provide { std.Unsafe } { provide { guest.Os } { object_report(this) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_object_bind")
+pub fn object_bind_c(this: u64, layout: u64) { provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { object_bind(this, layout) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_object_attach")
+pub fn object_attach_c(this: u64, attachment: u64, width: u32, height: u32) { provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { object_attach(this, attachment, width, height) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_object_attached")
+pub fn object_attached_c(this: u64, attachment: u64, width: u32, height: u32) -> u32 { provide { std.Unsafe } { if object_attached(this, attachment, width, height) { 1 } else { 0 } } }
+@target(os: "windows")
+@c_fn("bb_gpu_object_read")
+pub fn object_read_c(this: u64, cmd: u64, width: u32, height: u32, valid: u64) -> u64 {
+    provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } {
+        let read = object_prepare_read(this, cmd, width, height)
+        guest.w8(valid, if read.1 { 1 } else { 0 })
+        read.0
+    } }
+}
+/// The image of this frame's vectors at that size.
+@target(os: "windows")
+@c_fn("bb_gpu_object_image")
+pub fn object_image_c(this: u64, width: u32, height: u32) -> u64 { provide { std.Unsafe } { object_image(this, width, height) } }
+@target(os: "windows")
+@c_fn("bb_gpu_object_collect")
+pub fn object_collect_c(this: u64) { provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { object_collect(this) } } }
