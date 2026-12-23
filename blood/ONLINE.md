@@ -1,20 +1,21 @@
-# Porting online play to Blood
+# Online play in Blood
 
-Online play came from `gpu/bbnet/`: shadPS4's network, NP and shadNet code with our changes, 64,033 lines. This file says
-what of it was needed, how the parts hang together, how each is tested without the internet, and what is left to do. Read
-`PORTING.md` first and `GRAPHICS.md`, "How a piece moves": the same rules and tools hold here, above all that the C++ in
-`gpu/` stays unchanged.
+Online play came from `gpu/bbnet/`: shadPS4's network, NP and shadNet code with our changes, 64,033 lines of C++. This file
+says what of it was needed, how the parts hang together, how they are tested without the internet, how to try it for real,
+and what is left. `PORTING.md` has the rules of all ports.
 
-**In short.** Pieces 1 to 18 are done: **all 165 functions the game imports from this side are Blood**, and the pieces call
-each other directly. Of `bbnet` only two files are still linked: `net_upnp.cpp` with miniupnpc (it stays, see "Not to be
-ported") and `bbnet_glue.cpp` (the game's name and `npbind.dat`: piece 19). `bbhost.dll` no longer imports the
-47 DLLs of abseil, protobuf and libssl, which were loaded at every start, offline too.
+**In short.** Pieces 1 to 19 are done: **all 165 functions the game imports from this side are Blood** (`net/`), and so is what
+is known of the game. One file of `bbnet` is left in `bbhost.dll`: `net_upnp.cpp` with miniupnpc, which asks the router, behind the
+four functions of `host/ported_net/router.cpp`. The rest is not even built for the game, and 47 DLLs of abseil, protobuf and
+libssl are gone from it, which were loaded at every start, offline too.
 
-**Nobody can lose anything by it yet**: offline none of this code runs, and Blood's launcher always starts offline
-(`launcher/play.blood` sets `BB_ONLINE=0`; only the original's Python launcher has the switch). So the last step is a page
-in the launcher, and before it a real evening of two people playing: no test here can stand in for that.
+**No real server has been asked and nobody has played with it.** Offline none of this code runs, and Blood's launcher always
+starts offline (`launcher/play.blood` sets `BB_ONLINE=0`). What is left is an evening of two people playing ("Trying it for
+real"), and then a page in the launcher (piece 20).
 
 ## Rules on top of the others
+
+For whoever changes something here.
 
 - **Never connect to a real server, never make an account.** All tests run against servers of our own on 127.0.0.1.
 - **Bind to 127.0.0.1 only**, or Windows asks the user about the firewall. The socket between players binds to 0.0.0.0 unless
@@ -22,12 +23,12 @@ in the launcher, and before it a real evening of two people playing: no test her
   `StartLocked` in `net_p2p.cpp` does not know it: never run that. `Transport::Create` takes the address as an argument and is fine.
 - **The code falls back to a real server** (`https://ss4.scej-network.jp:20443`) for an address without a scheme, unless
   `BB_SERVER_INFO_URL` says another; `sceNetCtl` and UPnP ask for public addresses. So every process of a test sets
-  `BB_SERVER_INFO_URL=http://127.0.0.1:1/ss.info`, `BB_P2P_ADDRESS=127.0.0.1`, `BB_UPNP=0` and `BB_SHADNET_SERVER=127.0.0.1:PORT`
-  before anything else runs: `SAFE` in `net_tests/main.blood`.
+  `BB_SERVER_INFO_URL=http://127.0.0.1:1/ss.info`, `BB_P2P_ADDRESS=127.0.0.1`, `BB_UPNP=0`,
+  `BB_UPNP_URL=http://127.0.0.1:1/` and `BB_SHADNET_SERVER=127.0.0.1:PORT` before anything else runs: `SAFE` in `net_tests/main.blood`.
 - What comes from a server or another player is not to be trusted, sizes above all: Blood traps, and a trap ends the game.
   Look at every length before it is used, also where the C++ does not.
 
-## Working already
+## What is where
 
 | | |
 |---|---|
@@ -40,10 +41,11 @@ in the launcher, and before it a real evening of two people playing: no test her
 | `net/web_api.blood` | piece 9: the game's 17 `sceNpWebApi` functions over piece 8 |
 | `net/client.blood` | piece 10: the connection to the shadNet server |
 | `net/handler.blood` | piece 11: signs in, keeps the player signed in, notes which request waits for which reply, and hands on what comes |
+| `net/game.blood` | piece 19: the game's serial, title and communication ids (`npbind.dat`), as the loader reads them |
 | `net/score.blood` | piece 13: the game's 14 functions for score boards and their replies |
 | `net_tests/talk.blood` | the shadNet server of the tests: plays a script, notes what it hears, serves several at once. Its header says how to use it |
 | `net/codec.blood`, `net/stream.blood`, `net/transport.blood`, `net/transport_p2p.blood` | pieces 1, 2 and 7: packets and keys, streams, the UDP socket between players with everything on it. `net/objects_peer.blood` gives its sockets the ids of piece 4 |
-| `net/pc.blood`, `net/netctl.blood`, `net/resolver.blood` | piece 5: this PC's addresses, `sceNetCtl`, names to addresses |
+| `net/pc.blood`, `net/netctl.blood`, `net/resolver.blood` | piece 5: this PC's addresses, `sceNetCtl`, names to addresses; `pc.blood` also asks the router |
 | `net/manager.blood`, `net/auth.blood`, `net/lookup.blood` | piece 12: the player's account, the ticket for the game's web server, who a name is |
 | `net/signaling.blood`, `net/signaling_calls.blood`, `net/signaling_rooms.blood` | pieces 14 and 15: how two players find each other, the game's 7 functions for it, and what it needs of the rooms |
 | `net/rooms.blood`, `net/room_requests.blood`, `net/room_answers.blood`, `net/room_contexts.blood`, `net/room_cache.blood` | pieces 16 to 18: the game's 27 matching functions, what goes to the server and comes back, the trees for the game's callbacks and the thread that calls them, and what is known of the rooms |
@@ -51,13 +53,19 @@ in the launcher, and before it a real evening of two people playing: no test her
 | `net/translate*.blood`, `net/objects*.blood`, `net/net.blood`, `net/net_options.blood` | pieces 3, 4 and 6: the console's numbers as Windows', ids for sockets, epolls and lookups, and the game's 35 `sceNet` functions on them |
 | `net_tests/` | Blood and C++ on the same input in one process, with servers on 127.0.0.1 (`loopback.blood`); compares results and log lines. `doors.blood` gives the original's C++ what it asks of Blood |
 | `net_tests/together.blood`, `net_tests/players.blood` | **the whole**: two players in two processes, both Blood, and a shadNet server for several. They sign in, write and read scores, find each other's room, shake hands, send datagrams and 300,000 bytes of stream each way, leave and end |
-| `host/quick.sh netref`, `tools/cut.py`, `host/CMakeLists.txt` | know `host/ported_net/`, and give its files the compiler flags of `bbnet` |
+| `net_tests/router.blood` | a router on 127.0.0.1 for the C++ that is left, and how a process ends that has asked one |
+| `host/ported_net/router.cpp` | that C++: `net_upnp.cpp`, but for how its one object is made |
 
-    # in blood/, after the exports of PORTING.md
+## Building and testing
+
+`host/build.sh` builds the game's `bbhost.dll` without `bbnet`. The tests compare with the original, so they need it:
+`host/build.sh refs` builds it too, for `host/quick.sh ref`, `gpuref` and `netref`. Its libraries are in `out/host/libs-refs.txt`.
+
+    # in blood/, after the exports of PORTING.md; $BB is a checkout's blood/ where `host/build.sh refs` has run
     (cd .. && $MAIN/.local/toolchain/sh.sh "BB_BUILT=$BB bash blood/host/quick.sh")          # out/bin/bbhost.dll
     (cd .. && $MAIN/.local/toolchain/sh.sh "BB_BUILT=$BB bash blood/host/quick.sh netref")   # out/ref/bbnetref.dll
     blood build net_tests.main -o out/bin/net-tests.exe --release
-    (cd out/bin && ./net-tests.exe ../ref/bbnetref.dll probe)          # no name: all but the `_slow` ones
+    (cd out/bin && ./net-tests.exe ../ref/bbnetref.dll probe)          # no name: all but the `_slow` ones, 5 minutes
 
 `BB_NET_TEST_SHOW=1` prints what a case did. The two players of `together` write to `out/net-test/NAME.log`.
 
@@ -66,14 +74,11 @@ A piece is `net/x.blood`, two lines in `net/all.blood`, `net_tests/x.blood`, two
 names begin with the piece's name: all pieces and the 102 messages share the namespace `net`.
 
 **The game's functions.** A piece that has a function the game imports lists it in `net.imports()` (`guest.Import`, as in
-the runtime). In an online launch the loader takes it from there; offline launches keep `runtime/services.blood`.
-`services_resolve` in the runtime, which asked C++ for what was missing, finds nothing to do any more.
+the runtime). In an online launch the loader takes it from there, in an offline one from `runtime/services.blood`:
+`BB_ONLINE=1 bb-tests.exe bbref.dll services` compares who has which with the original. The threads that run the game's callbacks
+come from the runtime (`runtime_thread_spawn`).
 
-**What is C++ around it**: `host/ported_net/handler.cpp` (the game's name and communication id from `bbnet_glue.cpp`; starts
-the router) and `host/ported_net/pc.cpp` (opens a port of the router). The threads that run the game's callbacks come from
-the runtime (`runtime_thread_spawn`).
-
-## What there is
+## What there was
 
 | | lines | |
 |---|---|---|
@@ -95,8 +100,7 @@ StreamCount, GetStreamInfo, EnableStream, GetAudioData), which is piece 11 of GR
 Close, GetFlipStatus, Open, RegisterBuffers, SetBufferAttribute, SetFlipRate, SubmitFlip): `gpu/video_out.blood` does their
 work, but C++ still registers them; they only have to be listed in `gpu.imports()`. With both the count is 521 of 521.
 
-**Offline**, C++ of this side reads `npbind.dat` at the start ("Co-op: CUSA03173, NP communication id ...") and does
-nothing after; `net.start` finds that it is offline.
+**Offline**, all that runs is `net.game` ("Co-op: CUSA03173, NP communication id ...") and `net.start`, which ends at once.
 
 ## How it hangs together
 
@@ -119,9 +123,8 @@ the game
  └ sceNpSignaling  np_signaling, _helpers ── _state, _transport ───────────┘
 ```
 
-Nothing outside `bbnet/` calls into it but the table of functions and the four calls at the start. It calls outside for
-threads that run the game's code (`runtime_thread_spawn`, Blood), the clock and the log. `NpHandler` is one object that owns
-nearly all NP state, matching's and signaling's too.
+From outside come only the game's calls, and the loader's `net.open`, `net.game` and `net.start`. `NpHandler` was one object that
+owned nearly all NP state, matching's and signaling's too; in Blood each piece has its own.
 
 **Threads**
 
@@ -130,17 +133,16 @@ nearly all NP state, matching's and signaling's too.
 | ShadNet:Connect | up to 4 attempts, 1 s apart doubling to 8 s; then ends | no |
 | ShadNet:Reader | reads packets and calls the handlers in place | no: it queues |
 | ShadNet:Writer | sends the queue; keeps alive after 60 s of silence | no |
-| NpHandler's worker, NpHandler's grace | reconnects lost users; tells the game "signed out" only if that takes too long | no |
+| the handler's worker, the handler's grace | reconnects lost users; tells the game "signed out" only if that takes too long | no |
 | P2P transport | the one UDP socket: receives, runs the timers of all its TCP connections | no |
 | signaling runtime | every 5 ms: packets, handshakes, pings to peers; now and then its address to the server | no |
 | signaling activation | asks the server for a peer's address (waits for the reply, so it has its own thread) | no |
 | "SceNpMatching2Ex", signaling's dispatcher | **guest threads**: they call the game's callbacks for rooms and peers | yes |
 | one for each HTTP request, one for each name lookup | the work, then ends | no |
+| the router's two (C++) | look for the router; wait for that and open the port | no |
 | the game's own | everything else. State changes of NP and NetCtl reach the game only inside `sceNpCheckCallback` and `sceNetCtlCheckCallback` | |
 
-**State.** Every library has its globals behind one mutex: sockets and epolls (`g_objects`, ids up to 128 sockets), HTTP
-(`g_state`), web API (`g_contexts`, recursive), scores, lookups. `NpHandler` has about ten: clients, pending requests of each
-kind by packet number, sign-in state, friends, matching cache. In Blood each piece has its own.
+**State.** Every piece has a block of variables (`memory.blood`) behind its own locks. **At most** 128 sockets.
 **No lock is held while the game's code runs or the server is asked.** The orders:
 
 - the handler: `H_SIGN_LOCK`, `H_PENDING_LOCK`, `H_CLIENTS_LOCK`. What other pieces do with a reply is called with none held.
@@ -190,11 +192,11 @@ password goes in clear text: do not log requests.
 
 | | used by | in Blood |
 |---|---|---|
-| protobuf, 44 abseil DLLs | client, handler, scores, matching | the `proto` package. Done |
+| protobuf, 44 abseil DLLs | client, handler, scores, matching | the `proto` package |
 | OpenSSL (libcrypto and zlib stay in the release: ffmpeg's DLLs need them) | http (TLS), p2p_crypto | HMAC-SHA1 is in `std.crypto`. Its AES is only public as AES-GCM, so the AES of a block comes from Windows' BCrypt, which `net/` links; CFB is a loop around it. Random bytes: BCrypt too |
 | cpp-httplib, zlib | http | **WinHTTP**, which `win/http.blood` already uses for the launcher: TLS, keep-alive, gzip, Windows' certificates. That also makes `windows_trust.h` needless: it teaches OpenSSL Windows' roots |
 | wepoll | host_net | `WSAPoll` over the sockets of one epoll, at most 128, and a loopback pair to wake it |
-| miniupnpc | net_upnp | stays, behind the glue (`host/ported_net/pc.cpp`): see "Not to be ported" |
+| miniupnpc | net_upnp | stays, behind the glue (`host/ported_net/router.cpp`): see "Not to be ported" |
 | Boost, fmt, nlohmann, magic_enum | everywhere | not needed |
 
 Blood's own `tls` speaks TLS 1.3 only and `http` stands on it; what the community server speaks is not known here, and
@@ -214,11 +216,12 @@ WinHTTP takes both. `BB_HOST_ROUTES` (connect to another address, keep the name)
 | HTTP | a loopback server with fixed answers: lengths, chunks, gzip, redirects, silence. `SHADPS4_HTTP_HOST_OVERRIDES_JSON` with `{"*": "http://127.0.0.1:PORT"}` sends everything there. TLS: only that a wrong certificate is refused |
 | rooms, scores | a small shadNet server in `net_tests/`, a few hundred lines: signs anybody in, keeps rooms and scores in memory. It proves that both sides agree, not that the real server would: for that compare the requests' bytes |
 | two players | `together`: two processes on 127.0.0.1 with a server for both |
-| the game | offline `game.sh` for every piece, that nothing broke. Online never yet; if so, only with the settings under "Rules" and the overrides above. What the game wants from its web server is not known here; it may end at its error message |
+| the router | `BB_UPNP_URL` names its description, so that nobody is searched for by multicast: a web server of the test's answers |
+| the game | offline `game.sh` for every piece, that nothing broke. Online never |
 
 ## The pieces
 
-**1 to 18 are done; 19 and 20 are left.** The tables stay as the record of what came from where; how a piece "meets the C++
+**1 to 19 are done; 20 is left.** The tables stay as the record of what came from where; how a piece "meets the C++
 that is left" is history.
 
 *Lines* are the whole files; *port* what is reached, less what only "A" functions need. Difficulty: 1 easy, 2 needs care,
@@ -257,16 +260,8 @@ functions and share one glue file), a Blood file or a block of variables.
 | piece | C++ files | lines | port | note | |
 |---|---|---|---|---|---|
 | **11 handler** | `np_handler`, `_friends`, `_trophy` | 1,303 | 850 | the middle of everything | 3 |
-| **19 the end** | `bbnet_glue`, settings | 1,400 | 200 | `bbnet` leaves the link; then the 47 DLLs go | 1 |
-| **20 the switch** | Blood's launcher: server, name, password, relay | new | ~400 | with the original's rules (`launcher/bbport_launcher_win.py`); after a real test by two people | 2 |
-
-Piece 19 has to give `handler.blood` the serial, the title and the ids of `npbind.dat` in Blood, take `bbnet` but the router
-out of the link, and `runtime_services_resolve`, which nobody needs. `tools/release.sh` packs
-every DLL in `out/bin`: the 47 have to be deleted there by hand, or they stay in the release. Piece 20 not before two people
-have played.
-
-By the names of the requests in `http.cpp`, ghosts and notes go over the game's web server; nobody has checked. Co-op needs
-all pieces.
+| **19 the end** | `bbnet_glue`, settings | 1,400 | 200 | `bbnet` leaves the build, and 47 DLLs the release | 1 |
+| **20 the switch** | Blood's launcher: server, name, password, relay, and `host_overrides.json` in `prep/` | new | ~400 | with the original's rules (`launcher/bbport_launcher_win.py`, `run.py`); after a real test by two people | 2 |
 
 ## Not to be ported
 
@@ -282,7 +277,7 @@ no reached one calls. Static reach is generous in three places, where the port c
 
 IPv6, Linux and macOS branches go.
 
-**UPnP stays in C++** (`net_upnp.cpp`, 300 lines, and miniupnpc), decided in piece 5. It cannot go: `BB_UPNP` is off when
+**UPnP stays in C++** (`net_upnp.cpp`, 180 lines, and miniupnpc), decided in piece 5. It cannot go: `BB_UPNP` is off when
 nothing sets it, but the original's launcher sets it to 1 (`online_upnp`), and without it a host behind a router is
 reached only through the relay or a port opened by hand. It gains nothing to move: miniupnpc is linked into `bbhost.dll`,
 so no DLL would go, and a new version could only be tested with a real router.
@@ -320,13 +315,62 @@ so no DLL would go, and a new version could only be tested with a real router.
 - Blood's `proto` refuses a message with a number of more than 64 bits, a field number of more than 29, or a field of the
   wrong kind; protobuf drops the upper bits, or keeps the field as unknown. No encoder writes such.
 
-## Seen on the way
+- The router: `BB_UPNP_URL` is new. Its C++ object is never destroyed, so its threads cannot hold up the end of the process.
+  A port that was opened is closed when the game calls `exit` or the transport stops. As in the original it stays open
+  on the router when the window is closed or the game restarts: both end the process at once. The next start asks for the
+  same port again.
 
-`_exit` runs the destructors of `bbhost.dll`'s C++ statics. `NpHandler`'s ended the process with "libc++abi: terminating"
-and code 127 once somebody had signed in, as its threads still ran. It is out of the link, and Blood's threads just end with
-the process: in `together` one player of each round ends with `_exit` in the middle of being signed in, and the code is 0.
-`net-tests` itself has the original loaded for comparison and so still ends with `TerminateProcess`. With `BB_UPNP=1` the
-router's threads are C++, and its destructor still waits for them; that end is not tried, as no test here may ask a router.
+## Trying it for real
+
+The settings are environment variables. `bb-prep.exe` hands on those it was started with, and so does the launcher, except
+that it sets `BB_ONLINE=0`: for a try, build a launcher with `1` there (`launcher/play.blood`), set the others, and start it from
+the same console. None of this has been tried.
+
+| | |
+|---|---|
+| `BB_ONLINE` | `1`: online. The patches that are cheats and the offline chalice dungeons are off then |
+| `BB_SHADNET_SERVER` | `host:port` of the shadNet server; without a port 31313. Both players need the same |
+| `BB_SHADNET_WEBAPI` | `http://host:31315`, the same server's web side |
+| `BB_SHADNET_NPID`, `BB_SHADNET_PASSWORD` | the account's name and password there. The account has to exist: only the original's launcher can make one. The password crosses the network readable, so take one that is used nowhere else, and do not put it in a file of this repository |
+| `BB_SHADNET_TOKEN` | only for a server that wants one |
+| `BB_UPNP` | `1`: the router is asked to forward the UDP port. Off when nothing sets it; the original's launcher has it on |
+| `BB_UPNP_URL` | the address of the router's description, when it does not answer to the search |
+| `BB_P2P_PORT` | another UDP port than 3658, as for a port that was opened by hand |
+| `SHADPS4_HTTP_HOST_OVERRIDES_JSON` | **needed, see below**: a file that says which server stands in for the game's own |
+| `BB_HOST_ROUTES` | `host=address,...`: the web requests to that host go to this address |
+| `BB_GPU_LOG` | `info` or `trace`: how much is logged |
+
+**The file with the servers.** The game knows only the address of its own, real server, for messages, bloodstains and its
+sign-in. The original's `run.py` writes `user\host_overrides.json` before each online start; **`bb-prep.exe` does not do that yet**, and
+without it the game asks the real one. By hand, with the community's server for `COMMUNITY`:
+
+    { "https://ss4.scej-network.jp:20443": "https://COMMUNITY",
+      "https://bb-playlog-prod.s3.amazonaws.com:443": "https://COMMUNITY:18671",
+      "https://bb-playlog-test.s3.amazonaws.com:443": "https://COMMUNITY:18671" }
+
+**Relays.** There are two. The shadNet server passes packets between players on by itself when they do not reach each other
+for 4 s: nothing to set. The original's "Russia route" is another address for the same servers: that address in
+`BB_SHADNET_SERVER` and `BB_SHADNET_WEBAPI`, and `BB_HOST_ROUTES=host=address,...` for the names the game's web requests go to
+(`relay_routes` in `launcher/bbport_launcher_win.py`).
+
+**What to look for in the log**, in this order: `Co-op: ... online play on`, `Imports: 521 of 521` or near it, `ServerInfo OK`,
+`Logged in npid=`, `Server features: matching2_enabled=true`, `P2P on UDP port`, `UPNP: mapped UDP port` if it is on; and with the other
+player `peer`, `ESTABLISHED`.
+
+## What only two real players can find out
+
+- Whether a real server takes our packets as it takes the original's: they are the same bytes in the tests, but the servers
+  in the tests are our own.
+- TLS with the community's server, and what the game makes of its answers: messages, bloodstains, summon signs. That
+  this goes over the web server is only read off the names of the requests.
+- Whether the game's own steps work: ringing the bell, finding, joining, fighting together, going home, an invader. The tests
+  call the game's functions in an order of ours.
+- Two routers: opening the port with UPnP, finding the way without it, and the server's relay. Here everything has one address.
+- Losses and delays of a real line. The streams were tested with made-up ones.
+- A long session: a dropped connection that comes back, a PC that sleeps, a server that restarts.
+- Sound between players: it goes over the same sockets, but no test sends any.
+- Blood with the original on the other side: the packets are equal, and one case of the transport's test has both, but a whole
+  session was only between two of ours.
 
 ## How these numbers were made
 
