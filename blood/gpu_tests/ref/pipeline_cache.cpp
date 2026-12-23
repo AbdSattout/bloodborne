@@ -547,7 +547,19 @@ struct Both {
         sides[side]->drop(cache[side]);
         // C++ forgets what still waits when it closes.
         if (!side) std::this_thread::sleep_for(std::chrono::seconds(2));
-        side ? BloodCacheFilesClose() : Storage::DataBase::Instance().Close();
+        if (side) return BloodCacheFilesClose();
+        // C++'s writer counts its files down without the lock (cache_storage.cpp, ProcessIO). About once in ten runs it
+        // loses one, waits for a file that never comes, and Close waits for it for ever.
+        std::atomic<bool> closed = false;
+        std::jthread watch{[&] {
+            for (u32 i = 0; i < 300 && !closed; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (closed) return;
+            std::printf("STOP: the original's cache writer hangs, a race of its own (see Both::Close): run the test again\n");
+            std::fflush(stdout);
+            TerminateProcess(GetCurrentProcess(), 3);
+        }};
+        Storage::DataBase::Instance().Close();
+        closed = true;
     }
     void DoOne(u32 side, const Draw &d, DrawIndirectParams params, const PreparedDraw *prepared = nullptr) {
         Run(side, [&] { shared->seen += d.Compute() ? Text(sides[side]->compute(cache[side])) : Text(sides[side]->graphics(cache[side], params, prepared)); });
