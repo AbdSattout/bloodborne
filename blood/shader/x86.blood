@@ -1,0 +1,111 @@
+/// The few x86-64 instructions the table walker is made of, in the bytes Xbyak chooses for them.
+namespace shader
+
+pub const RAX: u32 = 0
+pub const RCX: u32 = 1
+pub const RDX: u32 = 2
+pub const RSP: u32 = 4
+pub const RSI: u32 = 6
+pub const RDI: u32 = 7
+pub const R10: u32 = 10
+
+pub const X86_SHL: u32 = 4
+pub const X86_SHR: u32 = 5
+pub const X86_NOT: u32 = 2
+pub const X86_NEG: u32 = 3
+/// Behind 0x0f.
+pub const X86_CMOVA: u8 = 0x47
+pub const X86_CMOVB: u8 = 0x42
+pub const X86_JZ: u8 = 0x84
+/// Not behind 0x0f.
+pub const X86_JMP: u8 = 0xe9
+
+priv fn x86_u32(mut c: Vec<u8>, x: u32) { for k in 0..4u32 { c.push((x >> k * 8 & 0xff).to_u8()) } }
+/// The prefix, when a register or the size needs one.
+priv fn x86_rex(mut c: Vec<u8>, wide: bool, r: u32, index: u32, base: u32) {
+    let x = bit(wide) << 3 | r >> 3 << 2 | index >> 3 << 1 | base >> 3
+    if x != 0 { c.push((0x40 | x).to_u8()) }
+}
+priv fn x86_modrm(mut c: Vec<u8>, mode: u32, r: u32, m: u32) { c.push((mode << 6 | (r & 7) << 3 | m & 7).to_u8()) }
+priv fn x86_is_byte(x: u32) -> bool { x <= 0x7f || x >= 0xffff_ff80 }
+/// The rest of an instruction on [base + offset]; base is rsi or rdi.
+priv fn x86_memory(mut c: Vec<u8>, r: u32, base: u32, offset: u32) {
+    if offset == 0 { x86_modrm(mut c, 0, r, base) }
+    else if x86_is_byte(offset) { x86_modrm(mut c, 1, r, base); c.push((offset & 0xff).to_u8()) }
+    else { x86_modrm(mut c, 2, r, base); x86_u32(mut c, offset) }
+}
+/// The same on [base + index].
+priv fn x86_indexed(mut c: Vec<u8>, r: u32, base: u32, index: u32) {
+    x86_modrm(mut c, 0, r, RSP)
+    x86_modrm(mut c, 0, index, base)
+}
+
+// Moves
+
+pub fn x86_load(mut c: Vec<u8>, to: u32, base: u32, offset: u32) { x86_rex(mut c, false, to, 0, base); c.push(0x8b); x86_memory(mut c, to, base, offset) }
+pub fn x86_load64(mut c: Vec<u8>, to: u32, base: u32, offset: u32) { x86_rex(mut c, true, to, 0, base); c.push(0x8b); x86_memory(mut c, to, base, offset) }
+pub fn x86_load_indexed(mut c: Vec<u8>, to: u32, base: u32, index: u32) { x86_rex(mut c, false, to, index, base); c.push(0x8b); x86_indexed(mut c, to, base, index) }
+pub fn x86_load64_indexed(mut c: Vec<u8>, to: u32, base: u32, index: u32) { x86_rex(mut c, true, to, index, base); c.push(0x8b); x86_indexed(mut c, to, base, index) }
+pub fn x86_store(mut c: Vec<u8>, base: u32, offset: u32, from: u32) { x86_rex(mut c, false, from, 0, base); c.push(0x89); x86_memory(mut c, from, base, offset) }
+pub fn x86_lea64(mut c: Vec<u8>, to: u32, base: u32, offset: u32) { x86_rex(mut c, true, to, 0, base); c.push(0x8d); x86_memory(mut c, to, base, offset) }
+pub fn x86_mov_imm(mut c: Vec<u8>, to: u32, x: u32) { x86_rex(mut c, false, 0, 0, to); c.push((0xb8 | to & 7).to_u8()); x86_u32(mut c, x) }
+/// r10 becomes a constant of more than 32 bits.
+pub fn x86_mov_r10_long(mut c: Vec<u8>, x: u64) {
+    c.push(0x49)
+    c.push(0xba)
+    x86_u32(mut c, (x & 0xffff_ffff).to_u32())
+    x86_u32(mut c, (x >> 32).to_u32())
+}
+pub fn x86_push(mut c: Vec<u8>, r: u32) { x86_rex(mut c, false, 0, 0, r); c.push((0x50 | r & 7).to_u8()) }
+pub fn x86_pop(mut c: Vec<u8>, r: u32) { x86_rex(mut c, false, 0, 0, r); c.push((0x58 | r & 7).to_u8()) }
+/// add rsp, 8
+pub fn x86_drop(mut c: Vec<u8>) { for x in [0x48u8, 0x83, 0xc4, 0x08] { c.push(x) } }
+
+// Arithmetic, 32 bits
+
+/// Opcode `o` with register `r` and the register `m` where memory could be.
+pub fn x86_rm(mut c: Vec<u8>, o: u8, r: u32, m: u32) { x86_rex(mut c, false, r, 0, m); c.push(o); x86_modrm(mut c, 3, r, m) }
+/// The same behind 0x0f.
+pub fn x86_two(mut c: Vec<u8>, o: u8, r: u32, m: u32) { x86_rex(mut c, false, r, 0, m); c.push(0x0f); c.push(o); x86_modrm(mut c, 3, r, m) }
+/// `to` = `from`
+pub fn x86_mov(mut c: Vec<u8>, to: u32, from: u32) { x86_rm(mut c, 0x89, from, to) }
+/// Opcode `o` with register `r` and [rsp].
+pub fn x86_stack(mut c: Vec<u8>, o: u8, r: u32) { x86_rex(mut c, false, r, 0, 0); c.push(o); x86_modrm(mut c, 0, r, RSP); c.push(0x24) }
+pub fn x86_two_stack(mut c: Vec<u8>, o: u8, r: u32) { x86_rex(mut c, false, r, 0, 0); c.push(0x0f); c.push(o); x86_modrm(mut c, 0, r, RSP); c.push(0x24) }
+pub fn x86_and64(mut c: Vec<u8>, to: u32, from: u32) { x86_rex(mut c, true, from, 0, to); c.push(0x21); x86_modrm(mut c, 3, from, to) }
+/// Operation `ext` (0 add, 1 or, 4 and, 5 sub, 6 xor) with a constant; not for rax.
+pub fn x86_group1(mut c: Vec<u8>, ext: u32, r: u32, x: u32) {
+    x86_rm(mut c, if x86_is_byte(x) { 0x83 } else { 0x81 }, ext, r)
+    x86_imm(mut c, x)
+}
+priv fn x86_imm(mut c: Vec<u8>, x: u32) { if x86_is_byte(x) { c.push((x & 0xff).to_u8()) } else { x86_u32(mut c, x) } }
+pub fn x86_group3(mut c: Vec<u8>, ext: u32, r: u32) { x86_rm(mut c, 0xf7, ext, r) }
+pub fn x86_dec(mut c: Vec<u8>, r: u32) { x86_rm(mut c, 0xff, 1, r) }
+pub fn x86_imul_imm(mut c: Vec<u8>, r: u32, x: u32) {
+    x86_rm(mut c, if x86_is_byte(x) { 0x6b } else { 0x69 }, r, r)
+    x86_imm(mut c, x)
+}
+pub fn x86_shift(mut c: Vec<u8>, how: u32, r: u32, by: u32) {
+    x86_rm(mut c, if by == 1 { 0xd1 } else { 0xc1 }, how, r)
+    if by != 1 { c.push((by & 0xff).to_u8()) }
+}
+pub fn x86_shift_cl(mut c: Vec<u8>, how: u32, r: u32) { x86_rm(mut c, 0xd3, how, r) }
+/// shr dword [rsp], cl
+pub fn x86_shr_stack_cl(mut c: Vec<u8>) { x86_stack(mut c, 0xd3, X86_SHR) }
+
+// Flow
+
+/// A jump to where `x86_land` is called with what this returns.
+pub fn x86_jump(mut c: Vec<u8>, o: u8) -> u64 {
+    if o != X86_JMP { c.push(0x0f) }
+    c.push(o)
+    x86_u32(mut c, 0)
+    c.len()
+}
+pub fn x86_land(mut c: Vec<u8>, from: u64) {
+    let by = (c.len() - from).to_u32()
+    for k in 0..4u32 { c[from - 4 + k.to_u64()] = (by >> k * 8 & 0xff).to_u8() }
+}
+/// ecx zeros at rdi, with eax 0
+pub fn x86_rep_stosd(mut c: Vec<u8>) { c.push(0xf3); c.push(0xab) }
+pub fn x86_ret(mut c: Vec<u8>) { c.push(0xc3) }
