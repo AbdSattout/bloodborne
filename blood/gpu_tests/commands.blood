@@ -1,0 +1,773 @@
+/// Command queues and draw preparation: random command buffers for all queues at once, with fences, waits across
+/// queues, nested buffers, the constant engine and garbage, through both, each with a rasterizer that only notes what it
+/// is asked for (ref/commands.cpp). The notes, the registers and the memory must be equal. Then the times.
+///
+/// BB_TEST_STREAMS=folder: also recorded buffers, *.bin, one after the other. BB_TEST_ONLY=times.
+namespace gpu_tests
+
+// The memory the streams write to, at the same address for both sides: semaphores have 40 bits, and `main` reserves the
+// guest's space from 0x10_0000_0000 on.
+const CT: u64 = 0x4_1000_0000
+const CT_BYTES: u64 = 0x100_0000
+/// Labels, 8 for each queue; semaphores; fences with the time; words the waits do not look at; read places of the rings.
+const CT_LABELS: u64 = CT
+const CT_SEMAPHORES: u64 = CT + 0x2000
+const CT_CLOCKS: u64 = CT + 0xb000
+const CT_SCRATCH: u64 = CT + 0xc000
+const CT_READS: u64 = CT + 0x1_0000
+const CT_ZERO: u64 = CT + 0x1_1000
+const CT_STREAMS: u64 = CT + 0x10_0000
+
+priv struct Doors {
+    open: u64, close: u64, label: u64, hold: u64, submit: u64, ring: u64, submit_compute: u64, frame_done: u64,
+    command: u64, go: u64, wait: u64, wait_idle: u64, show: u64, set: u64, get: u64,
+}
+priv fn commands_doors(t: Test, side: str) -> Doors needs { Os, std.Unsafe } {
+    Doors {
+        open: t.original("${side}_commands_open"), close: t.original("${side}_commands_close"), label: t.original("${side}_commands_label"),
+        hold: t.original("${side}_commands_hold"), submit: t.original("${side}_commands_submit"), ring: t.original("${side}_commands_ring"),
+        submit_compute: t.original("${side}_commands_submit_compute"), frame_done: t.original("${side}_commands_frame_done"),
+        command: t.original("${side}_commands_command"), go: t.original("${side}_commands_go"), wait: t.original("${side}_commands_wait"),
+        wait_idle: t.original("${side}_commands_wait_idle"), show: t.original("${side}_commands_show"), set: t.original("${side}_commands_set"),
+        get: t.original("${side}_commands_get"),
+    }
+}
+@inline priv fn door(f: u64, a: u64, b: u64, c: u64, d: u64) -> u64 needs { Os } { Ref.call(f, a, b, c, d, 0) }
+
+// ---- streams ----
+
+priv struct Submit { queue: u32, at: u64, words: u32, constants: u64, constant_words: u32 }
+/// A queue's stream so far: where its open submission starts, and the nested buffers it is in.
+priv struct Queue { id: u32, s: Stream, start: u64, up: Vec<Stream>, value: u64, constants: u64, constant_words: u32 }
+priv struct Maker { r: Random, room: u64, queues: Vec<Queue>, submits: Vec<Submit>, semaphores: u64, waits: bool }
+
+@overflow(wrap) priv fn Maker.space(mut m: Maker, bytes: u64) -> u64 { let at = m.room; m.room += (bytes + 63) & 0xffff_ffff_ffff_ffc0; at }
+
+priv fn Stream.address(mut s: Stream, at: u64) needs { std.Unsafe } { s.push((at & 0xffff_ffff).to_u32()); s.push((at >> 32).to_u32()) }
+@overflow(wrap) priv fn Stream.nop(mut s: Stream, n: u32, mut r: Random) needs { std.Unsafe } {
+    s.push(header(gpu.OP_NOP, n))
+    for _ in 0..n { s.push(r.next() & 0x0fff_ffff) }
+}
+priv fn scratch(mut r: Random) -> u64 { CT_SCRATCH + r.below(0x380).to_u64() * 8 }
+
+/// Registers of all kinds, as a buffer of the game may set them.
+@overflow(wrap) priv fn some_registers(mut s: Stream, mut r: Random) needs { std.Unsafe } {
+    match r.below(11) {
+        0 | 1 | 2 => set_packet(mut s, mut r, gpu.OP_SET_CONTEXT_REG, 0x300, 12),
+        3 | 4 => set_packet(mut s, mut r, gpu.OP_SET_SH_REG, 0x1c0, 16),
+        5 => {
+            // The compute program, up to its end.
+            let n = 1 + r.below(16)
+            s.push(header(gpu.OP_SET_SH_REG, n + 1))
+            s.push(0x200 + r.below(0x50 - n + 1))
+            for _ in 0..n { s.push(r.next()) }
+        }
+        6 => set_packet(mut s, mut r, gpu.OP_SET_UCONFIG_REG, 0xf00, 8),
+        7 => set_packet(mut s, mut r, gpu.OP_SET_CONFIG_REG, 0xa00, 8),
+        8 => {
+            // A render target, with its size in the NOP behind it or without.
+            let count = [0xeu32, 0xd, 0xb, 3][r.below(4).to_u64()]
+            s.push(header(gpu.OP_SET_CONTEXT_REG, count + 1))
+            s.push(0x318 + r.below(8) * 15)
+            for _ in 0..count { s.push(r.next()) }
+            if count > 3 { s.push(0xc000_1000); s.push(r.next() & 0x0fff_ffff) }
+        }
+        9 => {
+            s.push(header(gpu.OP_SET_CONTEXT_REG, 5))
+            s.push(0x31f + r.below(8) * 15)
+            for _ in 0u32..4 { s.push(r.next()) }
+            s.push(0xc000_1000)
+            s.push(r.next() & 0x0fff_ffff)
+        }
+        _ => {
+            let count = if r.below(2) == 0 { 8 } else { 2 }
+            s.push(header(gpu.OP_SET_CONTEXT_REG, count + 1))
+            s.push(0x10)
+            for _ in 0..count { s.push(r.next()) }
+            if count == 8 {
+                s.nop(11, mut r)
+                s.push(0xc000_1000)
+                s.push(r.next() & 0x0fff_ffff)
+            }
+        }
+    }
+}
+
+@overflow(wrap) priv fn dma_packet(mut s: Stream, mut r: Random) needs { std.Unsafe } {
+    let from = r.below(4)
+    let to = [0u32, 1, 3][r.below(3).to_u64()]
+    if from == 1 && to == 1 { to = 0 }
+    s.push(header(gpu.OP_DMA_DATA, 6))
+    s.push(to << 20 | from << 29 | r.next() & 0x800f_ffff)
+    s.push(r.next())
+    s.push(r.below(0x100))
+    s.push(if r.below(8) == 0 { 0x3022c } else { r.next() })
+    s.push(r.below(0x100))
+    s.push(r.next() & 0xf7ff_ffff)
+}
+
+/// An end-of-pipe event to `at` with `value`.
+priv fn eop_packet(mut s: Stream, at: u64, how: u32, value: u64, mut r: Random) needs { std.Unsafe } {
+    let interrupt = if how == 0 { r.below(3) } else { r.below(2) * 2 }
+    s.push(header(gpu.OP_EVENT_WRITE_EOP, 5))
+    s.push(0x504)
+    s.push((at & 0xffff_ffff).to_u32())
+    s.push((at >> 32).to_u32() & 0xffff | interrupt << 24 | how << 29)
+    s.push((value & 0xffff_ffff).to_u32())
+    s.push((value >> 32).to_u32())
+}
+priv fn write_packet(mut s: Stream, at: u64, words: u32, value: u64, mut r: Random) needs { std.Unsafe } {
+    s.push(header(gpu.OP_WRITE_DATA, 3 + words))
+    s.push(if r.below(2) == 0 { 0x200 } else { 0x500 })
+    s.address(at)
+    for i in 0..words { s.push(if i == 0 { (value & 0xffff_ffff).to_u32() } else if i == 1 { (value >> 32).to_u32() } else { r.next() }) }
+}
+/// WaitRegMem that memory at `at` is `value`, or more.
+priv fn wait_packet(mut s: Stream, at: u64, function: u32, value: u32, mask: u32) needs { std.Unsafe } {
+    s.push(header(gpu.OP_WAIT_REG_MEM, 6))
+    s.push(function | 0x10)
+    s.address(at)
+    s.push(value)
+    s.push(mask)
+    s.push(10)
+}
+
+/// The queue `q` writes a new value to one of its labels.
+priv fn Maker.signal(mut m: Maker, q: u64) needs { std.Unsafe } {
+    m.queues[q].value += 1
+    let value = m.queues[q].value
+    let id = m.queues[q].id
+    let at = CT_LABELS + (id.to_u64() * 8 + m.r.below(8).to_u64()) * 8
+    let how = m.r.below(4)
+    let s = m.queues[q].s
+    if how == 0 { write_packet(mut s, at, 1 + m.r.below(2), value, mut m.r) }
+    else if id == 0 && how == 1 {
+        s.push(header(gpu.OP_EVENT_WRITE_EOS, 4))
+        s.push(0x52f)
+        s.push((at & 0xffff_ffff).to_u32())
+        s.push((at >> 32).to_u32() | 2 << 29)
+        s.push(value.to_u32())
+    } else if id == 0 { eop_packet(mut s, at, 1 + m.r.below(2), value, mut m.r) }
+    else {
+        s.push(header(gpu.OP_RELEASE_MEM, 6))
+        s.push(0x504)
+        s.push((1 + m.r.below(2)) << 29 | [0u32, 2, 3][m.r.below(3).to_u64()] << 24)
+        s.address(at)
+        s.push(value.to_u32())
+        s.push(0)
+    }
+    m.queues[q].s = s
+}
+
+/// `q` waits for what another queue, or itself, has been told to write before.
+priv fn Maker.wait(mut m: Maker, q: u64) needs { std.Unsafe } {
+    let other = m.r.below(m.queues.len().to_u32()).to_u64()
+    let from = m.queues[other].value
+    let s = m.queues[q].s
+    if from == 0 || m.r.below(5) == 0 {
+        // Or for what is there already: any memory, or a register.
+        wait_packet(mut s, CT_LABELS, [0u32, 5, 2][m.r.below(3).to_u64()], if m.r.below(2) == 0 { 0 } else { 0 }, 0)
+    } else {
+        // One of its labels has the latest value; a sum of them all cannot be asked for, so it is written once more.
+        let at = CT_LABELS + (m.queues[other].id.to_u64() * 8 + m.r.below(8).to_u64()) * 8
+        m.queues[other].value += 1
+        let value = m.queues[other].value
+        let o = if other == q { s } else { m.queues[other].s }
+        if m.queues[other].id == 0 && m.r.below(3) != 0 { eop_packet(mut o, at, 1 + m.r.below(2), value, mut m.r) } else { write_packet(mut o, at, 1 + m.r.below(2), value, mut m.r) }
+        if other == q { s = o } else { m.queues[other].s = o }
+        match m.r.below(3) {
+            0 => wait_packet(mut s, at, 5, value.to_u32(), 0xffff_ffff),
+            1 => wait_packet(mut s, at, 6, value.to_u32() - 1, 0xffff_ffff),
+            _ => wait_packet(mut s, at, if other == q { 3 } else { 5 }, value.to_u32(), 0xffff_ffff),
+        }
+    }
+    m.queues[q].s = s
+}
+
+@overflow(wrap) priv fn Maker.semaphore(mut m: Maker, q: u64) needs { std.Unsafe } {
+    if m.semaphores >= 0x1000 { return }
+    let at = CT_SEMAPHORES + m.semaphores * 8
+    m.semaphores += 1
+    let from = m.r.below(m.queues.len().to_u32()).to_u64()
+    m.queues[from].s.push(header(gpu.OP_MEM_SEMAPHORE, 2))
+    m.queues[from].s.push((at & 0xffff_ffff).to_u32())
+    m.queues[from].s.push((at >> 32).to_u32() | m.r.below(2) << 20 | 6 << 29)
+    m.queues[q].s.push(header(gpu.OP_MEM_SEMAPHORE, 2))
+    m.queues[q].s.push((at & 0xffff_ffff).to_u32())
+    m.queues[q].s.push((at >> 32).to_u32() | 7 << 29)
+}
+
+/// A packet for the graphics queue that waits for nothing.
+@overflow(wrap) priv fn Maker.graphics(mut m: Maker, mut s: Stream) needs { std.Unsafe } {
+    let r = m.r
+    match r.below(30) {
+        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => some_registers(mut s, mut r),
+        8 => s.nop(1 + r.below(20), mut r),
+        9 => s.push(2u32 << 30),
+        10 => { s.push(header(gpu.OP_DRAW_INDEX_2, 5)); for _ in 0u32..5 { s.push(r.next()) } }
+        11 => { s.push(header(gpu.OP_DRAW_INDEX_OFFSET_2, 4)); for _ in 0u32..4 { s.push(r.next()) } }
+        12 => { s.push(header(gpu.OP_DRAW_INDEX_AUTO, 2)); s.push(r.next()); s.push(r.next()) }
+        13 => {
+            let ops = [gpu.OP_DRAW_INDIRECT, gpu.OP_DRAW_INDIRECT_MULTI, gpu.OP_DRAW_INDEX_INDIRECT, gpu.OP_DRAW_INDEX_INDIRECT_MULTI, gpu.OP_DRAW_INDEX_INDIRECT_COUNT_MULTI]
+            let words = [4u32, 6, 4, 6, 9]
+            let i = r.below(5).to_u64()
+            s.push(header(ops[i], words[i]))
+            for _ in 0..words[i] { s.push(r.next()) }
+        }
+        14 => { s.push(header(gpu.OP_SET_BASE, 3)); s.push(1); s.push(r.next()); s.push(r.next()) }
+        15 => { s.push(header(gpu.OP_DISPATCH_DIRECT, 4)); for _ in 0u32..4 { s.push(r.next()) } }
+        16 => { s.push(header(gpu.OP_DISPATCH_INDIRECT, 2)); s.push(r.next()); s.push(r.next()) }
+        17 => dma_packet(mut s, mut r),
+        18 => {
+            // An occlusion counter, the stream-out flush, or an event that does nothing.
+            match r.below(3) {
+                0 => { s.push(header(gpu.OP_EVENT_WRITE, 3)); s.push(0x139); s.address(scratch(mut r)) }
+                1 => { s.push(header(gpu.OP_EVENT_WRITE, 1)); s.push(31) }
+                _ => { s.push(header(gpu.OP_EVENT_WRITE, 1)); s.push(r.below(56) | r.below(8) << 8) }
+            }
+        }
+        19 => {
+            let how = r.below(5)
+            eop_packet(mut s, if how >= 3 { CT_CLOCKS + r.below(0x100).to_u64() * 8 } else { scratch(mut r) }, how, r.next().to_u64() << 32 | r.next().to_u64(), mut r)
+        }
+        20 => {
+            let at = scratch(mut r)
+            s.push(header(gpu.OP_EVENT_WRITE_EOS, 4))
+            s.push(0x52f)
+            s.push((at & 0xffff_ffff).to_u32())
+            s.push((at >> 32).to_u32() | (1 + r.below(2)) << 29)
+            s.push(0x1_0000 | r.below(0x400))
+        }
+        21 => write_packet(mut s, scratch(mut r), 1 + r.below(24), r.next().to_u64(), mut r),
+        22 => {
+            let n = 1 + r.below(3)
+            s.push(header(gpu.OP_NOP, n))
+            s.push(0x6875_0776)
+            for _ in 1..n { s.push(0) }
+        }
+        23 => {
+            // Markers of a capture: pushed with a text, or with a color too, and popped.
+            let what = r.below(3)
+            s.push(header(gpu.OP_NOP, 8))
+            s.push([0x6875_0001u32, 0x6875_000e, 0x6875_0002][what.to_u64()])
+            for _ in 0u32..7 { s.push(0x4142_4344 + r.below(5)) }
+        }
+        24 => {
+            let ops = [gpu.OP_CONTEXT_CONTROL, gpu.OP_ACQUIRE_MEM, gpu.OP_PFP_SYNC_ME, gpu.OP_INDEX_TYPE, gpu.OP_NUM_INSTANCES, gpu.OP_INDEX_BASE, gpu.OP_INDEX_BUFFER_SIZE]
+            s.push(header(ops[r.below(7).to_u64()], 6))
+            for _ in 0u32..6 { s.push(r.next()) }
+        }
+        25 => { s.push(header(gpu.OP_INCREMENT_DE_COUNTER, 1)); s.push(0) }
+        26 => { s.push(header(gpu.OP_WAIT_ON_CE_COUNTER, 1)); s.push(1) }
+        27 => {
+            // Over a few packets when the byte is 0.
+            let from = s.words
+            s.push(header(gpu.OP_COND_EXEC, 3))
+            s.address(CT_ZERO + r.below(2).to_u64() * 4)
+            s.push(0)
+            let first = s.words
+            for _ in 0..r.below(3) { s.nop(1 + r.below(6), mut r) }
+            if r.below(3) == 0 { set_packet(mut s, mut r, gpu.OP_SET_CONTEXT_REG, 0x300, 4) }
+            guest.w32(s.at + (from.to_u64() + 3) * 4, s.words - first | r.next() & 0xffff_c000)
+        }
+        28 => { if r.below(6) == 0 { s.push(header(gpu.OP_CLEAR_STATE, 1)); s.push(0) } }
+        _ => { s.push(header(gpu.OP_REWIND, 1)); s.push(0x8000_0000 | r.next()) }
+    }
+    m.r = r
+}
+/// The same for a compute queue. `start`: of the submission it will be in.
+@overflow(wrap) priv fn Maker.compute(mut m: Maker, mut s: Stream) needs { std.Unsafe } {
+    let r = m.r
+    match r.below(16) {
+        0 | 1 => s.nop(1 + r.below(20), mut r),
+        2 => {
+            // Near the end of a buffer it would be taken for a packet that goes on in the next one.
+            s.push(2u32 << 30 | r.below(4) << 16)
+            s.nop(4, mut r)
+        }
+        3 => dma_packet(mut s, mut r),
+        4 | 5 => {
+            let n = 1 + r.below(16)
+            s.push(header(gpu.OP_SET_SH_REG, n + 1))
+            s.push(0x200 + r.below(0x50 - n + 1))
+            for _ in 0..n { s.push(r.next()) }
+        }
+        6 => set_packet(mut s, mut r, gpu.OP_SET_SH_REG, 0x1c0, 8),
+        7 | 8 => { s.push(header(gpu.OP_DISPATCH_DIRECT, 4)); for _ in 0u32..4 { s.push(r.next()) } }
+        9 => { s.push(header(gpu.OP_DISPATCH_INDIRECT, 3)); for _ in 0u32..3 { s.push(r.next()) } }
+        10 => write_packet(mut s, scratch(mut r), 1 + r.below(24), r.next().to_u64(), mut r),
+        11 => {
+            let how = 1 + r.below(5)
+            let at = if how == 3 || how == 4 { CT_CLOCKS + r.below(0x100).to_u64() * 8 } else { scratch(mut r) }
+            s.push(header(gpu.OP_RELEASE_MEM, 6))
+            s.push(0x504)
+            s.push(how << 29 | [0u32, 2, 3][r.below(3).to_u64()] << 24)
+            s.address(at)
+            s.push(r.next())
+            s.push(r.next())
+        }
+        12 => { s.push(header(gpu.OP_REWIND, 1)); s.push(0x8000_0000) }
+        13 => {
+            // A dispatch whose sizes the DMA before it would write.
+            let far = r.below(3) * 7
+            let to = s.at + (s.words + 7 + far).to_u64() * 4 + 4
+            s.push(header(gpu.OP_DMA_DATA, 6))
+            s.push(if r.below(2) == 0 { 0 } else { 3u32 << 29 | 3 << 20 })
+            s.address(scratch(mut r))
+            s.address(to)
+            s.push(if r.below(6) == 0 { 8 } else { 12 })
+            for _ in 0..far / 7 { s.nop(6, mut r) }
+            s.push(header(gpu.OP_DISPATCH_DIRECT, 4))
+            for _ in 0u32..4 { s.push(r.next()) }
+        }
+        14 => { s.push(header(gpu.OP_ACQUIRE_MEM, 6)); for _ in 0u32..6 { s.push(r.next()) } }
+        _ => { s.push(header(gpu.OP_EVENT_WRITE, 1)); s.push(r.next()) }
+    }
+    m.r = r
+}
+
+/// The constant engine's half of a submission, 0 for none.
+@overflow(wrap) priv fn Maker.constant_engine(mut m: Maker, q: u64) needs { std.Unsafe } {
+    m.queues[q].constant_words = 0
+    if m.r.below(3) == 0 { return }
+    let r = Random.new(m.r.next().to_u64())
+    let s = Stream { at: m.space(0x2000), words: 0 }
+    let start = s
+    let outer: Vec<Stream> = []
+    for _ in 0..3 + r.below(30) {
+        match r.below(9) {
+            0 => s.nop(1 + r.below(5), mut r),
+            1 | 2 => {
+                let n = 1 + r.below(16)
+                s.push(header(gpu.OP_WRITE_CONST_RAM, n + 1))
+                s.push(r.below(0xbf00))
+                for _ in 0..n { s.push(r.next()) }
+            }
+            3 | 4 => {
+                s.push(header(gpu.OP_DUMP_CONST_RAM, 4))
+                s.push(r.below(0xbf00))
+                s.push(1 + r.below(16))
+                s.address(scratch(mut r))
+            }
+            5 => { s.push(header(gpu.OP_INCREMENT_CE_COUNTER, 1)); s.push(0) }
+            6 => { s.push(header(gpu.OP_WAIT_ON_DE_COUNTER_DIFF, 1)); s.push(1 + r.below(3)) }
+            7 => {
+                if outer.len() < 2 && m.room < CT + CT_BYTES - 0x10_0000 {
+                    outer.push(s)
+                    s = Stream { at: m.space(0x2000), words: 0 }
+                }
+            }
+            _ => { if outer.len() != 0 { constants_close(mut s, mut outer) } }
+        }
+    }
+    while outer.len() != 0 { constants_close(mut s, mut outer) }
+    m.queues[q].constants = start.at
+    m.queues[q].constant_words = s.words
+}
+priv fn constants_close(mut s: Stream, mut outer: Vec<Stream>) needs { std.Unsafe } {
+    let inner = s
+    s = outer.pop() ?? inner
+    s.push(header(gpu.OP_INDIRECT_BUFFER_CONST, 3))
+    s.address(inner.at)
+    s.push(inner.words)
+}
+
+/// Ends the submission `q` is in and starts the next.
+@overflow(wrap) priv fn Maker.submit(mut m: Maker, q: u64) needs { std.Unsafe } {
+    while m.queues[q].up.len() != 0 { m.leave(q) }
+    let s = m.queues[q].s
+    let words = s.words - ((m.queues[q].start - s.at) / 4).to_u32()
+    if words == 0 { return }
+    let id = m.queues[q].id
+    m.submits.push(Submit { queue: id, at: m.queues[q].start, words: words, constants: m.queues[q].constants, constant_words: if id == 0 { m.queues[q].constant_words } else { 0 } })
+    m.queues[q].start = s.at + s.words.to_u64() * 4
+    if id == 0 { m.constant_engine(q) }
+}
+
+/// Goes into a nested buffer, and out of it.
+priv fn Maker.enter(mut m: Maker, q: u64) needs { std.Unsafe } {
+    if m.queues[q].up.len() >= 3 || m.room > CT + CT_BYTES - 0x20_0000 { return }
+    m.queues[q].up.push(Stream { at: m.queues[q].s.at, words: m.queues[q].s.words })
+    m.queues[q].s = Stream { at: m.space(0x8000), words: 0 }
+}
+priv fn Maker.leave(mut m: Maker, q: u64) needs { std.Unsafe } {
+    let inner = m.queues[q].s
+    let s = m.queues[q].up.pop() ?? inner
+    s.push(header(gpu.OP_INDIRECT_BUFFER, 3))
+    s.address(inner.at)
+    s.push(inner.words | 1 << 24)
+    m.queues[q].s = s
+}
+
+/// All queues at once: `packets` in the order in which they could be run one after the other.
+@overflow(wrap) priv fn make_streams(seed: u64, queues: u32, packets: u32, waits: bool) -> Maker needs { Os, std.Unsafe } {
+    let m = Maker { r: Random.new(seed), room: CT_STREAMS, queues: [], submits: [], semaphores: 0, waits: waits }
+    let r = Random.new(seed ^ 0x1234_5678)
+    let used: Vec<u32> = [0]
+    while used.len().to_u32() < queues {
+        let id = 1 + r.below(56)
+        let new = true
+        for u in used { if u == id { new = false } }
+        if new { used.push(id) }
+    }
+    for id in used {
+        let at = m.space(0x4_0000)
+        m.queues.push(Queue { id: id, s: Stream { at: at, words: 0 }, start: at, up: [], value: 0, constants: 0, constant_words: 0 })
+    }
+    m.constant_engine(0)
+    for _ in 0..packets {
+        let q = if m.r.below(2) == 0 { 0u64 } else { m.r.below(queues).to_u64() }
+        // Nested buffers have room for less.
+        if m.queues[q].up.len() != 0 && m.queues[q].s.words > 0x1c00 { m.leave(q) }
+        if m.queues[q].s.words > 0xf000 { continue }
+        match m.r.below(40) {
+            0 | 1 => m.signal(q),
+            2 | 3 => { if waits { m.wait(q) } }
+            4 => { if waits { m.semaphore(q) } }
+            5 => m.enter(q),
+            6 | 7 => { if m.queues[q].up.len() != 0 { m.leave(q) } }
+            8 => m.submit(q),
+            9 => {
+                // A packet that goes on in the next submission.
+                if q != 0 && m.queues[q].up.len() == 0 {
+                    let s = m.queues[q].s
+                    let from = s.words
+                    s.nop(4 + m.r.below(30), mut m.r)
+                    if m.r.below(2) == 0 { from = s.words; write_packet(mut s, scratch(mut m.r), 1 + m.r.below(24), 5, mut m.r) }
+                    let cut = from + 1 + m.r.below(s.words - from - 1)
+                    let all = s.words
+                    m.queues[q].s.words = cut
+                    m.submit(q)
+                    m.queues[q].s.words = all
+                }
+            }
+            10 => {
+                // A rewind that is let on by a queue before it.
+                let other = m.r.below(queues).to_u64()
+                if waits && q != 0 && other != q {
+                    let s = m.queues[q].s
+                    let o = m.queues[other].s
+                    write_packet(mut o, s.at + s.words.to_u64() * 4 + 4, 1, 0x8000_0000, mut m.r)
+                    m.queues[other].s = o
+                    m.queues[q].s.push(header(gpu.OP_REWIND, 1))
+                    m.queues[q].s.push(0)
+                }
+            }
+            _ => {
+                let s = m.queues[q].s
+                if m.queues[q].id == 0 { m.graphics(mut s) } else { m.compute(mut s) }
+                m.queues[q].s = s
+            }
+        }
+    }
+    for q in 0..m.queues.len() { m.submit(q) }
+    m
+}
+
+// ---- one run ----
+
+const RUN_MODES: u64 = 3
+/// What a side leaves behind: its notes, registers and a few numbers.
+priv struct Left { done: u64, notes: Vec<u64>, numbers: Vec<u64>, regs: u64, memory: u64 }
+
+/// The packets of a buffer, for looking at one that fails.
+@overflow(wrap) priv fn say_packets(s: Submit, name: str) needs { Os, std.Unsafe } {
+    guest.say("$name ${std.text.fmt_hex_u64(s.at, 1)} ${s.words}")
+    let at = s.at
+    let end = at + s.words.to_u64() * 4
+    while at < end {
+        let h = guest.r32(at)
+        let n = if h >> 30 == 3 { gpu.pm4_words(h) } else { 0 }
+        let text = "  +${std.text.fmt_hex_u64(at - s.at, 1)} ${std.text.fmt_hex_u64(((h >> 8) & 0xff).to_u64(), 1)}:"
+        for i in 0..std.num.min(n, 6) { text.push(" ${std.text.fmt_hex_u64(guest.r32(at + 4 + i.to_u64() * 4).to_u64(), 1)}") }
+        guest.say(text)
+        if (h >> 8) & 0xff == gpu.OP_INDIRECT_BUFFER && n == 3 { say_packets(Submit { queue: s.queue, at: guest.r64(at + 4) & 0xffff_ffff_ffff, words: guest.r32(at + 12) & 0xf_ffff, constants: 0, constant_words: 0 }, "$name+") }
+        at += 4 + n.to_u64() * 4
+    }
+}
+
+priv fn run_streams(d: Doors, m: Maker, before: u64, mode: u64, workers: u64, checking: u64, regs: u64, memory: u64) -> Left needs { Os, std.Unsafe } {
+    let _ = guest.Kernel.copy(CT, before, CT_BYTES)
+    let _ = door(d.open, workers, mode, CT_CLOCKS, 0)
+    let _ = door(d.set, 1, checking, 0, 0)
+    // Submitting to a ring is for the queue with its number, as the driver maps them.
+    for q in 0u64..56 { let _ = door(d.ring, CT, CT_READS + q * 4, 0x1_0000, 0x10 + q) }
+    let _ = door(d.hold, 0, 0, 0, 0)
+    for s in m.submits {
+        if s.queue == 0 { let _ = door(d.submit, s.at, s.words.to_u64(), s.constants, s.constant_words.to_u64()) }
+        else { let _ = door(d.submit_compute, s.queue.to_u64(), s.at, s.words.to_u64(), 0) }
+    }
+    let _ = door(d.command, 5, 0, 0, 0)
+    if m.room & 64 != 0 { let _ = door(d.frame_done, 0, 0, 0, 0) }
+    let _ = door(d.go, 0, 0, 0, 0)
+    let done = door(d.wait, 5_000, 0, 0, 0)
+    if done == 0 {
+        for s in m.submits { say_packets(s, "q${s.queue}") }
+        guest.say(gpu.commands_report()); guest.halt("a side does not finish") }
+    let at = door(d.get, 0, 0, 0, 0)
+    let notes: Vec<u64> = [guest.r64(at + i * 8) for i in 0..door(d.get, 1, 0, 0, 0)]
+    let numbers: Vec<u64> = [door(d.get, i, 0, 0, 0) for i in 3u64..15]
+    let _ = guest.Kernel.copy(regs, door(d.get, 2, 0, 0, 0), FILE)
+    let _ = guest.Kernel.copy(memory, CT, CT_BYTES)
+    // Times are what they are.
+    let _ = guest.Kernel.fill(memory + CT_CLOCKS - CT, 0, 0x1000)
+    // With a second thread that writes fences, the last of two writes to one word is not always the same.
+    if mode & 3 == 2 { let _ = guest.Kernel.fill(memory + CT_SCRATCH - CT, 0, 0x4000) }
+    let _ = door(d.close, 0, 0, 0, 0)
+    Left { done: done, notes: notes, numbers: numbers, regs: regs, memory: memory }
+}
+
+/// Compares what both left. Notes only when the order of the calls does not depend on threads.
+priv fn compare_runs(mut t: Test, name: str, ours: Left, theirs: Left, notes: bool) needs { Os, std.Unsafe } {
+    if notes {
+        t.same("$name: notes", ours.notes.len(), theirs.notes.len())
+        let n = std.num.min(ours.notes.len(), theirs.notes.len())
+        let i: u64 = 0
+        while i < n && ours.notes[i] == theirs.notes[i] { i += 1 }
+        t.same("$name: first note that differs", i, n)
+        if i < n {
+            for k in (if i > 12 { i - 12 } else { 0 })..std.num.min(i + 6, n) { guest.say("    $k: ${std.text.fmt_hex_u64(ours.notes[k], 1)}  ${std.text.fmt_hex_u64(theirs.notes[k], 1)}") }
+        }
+        t.checks += n
+    }
+    // Between two threads: which queue's registers count first, and which draws saw what.
+    for i in 0..ours.numbers.len() { if notes || i != 0 && i != 2 { t.same("$name: number ${i + 3}", ours.numbers[i], theirs.numbers[i]) } }
+    if notes { t.same("$name: first register that differs", first_difference(ours.regs, theirs.regs, FILE / 8), FILE / 8) }
+    t.same("$name: first of the memory that differs", first_difference(ours.memory, theirs.memory, CT_BYTES / 8), CT_BYTES / 8)
+}
+
+/// The memory before a run: streams, and the two bytes CondExec reads.
+priv fn commands_ready(before: u64) needs { Os, std.Unsafe } {
+    guest.w32(CT_ZERO + 4, 1)
+    let _ = guest.Kernel.copy(before, CT, CT_BYTES)
+}
+
+/// Any word, except for packets that would do harm: only unknown ones.
+@overflow(wrap) priv fn garbage(mut r: Random) -> u32 {
+    let v = r.next()
+    if v >> 30 != 3 { v } else { v & 0xffff_00ff | [0x99u32, 0x01, 0x36, 0xff, 0x10][r.below(5).to_u64()] << 8 }
+}
+
+priv fn commands_garbage(mut t: Test, ours: Doors, theirs: Doors, before: u64, regs: u64, memory: u64) needs { Os, std.Unsafe } {
+    let r = Random.new(99)
+    for round in 0u64..300 {
+        // Read where the game has them, or as copies.
+        let in_place = round % 2 == 1
+        let how: u64 = 1 | 16 | if in_place { 32 } else { 0 }
+        let _ = guest.Kernel.fill(CT, 0, 0x40_0000)
+        let m = Maker { r: Random.new(1000 + round), room: CT_STREAMS, queues: [], submits: [], semaphores: 0, waits: false }
+        let at = m.space(0x4_0000)
+        m.queues.push(Queue { id: 0, s: Stream { at: at, words: 0 }, start: at, up: [], value: 0, constants: 0, constant_words: 0 })
+        for _ in 0u32..1 + r.below(4) {
+            m.constant_engine(0)
+            // Garbage in the constants too, where a packet begins.
+            if r.below(3) == 0 {
+                let at = m.queues[0].constants
+                let end = at + m.queues[0].constant_words.to_u64() * 4
+                for _ in 0u32..r.below(6) { if at < end { at += gpu.pm4_words(guest.r32(at)).to_u64() * 4 + 4 } }
+                if at < end { guest.w32(at, garbage(mut r)) }
+            }
+            let s = m.queues[0].s
+            for _ in 0u32..r.below(40) { m.graphics(mut s) }
+            match if in_place { r.below(5) } else { r.below(4) } {
+                // Registers longer than the buffer: what lies behind it.
+                4 => { s.push(0xc000_0000 | (0x1000 + r.below(0x2fff)) << 16 | gpu.OP_SET_SH_REG << 8); s.push(r.below(0x1c0)) }
+                0 => s.push(r.next() & 0x3fff_ffff),
+                1 => s.push(0xc000_0000 | r.next() & 0x3fff_0000 | [0u32, 0x99, 0x36, 0xff][r.below(4).to_u64()] << 8),
+                2 => s.push(0xffff_1000),
+                _ => s.push(1u32 << 30),
+            }
+            for _ in 0u32..r.below(100) { s.push(garbage(mut r)) }
+            if r.below(2) == 0 {
+                // The end of a buffer that flips.
+                write_packet(mut s, CT_LABELS + 8, 1, round, mut r)
+                s.push(header(gpu.OP_NOP, 1))
+                s.push(0x6875_0776)
+                s.nop(56, mut r)
+            }
+            m.queues[0].s = s
+            m.submit(0)
+        }
+        commands_ready(before)
+        let a = run_streams(ours, m, before, how, 0, 0, regs, memory)
+        let b = run_streams(theirs, m, before, how, 0, 0, regs + FILE, memory + CT_BYTES)
+        compare_runs(mut t, "garbage $round", a, b, true)
+    }
+}
+
+/// A buffer that waits for the picture to be shown, while nothing else is submitted.
+priv fn commands_display(mut t: Test, d: Doors, side: str) needs { Os, std.Unsafe } {
+    let _ = door(d.open, 0, 0, CT_CLOCKS, 0)
+    for round in 1u64..6 {
+        let s = Stream { at: CT_STREAMS, words: 0 }
+        wait_packet(mut s, door(d.label, round, 0, 0, 0), 3, round.to_u32(), 0xffff_ffff)
+        write_packet(mut s, CT_LABELS, 1, round, mut Random.new(round))
+        let _ = door(d.show, round, round, 3, 0)
+        let _ = door(d.submit, s.at, s.words.to_u64(), 0, 0)
+        if round == 3 { let _ = door(d.frame_done, 0, 0, 0, 0) }
+        let _ = door(d.wait_idle, 0, 0, 0, 0)
+        t.same("$side: after the picture $round", guest.r64(CT_LABELS) & 0xffff_ffff, round)
+    }
+    let _ = door(d.close, 0, 0, 0, 0)
+}
+
+/// Submissions from two threads' worth of calls while the command thread runs: many small ones.
+priv fn commands_many(mut t: Test, d: Doors, side: str) needs { Os, std.Unsafe } {
+    let _ = guest.Kernel.fill(CT, 0, 0x20_0000)
+    let _ = door(d.open, 2, 2, CT_CLOCKS, 0)
+    let _ = door(d.set, 0, 0, 0, 0)
+    let _ = door(d.ring, CT, CT_READS, 0x1_0000, 1)
+    let r = Random.new(4)
+    let compute = Stream { at: CT_STREAMS + 0x4_0000, words: 0 }
+    for i in 1u64..3000 {
+        // Buffers are copied when they are submitted, so the game may write over them at once.
+        let s = Stream { at: CT_STREAMS, words: 0 }
+        some_registers(mut s, mut r)
+        eop_packet(mut s, CT_LABELS, 1, i, mut r)
+        if i % 3 == 0 { wait_packet(mut s, CT_LABELS + 64, 5, (i / 3).to_u32(), 0xffff_ffff) }
+        s.push(header(gpu.OP_DRAW_INDEX_AUTO, 2)); s.push(1); s.push(2)
+        let _ = door(d.submit, s.at, s.words.to_u64(), 0, 0)
+        if i % 3 == 0 {
+            let from = compute.words
+            wait_packet(mut compute, CT_LABELS, 5, (i - 1).to_u32(), 0xffff_ffff)
+            write_packet(mut compute, CT_LABELS + 64, 1, i / 3, mut r)
+            let _ = door(d.submit_compute, 1, compute.at + from.to_u64() * 4, (compute.words - from).to_u64(), 0)
+        }
+        if i % 50 == 0 { let _ = door(d.command, i, 0, 0, 0) }
+        if i % 100 == 0 { let _ = door(d.frame_done, 0, 0, 0, 0); let _ = door(d.wait_idle, 0, 0, 0, 0) }
+    }
+    let _ = door(d.wait_idle, 0, 0, 0, 0)
+    t.same("$side: draws of many buffers", door(d.get, 11, 0, 0, 0), 2999)
+    let _ = door(d.close, 0, 0, 0, 0)
+    t.same("$side: the last fence", guest.r64(CT_LABELS) & 0xffff_ffff, 2999)
+}
+
+/// Buffers of `draws` draws, as the game's are, in `parts` submissions.
+priv fn game_like(draws: u32, parts: u32) -> Maker needs { std.Unsafe } {
+    let m = Maker { r: Random.new(7), room: CT_STREAMS, queues: [], submits: [], semaphores: 0, waits: false }
+    for _ in 0..parts {
+        let s = Stream { at: m.space(0x10_0000), words: 0 }
+        like_the_game(mut s, mut m.r, draws / parts)
+        m.submits.push(Submit { queue: 0, at: s.at, words: s.words, constants: 0, constant_words: 0 })
+    }
+    m
+}
+
+/// Nanoseconds from letting the command thread go until all is done, the least of some.
+priv fn time_streams(d: Doors, m: Maker, times: u64) -> u64 needs { Os, std.Unsafe } {
+    let least: u64 = 0xffff_ffff_ffff
+    for _ in 0..times {
+        let _ = door(d.hold, 0, 0, 0, 0)
+        for s in m.submits { let _ = door(d.submit, s.at, s.words.to_u64(), 0, 0) }
+        let t0 = std.perf.now_ns()
+        let _ = door(d.go, 0, 0, 0, 0)
+        let _ = door(d.wait_idle, 0, 0, 0, 0)
+        least = std.num.min(least, std.perf.now_ns() - t0)
+    }
+    least
+}
+
+priv fn commands_times(ours: Doors, theirs: Doors) needs { Os, std.Unsafe } {
+    let draws: u32 = 2800
+    let packets: u64 = draws.to_u64() * 26
+    let _ = guest.Kernel.fill(CT, 0, CT_BYTES)
+    let m = game_like(draws, 8)
+    let least = [0xffff_ffff_ffffu64; 6]
+    for _ in 0u32..5 {
+        for side in 0u64..2 {
+            let d = if side == 0 { ours } else { theirs }
+            // Reading packets alone; the same with a scanner and a worker beside it.
+            for workers in 0u64..2 {
+                let _ = door(d.open, workers, 0, CT_CLOCKS, 0)
+                let _ = door(d.set, 0, 0, 0, 0)
+                let i = workers * 2 + side
+                least[i] = std.num.min(least[i], time_streams(d, m, 20))
+                let _ = door(d.close, 0, 0, 0, 0)
+            }
+            // How long one worker takes for every draw: the command thread waits for each.
+            let _ = door(d.open, 1, 0, CT_CLOCKS, 0)
+            let _ = door(d.set, 0, 0, 0, 0)
+            let _ = door(d.hold, 0, 0, 0, 0)
+            let t0 = std.perf.now_ns()
+            for s in m.submits { let _ = door(d.submit, s.at, s.words.to_u64(), 0, 0) }
+            least[4 + side] = std.num.min(least[4 + side], std.perf.now_ns() - t0)
+            let _ = door(d.go, 0, 0, 0, 0)
+            let _ = door(d.wait_idle, 0, 0, 0, 0)
+            let _ = door(d.close, 0, 0, 0, 0)
+        }
+    }
+    guest.say("  a packet: Blood ${tenths(least[0], packets)} ns, C++ ${tenths(least[1], packets)} ns; with draw preparation ${tenths(least[2], packets)} and ${tenths(least[3], packets)} ns")
+    guest.say("  submitting ${m.submits.len()} buffers of ${m.submits[0].words} words: Blood ${tenths(least[4], 1000)} us, C++ ${tenths(least[5], 1000)} us")
+}
+
+/// Every draw's preparation, waited for; then with the command thread as fast as it can.
+priv fn commands_prepared(mut t: Test, ours: Doors, theirs: Doors, before: u64, regs: u64, memory: u64) needs { Os, std.Unsafe } {
+    for round in 0u64..12 {
+        let _ = guest.Kernel.fill(CT, 0, CT_BYTES)
+        let m = if round < 8 { make_streams(5000 + round, 1, 3000, false) } else { game_like(1000, 1 + (round - 8).to_u32() * 12) }
+        commands_ready(before)
+        let workers = 1 + round % 4
+        let a = run_streams(ours, m, before, 1, workers, 1, regs, memory)
+        let b = run_streams(theirs, m, before, 1, workers, 1, regs + FILE, memory + CT_BYTES)
+        compare_runs(mut t, "prepared $round", a, b, true)
+    }
+    // Hundreds of buffers, more than the scanner may be behind: whatever is used must be what was found with time.
+    let m = game_like(1400, 14)
+    commands_ready(before)
+    for side in 0u64..2 {
+        let d = if side == 0 { ours } else { theirs }
+        let _ = door(d.open, 4, 0, CT_CLOCKS, 0)
+        let _ = door(d.set, 0, 0, 0, 0)
+        let _ = door(d.set, 1, 1, 0, 0)
+        let _ = time_streams(d, m, 1)
+        let _ = door(d.set, 1, 0, 0, 0)
+        let _ = door(d.set, 2, 1, 0, 0)
+        let ready: u64 = 0
+        for _ in 0u32..60 {
+            let _ = door(d.set, 3, 0, 0, 0)
+            let _ = time_streams(d, m, 1)
+            ready += door(d.get, 12, 0, 0, 0)
+            t.same("side $side: prepared draws that are wrong", door(d.get, 13, 0, 0, 0), 0)
+        }
+        guest.say("  ${if side == 0 { "Blood" } else { "C++" }}: ${ready * 100 / (1400 * 60)}% of the draws were prepared in time by 4 workers")
+        let _ = door(d.close, 0, 0, 0, 0)
+    }
+}
+
+pub fn commands(mut t: Test) needs { Os, std.Unsafe } {
+    let set = t.original("ref_set_port")
+    let ports = gpu.queues_ports()
+    ports.append_move(move gpu.prep_ports())
+    ports.append_move(move gpu.pm4_ports())
+    for p in ports { let _ = Ref.call(set, guest.cstr(p.name), p.at, 0, 0, 0) }
+    if guest.Kernel.alloc(CT, CT_BYTES, 0x3000, 4) != CT { guest.halt("the test's memory is taken") }
+    let ours = commands_doors(t, "blood")
+    let theirs = commands_doors(t, "ref")
+    let before = room(CT_BYTES)
+    let regs = room(FILE * 2)
+    let memory = room(CT_BYTES * 2)
+    let only = guest.env("BB_TEST_ONLY") ?? ""
+    if only != "times" {
+        for round in 0u64..240 {
+            let _ = guest.Kernel.fill(CT, 0, CT_BYTES)
+            let queues = [1u32, 2, 4, 9][round % 4]
+            let m = make_streams(round * 77 + 1, queues, 200 + (round % 10).to_u32() * 150, true)
+            commands_ready(before)
+            let mode = round % RUN_MODES
+            if only == "loud" { guest.say("round $round: ${m.submits.len()} submissions") }
+            // Markers, and what the registers are at every draw.
+            let more = if round % 5 == 0 { 8u64 } else { 0 } + if mode != 2 { 16 } else { 0 }
+            let a = run_streams(ours, m, before, mode + more, 0, 0, regs, memory)
+            if only == "loud" { guest.say("  Blood is done") }
+            let b = run_streams(theirs, m, before, mode + more, 0, 0, regs + FILE, memory + CT_BYTES)
+            compare_runs(mut t, "streams $round", a, b, mode != 2)
+        }
+        commands_garbage(mut t, ours, theirs, before, regs, memory)
+        commands_display(mut t, ours, "Blood")
+        commands_display(mut t, theirs, "C++")
+        commands_many(mut t, ours, "Blood")
+        commands_many(mut t, theirs, "C++")
+        commands_prepared(mut t, ours, theirs, before, regs, memory)
+    }
+    commands_times(ours, theirs)
+}
