@@ -1,0 +1,726 @@
+/// The rest of the texture cache: what frees images and samplers nobody used for a while, the lines about memory in
+/// the log, the samplers, and the functions C++ calls. The marks from which images go come from the card's memory
+/// (`textures_open`); an image that goes is uploaded again from the game's memory when it is next used.
+namespace gpu
+
+/// The free bytes at the last warning, all their bits turned; 0 when the next one is not to wait.
+const TEXC_WARNED: u64 = TEXV_COLLECT + 0
+// Settings, read at the start.
+const TEXC_BUDGET: u64 = TEXV_COLLECT + 8
+const TEXC_WARN_MIB: u64 = TEXV_COLLECT + 16
+const TEXC_IDLE_SECONDS: u64 = TEXV_COLLECT + 24
+const TEXC_PRESSURE_SECONDS: u64 = TEXV_COLLECT + 32
+const TEXC_DROP_OLD: u64 = TEXV_COLLECT + 40
+/// MiB as an f64; 0 where the log of uploads is off.
+const TEXC_REFRESH_MIB: u64 = TEXV_COLLECT + 48
+// The log of uploads: its lock, when its 5 seconds began, the images in it (where, how many, the room).
+const TEXC_REFRESH_LOCK: u64 = TEXV_COLLECT + 56
+const TEXC_REFRESH_START: u64 = TEXV_COLLECT + 64
+const TEXC_REFRESHED: u64 = TEXV_COLLECT + 72
+const TEXC_REFRESHED_LEN: u64 = TEXV_COLLECT + 80
+const TEXC_REFRESHED_ROOM: u64 = TEXV_COLLECT + 88
+// What C++ writes its answers to.
+const TEXC_ANSWER: u64 = TEXV_COLLECT + 96
+// The samplers: records (where, how many are in use or free, the room, the first free one, how many there are),
+// chains by hash (where, how many: a power of two), and their order of use.
+const TEXC_SAMPLERS: u64 = TEXV_COLLECT + 128
+const TEXC_SAMPLERS_USED: u64 = TEXV_COLLECT + 136
+const TEXC_SAMPLERS_ROOM: u64 = TEXV_COLLECT + 140
+const TEXC_SAMPLERS_FREE: u64 = TEXV_COLLECT + 144
+const TEXC_SAMPLERS_COUNT: u64 = TEXV_COLLECT + 148
+const TEXC_CHAINS: u64 = TEXV_COLLECT + 152
+const TEXC_CHAINS_LEN: u64 = TEXV_COLLECT + 160
+const TEXC_SAMPLER_LRU: u64 = TEXV_COLLECT + 168
+
+const TEX_GIB: u64 = 1 << 30
+const TEX_MIB: u64 = 1 << 20
+const TEX_SECOND: u64 = 1_000_000_000
+
+/// BbToggle::GcRelievable.
+const TEX_OFF_RELIEVABLE: u64 = 1 << 59
+
+// What TEXO_CARD and TEXO_ARENA answer.
+const TEX_CARD_REPORTS: u64 = 0
+const TEX_CARD_INTEGRATED: u64 = 1
+const TEX_CARD_BUDGET: u64 = 2
+const TEX_CARD_BUDGET_NOW: u64 = 3
+const TEX_CARD_USAGE: u64 = 4
+const TEX_CARD_SAMPLERS: u64 = 5
+const TEX_ARENA_BACKED: u64 = 0
+const TEX_ARENA_USED: u64 = 1
+const TEX_ARENA_RESERVE: u64 = 2
+
+@inline priv fn tex_card(c: u64, what: u64) -> u64 needs { TexSys } { tex_out2(TEXO_CARD, guest.r64(c + TEXTURES_INSTANCE), what) }
+@inline priv fn tex_arena(c: u64, what: u64) -> u64 needs { TexSys } { tex_out2(TEXO_ARENA, guest.r64(c + TEXTURES_BUFFER_CACHE), what) }
+
+// ---- opening ----
+
+/// A number as C's strtoull reads it: what is no digit ends it, a sign before it counts.
+@overflow(wrap) priv fn tex_number(text: str) -> u64 {
+    let b = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < b.len() && (b[i] == 0x20 || (b[i] >= 9 && b[i] <= 13)) { i += 1 }
+    let minus = i < b.len() && b[i] == 0x2d
+    if i < b.len() && (b[i] == 0x2d || b[i] == 0x2b) { i += 1 }
+    let n: u64 = 0
+    while i < b.len() && b[i] >= 0x30 && b[i] <= 0x39 {
+        let digit = (b[i] - 0x30).to_u64()
+        if n > (0xffff_ffff_ffff_ffff - digit) / 10 { return 0xffff_ffff_ffff_ffff }
+        n = n * 10 + digit
+        i += 1
+    }
+    if minus { 0 - n } else { n }
+}
+priv fn tex_setting(name: str, normal: u64) -> u64 needs { guest.Sys } { if guest.env(name) is .Some(v) { tex_number(v) } else { normal } }
+
+/// The number at the start of a text, as C's atof.
+priv fn tex_decimal(text: str) -> f64 {
+    let b = std.bytes.of_str(text)
+    let n: u64 = 0
+    while n < b.len() && ((b[n] >= 0x30 && b[n] <= 0x39) || b[n] == 0x2e || b[n] == 0x2d || b[n] == 0x2b || b[n] == 0x65 || b[n] == 0x45) { n += 1 }
+    while n > 0 {
+        let v = std.num.parse_f64_bytes(b[0..n]) catch { _ => -1.0 }
+        if v >= 0.0 { return v }
+        n -= 1
+    }
+    0.0
+}
+
+/// A new cache. `outside` is a table as TEXO_NOW and the ones after it say; what is left of a cache before is
+/// forgotten.
+@overflow(wrap) pub fn textures_open(c: u64, outside: u64) needs { TexSys } {
+    let _ = guest.Kernel.copy(TEXO_NOW, outside, TEXO_BYTES)
+    tex_pages_clear(TEXV_TABLE)
+    lru_clear(TEXV_IMAGE_LRU)
+    guest.w32(TEXV_DOWNLOADS + 8, 0)
+    tex_forget_samplers()
+
+    guest.w64(TEXV_SKIP_EMPTY, if (guest.env("BB_FAULT_TEX_SKIP") ?? "").starts_with("0") { 0 } else { 1 })
+    guest.w64(TEXC_BUDGET, tex_setting("BB_GC_BUDGET_MB", 0) << 20)
+    guest.w64(TEXC_WARN_MIB, tex_setting("BB_VRAM_WARN_MB", 1536))
+    guest.w64(TEXC_IDLE_SECONDS, std.num.clamp(tex_setting("BB_GC_IDLE_SECONDS", 20), 1u64, 63u64))
+    guest.w64(TEXC_PRESSURE_SECONDS, std.num.min(tex_setting("BB_GC_PRESSURE_IDLE_SECONDS", 5), 63u64))
+    guest.w64(TEXC_DROP_OLD, if (guest.env("BB_GC_DROP_OLD") ?? "").starts_with("1") { 1 } else { 0 })
+    guest.w64(TEXC_REFRESH_MIB, std.f64.to_bits(tex_decimal(guest.env("BB_REFRESH_LOG") ?? "")))
+
+    let samplers = tex_card(c, TEX_CARD_SAMPLERS).to_u32()
+    guest.w64(c + TEXTURES_TRIGGER_GC_SAMPLERS, (samplers * 3 / 4).to_u64())
+    guest.w64(c + TEXTURES_PRESSURE_GC_SAMPLERS, (samplers * 7 / 8).to_u64())
+    guest.w64(c + TEXTURES_CRITICAL_GC_SAMPLERS, (samplers * 15 / 16).to_u64())
+    let least_pressure = TEX_GIB + 512 * TEX_MIB
+    let least_critical = 3 * TEX_GIB
+    if tex_card(c, TEX_CARD_REPORTS) == 0 {
+        guest.w64(c + TEXTURES_TRIGGER_GC_MEMORY, 0)
+        guest.w64(c + TEXTURES_PRESSURE_GC_MEMORY, least_pressure)
+        guest.w64(c + TEXTURES_CRITICAL_GC_MEMORY, least_critical)
+        return
+    }
+    // A budget too small for the spacing makes these wrap to huge marks, as in the original.
+    let budget = tex_card(c, TEX_CARD_BUDGET)
+    let counted = std.num.min(budget, 8 * TEX_GIB)
+    let pressure = std.num.max(tex_less(budget - 6 * counted / 10, budget - TEX_GIB), least_pressure)
+    let critical = std.num.max(tex_less(budget - 2 * counted / 10, budget - 512 * TEX_MIB), least_critical)
+    // Below 8 GB the pressure mark was under what the game holds beside its textures (some 2.2 GB): such cards
+    // freed textures unused for 5 seconds all the time and uploaded them again.
+    if budget < 8 * TEX_GIB {
+        let text = guest.env("BB_GC_PRESSURE_PERCENT") ?? "60"
+        let percent = tex_number(text)
+        if percent > 75 { percent = if text.trim_start().starts_with("-") { 10 } else { 75 } }
+        pressure = std.num.max(pressure, budget / 100 * std.num.max(percent, 10u64))
+    }
+    let trigger = (budget - counted) / 2
+    guest.w64(c + TEXTURES_TRIGGER_GC_MEMORY, trigger)
+    guest.w64(c + TEXTURES_PRESSURE_GC_MEMORY, pressure)
+    guest.w64(c + TEXTURES_CRITICAL_GC_MEMORY, critical)
+    // In every log: from where on images go on that card.
+    tex_print("Texture cache: VRAM budget ${budget >> 20} MiB; marks: collect ${trigger >> 20}, pressure ${pressure >> 20}, critical ${critical >> 20} MiB\n")
+}
+/// The lesser as signed numbers.
+@inline priv fn tex_less(a: u64, b: u64) -> u64 { if std.u64.cast_signed(a) < std.u64.cast_signed(b) { a } else { b } }
+
+/// The cache goes, at the end of the game; its images go with C++'s object.
+pub fn textures_close(c: u64) needs { TexSys } {
+    let id = lru_first(TEXC_SAMPLER_LRU)
+    while id != 0 {
+        let record = tex_sampler(lru_object(TEXC_SAMPLER_LRU, id).to_u32())
+        let _ = tex_out3(TEXO_DROP_SAMPLER, c, guest.r64(record + SMP_OBJECT), 1)
+        id = lru_next(TEXC_SAMPLER_LRU, id)
+    }
+    tex_forget_samplers()
+}
+priv fn tex_forget_samplers() needs { guest.Sys } {
+    lru_clear(TEXC_SAMPLER_LRU)
+    guest.w32(TEXC_SAMPLERS_USED, 0)
+    guest.w32(TEXC_SAMPLERS_FREE, 0)
+    guest.w32(TEXC_SAMPLERS_COUNT, 0)
+    if guest.r64(TEXC_CHAINS) != 0 { let _ = guest.Kernel.fill(guest.r64(TEXC_CHAINS), 0, guest.r64(TEXC_CHAINS_LEN) * 4) }
+}
+
+// ---- the log of uploads ----
+
+// BB_REFRESH_LOG=<MiB>: every 5 seconds, the images uploaded again with at least that many MiB in that time, and
+// why. Finds textures that cost the same upload again and again.
+
+const RF_ADDRESS: u64 = 0
+const RF_UPLOADS: u64 = 8
+const RF_TOTAL: u64 = 16
+const RF_WHY: u64 = 24
+const RF_WIDTH: u64 = 28
+const RF_HEIGHT: u64 = 32
+const RF_LAYERS: u64 = 36
+const RF_LEVELS: u64 = 40
+const RF_FORMAT: u64 = 44
+const RF_TILED: u64 = 48
+const RF_USAGE: u64 = 52
+const RF_BYTES: u64 = 56
+
+@inline pub fn tex_refresh_logged() -> bool needs { std.Unsafe } { guest.r64(TEXC_REFRESH_MIB) != 0 }
+
+@overflow(wrap) pub fn tex_note_refresh(image: u64, why: u32) needs { TexSys } {
+    guest.Kernel.lock(TEXC_REFRESH_LOCK)
+    let info = image + IMAGE_INFO
+    let bytes = tex_bytes(info).to_u64()
+    let e = tex_refreshed(tex_guest(info))
+    tex_add(e + RF_UPLOADS, 1)
+    tex_add(e + RF_TOTAL, bytes)
+    guest.w32(e + RF_WHY, guest.r32(e + RF_WHY) | why)
+    guest.w32(e + RF_WIDTH, guest.r32(info + INFO_SIZE_WIDTH))
+    guest.w32(e + RF_HEIGHT, guest.r32(info + INFO_SIZE_HEIGHT))
+    guest.w32(e + RF_LAYERS, guest.r32(info + INFO_RESOURCES_LAYERS))
+    guest.w32(e + RF_LEVELS, guest.r32(info + INFO_RESOURCES_LEVELS))
+    guest.w32(e + RF_FORMAT, tex_format(info))
+    guest.w32(e + RF_TILED, if guest.r32(info + INFO_TILE_MODE) != TEX_LINEAR { 1 } else { 0 })
+    guest.w32(e + RF_USAGE, guest.r32(image + IMAGE_USAGE))
+    let now = tex_out0(TEXO_NOW)
+    if guest.r64(TEXC_REFRESH_START) == 0 { guest.w64(TEXC_REFRESH_START, now) }
+    if now - guest.r64(TEXC_REFRESH_START) >= 5 * TEX_SECOND {
+        guest.w64(TEXC_REFRESH_START, now)
+        tex_say_refreshed()
+        guest.w64(TEXC_REFRESHED_LEN, 0)
+    }
+    guest.Kernel.unlock(TEXC_REFRESH_LOCK)
+}
+
+/// The record of the image at `address`, a new one if there is none.
+priv fn tex_refreshed(address: u64) -> u64 needs { guest.Sys } {
+    let n = guest.r64(TEXC_REFRESHED_LEN)
+    let all = guest.r64(TEXC_REFRESHED)
+    let i: u64 = 0
+    while i < n {
+        if guest.r64(all + i * RF_BYTES) == address { return all + i * RF_BYTES }
+        i += 1
+    }
+    if n == guest.r64(TEXC_REFRESHED_ROOM) {
+        let room = std.num.max(n * 2, 256u64)
+        let new = guest.Kernel.malloc(room * RF_BYTES)
+        if new == 0 { guest.halt("out of memory for the log of uploads") }
+        if n != 0 { let _ = guest.Kernel.copy(new, all, n * RF_BYTES) }
+        guest.Kernel.free(all)
+        all = new
+        guest.w64(TEXC_REFRESHED, new)
+        guest.w64(TEXC_REFRESHED_ROOM, room)
+    }
+    guest.w64(TEXC_REFRESHED_LEN, n + 1)
+    let e = all + n * RF_BYTES
+    let _ = guest.Kernel.fill(e, 0, RF_BYTES)
+    guest.w64(e + RF_ADDRESS, address)
+    e
+}
+
+/// The eight with the most bytes.
+priv fn tex_say_refreshed() needs { TexSys } {
+    let n = guest.r64(TEXC_REFRESHED_LEN)
+    let least = std.f64.from_bits(guest.r64(TEXC_REFRESH_MIB)) * 1048576.0
+    for _ in 0..8 {
+        let best: u64 = 0
+        for i in 0..n {
+            let e = guest.r64(TEXC_REFRESHED) + i * RF_BYTES
+            if guest.r64(e + RF_UPLOADS) != 0 && (best == 0 || guest.r64(e + RF_TOTAL) > guest.r64(best + RF_TOTAL)) { best = e }
+        }
+        if best == 0 { return }
+        let total = guest.r64(best + RF_TOTAL).to_f64()
+        if total < least { return }
+        let usage = guest.r32(best + RF_USAGE)
+        let why = guest.r32(best + RF_WHY)
+        let shape = "${guest.r32(best + RF_WIDTH)}x${guest.r32(best + RF_HEIGHT)}, ${guest.r32(best + RF_LAYERS)} layers, ${guest.r32(best + RF_LEVELS)} mips"
+        let kind = "${tex_format_name(guest.r32(best + RF_FORMAT))}${tex_if(guest.r32(best + RF_TILED) != 0, " tiled")}${tex_if(usage & (TEX_USED_COLOR | TEX_USED_DEPTH) != 0, " target")}${tex_if(usage & TEX_USED_STORAGE != 0, " storage")}${tex_if(usage & TEX_USED_TEXTURE != 0, " texture")}"
+        let from = "${tex_if(why & TEX_CPU_DIRTY != 0, "cpu ")}${tex_if(why & TEX_MAYBE_DIRTY != 0, "maybe ")}${tex_if(why & TEX_GPU_DIRTY != 0, "gpu")}"
+        let mib = std.text.fmt_f64_fixed_ties_even(total / 1048576.0, 1)
+        tex_print("Refresh: 0x${std.text.fmt_hex_u64(guest.r64(best + RF_ADDRESS), 1)} $shape, $kind: ${guest.r64(best + RF_UPLOADS)} uploads, $mib MiB in 5 s ($from)\n")
+        guest.w64(best + RF_UPLOADS, 0)
+    }
+}
+@inline priv fn tex_if(yes: bool, text: str) -> str { if yes { text.clone() } else { "" } }
+
+// ---- the collector ----
+
+/// One round, after each submission of the game: images, then samplers.
+@overflow(wrap) pub fn textures_collect(c: u64) needs { TexSys } {
+    tex_collect_images(c)
+    tex_collect_samplers(c)
+    tex_add(c + TEXTURES_GC_TICK, 1)
+}
+
+/// The collector's tick at the start of the second `seconds` ago, of the last 64.
+@inline @overflow(wrap) priv fn tex_tick_ago(c: u64, second: u64, seconds: u64) -> u64 needs { std.Unsafe } {
+    guest.r64(c + TEXTURES_GC_TICK_AT_SECOND + (second - seconds) % 64 * 8)
+}
+
+/// What the present pass over the images takes.
+struct TexSweep { second: u64, pressed: bool = false, critical: bool = false, below: u64 = 0, left: u64 = 0, seen: u32 = 0 }
+
+@overflow(wrap) priv fn tex_collect_images(c: u64) needs { TexSys } {
+    if tex_card(c, TEX_CARD_REPORTS) != 0 { tex_measure(c) }
+    let second = tex_out0(TEXO_NOW) / TEX_SECOND
+    if second != guest.r64(c + TEXTURES_GC_SECOND) {
+        guest.w64(c + TEXTURES_GC_SECOND, second)
+        guest.w64(c + TEXTURES_GC_TICK_AT_SECOND + second % 64 * 8, guest.r64(c + TEXTURES_GC_TICK))
+    }
+    tex_report_memory(c)
+    if guest.r64(c + TEXTURES_TOTAL_USED_MEMORY) < guest.r64(c + TEXTURES_TRIGGER_GC_MEMORY) { return }
+    tex_lock(c)
+    let s = TexSweep { second: second }
+    // What is old enough, then over the critical mark what is unused for a second, then anything unused right now.
+    guest.w64(c + TEXTURES_GC_KEPT, 0)
+    guest.w64(c + TEXTURES_GC_KEPT_BYTES, 0)
+    tex_sweep(c, mut s, false, false)
+    if tex_over_critical(c) {
+        guest.w64(c + TEXTURES_GC_KEPT, 0)
+        guest.w64(c + TEXTURES_GC_KEPT_BYTES, 0)
+        tex_sweep(c, mut s, true, false)
+    }
+    if tex_over_critical(c) { tex_sweep(c, mut s, true, true) }
+    tex_report_evictions(c, s.pressed)
+    tex_unlock(c)
+}
+@inline priv fn tex_over_critical(c: u64) -> bool needs { std.Unsafe } { guest.r64(c + TEXTURES_TOTAL_USED_MEMORY) >= guest.r64(c + TEXTURES_CRITICAL_GC_MEMORY) }
+
+/// Whether the memory in use is over `mark`, and freeing half the textures would bring it under. Where the game's
+/// other memory alone is over the mark, textures would go and come back all the time for nothing.
+@inline priv fn tex_over(c: u64, mark: u64) -> bool needs { std.Unsafe } {
+    let used = guest.r64(c + TEXTURES_TOTAL_USED_MEMORY)
+    used >= mark && (tex_off(TEX_OFF_RELIEVABLE) || used - mark < guest.r64(c + TEXTURES_IMAGE_BYTES) / 2)
+}
+
+@overflow(wrap) priv fn tex_sweep(c: u64, mut s: TexSweep, hard: bool, emergency: bool) needs { TexSys } {
+    let tick = guest.r64(c + TEXTURES_GC_TICK)
+    s.pressed = tex_over(c, guest.r64(c + TEXTURES_PRESSURE_GC_MEMORY))
+    s.critical = hard && tex_over(c, guest.r64(c + TEXTURES_CRITICAL_GC_MEMORY))
+    s.below = tick - std.num.min(if s.critical { 160u64 } else if s.pressed { 80 } else { 16 }, tick)
+    // Ages in ticks are short (hundreds a second), so there is one in seconds too.
+    if !s.pressed && !s.critical {
+        s.below = std.num.min(s.below, tex_tick_ago(c, s.second, guest.r64(TEXC_IDLE_SECONDS)))
+    } else if !emergency {
+        s.below = std.num.min(s.below, tex_tick_ago(c, s.second, if s.critical { 1 } else { guest.r64(TEXC_PRESSURE_SECONDS) }))
+    }
+    s.left = if s.critical { 40 } else if s.pressed { 20 } else { 10 }
+    s.seen = 0
+    let below = s.below
+    let item = lru_first(TEXV_IMAGE_LRU)
+    while lru_old(TEXV_IMAGE_LRU, item, below) {
+        let id = lru_object(TEXV_IMAGE_LRU, item).to_u32()
+        item = lru_next(TEXV_IMAGE_LRU, item)
+        s.seen += 1
+        if s.left == 0 || s.seen > 256 { return }
+        tex_evict(c, mut s, id)
+    }
+}
+
+/// Lets image `id` go unless its contents are only here.
+@overflow(wrap) priv fn tex_evict(c: u64, mut s: TexSweep, id: u32) needs { TexSys } {
+    let image = tex_image(c, id)
+    let drawn = tex_safe_to_download(image)
+    let tiled = guest.r32(image + IMAGE_INFO + INFO_TILE_MODE) != TEX_LINEAR
+    // A tiled one the GPU wrote cannot be written back. It goes to the end of the line, or ten such ones would
+    // stop the collector for good. (BB_GC_DROP_OLD=1: over the critical mark one unused for a minute goes all the
+    // same; the game may still read it, and the screen stayed black then.)
+    let drop = guest.r64(TEXC_DROP_OLD) != 0 && tiled && drawn && s.critical &&
+        guest.r64(image + IMAGE_LRU_TOUCHED_TICK) < tex_tick_ago(c, s.second, 60)
+    if !drop && drawn && (tiled || !s.pressed) {
+        if tiled {
+            tex_add(c + TEXTURES_GC_KEPT, 1)
+            tex_add(c + TEXTURES_GC_KEPT_BYTES, tex_bytes(image + IMAGE_INFO).to_u64())
+        }
+        lru_touch(TEXV_IMAGE_LRU, guest.r64(image + IMAGE_LRU_ID).to_u32(), guest.r64(c + TEXTURES_GC_TICK))
+        return
+    }
+    s.left -= 1
+    if drop {
+        tex_add(c + TEXTURES_GC_DROPPED, 1)
+    } else if drawn {
+        // At once, while its pages are still watched: later it would land on what the game puts there next.
+        tex_download(c, id)
+        tex_add(c + TEXTURES_GC_DOWNLOADS, 1)
+    }
+    tex_add(c + TEXTURES_GC_EVICTIONS, 1)
+    tex_free(c, id)
+    let used = guest.r64(c + TEXTURES_TOTAL_USED_MEMORY)
+    if used >= guest.r64(c + TEXTURES_CRITICAL_GC_MEMORY) { return }
+    if s.critical {
+        s.left >>= 2
+        s.critical = false
+    } else if s.pressed && used < guest.r64(c + TEXTURES_PRESSURE_GC_MEMORY) {
+        s.left >>= 1
+        s.pressed = false
+    }
+}
+
+/// Asks the card what is in use, sets the marks where they follow it, and warns the player.
+@overflow(wrap) priv fn tex_measure(c: u64) needs { TexSys } {
+    let _ = tex_out3(TEXO_MEMORY_STATS, guest.r64(c + TEXTURES_INSTANCE), TEXC_ANSWER, TEXC_ANSWER + 8)
+    let used = guest.r64(TEXC_ANSWER)
+    let budget_now = guest.r64(TEXC_ANSWER + 8)
+    // What is set aside at the start for the game's memory does not count until it is used.
+    used -= std.num.min(used, tex_arena(c, TEX_ARENA_RESERVE) - tex_arena(c, TEX_ARENA_USED))
+    guest.w64(c + TEXTURES_TOTAL_USED_MEMORY, used)
+    // What the card can still give: the driver's budget has other programs taken off already.
+    let card_free = std.u64.saturating_sub(budget_now, used)
+    let forced = guest.r64(TEXC_BUDGET)
+    let integrated = tex_card(c, TEX_CARD_INTEGRATED) != 0
+    // An integrated GPU's usage counts system memory, which holds much more than images.
+    if integrated || forced != 0 {
+        let budget = if forced != 0 { forced } else { tex_card(c, TEX_CARD_BUDGET_NOW) }
+        if budget != 0 {
+            guest.w64(c + TEXTURES_TRIGGER_GC_MEMORY, budget / 10 * 7)
+            guest.w64(c + TEXTURES_PRESSURE_GC_MEMORY, budget / 100 * 85)
+            guest.w64(c + TEXTURES_CRITICAL_GC_MEMORY, budget / 100 * 95)
+        }
+    }
+    let limit = if forced != 0 { forced } else { tex_card(c, TEX_CARD_BUDGET) }
+    let critical = guest.r64(c + TEXTURES_CRITICAL_GC_MEMORY)
+    let _ = tex_out6(TEXO_VRAM_USAGE, used, limit, guest.r64(c + TEXTURES_PRESSURE_GC_MEMORY), critical, card_free, 0)
+    let warn = guest.r64(TEXC_WARN_MIB)
+    if warn == 0 || integrated { return }
+    let free = std.u64.saturating_sub(limit, used)
+    if !tex_should_warn(free, limit, critical, warn << 20) { return }
+    let advice = "Save now: the game can still close. Lower resolution or upscaler frees the most."
+    let share: f32 = if limit != 0 { (used.to_f64() / limit.to_f64()).to_f32() } else { -1.0 }
+    let _ = tex_out_texts(TEXO_WARN, std.f32.to_bits(share).to_u64(), 0, "Video memory is running low",
+        "${tex_size(free)} left of ${tex_size(limit)} (card: ${tex_size(card_free)} free).\n$advice")
+    tex_print("VRAM: ${free >> 20} MiB free of ${limit >> 20} MiB (${used >> 20} MiB in use), warned the player to save\n")
+}
+
+/// `wanted` bytes ahead of the limit, but not before the critical mark, and again each 256 MiB closer. Armed again
+/// only with that much more free, so that use going back and forth around the mark does not warn each time.
+@overflow(wrap) priv fn tex_should_warn(free: u64, limit: u64, critical: u64, wanted: u64) -> bool needs { std.Unsafe } {
+    let step = 256 * TEX_MIB
+    let margin = std.num.min(wanted, std.num.max(std.u64.saturating_sub(limit, critical), step))
+    if margin == 0 { return false }
+    if free >= margin + step { guest.w64(TEXC_WARNED, 0); return false }
+    if free >= margin { return false }
+    let warned = guest.r64(TEXC_WARNED) ^ 0xffff_ffff_ffff_ffff
+    if warned != 0xffff_ffff_ffff_ffff && free + step > warned { return false }
+    guest.w64(TEXC_WARNED, free ^ 0xffff_ffff_ffff_ffff)
+    true
+}
+/// Megabytes below a gigabyte: "780 MB" says more near the end than "0.8 GB".
+priv fn tex_size(bytes: u64) -> str {
+    if bytes >= TEX_GIB { "${std.text.fmt_f64_fixed_ties_even(bytes.to_f64() / TEX_GIB.to_f64(), 1)} GB" } else { "${bytes >> 20} MB" }
+}
+
+/// Once a minute, what the game holds: a log that ends in a crash after hours shows what was growing.
+@overflow(wrap) priv fn tex_report_memory(c: u64) needs { TexSys } {
+    let now = tex_out0(TEXO_NOW)
+    let before = guest.r64(c + TEXTURES_MEMORY_REPORT_TIME)
+    if now - before < 60 * TEX_SECOND { return }
+    guest.w64(c + TEXTURES_MEMORY_REPORT_TIME, now)
+    if before == 0 { return }
+    let minute = tex_tick_ago(c, guest.r64(c + TEXTURES_GC_SECOND), 60)
+    let idle: u64 = 0
+    let idle_bytes: u64 = 0
+    let kept: u64 = 0
+    let kept_bytes: u64 = 0
+    tex_lock(c)
+    let item = lru_first(TEXV_IMAGE_LRU)
+    while lru_old(TEXV_IMAGE_LRU, item, minute) {
+        let image = tex_image(c, lru_object(TEXV_IMAGE_LRU, item).to_u32())
+        let bytes = tex_bytes(image + IMAGE_INFO).to_u64()
+        idle += 1
+        idle_bytes += bytes
+        if guest.r32(image + IMAGE_INFO + INFO_TILE_MODE) != TEX_LINEAR && tex_safe_to_download(image) {
+            kept += 1
+            kept_bytes += bytes
+        }
+        item = lru_next(TEXV_IMAGE_LRU, item)
+    }
+    tex_unlock(c)
+    let vram = if tex_card(c, TEX_CARD_REPORTS) != 0 { tex_card(c, TEX_CARD_USAGE) } else { 0 }
+    let _ = tex_out2(TEXO_PROCESS, TEXC_ANSWER, TEXC_ANSWER + 8)
+    let images = "textures ${guest.r64(c + TEXTURES_IMAGE_COUNT)} (${guest.r64(c + TEXTURES_IMAGE_BYTES) >> 20} MiB)"
+    let arena = "game memory backing ${tex_arena(c, TEX_ARENA_BACKED) >> 20} MiB (reserve ${tex_arena(c, TEX_ARENA_USED) >> 20} of ${tex_arena(c, TEX_ARENA_RESERVE) >> 20} MiB used)"
+    let old = "unused for a minute $idle (${idle_bytes >> 20} MiB), of them GPU-written tiled $kept (${kept_bytes >> 20} MiB)"
+    tex_print("Memory: VRAM ${vram >> 20} MiB; $images, $arena, $old; process ${guest.r64(TEXC_ANSWER) >> 20} MiB committed, ${guest.r64(TEXC_ANSWER + 8) >> 20} MiB in RAM\n")
+    // BB_VMA_DUMP=<file>: every allocation of the graphics card's memory, for the benchmark.
+    if guest.env("BB_VMA_DUMP") is .Some(file) { if !file.is_empty() { let _ = tex_out_texts(TEXO_ALLOCATOR_DUMP, c, 0, file, "") } }
+}
+
+/// What went, at most every 5 seconds.
+@overflow(wrap) priv fn tex_report_evictions(c: u64, pressed: bool) needs { TexSys } {
+    let gone = guest.r64(c + TEXTURES_GC_EVICTIONS)
+    let written = guest.r64(c + TEXTURES_GC_DOWNLOADS)
+    let loud = pressed || written != 0
+    if !loud && gone == 0 { return }
+    let now = tex_out0(TEXO_NOW)
+    if now - guest.r64(c + TEXTURES_GC_REPORT_TIME) < 5 * TEX_SECOND { return }
+    let use = "${guest.r64(c + TEXTURES_TOTAL_USED_MEMORY) >> 20} of ${guest.r64(c + TEXTURES_PRESSURE_GC_MEMORY) >> 20} MiB"
+    guest.w64(c + TEXTURES_GC_REPORT_TIME, now)
+    guest.w64(c + TEXTURES_GC_EVICTIONS, 0)
+    if loud {
+        let kept = "${guest.r64(c + TEXTURES_GC_KEPT)} old GPU-written tiled images kept (${guest.r64(c + TEXTURES_GC_KEPT_BYTES) >> 20} MiB), ${guest.r64(c + TEXTURES_GC_DROPPED)} dropped"
+        tex_print("Texture cache: memory pressure, $use (critical ${guest.r64(c + TEXTURES_CRITICAL_GC_MEMORY) >> 20}): $gone images evicted, $written written back since the last report; $kept\n")
+        guest.w64(c + TEXTURES_GC_DOWNLOADS, 0)
+        guest.w64(c + TEXTURES_GC_DROPPED, 0)
+    } else {
+        tex_print("Texture cache: $use: $gone idle images evicted since the last report (textures ${guest.r64(c + TEXTURES_IMAGE_BYTES) >> 20} MiB)\n")
+    }
+}
+
+// ---- samplers ----
+
+// A sampler is found by the game's 16 bytes for it, whether it compares depth, and the bias added to its own. Its
+// border colour is not part of that: the first one's stays, as in the original.
+const SMP_KEY: u64 = 0
+const SMP_KIND: u64 = 16
+/// The C++ object, and the handle in it.
+const SMP_OBJECT: u64 = 24
+const SMP_HANDLE: u64 = 32
+const SMP_LRU: u64 = 40
+/// The next with the same hash, or the next free record; 0 ends it. Record 0 is not used.
+const SMP_NEXT: u64 = 44
+const SMP_BYTES: u64 = 48
+
+@inline priv fn tex_sampler(i: u32) -> u64 needs { std.Unsafe } { guest.r64(TEXC_SAMPLERS) + i.to_u64() * SMP_BYTES }
+/// Where the chain of a key begins.
+@inline @overflow(wrap) priv fn tex_chain(a: u64, b: u64, kind: u64) -> u64 needs { std.Unsafe } {
+    let h = (a ^ b.rotate_left(29) ^ kind * 0x9e37_79b9_7f4a_7c15) * 0xff51_afd7_ed55_8ccd
+    guest.r64(TEXC_CHAINS) + ((h ^ h >> 32) & (guest.r64(TEXC_CHAINS_LEN) - 1)) * 4
+}
+
+/// The VkSampler for the game's `sampler`. `bias` is an f32's bits.
+pub fn textures_sampler(c: u64, sampler: u64, border: u64, depth: bool, bias: u32) -> u64 needs { TexSys } {
+    let a = guest.r64(sampler)
+    let b = guest.r64(sampler + 8)
+    let kind = bias.to_u64() << 1 | (if depth { 1 } else { 0 })
+    guest.Kernel.lock(c + TEXTURES_SAMPLERS_MUTEX)
+    let tick = guest.r64(c + TEXTURES_GC_TICK)
+    if guest.r64(TEXC_CHAINS_LEN) == 0 { tex_samplers_grow() }
+    let i = guest.r32(tex_chain(a, b, kind))
+    while i != 0 {
+        let record = tex_sampler(i)
+        if guest.r64(record) == a && guest.r64(record + 8) == b && guest.r64(record + SMP_KIND) == kind {
+            lru_touch(TEXC_SAMPLER_LRU, guest.r32(record + SMP_LRU), tick)
+            let handle = guest.r64(record + SMP_HANDLE)
+            guest.Kernel.unlock(c + TEXTURES_SAMPLERS_MUTEX)
+            return handle
+        }
+        i = guest.r32(record + SMP_NEXT)
+    }
+    let handle = tex_new_sampler(c, sampler, border, kind, tick)
+    guest.Kernel.unlock(c + TEXTURES_SAMPLERS_MUTEX)
+    handle
+}
+
+@cold priv fn tex_new_sampler(c: u64, sampler: u64, border: u64, kind: u64, tick: u64) -> u64 needs { TexSys } {
+    let i = guest.r32(TEXC_SAMPLERS_FREE)
+    if i != 0 {
+        guest.w32(TEXC_SAMPLERS_FREE, guest.r32(tex_sampler(i) + SMP_NEXT))
+    } else {
+        i = guest.r32(TEXC_SAMPLERS_USED) + 1
+        if i >= guest.r32(TEXC_SAMPLERS_ROOM) { tex_samplers_grow() }
+        guest.w32(TEXC_SAMPLERS_USED, i)
+    }
+    let record = tex_sampler(i)
+    let object = tex_out6(TEXO_NEW_SAMPLER, c, sampler, border, kind & 1, kind >> 1, record + SMP_HANDLE)
+    guest.w64(record, guest.r64(sampler))
+    guest.w64(record + 8, guest.r64(sampler + 8))
+    guest.w64(record + SMP_KIND, kind)
+    guest.w64(record + SMP_OBJECT, object)
+    guest.w32(record + SMP_LRU, lru_insert(TEXC_SAMPLER_LRU, i.to_u64(), tick))
+    tex_chain_add(i)
+    guest.w32(TEXC_SAMPLERS_COUNT, guest.r32(TEXC_SAMPLERS_COUNT) + 1)
+    guest.r64(record + SMP_HANDLE)
+}
+
+priv fn tex_chain_of(i: u32) -> u64 needs { std.Unsafe } {
+    let record = tex_sampler(i)
+    tex_chain(guest.r64(record), guest.r64(record + 8), guest.r64(record + SMP_KIND))
+}
+priv fn tex_chain_add(i: u32) needs { std.Unsafe } {
+    let chain = tex_chain_of(i)
+    guest.w32(tex_sampler(i) + SMP_NEXT, guest.r32(chain))
+    guest.w32(chain, i)
+}
+
+/// Room for twice the samplers, and as many chains. All records up to the last one are in use then.
+priv fn tex_samplers_grow() needs { guest.Sys } {
+    let used = guest.r32(TEXC_SAMPLERS_USED)
+    let room = std.num.max(guest.r32(TEXC_SAMPLERS_ROOM) * 2, 1024u32)
+    let records = guest.Kernel.malloc(room.to_u64() * SMP_BYTES)
+    let chains = guest.Kernel.calloc(room.to_u64(), 4)
+    if records == 0 || chains == 0 { guest.halt("out of memory for $room samplers") }
+    if used != 0 { let _ = guest.Kernel.copy(records, guest.r64(TEXC_SAMPLERS), (used + 1).to_u64() * SMP_BYTES) }
+    guest.Kernel.free(guest.r64(TEXC_SAMPLERS))
+    guest.Kernel.free(guest.r64(TEXC_CHAINS))
+    guest.w64(TEXC_SAMPLERS, records)
+    guest.w32(TEXC_SAMPLERS_ROOM, room)
+    guest.w64(TEXC_CHAINS, chains)
+    guest.w64(TEXC_CHAINS_LEN, room.to_u64())
+    for i in 0..used { tex_chain_add(i + 1) }
+}
+
+/// The sampler goes once the GPU is done with the commands recorded so far.
+priv fn tex_drop_sampler(c: u64, i: u32) needs { TexSys } {
+    let record = tex_sampler(i)
+    let _ = tex_out3(TEXO_DROP_SAMPLER, c, guest.r64(record + SMP_OBJECT), 0)
+    let at = tex_chain_of(i)
+    while guest.r32(at) != i { at = tex_sampler(guest.r32(at)) + SMP_NEXT }
+    guest.w32(at, guest.r32(record + SMP_NEXT))
+    lru_free(TEXC_SAMPLER_LRU, guest.r32(record + SMP_LRU))
+    guest.w32(record + SMP_NEXT, guest.r32(TEXC_SAMPLERS_FREE))
+    guest.w32(TEXC_SAMPLERS_FREE, i)
+    guest.w32(TEXC_SAMPLERS_COUNT, guest.r32(TEXC_SAMPLERS_COUNT) - 1)
+}
+
+priv fn tex_collect_samplers(c: u64) needs { TexSys } {
+    let n = guest.r32(TEXC_SAMPLERS_COUNT).to_u64()
+    guest.w64(c + TEXTURES_TOTAL_USED_SAMPLERS, n)
+    if n < guest.r64(c + TEXTURES_TRIGGER_GC_SAMPLERS) { return }
+    guest.Kernel.lock(c + TEXTURES_SAMPLERS_MUTEX)
+    let pressed = n >= guest.r64(c + TEXTURES_PRESSURE_GC_SAMPLERS)
+    if pressed { tex_sweep_samplers(c, 80, 20) } else { tex_sweep_samplers(c, 16, 10) }
+    if n >= guest.r64(c + TEXTURES_CRITICAL_GC_SAMPLERS) { tex_sweep_samplers(c, 160, 40) }
+    guest.Kernel.unlock(c + TEXTURES_SAMPLERS_MUTEX)
+}
+
+/// Up to `most` samplers unused for `ticks` go. Before the collector has run that long, none is old enough.
+priv fn tex_sweep_samplers(c: u64, ticks: u64, most: u64) needs { TexSys } {
+    let tick = guest.r64(c + TEXTURES_GC_TICK)
+    if tick < ticks { return }
+    let item = lru_first(TEXC_SAMPLER_LRU)
+    let left = most
+    while left != 0 && lru_old(TEXC_SAMPLER_LRU, item, tick - ticks) {
+        let i = lru_object(TEXC_SAMPLER_LRU, item).to_u32()
+        item = lru_next(TEXC_SAMPLER_LRU, item)
+        tex_drop_sampler(c, i)
+        left -= 1
+    }
+}
+
+// ---- for C++ ----
+
+@target(os: "windows")
+@c_fn("bb_gpu_textures_open")
+pub fn textures_open_c(c: u64, outside: u64) { provide { std.Unsafe } { provide { guest.Os, TexOutside, PagesOs } { textures_open(c, outside) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_textures_close")
+pub fn textures_close_c(c: u64) { provide { std.Unsafe } { provide { guest.Os, TexOutside, PagesOs } { textures_close(c) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_textures_downloads")
+pub fn textures_downloads_c(c: u64) { provide { std.Unsafe } { provide { guest.Os, TexOutside, PagesOs } { textures_downloads(c) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_textures_invalidate")
+pub fn textures_invalidate_c(c: u64, address: u64, size: u64) { provide { std.Unsafe } { provide { guest.Os, TexOutside, PagesOs } { textures_invalidate(c, address, size) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_textures_invalidate_gpu")
+pub fn textures_invalidate_gpu_c(c: u64, address: u64, size: u64) { provide { std.Unsafe } { provide { guest.Os } { textures_invalidate_gpu(c, address, size) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_textures_unmap")
+pub fn textures_unmap_c(c: u64, address: u64, size: u64) { provide { std.Unsafe } { provide { guest.Os, TexOutside, PagesOs } { textures_unmap(c, address, size) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_textures_find")
+pub fn textures_find_c(c: u64, desc: u64, exact: u32) -> u32 { provide { std.Unsafe } { provide { guest.Os, TexOutside, PagesOs } { textures_find(c, desc, exact != 0) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_textures_find_range")
+pub fn textures_find_range_c(c: u64, address: u64, size: u64, valid: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, TexOutside, PagesOs } { textures_find_range(c, address, size, valid != 0) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_textures_view")
+pub fn textures_view_c(c: u64, id: u32, desc: u64, memo: u64, refresh: u32) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, TexOutside, PagesOs } { textures_view(c, id, desc, memo, refresh != 0) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_textures_color_target")
+pub fn textures_color_target_c(c: u64, id: u32, desc: u64) -> u64 { provide { std.Unsafe } { provide { guest.Os, TexOutside, PagesOs } { textures_color_target(c, id, desc) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_textures_depth_target")
+pub fn textures_depth_target_c(c: u64, id: u32, desc: u64) -> u64 { provide { std.Unsafe } { provide { guest.Os, TexOutside, PagesOs } { textures_depth_target(c, id, desc) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_textures_refresh")
+pub fn textures_refresh_c(c: u64, image: u64) { provide { std.Unsafe } { provide { guest.Os, TexOutside, PagesOs } { textures_refresh(c, image) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_textures_track")
+pub fn textures_track_c(c: u64, id: u32) { provide { std.Unsafe } { provide { guest.Os, TexOutside, PagesOs } { tex_track(c, id) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_textures_touch")
+pub fn textures_touch_c(c: u64, image: u64) { provide { std.Unsafe } { tex_touch(c, image) } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_textures_reclaim")
+pub fn textures_reclaim_c(c: u64, address: u64, size: u64, bytes: u64) -> u64 { provide { std.Unsafe } { provide { guest.Os, TexOutside, PagesOs } { textures_reclaim(c, address, size, bytes) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_textures_sampler")
+pub fn textures_sampler_c(c: u64, sampler: u64, border: u64, depth: u32, bias: u32) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, TexOutside, PagesOs } { textures_sampler(c, sampler, border, depth != 0, bias) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_textures_collect")
+pub fn textures_collect_c(c: u64) { provide { std.Unsafe } { provide { guest.Os, TexOutside, PagesOs } { textures_collect(c) } } }
+
+@target(os: "windows")
+pub shareable extern service TexturesOwn {
+    @c_symbol("bb_gpu_textures_open") fn open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_textures_close") fn close() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_textures_downloads") fn downloads() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_textures_invalidate") fn invalidate() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_textures_invalidate_gpu") fn invalidate_gpu() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_textures_unmap") fn unmap() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_textures_find") fn find() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_textures_find_range") fn find_range() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_textures_view") fn view_of() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_textures_color_target") fn color_target() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_textures_depth_target") fn depth_target() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_textures_refresh") fn refresh() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_textures_track") fn track() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_textures_touch") fn touch() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_textures_reclaim") fn reclaim() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_textures_sampler") fn sampler() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_textures_collect") fn collect() -> std.ffi.CFn<u64>;
+}
+
+pub fn textures_ports() -> Vec<guest.Port> needs { TexturesOwn } {
+    [
+        guest.Port { name: "gpu_textures_open", at: TexturesOwn.open().raw() },
+        guest.Port { name: "gpu_textures_close", at: TexturesOwn.close().raw() },
+        guest.Port { name: "gpu_textures_downloads", at: TexturesOwn.downloads().raw() },
+        guest.Port { name: "gpu_textures_invalidate", at: TexturesOwn.invalidate().raw() },
+        guest.Port { name: "gpu_textures_invalidate_gpu", at: TexturesOwn.invalidate_gpu().raw() },
+        guest.Port { name: "gpu_textures_unmap", at: TexturesOwn.unmap().raw() },
+        guest.Port { name: "gpu_textures_find", at: TexturesOwn.find().raw() },
+        guest.Port { name: "gpu_textures_find_range", at: TexturesOwn.find_range().raw() },
+        guest.Port { name: "gpu_textures_view", at: TexturesOwn.view_of().raw() },
+        guest.Port { name: "gpu_textures_color_target", at: TexturesOwn.color_target().raw() },
+        guest.Port { name: "gpu_textures_depth_target", at: TexturesOwn.depth_target().raw() },
+        guest.Port { name: "gpu_textures_refresh", at: TexturesOwn.refresh().raw() },
+        guest.Port { name: "gpu_textures_track", at: TexturesOwn.track().raw() },
+        guest.Port { name: "gpu_textures_touch", at: TexturesOwn.touch().raw() },
+        guest.Port { name: "gpu_textures_reclaim", at: TexturesOwn.reclaim().raw() },
+        guest.Port { name: "gpu_textures_sampler", at: TexturesOwn.sampler().raw() },
+        guest.Port { name: "gpu_textures_collect", at: TexturesOwn.collect().raw() },
+    ]
+}
