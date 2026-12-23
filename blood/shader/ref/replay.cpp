@@ -3,7 +3,9 @@
 // it makes the recorded SPIR-V again and writes what every stage of the translation left behind, so
 // that each stage in Blood can be tested alone. The formats are described in blood/SHADER.md.
 //   bb-shader-ref FOLDER [--stages FOLDER] [--only TEXT] [--dump]
+//   bb-shader-ref --cases FILE [--from N [FOLDER for the SPIR-V]]
 // --stages writes <name>.stages for each <name>.shader; --dump prints the program after every stage.
+// --cases takes made-up inputs (all/run.py) and prints one line for each, as shader_tests/cases.blood does.
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -30,8 +32,24 @@ static constexpr u32 None = ~0U;
 /// The flattened user data the game had (flatten_extended_userdata_pass.cpp is compiled to call this
 /// instead of running the walker, whose tables are not recorded).
 static Words recorded_flat;
+static bool recorded = true;
 void BbReplayFlat(Info& info) {
-    info.flattened_ud_buf = recorded_flat;
+    if (recorded) {
+        info.flattened_ud_buf = recorded_flat;
+    } else {
+        info.RefreshFlatBuf();
+    }
+}
+
+/// What the original does where it stops the game: here the shader is refused.
+void assert_fail_impl() {
+    throw std::runtime_error("assert");
+}
+void unreachable_impl() {
+    throw std::runtime_error("unreachable");
+}
+void assert_fail_debug_msg(const char*) {
+    assert_fail_impl();
 }
 
 namespace {
@@ -360,7 +378,11 @@ struct Golden {
         words.resize(std::filesystem::file_size(path) / 4);
         const bool whole = std::fread(words.data(), 4, words.size(), file) == words.size();
         std::fclose(file);
-        if (!whole || words.size() < 3 || words[0] != Sections::Magic) {
+        return whole && Take();
+    }
+    /// Finds the sections of `words`.
+    bool Take() {
+        if (words.size() < 3 || words[0] != Sections::Magic) {
             return false;
         }
         size_t at = 3;
@@ -400,15 +422,132 @@ bool Place(std::span<const u32> memory) {
     return true;
 }
 
+/// Zeros again: the next case has other tables.
+void Forget(std::span<const u32> memory) {
+    size_t at = 1;
+    for (u32 i = 0; i < memory[0]; ++i) {
+        const size_t bytes = size_t(memory[at + 2]) * 4;
+        std::memset(reinterpret_cast<void*>(memory[at] | u64(memory[at + 1]) << 32), 0, bytes);
+        at += 3 + memory[at + 2];
+    }
+}
+
 double Now() {
     return std::chrono::duration<double, std::milli>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
 
+/// What a translation makes.
+struct Made {
+    Words spirv, info, runtime, binding, flat;
+    std::vector<u8> walker;
+    double ms;
+};
+void Translate(Golden& golden, Pools& pools, Made& made) {
+    const auto meta = golden.sections["meta"];
+    const auto code = golden.sections["code"];
+    Profile profile;
+    alignas(RuntimeInfo) char storage[sizeof(RuntimeInfo)]{}; // no default constructor
+    auto& runtime = *reinterpret_cast<RuntimeInfo*>(storage);
+    runtime.Initialize(HwStage(meta[0]), SwStage(meta[1]));
+    Backend::Bindings binding;
+    Words vs_copy;
+    auto profile_words = golden.Reader("profile");
+    Fields(profile_words, profile);
+    auto runtime_words = golden.Reader("runtime");
+    Fields(runtime_words, runtime, vs_copy);
+    if (runtime.hw_stage == HwStage::Geometry) {
+        runtime.hw.gs.vs_copy = vs_copy;
+    }
+    auto binding_words = golden.Reader("binding");
+    Fields(binding_words, binding);
+    Info info(HwStage(meta[0]), SwStage(meta[1]),
+              ShaderParams{golden.sections["userdata"].first<16>(), code, meta[2] | u64(meta[3]) << 32});
+    info.pgm_base = meta[5] | u64(meta[6]) << 32;
+    current_profile = &profile;
+    const double start = Now();
+    const auto program = TranslateProgram(code, pools, info, runtime, profile);
+    made.spirv = Backend::SPIRV::EmitSPIRV(profile, runtime, program, binding);
+    made.ms = Now() - start;
+    made.info = InfoWords(info);
+    made.runtime = RuntimeWords(runtime);
+    made.binding = {binding.unified, binding.buffer, binding.user_data};
+    made.flat.assign(info.flattened_ud_buf.begin(), info.flattened_ud_buf.end());
+    const auto* walker = reinterpret_cast<const u8*>(info.srt_info.walker_func);
+    made.walker.assign(walker, walker + (walker ? info.srt_info.walker_func_size : 0));
+}
+
+u64 Hash(const auto& list) {
+    u64 hash = 0xcbf29ce484222325;
+    for (const auto x : list) {
+        hash = (hash ^ x) * 0x100000001b3;
+    }
+    return hash;
+}
+/// Each case of a file, one line when it is done: its number, the hashes of what came out, microseconds; or that the
+/// original would have stopped. What ends this program is seen by run.py, which goes on behind it.
+int Cases(const char* path, u32 from, const char* keep) {
+    std::FILE* file = std::fopen(path, "rb");
+    if (!file) {
+        return 2;
+    }
+    recorded = false;
+    static Pools pools;
+    std::destroy_at(&pools.block_pool);
+    std::construct_at(&pools.block_pool, 0x4000);
+    u32 size;
+    for (u32 n = 0; std::fread(&size, 4, 1, file) == 1; ++n) {
+        Golden golden;
+        golden.words.resize(size);
+        if (std::fread(golden.words.data(), 4, size, file) != size) {
+            return 2;
+        }
+        if (n < from) {
+            continue;
+        }
+        if (!golden.Take() || !Place(golden.sections["memory"])) {
+            return 2;
+        }
+        const auto meta = golden.sections["meta"];
+        MotionVectors::storage_buffers = meta[8];
+        MotionVectors::positions_address = meta[9];
+        pools.ReleaseContents();
+        Made made;
+        try {
+            Translate(golden, pools, made);
+            std::printf("%u ok %zu %llx %llx %llx %llx %llx %llx %.0f\n", n, made.spirv.size(),
+                        Hash(made.spirv), Hash(made.info), Hash(made.runtime), Hash(made.binding),
+                        Hash(made.walker), Hash(made.flat), made.ms * 1000);
+            if (keep) {
+                const auto write = [&](const char* kind, const auto& words) {
+                    const auto name = std::string(keep) + "/" + std::to_string(n) + kind;
+                    std::FILE* out = std::fopen(name.c_str(), "wb");
+                    std::fwrite(words.data(), 4, words.size(), out);
+                    std::fclose(out);
+                };
+                write(".spv", made.spirv);
+                write(".info", made.info);
+            }
+        } catch (const std::exception& e) {
+            std::printf("%u no %s\n", n, e.what());
+        }
+        std::fflush(stdout);
+        Forget(golden.sections["memory"]);
+    }
+    std::fclose(file);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    // What the buffers' addresses point to: a damaged shader may take one for a table.
+    VirtualAlloc(reinterpret_cast<void*>(0x31'0000'0000), 0x200'0000, MEM_RESERVE | MEM_COMMIT,
+                 PAGE_READWRITE);
+    if (argc > 2 && std::string(argv[1]) == "--cases") {
+        return Cases(argv[2], argc > 4 ? std::atoi(argv[4]) : 0, argc > 5 ? argv[5] : nullptr);
+    }
     std::filesystem::path folder, stages;
     std::string only;
     for (int i = 1; i < argc; ++i) {
@@ -460,7 +599,7 @@ int main(int argc, char** argv) {
         }
         MotionVectors::storage_buffers = meta[8];
         MotionVectors::positions_address = meta[9];
-        const auto code = golden.sections["code"];
+        recorded = golden.sections.contains("flat"); // else a made-up case, with its tables
         const auto flat = golden.sections["flat"];
         recorded_flat.assign(flat.begin(), flat.end());
         if (!Place(golden.sections["memory"])) {
@@ -469,34 +608,14 @@ int main(int argc, char** argv) {
             continue;
         }
         const auto run = [&](bool observed) {
-            Profile profile;
-            alignas(RuntimeInfo) char storage[sizeof(RuntimeInfo)]; // no default constructor
-            auto& runtime = *reinterpret_cast<RuntimeInfo*>(storage);
-            runtime.Initialize(HwStage(meta[0]), SwStage(meta[1]));
-            Backend::Bindings binding;
-            Words vs_copy;
-            auto profile_words = golden.Reader("profile");
-            Fields(profile_words, profile);
-            auto runtime_words = golden.Reader("runtime");
-            Fields(runtime_words, runtime, vs_copy);
-            if (runtime.hw_stage == HwStage::Geometry) {
-                runtime.hw.gs.vs_copy = vs_copy;
-            }
-            auto binding_words = golden.Reader("binding");
-            Fields(binding_words, binding);
-            Info info(HwStage(meta[0]), SwStage(meta[1]),
-                      ShaderParams{golden.sections["userdata"].first<16>(), code, meta[2] | u64(meta[3]) << 32});
-            info.pgm_base = meta[5] | u64(meta[6]) << 32;
-            current_profile = &profile;
             stage_hook = observed ? OnStage : nullptr;
             pools.ReleaseContents();
-            const double start = Now();
-            const auto program = TranslateProgram(code, pools, info, runtime, profile);
-            auto spirv = Backend::SPIRV::EmitSPIRV(profile, runtime, program, binding);
+            Made one;
+            Translate(golden, pools, one);
             if (!observed) {
-                spent += Now() - start;
+                spent += one.ms;
             }
-            return spirv;
+            return one.spirv;
         };
         auto spirv = run(false);
         Out made;

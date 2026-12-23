@@ -52,7 +52,7 @@ priv fn ring_to_param(mut ir: Ir, i: u32) fails { Missing } {
     for n in 0..if pair { 2u32 } else { 1u32 } {
         let part = if pair { ir.extract(data, n) } else { data }
         let v = ir.u_to_f(part)
-        ir.set_attribute(attr.Param0 + (offset / 16).to_u64(), v, offset / 4 % 4)
+        ir.set_attribute(ir.param((offset / 16).to_u64()), v, offset / 4 % 4)
         offset += 4
     }
     ir.invalidate(i)
@@ -66,7 +66,7 @@ priv fn ring_to_attribute(mut ir: Ir, i: u32, vertex_size: u32) fails { Missing 
     let data = ir.u_to_f(ir.arg(i, 2))
     ir.clear_args(i)
     ir.set_op(i, op.SetAttribute)
-    ir.set_arg(i, 0, val_attr(if offset < 16 { attr.Position0 } else { attr.Param0 + (offset / 16 - 1).to_u64() }))
+    ir.set_arg(i, 0, val_attr(if offset < 16 { attr.Position0 } else { ir.param((offset / 16 - 1).to_u64()) }))
     ir.set_arg(i, 1, data)
     ir.set_arg(i, 2, imm(offset / 4 % 4))
 }
@@ -82,7 +82,7 @@ priv fn ring_from_vertex(mut ir: Ir, i: u32) fails { Missing } {
     if !vertex.is_imm() || !place.is_imm() { fail Missing { what: "ring: an unknown vertex or place" } }
     // Components are 256 bytes apart.
     let n = place.u() / 256
-    let a = if n < 4 { attr.Position0 } else { attr.Param0 + (n / 4 - 1).to_u64() }
+    let a = if n < 4 { attr.Position0 } else { ir.param((n / 4 - 1).to_u64()) }
     ir.at_inst(i)
     let v = ir.get_attribute(a, n % 4, vertex.u() >> 2)
     ir.clear_args(i)
@@ -114,12 +114,37 @@ pub fn pass_fp64(mut u: Unit) fails { Missing } {
     if u.ir.uses_any(op.PackDouble2x32, op.PackDouble2x32) || u.ir.uses_any(op.UnpackDouble2x32, op.UnpackDouble2x32) { fail Missing { what: "pass: fp64" } }
 }
 
-/// The game's own clip planes as clip distances.
+/// The game's own clip planes as clip distances: the hardware clips the position a shader exports against up to six planes,
+/// which are in a buffer of their own here. A shader that exports distances itself keeps only those.
 pub fn pass_clip_planes(mut u: Unit) fails { Missing } {
     if u.info.hw_stage != hw.Vertex { return () }
     let binding = u.info.buffers.len().to_u32()
     u.info.buffers.push(BufferResource { used_types: ty.F32, buffer_type: buffer_type.ClipPlanes })
-    if u.runtime.vs.user_clip_plane_mask != 0 { fail Missing { what: "pass: clip_planes (buffer $binding)" } }
+    let mask = u.runtime.vs.user_clip_plane_mask
+    if mask == 0 { return () }
+    for k in 0..u.runtime.vs.num_outputs * 4 { if k < 12 && u.runtime.vs.outputs[k] >= output.ClipDist0 && u.runtime.vs.outputs[k] <= output.ClipDist7 { return () } }
+    // The last position written.
+    let position: [Value; 4] = [NONE; 4]
+    let last = NIL
+    for k in 0..u.ir.order.len() {
+        let i = u.ir.blocks[u.ir.order[k]].first
+        while i != NIL {
+            if u.ir.insts[i].op == op.SetAttribute && u.ir.arg(i, 0).bits == attr.Position0 {
+                position[u.ir.arg(i, 2).u() & 3] = u.ir.arg(i, 1)
+                last = i
+            }
+            i = u.ir.insts[i].next
+        }
+    }
+    for v in position { if v.is_none() { return () } }
+    u.ir.at(u.ir.insts[last].block, u.ir.insts[last].next)
+    for plane in 0..6u32 {
+        if mask >> plane & 1 == 0 { continue }
+        let equation = u.ir.emit(op.LoadBufferF32x4, [imm(binding), imm(plane * 4)])
+        let distance = u.ir.fmul(position[0], u.ir.extract(equation, 0))
+        for n in 1..4u32 { distance = u.ir.fma(position[n], u.ir.extract(equation, n), distance) }
+        u.ir.set_attribute(attr.ClipDistance, distance, plane)
+    }
 }
 
 /// What reads a special register part by part, and classes of floats.
