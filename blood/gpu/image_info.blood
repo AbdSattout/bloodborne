@@ -1,0 +1,594 @@
+/// What an image is, from the game's descriptors, and how large it lies in the game's memory: image_info.cpp,
+/// host_compatibility.cpp, tile.h and ImageViewInfo of image_view.cpp. The layouts are C++'s (layout_image.blood).
+namespace gpu
+
+/// What the image pieces call in C++ (host/ported_gpu/image_values.cpp). The formats are piece 1's.
+@target(os: "windows")
+pub shareable extern service ImageCpp {
+    /// The Vulkan format of a data and a number format, with the bits of a block above it.
+    fn surface(data: u32, number: u32) -> u64 = "bb_image_surface";
+    /// Others, by the number in the glue.
+    fn format(what: u32, a: u32, b: u32) -> u32 = "bb_image_format";
+    /// What Vulkan-Hpp or magic_enum call a value, into 256 bytes at `to`.
+    fn text(what: u32, value: u64, to: u64) = "bb_image_text";
+    fn supported_format(instance: u64, format: u32, features: u64) -> u32 = "bb_image_supported_format";
+    fn note_over_budget() = "bb_image_over_budget";
+    /// Makes the view and puts it in the image's lists: its number.
+    fn new_view(image: u64, view: u64) -> u32 = "bb_image_new_view";
+    /// Another number of samples for the backing, then the view.
+    fn view_with_samples(image: u64, view: u64) -> u32 = "bb_image_view_with_samples";
+    /// Room for one more at the end of the vector of barriers.
+    fn more_barriers(barriers: u64) -> u64 = "bb_image_more_barriers";
+    fn split_states(image: u64) = "bb_image_split_states";
+    // For the tiling: the scheduler, the runtime and its buffers.
+    fn tiling_code(bits: u32, is_macro: u32, mut bytes: u64) -> u64 = "bb_tile_code";
+    /// The parameters into the stream buffer: its Vulkan buffer, and where.
+    fn params(manager: u64, @ptr words: [u32], bytes: u64, mut offset: u64) -> u64 = "bb_tile_params";
+    /// Video memory for this submission: the C++ buffer, its Vulkan buffer, and where in it.
+    fn request(manager: u64, bytes: u64, mut handle: u64, mut offset: u64) -> u64 = "bb_tile_request";
+    fn end_rendering(manager: u64) = "bb_tile_end_rendering";
+    fn flush_barriers(manager: u64) = "bb_tile_flush_barriers";
+    fn wrote(manager: u64, buffer: u64, offset: u64, bytes: u64) = "bb_tile_wrote";
+    fn download(manager: u64, image: u64, buffer: u64, copies: u64, n: u64) = "bb_tile_download";
+    /// `f(command buffer, words)` later, on a copy of the words. 0: in order, 1: compute ahead of the frame, 2: copies ahead of that.
+    fn record(manager: u64, how: u32, f: u64, @ptr words: [u64]) = "bb_tile_record";
+}
+
+pub bundle ImageSys = { guest.Sys, ImageCpp }
+
+pub const IMAGE_FORMAT_DEPTH: u32 = 0
+pub const IMAGE_FORMAT_ELEMENT_BITS: u32 = 1
+pub const IMAGE_FORMAT_SAMPLES: u32 = 2
+pub const IMAGE_FORMAT_CLAMP: u32 = 3
+pub const IMAGE_FORMAT_COMPARE: u32 = 4
+pub const IMAGE_FORMAT_FILTER: u32 = 5
+pub const IMAGE_FORMAT_MIP_FILTER: u32 = 6
+pub const IMAGE_FORMAT_BORDER: u32 = 7
+pub const IMAGE_TEXT_FORMAT: u32 = 0
+pub const IMAGE_TEXT_TYPE: u32 = 1
+pub const IMAGE_TEXT_FLAGS: u32 = 2
+pub const IMAGE_TEXT_USAGE: u32 = 3
+pub const IMAGE_TEXT_RESULT: u32 = 4
+
+pub const PROP_VOLUME: u32 = 1
+pub const PROP_TILED: u32 = 2
+pub const PROP_POW2: u32 = 4
+pub const PROP_BLOCK: u32 = 8
+pub const PROP_DEPTH: u32 = 16
+pub const PROP_STENCIL: u32 = 32
+
+pub const TYPE_1D: u64 = 8
+pub const TYPE_2D: u64 = 9
+pub const TYPE_3D: u64 = 10
+pub const TYPE_CUBE: u64 = 11
+pub const TYPE_1D_ARRAY: u64 = 12
+pub const TYPE_2D_ARRAY: u64 = 13
+pub const TYPE_MSAA: u64 = 14
+pub const TYPE_MSAA_ARRAY: u64 = 15
+
+const TILE_DISPLAY_LINEAR: u32 = 8
+const TILE_DISPLAY_2D: u32 = 10
+const TILE_LINEAR_GENERAL: u32 = 31
+const MIP: u64 = 16
+/// No mip, slice or view: C++'s -1.
+pub const IMAGE_NOT: u32 = 0xffff_ffff
+
+@inline priv fn image_low(v: u64) -> u32 { (v & 0xffff_ffff).to_u32() }
+
+@inline priv fn image_tiled(tile: u32) -> bool { tile != TILE_DISPLAY_LINEAR && tile != TILE_LINEAR_GENERAL }
+
+/// A macro tile's width and height as 16ths and rest of a byte, each a power of 2: for 1, 2, 4, 8 samples, by tile mode,
+/// for 8, 16, 32, 64 and 128 bits. 0: no macro tiles. tile.h's tables, which its formula does not give for mode 18.
+const IMAGE_MACRO: [u8; 540] = [
+    135, 135, 135, 135, 135, 135, 119, 119, 119, 119, 135, 119, 118, 118, 118, 135, 119, 118, 118, 118, 135, 119, 118, 118, 102, 0, 0, 0, 0, 0, 136, 135, 119, 119, 119, 136, 135, 119, 118, 102, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 135, 119, 118, 118, 102, 136, 135, 119, 118, 102, 136, 135, 119, 118, 102, 0, 0, 0, 0, 0, 135, 119, 118, 118, 102, 135, 119, 118, 118, 102, 136, 135, 119, 118, 102, 136, 135, 119, 118, 102,
+    136, 135, 119, 118, 102, 0, 0, 0, 0, 0, 118, 118, 102, 102, 102, 118, 118, 102, 102, 102, 119, 118, 102, 102, 102, 119, 118, 102, 102, 102, 119, 118, 102, 102, 102, 118, 102, 102, 102, 102, 118, 102, 102, 102, 102,
+    135, 135, 135, 135, 135, 119, 119, 119, 119, 119, 119, 118, 118, 118, 118, 119, 118, 118, 118, 118, 119, 118, 118, 102, 102, 0, 0, 0, 0, 0, 135, 119, 119, 119, 119, 135, 119, 118, 102, 102, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 119, 118, 118, 102, 102, 135, 119, 118, 102, 102, 135, 119, 118, 102, 102, 0, 0, 0, 0, 0, 119, 118, 118, 102, 102, 119, 118, 118, 102, 102, 135, 119, 118, 102, 102, 135, 119, 118, 102, 102,
+    135, 119, 118, 102, 102, 0, 0, 0, 0, 0, 118, 118, 102, 102, 102, 118, 118, 102, 102, 102, 119, 118, 102, 102, 102, 119, 118, 102, 102, 102, 119, 118, 102, 102, 102, 118, 102, 102, 102, 102, 118, 102, 102, 102, 102,
+    135, 135, 135, 135, 135, 119, 119, 119, 119, 119, 118, 118, 118, 118, 118, 118, 118, 118, 118, 118, 118, 118, 102, 102, 102, 0, 0, 0, 0, 0, 119, 119, 119, 119, 119, 119, 118, 102, 102, 102, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 118, 118, 118, 102, 102, 119, 119, 118, 102, 102, 119, 119, 118, 102, 102, 0, 0, 0, 0, 0, 118, 118, 118, 102, 102, 118, 118, 118, 102, 102, 119, 119, 118, 102, 102, 119, 119, 118, 102, 102,
+    119, 119, 118, 102, 102, 0, 0, 0, 0, 0, 118, 118, 102, 102, 102, 118, 118, 102, 102, 102, 119, 118, 102, 102, 102, 119, 118, 102, 102, 102, 119, 118, 102, 102, 102, 118, 102, 102, 102, 102, 118, 102, 102, 102, 102,
+    135, 135, 135, 135, 135, 119, 119, 119, 119, 119, 118, 118, 118, 118, 118, 118, 118, 118, 118, 118, 118, 102, 102, 102, 102, 0, 0, 0, 0, 0, 119, 119, 119, 119, 119, 118, 102, 102, 102, 102, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 118, 118, 118, 102, 102, 119, 119, 118, 102, 102, 119, 119, 118, 102, 102, 0, 0, 0, 0, 0, 118, 118, 118, 102, 102, 118, 118, 118, 102, 102, 119, 119, 118, 102, 102, 119, 119, 118, 102, 102,
+    119, 119, 118, 102, 102, 0, 0, 0, 0, 0, 118, 118, 102, 102, 102, 118, 118, 102, 102, 102, 119, 118, 102, 102, 102, 119, 118, 102, 102, 102, 119, 118, 102, 102, 102, 118, 102, 102, 102, 102, 118, 102, 102, 102, 102,
+]
+/// The same for the PS4 Pro's 16 pipes.
+const IMAGE_MACRO_ALT: [u8; 540] = [
+    135, 135, 135, 135, 135, 135, 135, 135, 135, 135, 135, 135, 119, 119, 119, 135, 135, 119, 119, 119, 135, 135, 119, 119, 118, 0, 0, 0, 0, 0, 136, 135, 119, 119, 119, 136, 135, 119, 118, 117, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 135, 135, 119, 119, 118, 136, 135, 119, 118, 117, 136, 135, 119, 118, 117, 0, 0, 0, 0, 0, 135, 135, 119, 119, 118, 135, 135, 119, 119, 118, 136, 135, 119, 118, 117, 136, 135, 119, 118, 117,
+    136, 135, 119, 118, 117, 0, 0, 0, 0, 0, 119, 119, 118, 118, 118, 119, 119, 118, 118, 118, 119, 118, 117, 117, 117, 119, 118, 117, 117, 117, 119, 118, 117, 117, 117, 119, 118, 118, 118, 118, 119, 118, 118, 118, 118,
+    135, 135, 135, 135, 135, 135, 135, 135, 135, 135, 135, 119, 119, 119, 119, 135, 119, 119, 119, 119, 135, 119, 119, 118, 118, 0, 0, 0, 0, 0, 135, 119, 119, 119, 119, 135, 119, 118, 117, 117, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 135, 119, 119, 118, 118, 135, 119, 118, 117, 117, 135, 119, 118, 117, 117, 0, 0, 0, 0, 0, 135, 119, 119, 118, 118, 135, 119, 119, 118, 118, 135, 119, 118, 117, 117, 135, 119, 118, 117, 117,
+    135, 119, 118, 117, 117, 0, 0, 0, 0, 0, 119, 119, 118, 118, 118, 119, 119, 118, 118, 118, 119, 118, 117, 117, 117, 119, 118, 117, 117, 117, 119, 118, 117, 117, 117, 119, 118, 118, 118, 118, 119, 118, 118, 118, 118,
+    135, 135, 135, 135, 135, 135, 135, 135, 135, 135, 119, 119, 119, 119, 119, 119, 119, 119, 119, 119, 119, 119, 118, 118, 118, 0, 0, 0, 0, 0, 119, 119, 119, 119, 119, 119, 118, 117, 117, 117, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 119, 119, 119, 118, 118, 119, 119, 118, 117, 117, 119, 119, 118, 117, 117, 0, 0, 0, 0, 0, 119, 119, 119, 118, 118, 119, 119, 119, 118, 118, 119, 119, 118, 117, 117, 119, 119, 118, 117, 117,
+    119, 119, 118, 117, 117, 0, 0, 0, 0, 0, 119, 119, 118, 118, 118, 119, 119, 118, 118, 118, 119, 118, 117, 117, 117, 119, 118, 117, 117, 117, 119, 118, 117, 117, 117, 119, 118, 118, 118, 118, 119, 118, 118, 118, 118,
+    135, 135, 135, 135, 135, 135, 135, 135, 135, 135, 119, 119, 119, 119, 119, 119, 119, 119, 119, 119, 119, 118, 118, 118, 118, 0, 0, 0, 0, 0, 119, 119, 119, 119, 119, 118, 117, 117, 117, 117, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 119, 119, 119, 118, 118, 119, 119, 118, 117, 117, 119, 119, 118, 117, 117, 0, 0, 0, 0, 0, 119, 119, 119, 118, 118, 119, 119, 119, 118, 118, 119, 119, 118, 117, 117, 119, 119, 118, 117, 117,
+    119, 119, 118, 117, 117, 0, 0, 0, 0, 0, 119, 119, 118, 118, 118, 119, 119, 118, 118, 118, 119, 118, 117, 117, 117, 119, 118, 117, 117, 117, 119, 118, 117, 117, 117, 119, 118, 118, 118, 118, 119, 118, 118, 118, 118,
+]
+
+/// Vulkan's compatibility classes, a bit each, by format.
+const IMAGE_CLASS: [u32; 147] = [
+    0, 0x100, 2, 2, 2, 2, 2, 2, 2, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 2, 2, 2, 2, 2,
+    2, 2, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 0x20, 0x20, 0x20, 0x20, 0x20,
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 2, 2, 2, 2, 2, 2, 2, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+    0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x20, 0x20, 0x20, 0x80, 0x80, 0x80, 0x200,
+    0x200, 0x200, 1, 1, 1, 0x80, 0x80, 0x80, 1, 1, 1, 4, 4, 4, 0x10, 0x10, 0x10, 0x20, 0x20, 0x40000, 0x100000,
+    0x400000, 0x1000000, 0x80000, 0x200000, 0x800000, 0x480, 0x480, 0x880, 0x880, 0x1001, 0x1001, 0x2001, 0x2001, 0x4080, 0x4080, 0x8001, 0x8001, 0x10001, 0x10001, 0x20001, 0x20001,
+]
+
+/// Whether Vulkan lets images of these two formats be copied into each other, or viewed as each other.
+priv fn image_formats_fit(a: u32, b: u32) -> bool needs { guest.Sys } {
+    if a == b { return true }
+    let ca = image_class(a)
+    let cb = image_class(b)
+    ca & cb == cb || ca & cb == ca
+}
+
+/// `view`'s class is among `base`'s.
+pub fn image_format_compatible(base: u32, view: u32) -> bool needs { guest.Sys } {
+    if base == view { return true }
+    let v = image_class(view)
+    image_class(base) & v == v
+}
+
+priv fn image_class(format: u32) -> u32 needs { guest.Sys } {
+    if format < 147 { return IMAGE_CLASS[format.to_u64()] }
+    match format {
+        1000340000 | 1000340001 | 1000156007 | 1000156017 => 2,
+        1000156008 | 1000156018 => 0x20,
+        // The original's map throws here.
+        _ => { guest.halt("no compatibility class for Vulkan format $format"); 0 }
+    }
+}
+
+/// One mip's place: width and height as they lie in memory, and the bytes of a slice.
+@derive(Copy) struct ImageLay { pitch: u32, height: u32, size: u64 }
+
+@inline @overflow(wrap) priv fn image_align(v: u32, a: u32) -> u32 { (v + a - 1) & ~(a - 1) }
+
+@overflow(wrap) priv fn image_lay_linear(width: u32, height: u32, bpp: u32, samples: u32) -> ImageLay {
+    let bytes = (bpp + 7) / 8
+    let align = std.num.max(8u32, 64 / bytes)
+    let pitch = image_align(width, align)
+    let texels = pitch * height * samples
+    let whole = std.num.max(64u32, 256 / bytes)
+    while texels % whole != 0 {
+        pitch += align
+        texels = pitch * height * samples
+    }
+    ImageLay { pitch: pitch, height: height, size: (texels.to_u64() * bpp.to_u64() + 7) / 8 }
+}
+
+@overflow(wrap) priv fn image_lay_micro(width: u32, height: u32, thickness: u32, bpp: u32, samples: u32) -> ImageLay {
+    let pitch = image_align(width, 8)
+    let rows = image_align(height, 8)
+    let size = (pitch * rows * bpp * samples + 7) / 8
+    while size.to_u64() * thickness.to_u64() % 256 != 0 {
+        pitch += 8
+        size = (pitch * rows * bpp * samples + 7) / 8
+    }
+    ImageLay { pitch: pitch, height: rows, size: size.to_u64() }
+}
+
+@overflow(wrap) priv fn image_lay_macro(width: u32, height: u32, thickness: u32, bpp: u32, samples: u32, tile: u32, mip: u32, alt: bool) -> ImageLay needs { guest.Sys } {
+    if samples > 8 || samples == 0 { assert_failed("tile.h:294 GetMacroTileExtents", "") }
+    let at = tile * 5 + 32 - std.u32.leading_zeros(bpp) - 4
+    if at >= 135 { guest.halt("no macro tile for tile mode $tile with $bpp bits") }
+    let row = ((31 - std.u32.leading_zeros(samples)) * 135 + at).to_u64()
+    let extent = (if alt { IMAGE_MACRO_ALT[row] } else { IMAGE_MACRO[row] }).to_u32()
+    if extent == 0 { assert_failed("tile.h:333 ImageSizeMacroTiled", "") }
+    let w = 1u32 << (extent >> 4)
+    let h = 1u32 << (extent & 15)
+    if mip > 0 && (width < w || height < h) { return image_lay_micro(width, height, thickness, bpp, samples) }
+    let pitch = image_align(width, w)
+    let rows = image_align(height, h)
+    ImageLay { pitch: pitch, height: rows, size: ((pitch * rows * samples * bpp + 7) / 8).to_u64() }
+}
+
+@inline priv fn image_mip(info: u64, mip: u32, size: u32, pitch: u32, height: u32, offset: u32) needs { std.Unsafe } {
+    let at = info + INFO_MIPS_LAYOUT + mip.to_u64() * MIP
+    guest.w32(at, size)
+    guest.w32(at + 4, pitch)
+    guest.w32(at + 8, height)
+    guest.w32(at + 12, offset)
+}
+
+@inline priv fn image_ceil(v: u32) -> u32 { if v <= 1 { 1 } else { 1u32 << (32 - std.u32.leading_zeros(v - 1)) } }
+
+/// Where each mip lies, and the size of all.
+@overflow(wrap) pub fn image_update_size(info: u64) needs { guest.Sys } {
+    let props = guest.r32(info + INFO_PROPS)
+    let block = props & PROP_BLOCK != 0
+    let width = guest.r32(info + INFO_PITCH)
+    let height = guest.r32(info + INFO_SIZE_HEIGHT)
+    let depth = guest.r32(info + INFO_SIZE_DEPTH)
+    let layers = guest.r32(info + INFO_RESOURCES_LAYERS)
+    let bpp = guest.r32(info + INFO_NUM_BITS)
+    let samples = guest.r32(info + INFO_NUM_SAMPLES)
+    let array = guest.r32(info + INFO_ARRAY_MODE)
+    let levels = guest.r32(info + INFO_RESOURCES_LEVELS)
+    if levels > 16 { guest.halt("an image with $levels mips") }
+    let macro = array > 1 && array_is_macro(array)
+    let thickness = if array > 1 { array_thickness(array) } else { 1 }
+    let total: u32 = 0
+    for mip in 0u32..levels {
+        let w = width >> mip
+        let h = height >> mip
+        if block {
+            w = (w + 3) / 4
+            h = (h + 3) / 4
+        }
+        w = std.num.max(w, 1u32)
+        h = std.num.max(h, 1u32)
+        let d = std.num.max(depth >> mip, 1u32)
+        if props & PROP_POW2 != 0 {
+            w = image_ceil(w)
+            h = image_ceil(h)
+            d = image_ceil(d)
+        }
+        let lay = if array == 1 {
+            image_lay_linear(w, h, bpp, samples)
+        } else {
+            if array == 0 { unreachable("image_info.cpp:177 UpdateSize", "Unhandled array mode: ArrayLinearGeneral") }
+            // Tiles hold `thickness` slices each.
+            d = image_align(d, thickness)
+            if macro {
+                if block { assert_failed("image_info.cpp:185 UpdateSize", "") }
+                image_lay_macro(w, h, thickness, bpp, samples, guest.r32(info + INFO_TILE_MODE), mip, guest.r8(info + INFO_ALT_TILE) != 0)
+            } else {
+                image_lay_micro(w, h, thickness, bpp, samples)
+            }
+        }
+        let pitch = lay.pitch
+        let rows = lay.height
+        if block {
+            pitch = std.num.max(pitch * 4, 32u32)
+            rows = std.num.max(rows * 4, 32u32)
+        }
+        let size = image_low(lay.size) * d * layers
+        image_mip(info, mip, size, pitch, rows, total)
+        total += size
+    }
+    guest.w32(info + INFO_GUEST_SIZE, total)
+}
+
+/// Common to the constructors: the glue has set C++'s defaults before.
+@inline priv fn image_modes(info: u64, tile: u32, array: u32, format: u32, kind: u64, props: u32, bits: u32) needs { std.Unsafe } {
+    guest.w32(info + INFO_TILE_MODE, tile)
+    guest.w32(info + INFO_ARRAY_MODE, array)
+    guest.w32(info + INFO_PIXEL_FORMAT, format)
+    guest.w64(info + INFO_TYPE, kind)
+    guest.w32(info + INFO_PROPS, props)
+    guest.w32(info + INFO_NUM_BITS, bits)
+}
+
+@inline priv fn image_sizes(info: u64, width: u32, height: u32, depth: u32, pitch: u32) needs { std.Unsafe } {
+    guest.w32(info + INFO_SIZE_WIDTH, width)
+    guest.w32(info + INFO_SIZE_HEIGHT, height)
+    guest.w32(info + INFO_SIZE_DEPTH, depth)
+    guest.w32(info + INFO_PITCH, pitch)
+}
+
+/// A buffer the game shows: `group` is its Libraries::VideoOut::BufferAttributeGroup.
+@overflow(wrap) pub fn image_info_shown(info: u64, group: u64, address: u64) needs { guest.Sys } {
+    let format = guest.r32(group + 8)
+    let tiling = guest.r32(group + 12)
+    let width = guest.r32(group + 20)
+    let tile = if tiling == 0 { TILE_DISPLAY_2D } else { TILE_DISPLAY_LINEAR }
+    let vulkan = match format {
+        0x8000_2200 | 0x8000_0000 => vk.FORMAT_R8G8B8A8_SRGB,
+        0x8806_0000 | 0x8800_0000 | 0x8874_0000 => vk.FORMAT_A2B10G10R10_UNORM_PACK32,
+        _ => { unreachable("image_info.cpp:33 ConvertPixelFormat", "Unknown format=$format"); 0 }
+    }
+    image_modes(info, tile, tile_array_mode(tile), vulkan, TYPE_2D, if tiling == 0 { PROP_TILED } else { 0 }, 32)
+    image_sizes(info, width, guest.r32(group + 24), 1, if tiling == 1 { width } else { (width + 127) & ~127u32 })
+    guest.w64(info + INFO_GUEST_ADDRESS, address)
+    image_update_size(info)
+}
+
+@inline priv fn image_remap_data(format: u32) -> u32 { match format { 7 => 6, 8 => 9, 18 => 17, _ => format } }
+
+/// `format` is the data format before `image_remap_data`.
+priv fn image_remap_number(number: u32, format: u32) -> u32 {
+    match number {
+        0 => if format == 4 || format == 11 || format == 13 || format == 14 { 4 } else { 0 },
+        9 => if format >= 38 && format <= 40 { 0 } else { 9 },
+        2 => 4,
+        3 | 6 => 5,
+        10 => 0,
+        7 => if format == 1 { 4 } else { 7 },
+        _ => number,
+    }
+}
+
+@inline priv fn image_color_tile(cb: u64) -> u32 needs { std.Unsafe } {
+    if guest.r32(cb + 16) & 0x80 != 0 { TILE_LINEAR_GENERAL } else { guest.r32(cb + 20) & 31 }
+}
+
+priv fn image_color_surface(cb: u64) -> u64 needs { ImageSys } {
+    let raw = guest.r32(cb + 16)
+    let format = (raw >> 2) & 31
+    let number = (raw >> 8) & 7
+    // The colour buffers' 6 is sRGB.
+    ImageCpp.surface(image_remap_data(format), image_remap_number(if number == 6 { 9 } else { number }, format))
+}
+
+/// A render target, `cb` its registers; `hint`: the size in use, or 0.
+@overflow(wrap) pub fn image_info_color(info: u64, cb: u64, hint: u32, neo: bool) needs { ImageSys } {
+    let raw = guest.r32(cb + 16)
+    let tile = image_color_tile(cb)
+    let tiled = image_tiled(tile)
+    let array = tile_array_mode(tile)
+    let surface = image_color_surface(cb)
+    let bits = (surface >> 32).to_u32()
+    let samples = 1u32 << ((guest.r32(cb + 20) >> 15) & 3)
+    let pitch = ((guest.r32(cb + 4) & 0x7ff) + 1) << 3
+    let texels = ((guest.r32(cb + 8) & 0x3f_ffff) + 1) * 64
+    let view = guest.r32(cb + 12)
+    let layers = ((view >> 13) & 0x7ff) + 1
+    let rows = texels / pitch
+    let height = if hint != 0 { hint >> 16 } else { rows }
+    image_modes(info, tile, array, image_low(surface), TYPE_2D, if tiled { PROP_TILED } else { 0 }, bits)
+    image_sizes(info, if hint != 0 { hint & 0xffff } else { pitch }, height, 1, pitch)
+    guest.w32(info + INFO_NUM_SAMPLES, samples)
+    guest.w32(info + INFO_RESOURCES_LAYERS, layers)
+    guest.w64(info + INFO_META_INFO_CMASK_ADDR, if raw & 0x2000 != 0 { guest.r32(cb + 28).to_u64() << 8 } else { 0 })
+    guest.w64(info + INFO_META_INFO_FMASK_ADDR, if raw & 0x4000 != 0 { guest.r32(cb + 36).to_u64() << 8 } else { 0 })
+    guest.w64(info + INFO_GUEST_ADDRESS, (guest.r32(cb).to_u64() << 8) | (if raw & 0x80 != 0 { view & 0xff } else { 0 }).to_u64())
+    let size = layers * (if tiled { bits / 8 * texels * samples } else { image_low(image_lay_linear(pitch, height, bits, samples).size) })
+    guest.w32(info + INFO_GUEST_SIZE, size)
+    image_mip(info, 0, size, pitch, if tiled { rows } else { height }, 0)
+    guest.w8(info + INFO_ALT_TILE, if neo && raw >> 31 != 0 { 1 } else { 0 })
+}
+
+/// A depth buffer, `db` its registers. Its tile modes are the first eight, all tiled.
+@overflow(wrap) pub fn image_info_depth(info: u64, db: u64, layers: u32, htile: u64, hint: u32, write: bool) needs { ImageSys } {
+    let z = guest.r32(db)
+    let stencil = guest.r32(db + 4) & 1
+    let tile = (z >> 20) & 7
+    let array = tile_array_mode(tile)
+    let format = ImageCpp.format(IMAGE_FORMAT_DEPTH, z & 3, stencil)
+    let bits: u32 = if z & 3 == 3 { 32 } else { 16 }
+    let samples = 1u32 << ((z >> 2) & 3)
+    let extent = guest.r32(db + 24)
+    let pitch = ((extent & 0x7ff) + 1) << 3
+    let rows = (((extent >> 11) & 0x7ff) + 1) << 3
+    let height = if hint != 0 { hint >> 16 } else { rows }
+    image_modes(info, tile, array, format, TYPE_2D, PROP_TILED | PROP_DEPTH | (if stencil != 0 { PROP_STENCIL } else { 0 }), bits)
+    image_sizes(info, if hint != 0 { hint & 0xffff } else { pitch }, height, 1, pitch)
+    guest.w32(info + INFO_NUM_SAMPLES, samples)
+    guest.w32(info + INFO_RESOURCES_LAYERS, layers)
+    guest.w64(info + INFO_META_INFO_HTILE_ADDR, if z & 0x2000_0000 != 0 { htile } else { 0 })
+    let from: u64 = if write { 16 } else { 8 }
+    guest.w64(info + INFO_STENCIL_ADDR, guest.r32(db + from + 4).to_u64() << 8)
+    guest.w32(info + INFO_STENCIL_SIZE, pitch * height)
+    guest.w64(info + INFO_GUEST_ADDRESS, guest.r32(db + from).to_u64() << 8)
+    if z & 3 == 0 { assert_failed("regs_depth.h:276 GetDepthSliceSize", "") }
+    let size = ((guest.r32(db + 28) & 0x3f_ffff) + 1) * 64 * (bits >> 3) * samples * layers
+    guest.w32(info + INFO_GUEST_SIZE, size)
+    image_mip(info, 0, size, pitch, rows, 0)
+}
+
+/// The type a T# has for the original: a cube is an array of faces.
+@inline priv fn image_sharp_type(w1: u64) -> u64 { let t = w1 >> 60; if t == TYPE_CUBE { TYPE_2D_ARRAY } else { t } }
+
+@inline priv fn image_sharp_layers(w1: u64, w2: u64) -> u32 {
+    let n = (w2 & 0x1fff).to_u32() + 1
+    let t = w1 >> 60
+    if t == TYPE_3D { n = 1 } else if t == TYPE_CUBE { n *= 6 }
+    if (w1 >> 57) & 1 != 0 { image_ceil(n) } else { n }
+}
+
+@inline priv fn image_sharp_msaa(w1: u64) -> bool { w1 >> 60 >= TYPE_MSAA }
+
+priv fn image_promote_depth(format: u32) -> u32 needs { ImageSys } {
+    if format == vk.FORMAT_R32_SFLOAT || format == vk.FORMAT_R32_UINT { return vk.FORMAT_D32_SFLOAT }
+    if format != vk.FORMAT_R16_UNORM {
+        unreachable("liverpool_to_vk.h:123 PromoteFormatToDepth", "Unexpected depth format ${image_text(IMAGE_TEXT_FORMAT, format.to_u64())}")
+    }
+    vk.FORMAT_D16_UNORM
+}
+
+/// Vulkan's or the original's name of a value.
+pub fn image_text(what: u32, value: u64) -> str needs { ImageSys } {
+    let room = guest.Kernel.calloc(1, 512)
+    ImageCpp.text(what, value, room)
+    let text = guest.text(room)
+    guest.Kernel.free(room)
+    text
+}
+
+/// How a shader uses the image it reads or writes: ImageResource's fields.
+pub const USE_DEPTH: u32 = 1
+pub const USE_ARRAY: u32 = 2
+pub const USE_WRITTEN: u32 = 4
+
+/// A texture, `sharp` its T#.
+@overflow(wrap) pub fn image_info_texture(info: u64, sharp: u64, used: u32, neo: bool) needs { ImageSys } {
+    let w0 = guest.r64(sharp)
+    let w1 = guest.r64(sharp + 8)
+    let w2 = guest.r64(sharp + 16)
+    let alt = guest.r64(sharp + 24) & 0x100_0000 != 0
+    let raw = ((w0 >> 52) & 63).to_u32()
+    let data = image_remap_data(raw)
+    let tile = ((w1 >> 52) & 31).to_u32()
+    let array = tile_array_mode(tile)
+    let surface = ImageCpp.surface(data, image_remap_number(((w0 >> 58) & 15).to_u32(), raw))
+    let format = image_low(surface)
+    let props: u32 = 0
+    if used & USE_DEPTH != 0 {
+        format = image_promote_depth(format)
+        props = PROP_DEPTH
+    }
+    let t = image_sharp_type(w1)
+    let kind = if t == TYPE_1D_ARRAY { TYPE_1D } else if t >= TYPE_2D_ARRAY { TYPE_2D } else { t }
+    if image_tiled(tile) { props |= PROP_TILED }
+    if kind == TYPE_3D { props |= PROP_VOLUME }
+    if (w1 >> 57) & 1 != 0 { props |= PROP_POW2 }
+    if data >= 35 && data <= 41 { props |= PROP_BLOCK }
+    let last = ((w1 >> 48) & 15).to_u32()
+    let msaa = image_sharp_msaa(w1)
+    let samples = if msaa { 1u32 << last } else { 1 }
+    image_modes(info, tile, array, format, kind, props, (surface >> 32).to_u32())
+    image_sizes(info, (w1 & 0x3fff).to_u32() + 1, ((w1 >> 14) & 0x3fff).to_u32() + 1,
+        if kind == TYPE_3D { (w2 & 0x1fff).to_u32() + 1 } else { 1 }, ((w2 >> 13) & 0x3fff).to_u32() + 1)
+    guest.w32(info + INFO_RESOURCES_LEVELS, if msaa { 1 } else { last + 1 })
+    guest.w32(info + INFO_RESOURCES_LAYERS, image_sharp_layers(w1, w2))
+    guest.w32(info + INFO_NUM_SAMPLES, samples)
+    if alt && data != 0 && array_is_macro(array) {
+        let banks = macro_banks_alt(macro_mode(tile, ImageCpp.format(IMAGE_FORMAT_ELEMENT_BITS, data, 0), samples))
+        guest.w8(info + INFO_BANK_SWIZZLE, (((banks - 1) << 4 & (w0 & 0xffff).to_u32()) >> 4).to_u8())
+    }
+    guest.w64(info + INFO_GUEST_ADDRESS, (w0 & 0x3f_ffff_ffff) << 8)
+    if neo && alt { guest.w8(info + INFO_ALT_TILE, 1) }
+    image_update_size(info)
+}
+
+pub fn image_compatible(a: u64, b: u64) -> bool needs { guest.Sys } {
+    image_formats_fit(guest.r32(a + INFO_PIXEL_FORMAT), guest.r32(b + INFO_PIXEL_FORMAT)) &&
+        guest.r32(a + INFO_NUM_SAMPLES) == guest.r32(b + INFO_NUM_SAMPLES) && guest.r32(a + INFO_NUM_BITS) == guest.r32(b + INFO_NUM_BITS)
+}
+
+@inline priv fn image_block(info: u64) -> u32 needs { std.Unsafe } { if guest.r32(info + INFO_PROPS) & PROP_BLOCK != 0 { 2 } else { 0 } }
+
+/// Whether `a` in blocks is as large as this mip of `b`.
+priv fn image_same_blocks(a: u64, b: u64, mip: u32) -> bool needs { std.Unsafe } {
+    let da = image_block(a)
+    let db = image_block(b) + mip
+    std.num.max(guest.r32(a + INFO_SIZE_WIDTH) >> da, 1u32) == std.num.max(guest.r32(b + INFO_SIZE_WIDTH) >> db, 1u32) &&
+        std.num.max(guest.r32(a + INFO_SIZE_HEIGHT) >> da, 1u32) == std.num.max(guest.r32(b + INFO_SIZE_HEIGHT) >> db, 1u32)
+}
+
+/// The mip of `b` that image `a` is, or IMAGE_NOT.
+@overflow(wrap) pub fn image_mip_of(a: u64, b: u64) -> u32 needs { guest.Sys } {
+    if !image_compatible(a, b) || guest.r32(a + INFO_ARRAY_MODE) != guest.r32(b + INFO_ARRAY_MODE) { return IMAGE_NOT }
+    // Only one mip is copied.
+    if guest.r32(a + INFO_RESOURCES_LEVELS) != 1 { return IMAGE_NOT }
+    let address = guest.r64(a + INFO_GUEST_ADDRESS)
+    let layers = guest.r32(b + INFO_RESOURCES_LAYERS)
+    let mips = guest.r32(b + INFO_RESOURCES_LEVELS)
+    if mips > 16 { guest.halt("an image with $mips mips") }
+    let pitch = guest.r32(a + INFO_PITCH) >> image_block(a)
+    let block = image_block(b)
+    let mip: u32 = 0
+    loop {
+        if mip == mips { return IMAGE_NOT }
+        let at = b + INFO_MIPS_LAYOUT + mip.to_u64() * MIP
+        let size = guest.r32(at)
+        let base = guest.r64(b + INFO_GUEST_ADDRESS) + guest.r32(at + 12).to_u64()
+        let slice = size / layers
+        if address >= base && address < base + size.to_u64() && (address - base) % slice.to_u64() == 0 && pitch == guest.r32(at + 4) >> block { break }
+        mip += 1
+    }
+    if !image_same_blocks(a, b, mip) { return IMAGE_NOT }
+    let kind = guest.r64(a + INFO_TYPE)
+    let of = guest.r64(b + INFO_TYPE)
+    if of == TYPE_3D && kind == TYPE_2D {
+        // An array of slices of a volume: as many of them as the mip is deep.
+        if guest.r32(a + INFO_RESOURCES_LAYERS) != std.num.max(guest.r32(b + INFO_SIZE_DEPTH) >> mip, 1u32) { return IMAGE_NOT }
+    } else if kind != of { return IMAGE_NOT }
+    mip
+}
+
+/// The slice of this mip of `b` that image `a` is, or IMAGE_NOT.
+@overflow(wrap) pub fn image_slice_of(a: u64, b: u64, mip: u32) -> u32 needs { guest.Sys } {
+    if !image_compatible(a, b) || guest.r64(a + INFO_TYPE) != guest.r64(b + INFO_TYPE) { return IMAGE_NOT }
+    if mip > 15 { guest.halt("an image's mip $mip") }
+    let at = b + INFO_MIPS_LAYOUT + mip.to_u64() * MIP
+    if !image_same_blocks(a, b, mip) || std.num.max(guest.r32(a + INFO_PITCH) >> image_block(a), 1u32) != std.num.max(guest.r32(at + 4) >> image_block(b), 1u32) {
+        return IMAGE_NOT
+    }
+    let size = guest.r32(a + INFO_GUEST_SIZE)
+    if size % (guest.r32(at) / guest.r32(b + INFO_RESOURCES_LAYERS)) != 0 { return IMAGE_NOT }
+    let from = guest.r64(a + INFO_GUEST_ADDRESS) - (guest.r64(b + INFO_GUEST_ADDRESS) + guest.r32(at + 12).to_u64())
+    if from % size.to_u64() != 0 { return IMAGE_NOT }
+    image_low(from / size.to_u64())
+}
+
+// Views: which part of an image a binding sees, and as what.
+
+/// A selector of a T# as a Vulkan swizzle.
+const IMAGE_SWIZZLE: [u8; 8] = [1, 2, 0xff, 0xff, 3, 4, 5, 6]
+
+/// The four selectors of a T#, in the order the host's format has its channels.
+priv fn image_mapping(view: u64, format: u32, w1: u64) needs { guest.Sys } {
+    let x = (w1 >> 32) & 7
+    let y = (w1 >> 35) & 7
+    let z = (w1 >> 38) & 7
+    let w = (w1 >> 41) & 7
+    let to = match format {
+        17 | 7 | 16 => [z, y, x, w],
+        8 => [w, z, y, x],
+        19 => [y, z, w, x],
+        // One channel: it is red in Vulkan, also where the PS4 has it as alpha.
+        1 | 2 | 4 => [image_red(x), image_red(y), image_red(z), image_red(w)],
+        _ => [x, y, z, w],
+    }
+    for i in 0u64..4 {
+        let v = IMAGE_SWIZZLE[to[i]]
+        if v == 0xff { unreachable("liverpool_to_vk.cpp:429 ComponentSwizzle", "") }
+        guest.w32(view + VIEW_MAPPING + i * 4, v.to_u32())
+    }
+}
+
+@inline priv fn image_red(c: u64) -> u64 { if c == 7 { 4 } else { c } }
+
+@inline priv fn image_view_range(view: u64, level: u32, layer: u32, levels: u32, layers: u32) needs { std.Unsafe } {
+    guest.w32(view + VIEW_RANGE_BASE_LEVEL, level)
+    guest.w32(view + VIEW_RANGE_BASE_LAYER, layer)
+    guest.w32(view + VIEW_RANGE_EXTENT_LEVELS, levels)
+    guest.w32(view + VIEW_RANGE_EXTENT_LAYERS, layers)
+}
+
+/// A texture's view, as the shader uses it.
+pub fn image_view_texture(view: u64, sharp: u64, used: u32) needs { ImageSys } {
+    let w0 = guest.r64(sharp)
+    let w1 = guest.r64(sharp + 8)
+    let w2 = guest.r64(sharp + 16)
+    let raw = ((w0 >> 52) & 63).to_u32()
+    let number = image_remap_number(((w0 >> 58) & 15).to_u32(), raw)
+    let written = used & USE_WRITTEN != 0
+    let format = image_low(ImageCpp.surface(image_remap_data(raw), if written && number == 9 { 0 } else { number }))
+    if used & USE_DEPTH != 0 { format = image_promote_depth(format) }
+    let whole = image_sharp_type(w1)
+    // A cube stays an array, whatever the instruction says.
+    let kind = if used & USE_ARRAY != 0 || w1 >> 60 == TYPE_CUBE { whole } else {
+        match whole { TYPE_1D_ARRAY => TYPE_1D, TYPE_2D_ARRAY => TYPE_2D, TYPE_MSAA_ARRAY => TYPE_MSAA, _ => whole }
+    }
+    let have = image_sharp_layers(w1, w2)
+    let first = ((w2 >> 32) & 0x1fff).to_u32()
+    let last = std.num.min(((w2 >> 45) & 0x1fff).to_u32() + 1, have)
+    let single = kind == TYPE_1D || kind == TYPE_2D || kind == TYPE_MSAA || kind == TYPE_3D
+    let base = ((w1 >> 44) & 15).to_u32()
+    let top = if image_sharp_msaa(w1) { 1 } else { ((w1 >> 48) & 15).to_u32() + 1 }
+    guest.w64(view + VIEW_TYPE, kind)
+    guest.w32(view + VIEW_FORMAT, format)
+    image_view_range(view, base, std.num.min(first, have - 1),
+        if kind >= TYPE_MSAA || top <= base { 1 } else { top - base }, if single || last <= first { 1 } else { last - first })
+    guest.w32(view + VIEW_MIN_LOD, ((w0 >> 40) & 0xfff).to_u32())
+    if !written { image_mapping(view, raw, w1) }
+}
+
+@inline @overflow(wrap) priv fn image_view_target(view: u64, format: u32, first: u32, last: u32) needs { std.Unsafe } {
+    let layers = last + 1 - first
+    guest.w64(view + VIEW_TYPE, if layers > 1 { TYPE_2D_ARRAY } else { TYPE_2D })
+    guest.w32(view + VIEW_FORMAT, format)
+    image_view_range(view, 0, first, 1, layers)
+}
+
+/// A render target's view, `cb` its registers.
+pub fn image_view_color(view: u64, cb: u64) needs { ImageSys } {
+    let slices = guest.r32(cb + 12)
+    image_view_target(view, image_low(image_color_surface(cb)), if guest.r32(cb + 16) & 0x80 != 0 { 0 } else { slices & 0x7ff }, (slices >> 13) & 0x7ff)
+}
+
+/// A depth buffer's view, `slices` its register DB_DEPTH_VIEW.
+pub fn image_view_depth(view: u64, db: u64, slices: u32, written: bool) needs { ImageSys } {
+    let format = ImageCpp.format(IMAGE_FORMAT_DEPTH, guest.r32(db) & 3, guest.r32(db + 4) & 1)
+    guest.w8(view + VIEW_IS_STORAGE, if written { 1 } else { 0 })
+    image_view_target(view, format, slices & 0x7ff, (slices >> 13) & 0x7ff)
+}

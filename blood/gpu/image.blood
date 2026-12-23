@@ -1,0 +1,530 @@
+/// A Vulkan image for each image of the game's: its memory, its views and the barriers between its uses. image.cpp;
+/// the texture cache (C++) owns the objects and reads them, so their layout is C++'s (layout_image.blood).
+namespace gpu
+
+/// Counts the images that were made.
+const IMAGE_UIDS: u64 = V_IMAGES + 0
+/// Whether textures go to system memory: 0 unknown, 1 no, 2 yes.
+const IMAGE_PREFER_HOST: u64 = V_IMAGES + 8
+/// For tests, one more than BB_IMAGE_FAIL_EVERY; 0 unknown.
+const IMAGE_FAIL_EVERY: u64 = V_IMAGES + 12
+const IMAGE_TRIES: u64 = V_IMAGES + 16
+
+const IMAGE_ATTACHMENT: u32 = vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+const IMAGE_WRITES: u64 = vk.ACCESS_2_TRANSFER_WRITE_BIT | vk.ACCESS_2_SHADER_WRITE_BIT | vk.ACCESS_2_MEMORY_WRITE_BIT
+
+const TILE_NAMES: [str; 32] = [
+    "Depth2DThin64", "Depth2DThin128", "Depth2DThin256", "Depth2DThin512", "Depth2DThin1K", "Depth1DThin", "Depth2DThinPrt256",
+    "Depth2DThinPrt1K", "DisplayLinearAligned", "Display1DThin", "Display2DThin", "DisplayThinPrt", "Display2DThinPrt",
+    "Thin1DThin", "Thin2DThin", "Thin3DThin", "ThinThinPrt", "Thin2DThinPrt", "Thin3DThinPrt", "Thick1DThick", "Thick2DThick",
+    "Thick3DThick", "ThickThickPrt", "Thick2DThickPrt", "Thick3DThickPrt", "Thick2DXThick", "Thick3DXThick", "", "", "", "",
+    "DisplayLinearGeneral",
+]
+
+pub fn image_tile_name(tile: u32) -> str { if tile < 32 { TILE_NAMES[tile.to_u64()].clone() } else { "" } }
+
+// UniqueImage: a Vulkan image with its memory.
+
+pub fn image_destroy(own: u64) needs { vk.Sys } {
+    vk.Vma.destroy_image(guest.r64(own + UNIQUE_IMAGE_ALLOCATOR), guest.r64(own + UNIQUE_IMAGE_IMAGE), guest.r64(own + UNIQUE_IMAGE_ALLOCATION))
+    guest.w64(own + UNIQUE_IMAGE_IMAGE, 0)
+    guest.w64(own + UNIQUE_IMAGE_ALLOCATION, 0)
+}
+
+/// In VkPhysicalDeviceMemoryProperties; a heap has 16 bytes, size and flags.
+const HEAP_COUNT: u64 = 260
+const HEAPS: u64 = 264
+
+/// AMD's integrated GPUs on Windows have a small heap of their own (the BIOS's frame buffer, 256 to 512 MiB) and take
+/// the rest from system memory, which is the same RAM. Textures filled the small one, and render targets that need it
+/// failed later in play. There textures prefer system memory. BB_IMAGES_PREFER_HOST=1 or 0 forces it.
+priv fn image_textures_on_host() -> bool needs { vk.Sys } {
+    let known = guest.load32(IMAGE_PREFER_HOST)
+    if known != 0 { return known == 2 }
+    let set = if guest.env("BB_IMAGES_PREFER_HOST") is .Some(v) { v } else { "" }
+    let own: u64 = 0
+    let shared = false
+    if set.is_empty() {
+        let p = guest.Kernel.calloc(1, 1024)
+        vk.get_physical_device_memory_properties(physical_device(), p)
+        for i in 0u64..guest.r32(p + HEAP_COUNT).to_u64() {
+            if guest.r32(p + HEAPS + i * 16 + 8) & vk.MEMORY_HEAP_DEVICE_LOCAL_BIT != 0 { own += guest.r64(p + HEAPS + i * 16) } else { shared = true }
+        }
+        guest.Kernel.free(p)
+    }
+    let small = shared && own < 1u64 << 30
+    let prefer = small || set.starts_with("1")
+    // Two threads may both find it; one says so.
+    if guest.cas32(IMAGE_PREFER_HOST, 0, if prefer { 2 } else { 1 }) == 0 && small {
+        guest.say("GPU: device-local memory ${own >> 20} MiB: textures in shared system memory, the device-local heap for render targets")
+    }
+    prefer
+}
+
+@inline priv fn image_hex(v: u64) -> str { "0x${std.text.fmt_hex_u64(v, 1)}" }
+
+/// What each heap holds and allows, for an image that found no memory.
+priv fn image_log_heaps(own: u64) needs { vk.Sys, ImageCpp } {
+    let ci = own + UNIQUE_IMAGE_IMAGE_CI
+    let p = guest.Kernel.calloc(1, 4096)
+    let types: u32 = 0
+    if vk.create_image(device(), ci, 0, p) == vk.SUCCESS {
+        let probe = guest.r64(p)
+        vk.get_image_memory_requirements(device(), probe, p)
+        types = guest.r32(p + 16)
+        vk.destroy_image(device(), probe, 0)
+    }
+    let format = image_text(IMAGE_TEXT_FORMAT, guest.r32(ci + 24).to_u64())
+    let usage = image_text(IMAGE_TEXT_USAGE, guest.r32(ci + 56).to_u64())
+    let fit = if types == 0 { "0" } else { image_hex(types.to_u64()) }
+    guest.say("GPU: image ${guest.r32(ci + 28)}x${guest.r32(ci + 32)} format $format usage $usage could not be allocated (memory types $fit)")
+    let budgets = p + 1024
+    vk.Vma.heap_budgets(guest.r64(own + UNIQUE_IMAGE_ALLOCATOR), budgets)
+    vk.get_physical_device_memory_properties(physical_device(), p)
+    for i in 0u64..guest.r32(p + HEAP_COUNT).to_u64() {
+        let heap = p + HEAPS + i * 16
+        // VmaBudget: 24 bytes of statistics, then usage and budget.
+        let budget = budgets + i * 40
+        let which = if guest.r32(heap + 8) & vk.MEMORY_HEAP_DEVICE_LOCAL_BIT != 0 { " (device-local)" } else { "" }
+        guest.say("GPU: heap $i$which: ${guest.r64(heap) >> 20} MiB, used ${guest.r64(budget + 24) >> 20} of budget ${guest.r64(budget + 32) >> 20} MiB")
+    }
+    guest.Kernel.free(p)
+}
+
+/// Makes the image that `from`, a VkImageCreateInfo, describes. False where the GPU has no memory left for it: the
+/// texture cache then frees others and tries again.
+pub fn image_try(own: u64, from: u64) -> bool needs { vk.Sys, ImageCpp } {
+    let ci = own + UNIQUE_IMAGE_IMAGE_CI
+    for i in 0u64..11 { guest.w64(ci + i * 8, guest.r64(from + i * 8)) }
+    if guest.r64(own + UNIQUE_IMAGE_IMAGE) != 0 { assert_failed("image.cpp:171 TryCreate", "") }
+    let s = vk.Scratch.new(256)
+    let start = s.room(0)
+    let got = s.put(vk.VmaAllocationInfo {})
+    let first = if guest.r32(ci + 56) & IMAGE_ATTACHMENT == 0 && image_textures_on_host() { vk.VMA_AUTO_PREFER_HOST } else { vk.VMA_AUTO_PREFER_DEVICE }
+    let want = s.put(vk.VmaAllocationCreateInfo { flags: vk.VMA_WITHIN_BUDGET, usage: first })
+    let allocator = guest.r64(own + UNIQUE_IMAGE_ALLOCATOR)
+    let image: [u64; 1] = [0]
+    let memory: [u64; 1] = [0]
+    let result = vk.Vma.create_image(allocator, ci, want, mut image, mut memory, got)
+    if result == vk.ERROR_OUT_OF_DEVICE_MEMORY {
+        // Past the budget the driver keeps it in system memory: slower, but it goes on.
+        ImageCpp.note_over_budget()
+        guest.w32(want, 0)
+        result = vk.Vma.create_image(allocator, ci, want, mut image, mut memory, got)
+        if result == vk.ERROR_OUT_OF_DEVICE_MEMORY {
+            // The preferred heap is full: then the other.
+            guest.w32(want + 4, if first == vk.VMA_AUTO_PREFER_HOST { vk.VMA_AUTO_PREFER_DEVICE } else { vk.VMA_AUTO_PREFER_HOST })
+            result = vk.Vma.create_image(allocator, ci, want, mut image, mut memory, got)
+        }
+        if result != vk.SUCCESS { image_log_heaps(own) }
+    }
+    let bytes = guest.r64(got + 24)
+    guest.Kernel.free(start)
+    if result == vk.ERROR_OUT_OF_DEVICE_MEMORY {
+        guest.w64(own + UNIQUE_IMAGE_ALLOCATION, 0)
+        return false
+    }
+    if result != vk.SUCCESS { image_failed("image.cpp:216 TryCreate", "Failed allocating image with error ", result) }
+    guest.w64(own + UNIQUE_IMAGE_ALLOCATION, memory[0])
+    guest.w64(own + UNIQUE_IMAGE_IMAGE, image[0])
+    guest.w64(own + UNIQUE_IMAGE_SIZE_BYTES, bytes)
+    true
+}
+
+// Image: the game's image, with its backing.
+
+priv fn image_usage(props: u32, feedback_loop: bool) -> u32 {
+    let usage = vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
+    // Storage even where no shader needs it yet: a compute clear would otherwise need a new image. Compressed formats
+    // have it for their uncompressed views, by the "extended usage" flag.
+    if props & PROP_BLOCK != 0 { return usage | vk.IMAGE_USAGE_STORAGE_BIT }
+    if props & PROP_DEPTH != 0 { return usage | vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT }
+    usage | vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_STORAGE_BIT | (if feedback_loop { vk.IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT } else { 0 })
+}
+
+/// What the format must be able to do. Not storage, which is always asked for.
+priv fn image_features(usage: u32) -> u64 {
+    let f: u64 = 0
+    if usage & vk.IMAGE_USAGE_TRANSFER_SRC_BIT != 0 { f |= vk.FORMAT_FEATURE_2_TRANSFER_SRC_BIT }
+    if usage & vk.IMAGE_USAGE_TRANSFER_DST_BIT != 0 { f |= vk.FORMAT_FEATURE_2_TRANSFER_DST_BIT }
+    if usage & vk.IMAGE_USAGE_SAMPLED_BIT != 0 { f |= vk.FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT }
+    if usage & vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT != 0 { f |= vk.FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT }
+    if usage & vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT != 0 { f |= vk.FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT }
+    f
+}
+
+priv fn image_fail_every() -> u32 needs { guest.Sys } {
+    let known = guest.load32(IMAGE_FAIL_EVERY)
+    if known == 0 {
+        let n: u32 = 0
+        if guest.env("BB_IMAGE_FAIL_EVERY") is .Some(v) {
+            for c in std.bytes.of_str(v) {
+                if c < 48 || c > 57 { break }
+                n = n * 10 + (c - 48).to_u32()
+            }
+        }
+        known = n + 1
+        guest.store32(IMAGE_FAIL_EVERY, known)
+    }
+    known - 1
+}
+
+/// What the device can do about images.
+pub const IMAGE_CAN_2D_OF_3D: u32 = 1
+pub const IMAGE_CAN_TEXEL_VIEW: u32 = 2
+pub const IMAGE_CAN_FEEDBACK: u32 = 4
+
+/// Fills in an IMAGE whose info and empty backing are there, and makes the Vulkan image. `instance` is C++'s.
+pub fn image_make(image: u64, instance: u64, can: u32) needs { vk.Sys, ImageCpp } {
+    let info = image + IMAGE_INFO
+    guest.w64(image + IMAGE_IMAGE_UID, guest.add64(IMAGE_UIDS, 1) + 1)
+    let props = guest.r32(info + INFO_PROPS)
+    let flags = vk.IMAGE_CREATE_MUTABLE_FORMAT_BIT | vk.IMAGE_CREATE_EXTENDED_USAGE_BIT
+    if props & PROP_VOLUME != 0 {
+        flags |= vk.IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT
+        if can & IMAGE_CAN_2D_OF_3D != 0 { flags |= vk.IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT }
+    }
+    if props & PROP_BLOCK != 0 && can & IMAGE_CAN_TEXEL_VIEW != 0 { flags |= vk.IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT }
+    let usage = image_usage(props, can & IMAGE_CAN_FEEDBACK != 0)
+    let features = image_features(usage)
+    if props & PROP_DEPTH != 0 {
+        guest.w32(image + IMAGE_ASPECT_MASK, if props & PROP_STENCIL != 0 { IMAGE_DEPTH | IMAGE_STENCIL } else { IMAGE_DEPTH })
+    }
+    let raw = guest.r32(info + INFO_PIXEL_FORMAT)
+    let format = ImageCpp.supported_format(instance, raw, features)
+    let kind = match guest.r64(info + INFO_TYPE) {
+        TYPE_1D | TYPE_1D_ARRAY => vk.IMAGE_TYPE_1D,
+        TYPE_2D | TYPE_MSAA | TYPE_2D_ARRAY => vk.IMAGE_TYPE_2D,
+        TYPE_3D => vk.IMAGE_TYPE_3D,
+        _ => { unreachable("image.cpp:65 ConvertImageType", ""); 0 }
+    }
+    let s = vk.Scratch.new(512)
+    let start = s.room(0)
+    let ask = s.put(vk.PhysicalDeviceImageFormatInfo2 { format: format, r#type: kind, usage: usage, flags: flags })
+    let answer = s.put(vk.ImageFormatProperties2 {})
+    let asked = usage
+    let result = vk.get_physical_device_image_format_properties2(physical_device(), ask, answer)
+    // The storage is a guess. A driver that has none for the format (AMD's for BC6H) gets the image without it:
+    // made with it all the same, the image loses the device some frames later.
+    if result == vk.ERROR_FORMAT_NOT_SUPPORTED && usage & vk.IMAGE_USAGE_STORAGE_BIT != 0 {
+        let plain = usage & ~vk.IMAGE_USAGE_STORAGE_BIT
+        guest.w32(ask + 28, plain)
+        result = vk.get_physical_device_image_format_properties2(physical_device(), ask, answer)
+        if result == vk.SUCCESS {
+            usage = plain
+            features = image_features(usage)
+        }
+    }
+    if result == vk.ERROR_FORMAT_NOT_SUPPORTED {
+        let what = image_text(IMAGE_TEXT_FORMAT, format.to_u64())
+        let shape = image_text(IMAGE_TEXT_TYPE, kind.to_u64())
+        let made = image_text(IMAGE_TEXT_FLAGS, flags.to_u64())
+        log_error("Render.Vulkan", "image.cpp:282 Image", "image format $what type $shape is not supported (flags $made, usage ${image_text(IMAGE_TEXT_USAGE, asked.to_u64())})")
+    }
+    guest.w32(image + IMAGE_USAGE_FLAGS, usage)
+    guest.w64(image + IMAGE_FORMAT_FEATURES, features)
+    // sampleCounts
+    let samples = if result == vk.SUCCESS { guest.r32(answer + 36) } else { 1 }
+    guest.w32(image + IMAGE_SUPPORTED_SAMPLES, samples)
+    let ci = s.put(vk.ImageCreateInfo {
+        flags: flags
+        image_type: kind
+        format: format
+        extent: vk.Extent3D { width: guest.r32(info + INFO_SIZE_WIDTH), height: guest.r32(info + INFO_SIZE_HEIGHT), depth: guest.r32(info + INFO_SIZE_DEPTH) }
+        mip_levels: guest.r32(info + INFO_RESOURCES_LEVELS)
+        array_layers: guest.r32(info + INFO_RESOURCES_LAYERS)
+        samples: ImageCpp.format(IMAGE_FORMAT_SAMPLES, guest.r32(info + INFO_NUM_SAMPLES), samples)
+        usage: usage
+    })
+    let own = guest.r64(image + IMAGE_BACKING) + BACKING_IMAGE
+    // BB_IMAGE_FAIL_EVERY=N, for tests: every Nth image finds no memory once, as on a full 4 GB card.
+    let every = image_fail_every()
+    let failed = every != 0 && (guest.add32(IMAGE_TRIES, 1) + 1) % every == 0
+    if failed {
+        for i in 0u64..11 { guest.w64(own + UNIQUE_IMAGE_IMAGE_CI + i * 8, guest.r64(ci + i * 8)) }
+    } else {
+        failed = !image_try(own, ci)
+    }
+    guest.Kernel.free(start)
+    if failed {
+        guest.w8(image + IMAGE_ALLOCATION_FAILED, 1)
+        return
+    }
+    let tile = image_tile_name(guest.r32(info + INFO_TILE_MODE))
+    let counts = "L:${guest.r32(info + INFO_RESOURCES_LAYERS)} M:${guest.r32(info + INFO_RESOURCES_LEVELS)} S:${guest.r32(info + INFO_NUM_SAMPLES)}"
+    image_name(vk.OBJECT_TYPE_IMAGE, guest.r64(own + UNIQUE_IMAGE_IMAGE),
+        "Image ${image_size_text(info)} $tile ${image_text(IMAGE_TEXT_FORMAT, raw.to_u64())} ${image_place_text(info)} $counts")
+}
+
+/// After `allocation_failed`: once more. False while there is no memory.
+pub fn image_retry(image: u64) -> bool needs { vk.Sys, ImageCpp } {
+    let own = guest.r64(image + IMAGE_BACKING) + BACKING_IMAGE
+    if !image_try(own, own + UNIQUE_IMAGE_IMAGE_CI) { return false }
+    guest.w8(image + IMAGE_ALLOCATION_FAILED, 0)
+    true
+}
+
+@inline priv fn image_view_same(a: u64, b: u64) -> bool needs { std.Unsafe } {
+    guest.r64(a) == guest.r64(b) && guest.r64(a + 8) == guest.r64(b + 8) && guest.r64(a + 16) == guest.r64(b + 16) &&
+        guest.r64(a + 24) == guest.r64(b + 24) && guest.r64(a + 32) == guest.r64(b + 32) && guest.r64(a + 40) == guest.r64(b + 40) &&
+        guest.r8(a + 48) == guest.r8(b + 48)
+}
+
+/// The number of the image's view like `view`, which it makes if there is none. `views` and `numbers`: the backing's
+/// `n` views so far. `own_samples`: with the game's number of samples.
+pub fn image_find_view(image: u64, view: u64, own_samples: bool, views: u64, n: u64, numbers: u64) -> u32 needs { ImageSys } {
+    let backing = guest.r64(image + IMAGE_BACKING)
+    if own_samples && (guest.r32(backing + BACKING_NUM_SAMPLES) > 1) != (guest.r32(image + IMAGE_INFO + INFO_NUM_SAMPLES) > 1) {
+        return ImageCpp.view_with_samples(image, view)
+    }
+    let last = guest.r32(backing + BACKING_LAST_VIEW).to_u64()
+    if last < n && image_view_same(views + last * VIEW_BYTES, view) { return guest.r32(numbers + last * 4) }
+    for i in 0u64..n {
+        if image_view_same(views + i * VIEW_BYTES, view) {
+            guest.w32(backing + BACKING_LAST_VIEW, i.to_u32())
+            return guest.r32(numbers + i * 4)
+        }
+    }
+    ImageCpp.new_view(image, view)
+}
+
+@inline priv fn image_barrier(barriers: u64, image: u64, state: u64, layout: u32, access: u64, stage: u64, range: vk.ImageSubresourceRange) needs { ImageSys } {
+    std.ffi.MutPtr.from_raw<vk.ImageMemoryBarrier2>(ImageCpp.more_barriers(barriers)).write(vk.ImageMemoryBarrier2 {
+        src_stage_mask: guest.r64(state + IMAGE_STATE_PL_STAGE)
+        src_access_mask: guest.r64(state + IMAGE_STATE_ACCESS_MASK)
+        dst_stage_mask: stage
+        dst_access_mask: access
+        old_layout: guest.r32(state + IMAGE_STATE_LAYOUT)
+        new_layout: layout
+        src_queue_family_index: 0xffff_ffff
+        dst_queue_family_index: 0xffff_ffff
+        image: guest.r64(guest.r64(image + IMAGE_BACKING) + BACKING_IMAGE + UNIQUE_IMAGE_IMAGE)
+        subresource_range: range
+    })
+}
+
+@inline priv fn image_set_state(state: u64, layout: u32, access: u64, stage: u64) needs { std.Unsafe } {
+    guest.w32(state + IMAGE_STATE_LAYOUT, layout)
+    guest.w64(state + IMAGE_STATE_ACCESS_MASK, access)
+    guest.w64(state + IMAGE_STATE_PL_STAGE, stage)
+}
+
+/// Whether what follows must wait: another layout or access, or a write before.
+@inline priv fn image_must_wait(state: u64, layout: u32, access: u64) -> bool needs { std.Unsafe } {
+    let had = guest.r64(state + IMAGE_STATE_ACCESS_MASK)
+    guest.r32(state + IMAGE_STATE_LAYOUT) != layout || had != access || had & IMAGE_WRITES != 0
+}
+
+/// Appends to `barriers` (C++'s vector) what the image needs before it is used in this way; `range`: a
+/// SubresourceRange, or 0 for all of it. After this the image is in that state.
+pub fn image_barriers(image: u64, barriers: u64, layout: u32, access: u64, stage: u64, range: u64) needs { ImageSys } {
+    let backing = guest.r64(image + IMAGE_BACKING)
+    let state = backing + BACKING_STATE
+    let vector = backing + BACKING_SUBRESOURCE_STATES
+    // All of it: from mip 0 and layer 0, as many as there are; both pairs are read as one word.
+    let some = range != 0 && (guest.r64(range) != 0 || guest.r64(range + 8) != guest.r64(image + IMAGE_INFO + INFO_RESOURCES))
+    let split = guest.r64(vector) != guest.r64(vector + 8)
+    if some || split {
+        image_split_barriers(image, barriers, layout, access, stage, range, some, split)
+    } else {
+        if !image_must_wait(state, layout, access) { return }
+        image_barrier(barriers, image, state, layout, access, stage, vk.ImageSubresourceRange {
+            aspect_mask: guest.r32(image + IMAGE_ASPECT_MASK), level_count: 0xffff_ffff, layer_count: 0xffff_ffff
+        })
+    }
+    image_set_state(state, layout, access, stage)
+}
+
+/// The same where not all subresources are in one state, before or after: a state and a barrier for each. Once all
+/// are used in one way again, the image has one state again.
+priv fn image_split_barriers(image: u64, barriers: u64, layout: u32, access: u64, stage: u64, range: u64, some: bool, split: bool) needs { ImageSys } {
+    if !split { ImageCpp.split_states(image) }
+    let layers = guest.r32(image + IMAGE_INFO + INFO_RESOURCES_LAYERS)
+    let vector = guest.r64(image + IMAGE_BACKING) + BACKING_SUBRESOURCE_STATES
+    let states = guest.r64(vector)
+    let end = guest.r64(vector + 8)
+    let mip: u32 = 0
+    let mips = guest.r32(image + IMAGE_INFO + INFO_RESOURCES_LEVELS)
+    let first: u32 = 0
+    let last = layers
+    if some {
+        mip = guest.r32(range)
+        mips = mip + guest.r32(range + 8)
+        first = guest.r32(range + 4)
+        last = first + guest.r32(range + 12)
+    }
+    while mip < mips {
+        for layer in first..last {
+            let state = states + (mip.to_u64() * layers.to_u64() + layer.to_u64()) * IMAGE_STATE_BYTES
+            if state >= end { assert_failed("image.cpp:398 GetBarriers", "") }
+            if image_must_wait(state, layout, access) {
+                image_barrier(barriers, image, state, layout, access, stage, vk.ImageSubresourceRange {
+                    aspect_mask: guest.r32(image + IMAGE_ASPECT_MASK), base_mip_level: mip, level_count: 1, base_array_layer: layer, layer_count: 1
+                })
+                image_set_state(state, layout, access, stage)
+            }
+        }
+        mip += 1
+    }
+    if !some { guest.w64(vector + 8, states) }
+}
+
+// What C++ calls (host/ported_gpu/image_values.cpp).
+
+@target(os: "windows")
+@c_fn("bb_gpu_image_info_shown")
+pub fn image_info_shown_c(info: u64, group: u64, address: u64) { provide { std.Unsafe } { provide { guest.Os } { image_info_shown(info, group, address) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_image_info_color")
+pub fn image_info_color_c(info: u64, cb: u64, hint: u32, neo: u32) {
+    provide { std.Unsafe } { provide { guest.Os, ImageCpp } { image_info_color(info, cb, hint, neo != 0) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_image_info_depth")
+pub fn image_info_depth_c(info: u64, db: u64, layers: u32, htile: u64, hint: u32, write: u32) {
+    provide { std.Unsafe } { provide { guest.Os, ImageCpp } { image_info_depth(info, db, layers, htile, hint, write != 0) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_image_info_texture")
+pub fn image_info_texture_c(info: u64, sharp: u64, used: u32, neo: u32) {
+    provide { std.Unsafe } { provide { guest.Os, ImageCpp } { image_info_texture(info, sharp, used, neo != 0) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_image_update_size")
+pub fn image_update_size_c(info: u64) { provide { std.Unsafe } { provide { guest.Os } { image_update_size(info) } } }
+
+/// 0: compatible, 1: mip of, 2: slice of; 3: compatible formats.
+@target(os: "windows")
+@c_fn("bb_gpu_image_compare")
+pub fn image_compare_c(what: u32, a: u64, b: u64, mip: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        match what {
+            0 => if image_compatible(a, b) { 1 } else { 0 }, 1 => image_mip_of(a, b), 2 => image_slice_of(a, b, mip),
+            _ => if image_format_compatible(image_low(a), image_low(b)) { 1 } else { 0 },
+        }
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_image_view_texture")
+pub fn image_view_texture_c(view: u64, sharp: u64, used: u32) {
+    provide { std.Unsafe } { provide { guest.Os, ImageCpp } { image_view_texture(view, sharp, used) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_image_view_color")
+pub fn image_view_color_c(view: u64, cb: u64) { provide { std.Unsafe } { provide { guest.Os, ImageCpp } { image_view_color(view, cb) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_image_view_depth")
+pub fn image_view_depth_c(view: u64, db: u64, slices: u32, written: u32) {
+    provide { std.Unsafe } { provide { guest.Os, ImageCpp } { image_view_depth(view, db, slices, written != 0) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_image_view_make")
+pub fn image_view_make_c(instance: u64, view: u64, image: u64, min_lod: u32) -> u64 {
+    provide { std.Unsafe } { provide { vk.Os, ImageCpp } { image_view_make(instance, view, image, min_lod != 0) } }
+}
+
+/// `can`: ImageSampling's fields, 4 bytes each.
+@target(os: "windows")
+@c_fn("bb_gpu_image_sampler")
+pub fn image_sampler_c(sharp: u64, borders: u64, compare: u32, extra_bias: f32, can: u64) -> u64 {
+    provide { std.Unsafe } { provide { vk.Os, ImageCpp } {
+        image_sampler(sharp, borders, compare != 0, extra_bias, ImageSampling {
+            anisotropy: guest.r32(can) != 0, custom_border: guest.r32(can + 4) != 0, max_anisotropy: guest.rf32(can + 8), max_lod_bias: guest.rf32(can + 12)
+        })
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_image_destroy")
+pub fn image_destroy_c(own: u64) { provide { std.Unsafe } { provide { vk.Os } { image_destroy(own) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_image_try")
+pub fn image_try_c(own: u64, from: u64, must: u32) -> u32 {
+    provide { std.Unsafe } { provide { vk.Os, ImageCpp } {
+        if image_try(own, from) { return 1 }
+        if must != 0 { image_failed("image.cpp:166 Create", "Failed allocating image with error ", vk.ERROR_OUT_OF_DEVICE_MEMORY) }
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_image_make")
+pub fn image_make_c(image: u64, instance: u64, can: u32) { provide { std.Unsafe } { provide { vk.Os, ImageCpp } { image_make(image, instance, can) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_image_retry")
+pub fn image_retry_c(image: u64) -> u32 { provide { std.Unsafe } { provide { vk.Os, ImageCpp } { if image_retry(image) { 1 } else { 0 } } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_image_find_view")
+pub fn image_find_view_c(image: u64, view: u64, own_samples: u32, views: u64, n: u64, numbers: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, ImageCpp } { image_find_view(image, view, own_samples != 0, views, n, numbers) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_image_barriers")
+pub fn image_barriers_c(image: u64, barriers: u64, layout: u32, access: u64, stage: u64, range: u64) {
+    provide { std.Unsafe } { provide { guest.Os, ImageCpp } { image_barriers(image, barriers, layout, access, stage, range) } }
+}
+
+@target(os: "windows")
+pub shareable extern service ImageOwn {
+    @c_symbol("bb_gpu_image_info_shown") fn info_shown() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_image_info_color") fn info_color() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_image_info_depth") fn info_depth() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_image_info_texture") fn info_texture() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_image_update_size") fn update_size() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_image_compare") fn compare() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_image_view_texture") fn view_texture() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_image_view_color") fn view_color() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_image_view_depth") fn view_depth() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_image_view_make") fn view_make() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_image_sampler") fn sampler() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_image_destroy") fn destroy() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_image_try") fn try_create() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_image_make") fn make() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_image_retry") fn retry() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_image_find_view") fn find_view() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_image_barriers") fn barriers() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_tile_open") fn tile_open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_tile_close") fn tile_close() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_tile_detile") fn tile_detile() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_tile_tile") fn tile_tile() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_tile_run") fn tile_run() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_tile_copy") fn tile_copy() -> std.ffi.CFn<u64>;
+}
+
+pub fn image_ports() -> Vec<guest.Port> needs { ImageOwn } {
+    [
+        guest.Port { name: "gpu_image_info_shown", at: ImageOwn.info_shown().raw() }
+        guest.Port { name: "gpu_image_info_color", at: ImageOwn.info_color().raw() }
+        guest.Port { name: "gpu_image_info_depth", at: ImageOwn.info_depth().raw() }
+        guest.Port { name: "gpu_image_info_texture", at: ImageOwn.info_texture().raw() }
+        guest.Port { name: "gpu_image_update_size", at: ImageOwn.update_size().raw() }
+        guest.Port { name: "gpu_image_compare", at: ImageOwn.compare().raw() }
+        guest.Port { name: "gpu_image_view_texture", at: ImageOwn.view_texture().raw() }
+        guest.Port { name: "gpu_image_view_color", at: ImageOwn.view_color().raw() }
+        guest.Port { name: "gpu_image_view_depth", at: ImageOwn.view_depth().raw() }
+        guest.Port { name: "gpu_image_view_make", at: ImageOwn.view_make().raw() }
+        guest.Port { name: "gpu_image_sampler", at: ImageOwn.sampler().raw() }
+        guest.Port { name: "gpu_image_destroy", at: ImageOwn.destroy().raw() }
+        guest.Port { name: "gpu_image_try", at: ImageOwn.try_create().raw() }
+        guest.Port { name: "gpu_image_make", at: ImageOwn.make().raw() }
+        guest.Port { name: "gpu_image_retry", at: ImageOwn.retry().raw() }
+        guest.Port { name: "gpu_image_find_view", at: ImageOwn.find_view().raw() }
+        guest.Port { name: "gpu_image_barriers", at: ImageOwn.barriers().raw() }
+        guest.Port { name: "gpu_tile_open", at: ImageOwn.tile_open().raw() }
+        guest.Port { name: "gpu_tile_close", at: ImageOwn.tile_close().raw() }
+        guest.Port { name: "gpu_tile_detile", at: ImageOwn.tile_detile().raw() }
+        guest.Port { name: "gpu_tile_tile", at: ImageOwn.tile_tile().raw() }
+    ]
+}
