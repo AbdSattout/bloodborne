@@ -1,0 +1,181 @@
+/// The lists behind the texture cache: which images lie on each MiB of the game's memory, and which image or sampler
+/// was used longest ago. From video_core/multi_level_page_table.h, common/lru_cache.h and the allocation of
+/// common/object_pool.h. Nothing here takes a lock: the cache holds its own.
+namespace gpu
+
+// ---- images by page ----
+//
+// A table of 1024 leaves, zeros at the start; a leaf is made when an image first lies in its GiB, and has 1024
+// pages of 64 bytes: the count of images, the room for them (0: the 14 places in the page itself), and the images'
+// numbers in the order they came, or where those are.
+
+pub const TEX_PAGE_BITS: u64 = 20
+/// The graphics hardware has 40 bits of address.
+pub const TEX_PAGES: u64 = 0x10_0000
+pub const TEX_TABLE_BYTES: u64 = 0x2000
+const TEX_LEAF_PAGES: u64 = 1024
+const TEX_PLACE_BYTES: u64 = 64
+const TEX_PLACE_INLINE: u32 = 14
+
+/// Where page `page` has its images, or 0: none was ever near it.
+@inline pub fn tex_page(table: u64, page: u64) -> u64 needs { std.Unsafe } {
+    let leaf = guest.r64(table + page / TEX_LEAF_PAGES * 8)
+    if leaf == 0 { 0 } else { leaf + page % TEX_LEAF_PAGES * TEX_PLACE_BYTES }
+}
+@inline pub fn tex_page_ids(place: u64) -> u64 needs { std.Unsafe } { if guest.r32(place + 4) == 0 { place + 8 } else { guest.r64(place + 8) } }
+
+pub fn tex_page_add(table: u64, page: u64, id: u32) needs { guest.Sys } {
+    let leaf = table + page / TEX_LEAF_PAGES * 8
+    if guest.r64(leaf) == 0 {
+        let new = guest.Kernel.alloc(0, TEX_LEAF_PAGES * TEX_PLACE_BYTES, 0x3000, 4)
+        if new == 0 { guest.halt("out of memory for the texture cache's pages") }
+        guest.store64(leaf, new)
+    }
+    let place = tex_page(table, page)
+    let n = guest.r32(place)
+    let room = std.num.max(guest.r32(place + 4), TEX_PLACE_INLINE)
+    if n == room {
+        let old = tex_page_ids(place)
+        let new = guest.Kernel.malloc(room.to_u64() * 8)
+        if new == 0 { guest.halt("out of memory for the texture cache's pages") }
+        let _ = guest.Kernel.copy(new, old, n.to_u64() * 4)
+        if old != place + 8 { guest.Kernel.free(old) }
+        guest.w64(place + 8, new)
+        guest.w32(place + 4, room * 2)
+    }
+    guest.w32(tex_page_ids(place) + n.to_u64() * 4, id)
+    // Faults read the count without the cache's lock, and must see it before the image is watched.
+    guest.store32(place, n + 1)
+}
+
+/// Takes `id` out; the others keep their order. False when it is not there.
+pub fn tex_page_remove(place: u64, id: u32) -> bool needs { guest.Sys } {
+    let n = guest.r32(place).to_u64()
+    let ids = tex_page_ids(place)
+    let i: u64 = 0
+    while i < n && guest.r32(ids + i * 4) != id { i += 1 }
+    if i == n { return false }
+    let _ = guest.Kernel.copy(ids + i * 4, ids + i * 4 + 4, (n - i - 1) * 4)
+    guest.store32(place, (n - 1).to_u32())
+    true
+}
+
+/// Whether an image lies on the pages of `address` to `address + size`. Needs no lock.
+@overflow(wrap) pub fn tex_pages_used(table: u64, address: u64, size: u64) -> bool needs { guest.Sys } {
+    let last = std.num.min((address + size - 1) >> TEX_PAGE_BITS, TEX_PAGES - 1)
+    let page = address >> TEX_PAGE_BITS
+    while page <= last {
+        let place = tex_page(table, page)
+        if place != 0 && guest.load32(place) != 0 { return true }
+        page += 1
+    }
+    false
+}
+
+/// No image anywhere; the leaves stay.
+pub fn tex_pages_clear(table: u64) needs { guest.Sys } {
+    for i in 0..TEX_PAGES / TEX_LEAF_PAGES {
+        let leaf = guest.r64(table + i * 8)
+        if leaf == 0 { continue }
+        for p in 0..TEX_LEAF_PAGES { if guest.r32(leaf + p * TEX_PLACE_BYTES + 4) != 0 { guest.Kernel.free(guest.r64(leaf + p * TEX_PLACE_BYTES + 8)) } }
+        let _ = guest.Kernel.fill(leaf, 0, TEX_LEAF_PAGES * TEX_PLACE_BYTES)
+    }
+}
+
+// ---- by last use ----
+//
+// A chain from the one used longest ago to the one used last. The items lie in address space reserved for all there
+// can be, and never move: the GPU's thread touches one without the cache's lock while another thread adds one.
+// Number 0 is no item. The head is 32 bytes, zeros at the start.
+
+pub const LRU_BYTES: u64 = 32
+const LRU_ITEMS: u64 = 0
+const LRU_FREE: u64 = 8
+const LRU_USED: u64 = 12
+const LRU_FIRST: u64 = 16
+const LRU_LAST: u64 = 20
+const LRU_READY: u64 = 24
+
+const LRU_ITEM_BYTES: u64 = 24
+const LRU_OBJECT: u64 = 0
+const LRU_TICK: u64 = 8
+const LRU_NEXT: u64 = 16
+const LRU_PREV: u64 = 20
+const LRU_MOST: u32 = 0x20_0000
+/// How many get memory at a time.
+const LRU_STEP: u32 = 0x4000
+
+@inline priv fn lru_at(l: u64, id: u32) -> u64 needs { std.Unsafe } { guest.r64(l + LRU_ITEMS) + id.to_u64() * LRU_ITEM_BYTES }
+
+/// An item of `object`, used at `tick`: the last of the chain. Returns its number.
+pub fn lru_insert(l: u64, object: u64, tick: u64) -> u32 needs { guest.Sys } {
+    let id = guest.r32(l + LRU_FREE)
+    if id != 0 {
+        guest.w32(l + LRU_FREE, guest.r32(lru_at(l, id) + LRU_NEXT))
+    } else {
+        id = guest.r32(l + LRU_USED) + 1
+        if id >= guest.r32(l + LRU_READY) { lru_grow(l) }
+        guest.w32(l + LRU_USED, id)
+    }
+    let item = lru_at(l, id)
+    guest.w64(item + LRU_OBJECT, object)
+    guest.w64(item + LRU_TICK, tick)
+    lru_attach(l, id)
+    id
+}
+
+@cold priv fn lru_grow(l: u64) needs { guest.Sys } {
+    if guest.r64(l + LRU_ITEMS) == 0 { guest.w64(l + LRU_ITEMS, guest.Kernel.alloc(0, LRU_MOST.to_u64() * LRU_ITEM_BYTES, 0x2000, 1)) }
+    let items = guest.r64(l + LRU_ITEMS)
+    let ready = guest.r32(l + LRU_READY)
+    if items == 0 || ready == LRU_MOST || guest.Kernel.alloc(items + ready.to_u64() * LRU_ITEM_BYTES, LRU_STEP.to_u64() * LRU_ITEM_BYTES, 0x1000, 4) == 0 {
+        guest.halt("out of memory for the texture cache's list of $ready items")
+    }
+    guest.w32(l + LRU_READY, ready + LRU_STEP)
+}
+
+/// Item `id` was used at `tick`. An older tick than it has changes nothing.
+pub fn lru_touch(l: u64, id: u32, tick: u64) needs { std.Unsafe } {
+    let item = lru_at(l, id)
+    if guest.r64(item + LRU_TICK) >= tick { return }
+    guest.w64(item + LRU_TICK, tick)
+    if id == guest.r32(l + LRU_LAST) { return }
+    lru_detach(l, id)
+    lru_attach(l, id)
+}
+
+pub fn lru_free(l: u64, id: u32) needs { std.Unsafe } {
+    lru_detach(l, id)
+    guest.w32(lru_at(l, id) + LRU_NEXT, guest.r32(l + LRU_FREE))
+    guest.w32(l + LRU_FREE, id)
+}
+
+/// The item used longest ago, or 0. Who goes through the chain asks for the next one before it changes this one.
+@inline pub fn lru_first(l: u64) -> u32 needs { std.Unsafe } { guest.r32(l + LRU_FIRST) }
+@inline pub fn lru_next(l: u64, id: u32) -> u32 needs { std.Unsafe } { guest.r32(lru_at(l, id) + LRU_NEXT) }
+@inline pub fn lru_object(l: u64, id: u32) -> u64 needs { std.Unsafe } { guest.r64(lru_at(l, id) + LRU_OBJECT) }
+/// Whether `id` is an item, last used at `tick` or before.
+@inline @overflow(wrap) pub fn lru_old(l: u64, id: u32, tick: u64) -> bool needs { std.Unsafe } {
+    id != 0 && std.u64.cast_signed(tick - guest.r64(lru_at(l, id) + LRU_TICK)) >= 0
+}
+
+/// No items; the memory stays.
+pub fn lru_clear(l: u64) needs { std.Unsafe } {
+    guest.w64(l + LRU_FREE, 0)
+    guest.w64(l + LRU_FIRST, 0)
+}
+
+@inline priv fn lru_attach(l: u64, id: u32) needs { std.Unsafe } {
+    let last = guest.r32(l + LRU_LAST)
+    guest.w32(lru_at(l, id) + LRU_NEXT, 0)
+    guest.w32(lru_at(l, id) + LRU_PREV, last)
+    if last == 0 { guest.w32(l + LRU_FIRST, id) } else { guest.w32(lru_at(l, last) + LRU_NEXT, id) }
+    guest.w32(l + LRU_LAST, id)
+}
+
+@inline priv fn lru_detach(l: u64, id: u32) needs { std.Unsafe } {
+    let next = guest.r32(lru_at(l, id) + LRU_NEXT)
+    let prev = guest.r32(lru_at(l, id) + LRU_PREV)
+    if prev == 0 { guest.w32(l + LRU_FIRST, next) } else { guest.w32(lru_at(l, prev) + LRU_NEXT, next) }
+    if next == 0 { guest.w32(l + LRU_LAST, prev) } else { guest.w32(lru_at(l, next) + LRU_PREV, prev) }
+}
