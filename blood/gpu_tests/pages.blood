@@ -1,0 +1,465 @@
+/// Watched pages. First random watchers on both sides, one call after the other: counts, statistics and what Windows
+/// says of every page must be equal. Then threads that watch, and write into what is watched, against each other,
+/// in Blood alone: no write may be lost, and in the end every page must be protected as its count says.
+namespace gpu_tests
+
+const PG: u64 = 0x1000
+const REGION: u64 = 0x40_0000
+/// The game's memory here, three regions from the middle of one on.
+const PG_BASE: u64 = bridge.USER_MIN + 0x1_0000_0000
+const PG_BYTES: u64 = 0x200_0000
+
+@target(os: "windows")
+shareable extern service PagesTest {
+    fn query(at: u64, @ptr mut out: [u64], n: u64) -> u64 = "VirtualQuery";
+    fn on_fault(first: u32, handler: std.ffi.CFn<u64>) -> u64 = "AddVectoredExceptionHandler";
+    fn thread(sec: u64, stack: u64, start: std.ffi.CFn<u64>, arg: u64, flags: u32, id: u64) -> u64 = "CreateThread";
+    @c_symbol("bb_gputest_side") fn side() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gputest_on_write") fn on_write() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gputest_on_read") fn on_read() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gputest_is_mapped") fn is_mapped() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gputest_not_mapped") fn not_mapped() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gputest_stop") fn stop() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gputest_veh") fn veh() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gputest_worker") fn worker() -> std.ffi.CFn<u64>;
+    fn fault(info: u64, at: u64) -> u32 = "bb_gpu_pages_fault";
+}
+
+// The test's variables, instead of a rasterizer.
+const PT_SIDE: u64 = 0
+/// 0: a write fault takes one watcher from the page. 1: the threads' tracker does it.
+const PT_THREADS: u64 = 8
+const PT_NOT_MAPPED: u64 = 16
+const PT_SEED: u64 = 24
+const PT_SERVED: u64 = 32
+const PT_LOST: u64 = 40
+/// One byte for each region.
+const PT_LOCKS: u64 = 64
+/// The pages the tracker watches, a bit each, and those it has denied reading.
+const PT_ARMED: u64 = 0x1000
+const PT_DENIED: u64 = 0x2000
+const PT_AT: u64 = 0x6_1000_0000
+
+@target(os: "windows") @c_fn("bb_gputest_side")
+pub fn pages_side(at: u64) -> u32 { provide { std.Unsafe } { guest.r32(at + PT_SIDE) } }
+@target(os: "windows") @c_fn("bb_gputest_is_mapped")
+@overflow(wrap) pub fn pages_is_mapped(_at: u64, address: u64, size: u64) -> u32 { if size != 0 && address + size <= PG_BASE + PG_BYTES { 1 } else { 0 } }
+@target(os: "windows") @c_fn("bb_gputest_not_mapped")
+pub fn pages_not_mapped(_from: u64, _to: u64) { provide { std.Unsafe } { provide { guest.Os } { let _ = guest.add64(PT_AT + PT_NOT_MAPPED, 1) } } }
+@target(os: "windows") @c_fn("bb_gputest_stop")
+pub fn pages_stop(why: u32) { provide { std.Unsafe } { provide { guest.Os } { guest.halt("the page manager stops: $why") } } }
+@target(os: "windows") @c_fn("bb_gputest_on_write")
+pub fn pages_on_write(at: u64, address: u64, _gpu: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, gpu.PagesOs } {
+        if guest.r64(at + PT_THREADS) == 0 { gpu.pages_watch(address, 8, false, false) } else { disarm(address, 16) }
+        1
+    } }
+}
+@target(os: "windows") @c_fn("bb_gputest_on_read")
+pub fn pages_on_read(at: u64, address: u64, _gpu: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, gpu.PagesOs } {
+        if guest.r64(at + PT_THREADS) == 0 { return if address % 2 == 0 { 1 } else { 0 } }
+        allow_reading(address)
+        1
+    } }
+}
+
+/// As the program's handler: faults in the watched memory go to the page manager.
+@target(os: "windows") @c_fn("bb_gputest_veh", signal_safe: true)
+pub fn pages_veh(info: u64) -> i32 needs { bridge.Win, PagesTest } {
+    let v: [u64; 6] = [0u64; 6]
+    let _ = bridge.Win.peek(mut v[0..2], info, 16)
+    let record = v[0]
+    let _ = bridge.Win.peek(mut v[0..6], record, 48)
+    if v[0] & 0xffff_ffff != 0xC000_0005 || v[5] < PG_BASE || v[5] >= PG_BASE + PG_BYTES { return 0 }
+    if PagesTest.fault(info, v[5]) != 0 { -1 } else { 0 }
+}
+
+/// Notes where the protection changes in `bytes` at `base` as one number.
+@overflow(wrap) priv fn protections(base: u64, bytes: u64) -> u64 needs { PagesTest } {
+    let at = base
+    let last: u64 = 0
+    let sum: u64 = 17
+    while at < base + bytes {
+        let m: [u64; 6] = [0u64; 6]
+        if PagesTest.query(at, mut m[0..6], 48) == 0 { return 0 }
+        let protect = m[4] >> 32
+        if protect != last {
+            sum = (sum ^ (at - base) ^ protect << 48) * 0x9e37_79b9_7f4a_7c15
+            sum ^= sum >> 29
+            last = protect
+        }
+        at = m[0] + m[3]
+    }
+    sum
+}
+
+/// Pages whose protection is not what their count asks for.
+priv fn wrong_pages(states: u64) -> u64 needs { PagesTest, std.Unsafe } {
+    let wrong: u64 = 0
+    let at = PG_BASE
+    while at < PG_BASE + PG_BYTES {
+        let m: [u64; 6] = [0u64; 6]
+        if PagesTest.query(at, mut m[0..6], 48) == 0 { return PG_BYTES }
+        let end = std.num.min(m[0] + m[3], PG_BASE + PG_BYTES)
+        while at < end {
+            let s = guest.r8(states + at / PG)
+            let want: u64 = if s >= 0x80 { 1 } else if s != 0 { 2 } else { 4 }
+            if m[4] >> 32 != want { wrong += 1 }
+            at += PG
+        }
+    }
+    wrong
+}
+
+priv fn context_test(mut t: Test) needs { Os, std.Unsafe } {
+    let reference = t.original("ref_pages_context")
+    let ours = gpu.PagesOwn.context().raw()
+    let info = [room(0x1000), room(0x1000)]
+    for i in info {
+        guest.w64(i, i + 0x100)
+        guest.w64(i + 8, i + 0x200)
+        for k in 0u64..160 { guest.w64(i + 0x200 + k * 8, k * 0x1234_5678_9abc) }
+    }
+    for kind in [0u64, 1, 8] {
+        for i in info { guest.w64(i + 0x120, kind) }
+        for what in 0u64..5 {
+            t.same("fault context $what", Ref.call(ours, info[0], what, 77 + kind, 0, 0) & 0xffff_ffff_ffff, Ref.call(reference, info[1], what, 77 + kind, 0, 0) & 0xffff_ffff_ffff)
+            t.same("registers after $what", first_difference(info[0] + 0x200, info[1] + 0x200, 160), 160)
+        }
+    }
+}
+
+priv fn locks_test(mut t: Test) needs { Os, std.Unsafe } {
+    let at = room(0x1000)
+    // Another lock inside, and holds inside holds.
+    t.same("first hold", if gpu.hold(at, 1, true) { 1 } else { 0 }, 1)
+    t.same("other lock", if gpu.hold(at + 8, 2, true) { 1 } else { 0 }, 1)
+    t.same("again", if gpu.hold(at, 1, true) { 1 } else { 0 }, 0)
+    t.same("one less", if gpu.hold(at, 1, false) { 1 } else { 0 }, 0)
+    t.same("other gone", if gpu.hold(at + 8, 2, false) { 1 } else { 0 }, 1)
+    t.same("last", if gpu.hold(at, 1, false) { 1 } else { 0 }, 1)
+    t.same("anew", if gpu.hold(at, 2, true) { 1 } else { 0 }, 1)
+    t.same("anew last", if gpu.hold(at, 2, false) { 1 } else { 0 }, 1)
+    let n: u64 = 2_000_000
+    let spin = gpu.PagesOwn.spin().raw()
+    guest.w64(at, 0xff00_ff00_ff00_ff00)
+    let t0 = std.perf.now_ns()
+    for _ in 0..n { let _ = Ref.call(spin, at + 4, 0, 0, 0, 0); guest.w8(at + 4, 0) }
+    let t1 = std.perf.now_ns()
+    t.same("bytes beside the lock", guest.r64(at), 0xff00_ff00_ff00_ff00)
+    let _ = Ref.call(t.original("ref_pages_spin"), at, n, 0, 0, 0)
+    let t2 = std.perf.now_ns()
+    let hold = gpu.PagesOwn.hold().raw()
+    for _ in 0..n { let _ = Ref.call(hold, at, 1, 1, 0, 0); let _ = Ref.call(hold, at, 1, 0, 0, 0) }
+    let t3 = std.perf.now_ns()
+    let _ = Ref.call(t.original("ref_pages_hold"), at, n, 0, 0, 0)
+    let t4 = std.perf.now_ns()
+    guest.say("  spin lock: Blood ${tenths(t1 - t0, n)} ns, C++ ${tenths(t2 - t1, n)} ns; recursive lock: Blood ${tenths(t3 - t2, n)} ns, C++ ${tenths(t4 - t3, n)} ns")
+}
+
+/// Both sides, one call each.
+priv struct Pair { watch: u64, area: u64, fault: u64, mask: u64, info: u64, states: u64 }
+
+priv fn Pair.watch_both(p: Pair, address: u64, size: u64, track: bool) needs { Os, std.Unsafe } {
+    gpu.pages_watch(address, size, track, false)
+    let _ = Ref.call(p.watch, address, size, if track { 1 } else { 0 }, 0, 0)
+}
+
+priv fn random_watchers(mut t: Test, p: Pair, mirror: u64) needs { Os, std.Unsafe } {
+    let r = Random.new(0xb10d)
+    let ours = gpu.PAGES_COUNTERS
+    let counters = room(0x1000)
+    let read_counters = t.original("ref_pages_counters")
+    let same_states = PG_BYTES / PG / 8
+    let ours_states = guest.r64(gpu.PAGES_WATCHED) + PG_BASE / PG
+    let theirs_states = p.states + PG_BASE / PG
+    let first = PG_BASE / PG
+    let done: [u64; 6] = [0u64; 6]
+    let mapped = PG_BYTES / PG
+    let step: u64 = 0
+    while step < 30_000 {
+        // Mostly short, sometimes over several regions.
+        let track = r.below(100) < 52
+        let what = r.below(20)
+        if what < 9 {
+            let size = (match r.below(12) { 0 => r.below(0x90_0000), 1 | 2 => r.below(0x4_0000), _ => r.below(0x5000) }).to_u64()
+            let at = PG_BASE + r.below((PG_BYTES - size).to_u32()).to_u64()
+            let fits = true
+            let page = at / PG - first
+            while page * PG < at - PG_BASE + size {
+                let s = guest.r8(ours_states + page)
+                if if track { s & 0x7f == 126 } else { s & 0x7f == 0 || s == 0x81 } { fits = false; break }
+                page += 1
+            }
+            if !fits { continue }
+            p.watch_both(at, size, track)
+            done[if track { 0 } else { 1 }] += 1
+        } else if what < 19 {
+            // Pages of one region by a mask. Reading is only denied where writing is.
+            let area = r.below(8).to_u64()
+            let read = r.below(3) == 0
+            let base = PG_BASE + area * REGION
+            for w in 0..16 { guest.w64(p.mask + w * 8, 0) }
+            for _ in 0..1 + r.below(6) {
+                let from = r.below(1024).to_u64()
+                let n = std.num.min(1024, from + 1 + r.below(if r.below(6) == 0 { 700 } else { 12 }).to_u64())
+                for page in from..n {
+                    let s = guest.r8(ours_states + area * 1024 + page)
+                    let ok = if read { if track { s != 0 && s < 0x80 } else { s >= 0x80 } } else { if track { s & 0x7f < 126 } else { s & 0x7f != 0 && s != 0x81 } }
+                    if ok { let at = p.mask + page / 64 * 8; guest.w64(at, guest.r64(at) | 1u64 << (page % 64)) }
+                }
+            }
+            gpu.pages_watch_region(base, p.mask, track, read)
+            let _ = Ref.call(p.area, base, p.mask, if track { 1 } else { 0 }, if read { 1 } else { 0 }, 0)
+            done[if read { 2 } else { 3 }] += 1
+        } else {
+            // A fault, on each kind of thread.
+            let page = r.below(mapped.to_u32()).to_u64()
+            let s = guest.r8(ours_states + page)
+            let write = r.below(2) == 0
+            if write && (s & 0x7f == 0 || s == 0x81) { continue }
+            let side = r.below(3)
+            guest.w32(PT_AT + PT_SIDE, side)
+            guest.w64(p.info + 0x120, if write { 1 } else { 0 })
+            let at = PG_BASE + page * PG + r.below(4000).to_u64()
+            // A write over the edge of the page would take from the next one too; the size is 8.
+            at &= 0xffff_ffff_ffff_fffe
+            t.same("fault", if gpu.pages_fault(p.info, at) { 1 } else { 0 }, Ref.call(p.fault, p.info, at, side.to_u64(), 0, 0) & 0xffff_ffff)
+            done[4] += 1
+        }
+        t.same("step $step: first 8 pages that differ", first_difference(ours_states, theirs_states, same_states), same_states)
+        t.same("step $step: protections", protections(PG_BASE, PG_BYTES), protections(mirror, PG_BYTES))
+        if t.bad != 0 { break }
+        step += 1
+    }
+    let _ = Ref.call(read_counters, counters, 0, 0, 0, 0)
+    for i in 0..10 { t.same("counter $i", guest.r64(guest.r64(ours + i * 8)), guest.r64(counters + i * 8)) }
+    guest.say("  ${done[0]} ranges watched, ${done[1]} no longer, ${done[3]} region masks, ${done[2]} for reading, ${done[4]} faults; ${guest.r64(counters + 48)} changes of protection")
+    t.same("pages not as counted", wrong_pages(guest.r64(gpu.PAGES_WATCHED)), 0)
+    // Nobody watches any more.
+    for page in 0..mapped {
+        while true {
+            let s = guest.r8(ours_states + page)
+            if s == 0 { break }
+            let at = PG_BASE + page * PG
+            if s >= 0x80 {
+                for w in 0..16 { guest.w64(p.mask + w * 8, 0) }
+                guest.w64(p.mask + page % 1024 / 64 * 8, 1u64 << (page % 64))
+                gpu.pages_watch_region(at & 0xffff_ffff_ffc0_0000, p.mask, false, true)
+                let _ = Ref.call(p.area, at & 0xffff_ffff_ffc0_0000, p.mask, 0, 1, 0)
+            } else { p.watch_both(at, PG, false) }
+        }
+    }
+    t.same("all free", protections(PG_BASE, PG_BYTES), protections(mirror, PG_BYTES))
+}
+
+/// Watching pages that others watch already, so that no protection changes, and watching for the first time.
+priv fn watch_times(t: Test, p: Pair) needs { Os, std.Unsafe } {
+    let ours = gpu.PagesOwn.watch().raw()
+    let ours_region = gpu.PagesOwn.watch_region().raw()
+    for w in 0..16 { guest.w64(p.mask + w * 8, 0x00ff_0000_0f0f_0000) }
+    for first in [true, false] {
+        if !first { p.watch_both(PG_BASE, REGION * 2, true) }
+        let rounds: u64 = if first { 300 } else { 4000 }
+        for pages in [1u64, 16, 256, 1024, 0] {
+            let ns: [u64; 2] = [0u64; 2]
+            for _ in 0u64..10 {
+                for side in 0u64..2 {
+                    let f = if side == 0 { if pages == 0 { ours_region } else { ours } } else { if pages == 0 { p.area } else { p.watch } }
+                    let t0 = std.perf.now_ns()
+                    for _ in 0..rounds {
+                        if pages == 0 {
+                            let _ = Ref.call(f, PG_BASE, p.mask, 1, 0, 0)
+                            let _ = Ref.call(f, PG_BASE, p.mask, 0, 0, 0)
+                        } else {
+                            let _ = Ref.call(f, PG_BASE, pages * PG, 1, 0, 0)
+                            let _ = Ref.call(f, PG_BASE, pages * PG, 0, 0, 0)
+                        }
+                    }
+                    ns[side] += std.perf.now_ns() - t0
+                }
+            }
+            let n = rounds * 20
+            guest.say("  ${if first { "watch for the first time" } else { "watch again" }}, ${if pages == 0 { "a mask of 32 ranges" } else { "$pages pages" }}: Blood ${tenths(ns[0], n)} ns, C++ ${tenths(ns[1], n)} ns")
+        }
+    }
+    p.watch_both(PG_BASE, REGION * 2, false)
+    let _ = t
+}
+
+// ---- threads ----
+
+const PT_THREAD_COUNT: u64 = 8
+/// Regions 0 to 3 are written; in 4 to 7 textures come and go, and nobody writes.
+const WRITTEN: u64 = 4
+
+/// Watches the `n` pages at `page` that are not yet, and denies reading of every fourth such run.
+@overflow(wrap) priv fn arm(page: u64, n: u64, deny: bool) needs { guest.Sys, gpu.PagesOs } {
+    let mask: [u64; 32] = [0u64; 32]
+    let area = page / 1024
+    let lock = PT_AT + PT_LOCKS + area
+    gpu.spin_lock(lock)
+    let any = false
+    for i in page..std.num.min(page + n, (area + 1) * 1024) {
+        let word = i / 64 * 8
+        let bit = 1u64 << (i % 64)
+        if guest.r64(PT_AT + PT_ARMED + word) & bit != 0 { continue }
+        guest.w64(PT_AT + PT_ARMED + word, guest.r64(PT_AT + PT_ARMED + word) | bit)
+        if deny { guest.w64(PT_AT + PT_DENIED + word, guest.r64(PT_AT + PT_DENIED + word) | bit) }
+        mask[i % 1024 / 64] |= bit
+        any = true
+    }
+    if any { with_mask(area, mask[0..16], true, false); if deny { with_mask(area, mask[0..16], true, true) } }
+    guest.w8(lock, 0)
+}
+
+priv fn with_mask(area: u64, mask: [u64], track: bool, read: bool) needs { guest.Sys, gpu.PagesOs } {
+    // The region's lock is held.
+    let slot = PT_AT + 0x4000 + area * 128
+    for i in 0..16 { guest.w64(slot + i * 8, mask[i]) }
+    gpu.pages_watch_region(PG_BASE + area * REGION, slot, track, read)
+}
+
+/// Gives back reading and writing in the window of `n` pages around `address`.
+@overflow(wrap) priv fn disarm(address: u64, n: u64) needs { guest.Sys, gpu.PagesOs } {
+    let page = (address - PG_BASE) / PG
+    let area = page / 1024
+    let from = page / n * n
+    let lock = PT_AT + PT_LOCKS + area
+    let armed: [u64; 32] = [0u64; 32]
+    let denied: [u64; 32] = [0u64; 32]
+    let any = false
+    let any_denied = false
+    gpu.spin_lock(lock)
+    for i in from..from + n {
+        let word = i / 64 * 8
+        let bit = 1u64 << (i % 64)
+        if guest.r64(PT_AT + PT_DENIED + word) & bit != 0 { denied[i % 1024 / 64] |= bit; any_denied = true; guest.w64(PT_AT + PT_DENIED + word, guest.r64(PT_AT + PT_DENIED + word) ^ bit) }
+        if guest.r64(PT_AT + PT_ARMED + word) & bit != 0 { armed[i % 1024 / 64] |= bit; any = true; guest.w64(PT_AT + PT_ARMED + word, guest.r64(PT_AT + PT_ARMED + word) ^ bit) }
+    }
+    if any_denied { with_mask(area, denied[0..16], false, true) }
+    if any { with_mask(area, armed[0..16], false, false) }
+    guest.w8(lock, 0)
+    let _ = guest.add64(PT_AT + PT_SERVED, 1)
+}
+
+@overflow(wrap) priv fn allow_reading(address: u64) needs { guest.Sys, gpu.PagesOs } {
+    let page = (address - PG_BASE) / PG
+    let area = page / 1024
+    let lock = PT_AT + PT_LOCKS + area
+    let denied: [u64; 32] = [0u64; 32]
+    gpu.spin_lock(lock)
+    let at = PT_AT + PT_DENIED + page / 64 * 8
+    let bit = 1u64 << (page % 64)
+    if guest.r64(at) & bit != 0 {
+        guest.w64(at, guest.r64(at) ^ bit)
+        denied[page % 1024 / 64] = bit
+        with_mask(area, denied[0..16], false, true)
+    }
+    guest.w8(lock, 0)
+    let _ = guest.add64(PT_AT + PT_SERVED, 1)
+}
+
+@target(os: "windows") @c_fn("bb_gputest_worker")
+@overflow(wrap) pub fn pages_worker(number: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, gpu.PagesOs } {
+        let r = Random.new(guest.r64(PT_AT + PT_SEED) * 64 + number * 7919 + 1)
+        let mine: Vec<u64> = [0u64 for _ in 0..WRITTEN * 1024]
+        let watched: [u64; 32] = [0u64; 32]
+        for i in 0..mine.len() { mine[i] = guest.r64(PG_BASE + i * PG + number * 8) }
+        for _ in 0u32..4000 {
+            match r.below(8) {
+                0 => arm(r.below(4096).to_u64(), 1 + r.below(40).to_u64(), r.below(4) == 0),
+                1 => arm(4096 + r.below(4096).to_u64(), 1 + r.below(200).to_u64(), false),
+                2 => disarm(PG_BASE + (4096 + r.below(4096).to_u64()) * PG, 64),
+                3 => {
+                    // A texture, over the edges of regions too.
+                    let slot = r.below(32).to_u64()
+                    let v = watched[slot]
+                    if v == 0 {
+                        let page = 4096 + r.below(3000).to_u64()
+                        let n = 1 + r.below(1090).to_u64()
+                        watched[slot] = page << 32 | n
+                        gpu.pages_watch(PG_BASE + page * PG + 5, n * PG - 9, true, false)
+                    } else {
+                        watched[slot] = 0
+                        gpu.pages_watch(PG_BASE + (v >> 32) * PG + 5, (v & 0xffff_ffff) * PG - 9, false, false)
+                    }
+                }
+                _ => {
+                    let page = r.below(4096).to_u64()
+                    let at = PG_BASE + page * PG + number * 8
+                    mine[page] += 1
+                    guest.w64(at, mine[page])
+                    if guest.r64(at) != mine[page] { let _ = guest.add64(PT_AT + PT_LOST, 1) }
+                }
+            }
+        }
+        for v in watched { if v != 0 { gpu.pages_watch(PG_BASE + (v >> 32) * PG + 5, (v & 0xffff_ffff) * PG - 9, false, false) } }
+        for i in 0..mine.len() { if guest.r64(PG_BASE + i * PG + number * 8) != mine[i] { let _ = guest.add64(PT_AT + PT_LOST, 1) } }
+        0
+    } }
+}
+
+priv fn threads_test(mut t: Test) needs { Os, std.Unsafe } {
+    let states = guest.r64(gpu.PAGES_WATCHED)
+    guest.w32(PT_AT + PT_SIDE, 0)
+    guest.w64(PT_AT + PT_THREADS, 1)
+    let t0 = std.perf.now_ns()
+    for round in 0u64..15 {
+        guest.w64(PT_AT + PT_SEED, round)
+        let threads: Vec<u64> = [PagesTest.thread(0, 0, PagesTest.worker(), i, 0, 0) for i in 0..PT_THREAD_COUNT]
+        for h in threads { let _ = guest.Kernel.wait(h, 0xffff_ffff); let _ = guest.Kernel.close(h) }
+        t.same("round $round: writes lost", guest.r64(PT_AT + PT_LOST), 0)
+        t.same("round $round: pages not as counted", wrong_pages(states), 0)
+        for page in 0..PG_BYTES / PG {
+            let word = page / 64 * 8
+            let armed = guest.r64(PT_AT + PT_ARMED + word) >> (page % 64) & 1
+            let denied = guest.r64(PT_AT + PT_DENIED + word) >> (page % 64) & 1
+            t.same("round $round: watchers of page $page", guest.r8(states + PG_BASE / PG + page).to_u64(), armed | denied << 7)
+        }
+    }
+    guest.say("  $PT_THREAD_COUNT threads: ${guest.r64(PT_AT + PT_SERVED)} faults and releases, ${(std.perf.now_ns() - t0) / 1_000_000} ms")
+    guest.w64(PT_AT + PT_THREADS, 0)
+}
+
+pub fn pages(mut t: Test) needs { Os, std.Unsafe } {
+    if guest.Kernel.alloc(PT_AT, 0x1_0000, 0x3000, 4) != PT_AT { guest.halt("cannot place the test's variables") }
+    let table: [u64; 32] = [0u64; 32]
+    table[0] = PagesTest.side().raw()
+    table[1] = PagesTest.on_write().raw()
+    table[2] = PagesTest.on_read().raw()
+    table[3] = PagesTest.is_mapped().raw()
+    table[4] = PagesTest.not_mapped().raw()
+    table[5] = PagesTest.stop().raw()
+    let at = room(0x1000)
+    for i in 0..10 { table[7 + i] = at + 0x800 + i * 8 }
+    for i in 0..17 { guest.w64(at + i * 8, table[i]) }
+    gpu.pages_open(PT_AT, at)
+
+    let _ = Ref.call(runtime.MemoryOwn.reserve().raw(), 0, 0, 0, 0, 0)
+    // The same kind of memory for both.
+    let mirror = PG_BASE + 0x1000_0000
+    for base in [PG_BASE, mirror] {
+        guest.w64(at + 0x100, base)
+        // PROT_READ | PROT_WRITE, MAP_FIXED
+        if Ref.call(runtime.MemoryOwn.flexible_map().raw(), at + 0x100, PG_BYTES, 3, 0x10, 0) & 0xffff_ffff != 0 { guest.halt("cannot map the game's memory") }
+    }
+    let _ = Ref.call(t.original("ref_pages_open"), PG_BASE, mirror, PG_BASE + PG_BYTES, 0, 0)
+    guest.w64(at + 0x200, at + 0x300)
+    guest.w64(at + 0x208, at + 0x400)
+    let p = Pair {
+        watch: t.original("ref_pages_watch"), area: t.original("ref_pages_region"), fault: t.original("ref_pages_fault"),
+        mask: at + 0x700, info: at + 0x200, states: Ref.call(t.original("ref_pages_states"), 0, 0, 0, 0, 0),
+    }
+    context_test(mut t)
+    locks_test(mut t)
+    random_watchers(mut t, p, mirror)
+    watch_times(t, p)
+    let _ = PagesTest.on_fault(1, PagesTest.veh())
+    threads_test(mut t)
+    // Past what is mapped: said, and done all the same.
+    gpu.pages_watch(PG_BASE + PG_BYTES - PG, PG * 2, true, false)
+    t.same("not mapped", guest.r64(PT_AT + PT_NOT_MAPPED), 1)
+}
