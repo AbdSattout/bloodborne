@@ -1,0 +1,124 @@
+/// Patch files (shadPS4's and GoldHEN's XML): which games they are for, and the patches with their lines.
+namespace prep
+
+pub struct PatchLine { pub kind: str, pub address: str, pub value: str }
+pub struct Patch { pub name: str, pub version: str, pub elf: str, pub enabled: str, pub lines: Vec<PatchLine> = [] }
+pub struct PatchFile { pub ids: Vec<str> = [], pub patches: Vec<Patch> = [] }
+
+pub fn read_patches(d: [u8]) -> PatchFile fails { Trouble } {
+    let wide = d.len() > 2 && d[0] == 0xff && d[1] == 0xfe
+    let bytes: Vec<u8> = if wide { std.bytes.of_str(wide_text(d[2..])).view_of().to_vec() } else { d.to_vec() }
+    let x = Xml { d: move bytes }
+    let f = PatchFile {}
+    let open: Vec<str> = []
+    // The patch being read: its lines go to it until it ends.
+    let inside: u64 = 0
+    let any = false
+    while x.at < x.d.len() {
+        let next = std.bytes.find_byte(x.d.view_of(), x.at, x.d.len(), '<')
+        if open.len() > 0 { if open[open.len() - 1] == "ID" { let id = std.text.from_utf8_lossy(x.d[x.at..next]).trim(); if id.len() > 0 { f.ids.push(id) } } }
+        else { for b in x.d[x.at..next] { if b > ' ' && b < 0x80 { fail x.bad() } } }
+        x.at = next
+        if next == x.d.len() { break }
+        if x.takes("<!--") { x.past("-->")? }
+        else if x.takes("<![CDATA[") { x.past("]]>")? }
+        else if x.takes("<?") { x.past("?>")? }
+        else if x.takes("<!") { x.past(">")? }
+        else if x.takes("</") {
+            let name = x.name()
+            x.blank()
+            if !x.takes(">") { fail x.bad() }
+            if (open.pop() ?? fail x.bad()) != name { fail x.bad() }
+            if name == "Metadata" && inside > 0 { inside -= 1 }
+        } else {
+            x.at += 1
+            let name = x.name()
+            if name == "" || (any && open.len() == 0) { fail x.bad() }
+            any = true
+            let all = Map.new<str, str>()
+            let closed = false
+            loop {
+                x.blank()
+                if x.takes("/>") { closed = true; break }
+                if x.takes(">") { break }
+                let key = x.name()
+                x.blank()
+                if key == "" || !x.takes("=") { fail x.bad() }
+                x.blank()
+                all.insert(key, x.quoted()?)
+            }
+            if name == "Metadata" {
+                f.patches.push(Patch { name: all.lookup("Name") ?? "", version: all.lookup("AppVer") ?? "", elf: all.lookup("AppElf") ?? "eboot.bin", enabled: all.lookup("isEnabled") ?? "false" })
+                if !closed { inside += 1 }
+            }
+            if name == "Line" && inside > 0 { let last = f.patches.len() - 1; f.patches[last].lines.push(PatchLine { kind: all.lookup("Type") ?? "", address: all.lookup("Address") ?? "", value: all.lookup("Value") ?? "" }) }
+            if !closed { open.push(name) }
+        }
+    }
+    if open.len() > 0 || !any { fail x.bad() }
+    f
+}
+
+priv struct Xml { d: Vec<u8>, at: u64 = 0 }
+
+priv fn Xml.bad(x: Xml) -> Trouble {
+    let line: u64 = 1
+    for b in x.d[0..x.at] { if b == '\n' { line += 1 } }
+    Trouble { why: "it is not well-formed XML (line $line)" }
+}
+priv fn Xml.takes(mut x: Xml, s: str) -> bool { if std.bytes.starts_with(x.d[x.at..], std.bytes.of_str(s).view_of()) { x.at += s.len(); true } else { false } }
+priv fn Xml.past(mut x: Xml, s: str) fails { Trouble } {
+    let end = std.bytes.find(x.d.view_of(), x.at, x.d.len(), std.bytes.of_str(s).view_of())
+    if end == x.d.len() { fail x.bad() }
+    x.at = end + s.len()
+}
+priv fn Xml.blank(mut x: Xml) { while x.at < x.d.len() && x.d[x.at] <= ' ' { x.at += 1 } }
+priv fn Xml.name(mut x: Xml) -> str {
+    let from = x.at
+    while x.at < x.d.len() && x.d[x.at] > ' ' && !(x.d[x.at] == '>' || x.d[x.at] == '/' || x.d[x.at] == '=' || x.d[x.at] == '<' || x.d[x.at] == '"') { x.at += 1 }
+    std.text.from_utf8_lossy(x.d[from..x.at])
+}
+
+/// An attribute's value, with the letters its &codes; stand for.
+priv fn Xml.quoted(mut x: Xml) -> str fails { Trouble } {
+    if x.at == x.d.len() || (x.d[x.at] != '"' && x.d[x.at] != '\'') { fail x.bad() }
+    let quote = x.d[x.at]
+    x.at += 1
+    let out: Vec<u8> = []
+    loop {
+        if x.at == x.d.len() || x.d[x.at] == '<' { fail x.bad() }
+        let b = x.d[x.at]
+        x.at += 1
+        if b == quote { return std.text.from_utf8_lossy(out.view_of()) }
+        if b == '&' {
+            let end = std.bytes.find_byte(x.d.view_of(), x.at, x.d.len(), ';')
+            let code = std.text.from_utf8_lossy(x.d[x.at..end])
+            match code {
+                "lt" => out.push('<')
+                "gt" => out.push('>')
+                "amp" => out.push('&')
+                "quot" => out.push('"')
+                "apos" => out.push('\'')
+                _ => {
+                    if !code.starts_with("#") { fail x.bad() }
+                    let n = if code.starts_with("#x") { std.num.parse_u64_radix(code[2..code.len()], 16) ?? 0 } else { std.num.parse_u64(code[1..code.len()]) ?? 0 }
+                    if n == 0 || n > 0x10ffff || (n >= 0xd800 && n < 0xe000) { fail x.bad() }
+                    out.push_str(std.text.from_scalar(n.to_u32()))
+                }
+            }
+            x.at = std.num.min(end + 1, x.d.len())
+        } else { out.push(if b == '\n' || b == '\t' || b == '\r' { ' ' } else { b }) }
+    }
+}
+
+test "a patch file" {
+    let f = read_patches(b"<?xml version=\"1.0\"?>\n<Patch><TitleID><ID> CUSA00207 </ID></TitleID><!-- <x> -->\n<Metadata Name='A &amp; &#66;' AppVer=\"01.09\" isEnabled=\"true\"><PatchList><Line Type=\"bytes\" Address=\"0x1\" Value=\"00\"/></PatchList></Metadata></Patch>\n")?
+    assert f.ids[0] == "CUSA00207"
+    assert f.patches[0].name == "A & B"
+    assert f.patches[0].elf == "eboot.bin"
+    assert f.patches[0].lines[0].address == "0x1"
+    let why = try { let _ = read_patches(b"<a>\n<b></a>")?; "" } catch { Trouble { why } => why }
+    assert why == "it is not well-formed XML (line 2)"
+    let why = try { let _ = read_patches(b"<a b=\"x")?; "" } catch { Trouble { why } => why }
+    assert why.starts_with("it is not")
+}

@@ -1,0 +1,181 @@
+/// Ultrawide: the game's menu movies for a canvas wider than 16:9, on which the game puts its 1920x1080 stage in
+/// the middle. What covers the whole screen (darkening, fades) is widened; pictures keep their shape; the corner
+/// groups of the HUD (fe.gfx) move toward the edges.
+namespace prep
+
+const STAGE_WIDTH: f64 = 1920.0
+
+/// A shape as wide as the stage may be, in stage pixels; whether it is a backdrop that may be stretched.
+priv struct Shape { backdrop: bool, left: f64, right: f64 }
+
+priv struct Movie { shapes: Map<u64, Shape>, sprites: Map<u64, (u64, u64)>, seen: Map<u64, Option<Matrix>>, edits: Edits }
+
+/// The movie for a canvas; `margin` moves the HUD's groups by that many stage pixels. None when nothing changes.
+pub fn layout(d: [u8], canvas: u64, margin: Option<f64>) -> Option<Vec<u8>> fails { Trouble } {
+    if !std.bytes.starts_with(d, b"GFX") && !std.bytes.starts_with(d, b"FWS") { fail Trouble { why: "not an uncompressed GFX/SWF movie" } }
+    let start = stage_start(d)?
+    let names = Map.new<u64, str>()
+    let shapes: Vec<Tag> = []
+    let m = Movie { shapes: Map.new<u64, Shape>(), sprites: Map.new<u64, (u64, u64)>(), seen: Map.new<u64, Option<Matrix>>(), edits: Edits {} }
+    m.define(d, start, d.len(), mut shapes, mut names)?
+    for t in shapes {
+        let b = shape_box(d, t.body)?
+        m.shapes.insert(u16_at(d, t.body)?, Shape { backdrop: is_backdrop(d, t.body, t.code, names)?, left: b.0.to_f64() / 20.0, right: b.1.to_f64() / 20.0 })
+    }
+    // One in a hundred beyond the canvas: no seam at the edges.
+    m.widen(d, start, d.len(), canvas.to_f64() / STAGE_WIDTH * 1.01, 0.0, 1.0, 0)?
+    if margin is .Some(px) { m.spread(d, (start, d.len()), round_even(px * 20.0))? }
+    if m.edits.matrices.len() == 0 { return .None }
+    .Some(rebuild(d, m.edits)?)
+}
+
+priv fn Movie.define(mut m: Movie, d: [u8], start: u64, end: u64, mut shapes: Vec<Tag>, mut names: Map<u64, str>) fails { Trouble } {
+    for t in tags(d, start, end)? {
+        if is_shape(t.code) { shapes.push(t) }
+        else if t.code == DEFINE_SPRITE {
+            m.sprites.insert(u16_at(d, t.body)?, (t.body + 4, t.body + t.len))
+            m.define(d, t.body + 4, t.body + t.len, mut shapes, mut names)?
+        } else if t.code == 1009 {
+            // A picture outside the movie: its number and format, then its name.
+            names.insert(u16_at(d, t.body)?, first_word(part(d, t.body + 2, std.num.max(t.len, 2) - 2)?))
+        }
+    }
+}
+
+/// The first readable text of three characters or more.
+priv fn first_word(d: [u8]) -> str {
+    let from: u64 = 0
+    for i in 0..d.len() + 1 {
+        if i < d.len() && d[i] >= 32 && d[i] < 127 { continue }
+        if i - from > 2 { return std.text.from_utf8_lossy(d[from..i]) }
+        from = i + 1
+    }
+    ""
+}
+
+/// Whether a shape is filled with colours or the menus' shared textures only. Other pictures (the title, the
+/// loading screens) would look stretched.
+priv fn is_backdrop(d: [u8], body: u64, code: u64, names: Map<u64, str>) -> bool fails { Trouble } {
+    let b = Bits { at: (body + 2) * 8 }
+    // The count first: reading it moves on too.
+    let edges = b.unsigned(d, 5)?
+    b.at += edges * 4
+    let i = b.end()
+    if code == 83 {
+        // Its edges' box, and flags.
+        let e = Bits { at: i * 8 }
+        let bits = e.unsigned(d, 5)?
+        e.at += bits * 4
+        i = e.end() + 1
+    }
+    let count = u8_at(d, i)?
+    i += 1
+    if count == 0xff { count = u16_at(d, i)?; i += 2 }
+    let colour: u64 = if code == 32 || code == 83 { 4 } else { 3 }
+    let plain = count > 0
+    for _ in 0..count {
+        let kind = u8_at(d, i)?
+        i += 1
+        match kind {
+            0 => i += colour
+            0x10 | 0x12 | 0x13 => {
+                i = read_matrix(d, i)?.1
+                i += 1 + (u8_at(d, i)? & 15) * (colour + 1) + if kind == 0x13 { 2 } else { 0 }
+            }
+            0x40 | 0x41 | 0x42 | 0x43 => {
+                let shared = if names.get_view(u16_at(d, i)?) is .Some(n) { n.starts_with("MENU_Common_") } else { false }
+                if !shared { plain = false }
+                i = read_matrix(d, i + 2)?.1
+            }
+            _ => return false
+        }
+    }
+    plain
+}
+
+/// Widens the backdrops around the stage's middle. A placement met below parents that sit apart is left alone.
+priv fn Movie.widen(mut m: Movie, d: [u8], start: u64, end: u64, factor: f64, px: f64, ps: f64, level: u64) fails { Trouble } {
+    if level > 16 { return }
+    let at = Map.new<u64, u64>()
+    for t in tags(d, start, end)? {
+        if !places(t.code) { continue }
+        let depth = depth_of(d, t.body, t.code)?
+        let p = read_place(d, t.body, t.code)?
+        let character: Option<u64> = p.character
+        if character is .Some(c) { at.insert(depth, c) } else if at.get_view(depth) is .Some(c) { character = .Some(c.to_owned()) }
+        if character is .Some(c) { if p.matrix is .Some(span) { m.widen_one(d, t.body, c, p.character.is_some(), read_matrix(d, span.0)?.0, factor, px, ps, level)? } }
+    }
+}
+
+priv fn Movie.widen_one(mut m: Movie, d: [u8], body: u64, character: u64, new: bool, k: Matrix, factor: f64, px: f64, ps: f64, level: u64) fails { Trouble } {
+    let sx = (k.scale ?? (65536, 65536)).0.to_f64() / 65536.0
+    let x = px + ps * k.x.to_f64() / 20.0
+    if new {
+        let span: Option<(u64, u64)> = .None
+        if m.sprites.get_view(character) is .Some(s) { span = .Some((s.0, s.1)) }
+        if span is .Some(s) { m.widen(d, s.0, s.1, factor, x, ps * sx, level + 1)? }
+    }
+    if k.rotate.is_some() || ps == 0.0 { return }
+    let (backdrop, x0, x1) = if m.shapes.get_view(character) is .Some(s) { (s.backdrop, s.left, s.right) } else { return }
+    let (a, b) = (x + ps * sx * x0, x + ps * sx * x1)
+    if std.num.min(a, b) > 8.0 || std.num.max(a, b) < STAGE_WIDTH - 8.0 || !backdrop { return }
+    let scale = k.scale ?? (65536, 65536)
+    let wide = Matrix {
+        scale: .Some((round_even(scale.0.to_f64() * factor), scale.1)), rotate: .None,
+        x: round_even(factor * k.x.to_f64() + (factor - 1.0) * (px - STAGE_WIDTH / 2.0) / ps * 20.0), y: k.y,
+    }
+    let known: Option<Option<Matrix>> = .None
+    if m.seen.contains(body) { known = m.seen.lookup(body) }
+    let keep = if known is .Some(o) { if o is .Some(first) { first.scale == wide.scale && std.num.max(first.x - wide.x, wide.x - first.x) <= 160 } else { false } } else { true }
+    if !keep { m.seen.insert(body, Option<Matrix>.None); let _ = m.edits.matrices.remove(body); return }
+    if known.is_none() { m.seen.insert(body, .Some(wide)) }
+    m.edits.matrices.insert(body, wide)
+}
+
+/// Health, stamina and items to the left, Blood Echoes and Insight (which are inside that group, so twice) and the
+/// save sign to the right.
+priv fn Movie.spread(mut m: Movie, d: [u8], stage: (u64, u64), twips: i64) fails { Trouble } {
+    let groups: Vec<u64> = []
+    let moved = false
+    for t in tags(d, stage.0, stage.1)? {
+        if !places(t.code) { continue }
+        let p = read_place(d, t.body, t.code)?
+        if p.name == "PlayerHUD" { if p.character is .Some(c) { groups.push(c) } }
+        let to: i64 = match p.name { "PlayerHUD" => -1, "AutoSaveIcon" => 1, _ => 0 }
+        if to != 0 { if m.push_aside(d, t.body, p, to * twips)? { moved = true } }
+    }
+    for c in groups {
+        let span: Option<(u64, u64)> = .None
+        if m.sprites.get_view(c) is .Some(s) { span = .Some((s.0, s.1)) }
+        if span is .Some(s) {
+            for t in tags(d, s.0, s.1)? {
+                if !places(t.code) { continue }
+                let p = read_place(d, t.body, t.code)?
+                if p.name == "Soul" || p.name == "HeroPoint" { if m.push_aside(d, t.body, p, 2 * twips)? { moved = true } }
+            }
+        }
+    }
+    if !moved { fail Trouble { why: "PlayerHUD is not in the HUD movie" } }
+}
+
+priv fn Movie.push_aside(mut m: Movie, d: [u8], body: u64, p: Place, dx: i64) -> bool fails { Trouble } {
+    if p.matrix is .Some(span) { let k = read_matrix(d, span.0)?.0; m.edits.matrices.insert(body, Matrix { x: k.x + dx, ..k }); true } else { false }
+}
+
+pub fn hud_layer(game: str, canvas: u64, position: u64, menus: Option<Menus>, mut notes: Vec<str>) -> Layer needs { Disk } {
+    let margin = position.to_f64() / 100.0 * (canvas.to_f64() - STAGE_WIDTH) / 2.0
+    let layer = Layer { name: "hud_layout" }
+    for name in files("$game\\dvdroot_ps4\\menu") {
+        let lower = std.text.ascii_lower_str(name)
+        if !lower.ends_with(".gfx") { continue }
+        let path = "dvdroot_ps4\\menu\\$name"
+        try {
+            let own: Vec<u8> = []
+            if menus is .Some(m) { if m.layer.find(path) is .Some(d) { own = d.to_vec() } }
+            if own.len() == 0 { own = read_file("$game\\$path")? }
+            if layout(own.view_of(), canvas, if lower == "fe.gfx" { .Some(margin) } else { .None })? is .Some(made) { layer.files.push(Made { path, data: move made }) }
+        } catch { Trouble { why } => notes.push("HUD layout: $name: $why; left as it is") }
+    }
+    notes.push("HUD layout: corner groups ${round_even(margin)} px toward the edges, backdrops widened in ${layer.files.len()} menus (canvas $canvas)")
+    layer
+}
