@@ -14,7 +14,7 @@ pub shareable extern service Ref {
     fn end(process: u64, code: u32) -> i32 = "TerminateProcess";
 }
 
-pub bundle Os = { bridge.Win, bridge.Spawn, guest.Os, net.OnlineOs, Ref, DoorsOwn, LoopbackOwn, ObjectsTest, NetTest, TalkOwn, ShadnetOwn, ManagerTestOwn, ScoreTestOwn, StreamTestOwn, TransportTest, TransportDoors, RoomsTest }
+pub bundle Os = { bridge.Win, bridge.Spawn, guest.Os, net.OnlineOs, Ref, DoorsOwn, LoopbackOwn, WebOwn, WebApiTest, ObjectsTest, NetTest, TalkOwn, ShadnetOwn, ManagerTestOwn, ScoreTestOwn, StreamTestOwn, TransportTest, TransportDoors, RoomsTest }
 
 pub struct Test { priv reference: u64, pub bad: u64, pub checks: u64 }
 
@@ -49,27 +49,29 @@ pub fn hex(b: [u8]) -> str {
     s
 }
 
-/// What is written to the log between `log_catch` and `log_caught`, by either side; no more than a few KiB.
+/// What is written to the log between `log_catch` and `log_caught`, by either side; no more than LOG_ROOM.
 pub struct Log { priv read: u64, priv write: u64, priv before: u64 }
+const LOG_ROOM: u64 = 0x10_0000
 const STDERR: u32 = 0xffff_fff4
 pub fn log_catch() -> Log needs { Os, std.Unsafe } {
     let l = Log { read: 0, write: 0, before: guest.Kernel.std_handle(STDERR) }
-    if Ref.pipe(mut l.read, mut l.write, 0, 0x1_0000) == 0 { guest.halt("no pipe") }
+    if Ref.pipe(mut l.read, mut l.write, 0, LOG_ROOM.to_u32()) == 0 { guest.halt("no pipe") }
     let _ = Ref.std_set(STDERR, l.write)
     l
 }
 pub fn log_caught(l: Log) -> str needs { Os, std.Unsafe } {
     let _ = Ref.std_set(STDERR, l.before)
     let _ = guest.Kernel.close(l.write)
-    let b: Vec<u8> = Vec.zeroed_u8(0x1_0000)
-    let n: u64 = 0
-    while n < 0x1_0000 {
+    // In small blocks: the tests' memory is not given back before the end.
+    let block: Vec<u8> = Vec.zeroed_u8(4096)
+    let b: Vec<u8> = []
+    while true {
         let done: u32 = 0
-        if Ref.read(l.read, mut b[n..0x1_0000], (0x1_0000 - n).to_u32(), mut done, 0) == 0 || done == 0 { break }
-        n += done.to_u64()
+        if Ref.read(l.read, mut block, 4096, mut done, 0) == 0 || done == 0 { break }
+        b.push_bytes(block[0..done.to_u64()])
     }
     let _ = guest.Kernel.close(l.read)
-    std.text.from_utf8_lossy(b[0..n])
+    std.text.from_utf8_lossy(b)
 }
 
 /// Repeatable random numbers.
@@ -85,14 +87,24 @@ pub fn Random.new(seed: u64) -> Random { Random { x: seed | 1 } }
 }
 pub fn Random.below(mut r: Random, n: u32) -> u32 { r.next() % n }
 
+/// Whatever a test forgets to set stays on this PC: nobody listens at port 1. Without BB_SERVER_INFO_URL the game's own
+/// server on the internet stands in for an address without a host, without BB_P2P_ADDRESS other PCs reach our UDP port,
+/// and BB_UPNP asks the router.
+const SAFE: [[str; 2]; 6] = [
+    ["BB_ONLINE", "0"], ["BB_UPNP", "0"], ["BB_P2P_ADDRESS", "127.0.0.1"], ["BB_SERVER_INFO_URL", "http://127.0.0.1:1/ss.info"],
+    ["BB_SHADNET_SERVER", "127.0.0.1:1"], ["BB_SHADNET_WEBAPI", "http://127.0.0.1:1"],
+]
+
 /// Those that end in _slow run only when they are named. "net" leaves keys behind that "transport" does not expect.
-const ALL: [str; 17] = ["codec", "messages", "probe", "translate", "objects", "client", "client_slow", "score", "pc", "resolver", "manager", "signaling", "stream", "transport", "net", "room_answers", "rooms"]
+const ALL: [str; 19] = ["codec", "messages", "probe", "http", "web_api", "translate", "objects", "client", "client_slow", "score", "pc", "resolver", "manager", "signaling", "stream", "transport", "net", "room_answers", "rooms"]
 
 priv fn run(piece: str, mut t: Test) needs { Os, std.Unsafe } {
     match piece {
         "codec" => codec(mut t),
         "messages" => messages(mut t),
         "probe" => probe(mut t),
+        "http" => http(mut t),
+        "web_api" => web_api(mut t),
         "translate" => translate(mut t),
         "objects" => objects(mut t),
         "net" => net_calls(mut t),
@@ -116,12 +128,12 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if args.len() == 0 { guest.halt("usage: net-tests bbnetref.dll [piece...]") }
         if !guest.open() || !net.open() { guest.halt("cannot place the online side's variables") }
-        guest.give(net.ports())
         let reference = Ref.load(bridge.wide(args[0]))
         if reference == 0 { guest.halt("cannot load ${args[0]}: error ${guest.Kernel.last_error()}") }
         // Both sides read the log's level once, here from the same variable: lines for information are compared too, and
         // with BB_GPU_LOG=trace all others.
         let _ = Ref.call(Ref.proc(reference, b"ref_set_env\0"), guest.cstr("BB_GPU_LOG"), guest.cstr(guest.env("BB_GPU_LOG") ?? "info"), 0, 0, 0)
+        for v in SAFE { let _ = Ref.call(Ref.proc(reference, b"ref_set_env\0"), guest.cstr(v[0]), guest.cstr(v[1]), 0, 0, 0) }
         let failed: i32 = 0
         for p in ALL {
             let wanted = args.len() == 1 && !p.ends_with("_slow")
