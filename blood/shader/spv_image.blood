@@ -1,0 +1,171 @@
+/// Reading, sampling and writing images (emit_spirv_image.cpp). Atomic ones are in spv_atomic.blood.
+namespace shader
+
+/// What an image instruction ends with: a mask of what follows, and that.
+struct ImageOperands { mask: u32 = 0, w: [u32; 5] = [0; 5], n: u32 = 0 }
+priv fn ImageOperands.add(mut o: ImageOperands, mask: u32, id: u32) {
+    if id == 0 { return () }
+    o.mask |= mask
+    o.w[o.n] = id
+    o.n += 1
+}
+priv fn ImageOperands.add_offset(mut o: ImageOperands, mut s: Spv, ir: Ir, v: Value, can_vary: bool) {
+    if v.is_none() { return () }
+    if v.is_imm() { o.add(spv.ImageOperandsConstOffsetMask, s.const_i32(v.u().cast_signed())); return () }
+    let i = v.inst()
+    let n = match ir.op(i) { op.CompositeConstructU32x2 => 2u32, op.CompositeConstructU32x3 => 3, _ => 0 }
+    let known = n > 0
+    for k in 0..n { if !ir.arg(i, k).is_imm() { known = false } }
+    if known {
+        let c: [u32; 3] = [0; 3]
+        for k in 0..n { c[k] = s.const_i32(ir.arg(i, k).u().cast_signed()) }
+        o.add(spv.ImageOperandsConstOffsetMask, s.constant_of(spv.OpConstantComposite, s.i[n], c[0..n]))
+        return ()
+    }
+    // Only a gather can take one that varies; the others go without, as in the C++.
+    if can_vary { o.add(spv.ImageOperandsOffsetMask, s.def(v)) }
+}
+/// The instruction with its first arguments and these behind them.
+priv fn Spv.image_op(mut s: Spv, which: u32, t: u32, first: [u32], o: ImageOperands) -> u32 {
+    let w: [u32; 10] = [0; 10]
+    let n: u64 = 0
+    for x in first { w[n] = x; n += 1 }
+    w[n] = o.mask
+    n += 1
+    for k in 0..o.n { w[n] = o.w[k]; n += 1 }
+    s.op(which, t, w[0..n])
+}
+priv fn Spv.sampled(mut s: Spv, handle: u32) -> u32 {
+    let t = s.io.images[handle & 0xffff]
+    let image = s.load(t.image_type, t.id)
+    let sampler = s.load(s.io.sampler_type, s.io.samplers[handle >> 16])
+    s.op(spv.OpSampledImage, t.sampled_type, [image, sampler])
+}
+/// A texel's bits as floats, which is what the program has.
+priv fn Spv.as_floats(mut s: Spv, t: SpvImage, v: u32, n: u32) -> u32 { if t.class == number_class.Float { v } else { s.op(spv.OpBitcast, s.f[n], [v]) } }
+
+pub fn Spv.emit_image(mut s: Spv, u: Unit, i: u32) -> u32 fails { Missing } {
+    let o = u.ir.insts[i].op
+    let handle = u.ir.arg(i, 0).u()
+    let t = s.io.images[handle & 0xffff]
+    let four = s.vector_of(t.class, 4)
+    let with = ImageOperands {}
+    match o {
+        op.ImageSampleImplicitLod | op.ImageSampleExplicitLod => {
+            let at = s.def(u.ir.arg(i, 1))
+            let lod = s.def(u.ir.arg(i, 2))
+            let from = s.sampled(handle)
+            let implicit = o == op.ImageSampleImplicitLod
+            with.add(if implicit { spv.ImageOperandsBiasMask } else { spv.ImageOperandsLodMask }, lod)
+            with.add_offset(mut s, u.ir, u.ir.arg(i, 3), false)
+            let v = s.image_op(if implicit { spv.OpImageSampleImplicitLod } else { spv.OpImageSampleExplicitLod }, four, [from, at], with)
+            s.as_floats(t, v, 4)
+        }
+        op.ImageSampleDrefImplicitLod | op.ImageSampleDrefExplicitLod => {
+            let at = s.def(u.ir.arg(i, 1))
+            let reference = s.def(u.ir.arg(i, 2))
+            let lod = s.def(u.ir.arg(i, 3))
+            let from = s.sampled(handle)
+            let implicit = o == op.ImageSampleDrefImplicitLod
+            with.add(if implicit { spv.ImageOperandsBiasMask } else { spv.ImageOperandsLodMask }, lod)
+            with.add_offset(mut s, u.ir, u.ir.arg(i, 4), false)
+            let v = s.image_op(if implicit { spv.OpImageSampleDrefImplicitLod } else { spv.OpImageSampleDrefExplicitLod }, s.vector_of(t.class, 1), [from, at, reference], with)
+            let v = s.as_floats(t, v, 1)
+            s.op(spv.OpCompositeConstruct, s.f[4], [v, s.f_zero, s.f_zero, s.f_zero])
+        }
+        op.ImageGather => {
+            let at = s.def(u.ir.arg(i, 1))
+            let from = s.sampled(handle)
+            with.add_offset(mut s, u.ir, u.ir.arg(i, 2), true)
+            let v = s.image_op(spv.OpImageGather, four, [from, at, s.const_u32(flag(u.ir.insts[i].flags, TEX_GATHER_COMP))], with)
+            s.as_floats(t, v, 4)
+        }
+        op.ImageGatherDref => {
+            let at = s.def(u.ir.arg(i, 1))
+            let reference = s.def(u.ir.arg(i, 3))
+            let from = s.sampled(handle)
+            with.add_offset(mut s, u.ir, u.ir.arg(i, 2), true)
+            let v = s.image_op(spv.OpImageDrefGather, four, [from, at, reference], with)
+            s.as_floats(t, v, 4)
+        }
+        op.ImageQueryDimensions => {
+            let lod = s.def(u.ir.arg(i, 1))
+            let has_mips = u.ir.arg(i, 2).b()
+            let image = s.load(t.image_type, t.id)
+            let n = match t.view {
+                image_type.Color1D => 1u32
+                image_type.Color1DArray | image_type.Color2D | image_type.Color2DMsaa => 2
+                image_type.Color2DArray | image_type.Color3D => 3
+                v => fail Missing { what: "spirv: size of image type $v" }
+            }
+            let size = if t.view != image_type.Color2DMsaa && !t.is_storage { s.op(spv.OpImageQuerySizeLod, s.u[n], [image, lod]) } else { s.op(spv.OpImageQuerySize, s.u[n], [image]) }
+            let levels = if has_mips { s.op(spv.OpImageQueryLevels, s.u[1], [image]) } else { s.zero }
+            match n {
+                1 => s.op(spv.OpCompositeConstruct, s.u[4], [size, s.zero, s.zero, levels])
+                2 => s.op(spv.OpCompositeConstruct, s.u[4], [size, s.zero, levels])
+                _ => s.op(spv.OpCompositeConstruct, s.u[4], [size, levels])
+            }
+        }
+        op.ImageQueryLod => {
+            let at = s.def(u.ir.arg(i, 1))
+            let from = s.sampled(handle)
+            s.op(spv.OpImageQueryLod, s.f[2], [from, at])
+        }
+        op.ImageGradient => {
+            let at = s.def(u.ir.arg(i, 1))
+            let dx = s.def(u.ir.arg(i, 2))
+            let dy = s.def(u.ir.arg(i, 3))
+            // The C++ makes ids of all arguments, also of the one it does not use.
+            let from = s.sampled(handle)
+            if dx != 0 && dy != 0 {
+                with.add(spv.ImageOperandsGradMask, dx)
+                with.add(spv.ImageOperandsGradMask, dy)
+            }
+            with.add_offset(mut s, u.ir, u.ir.arg(i, 4), false)
+            let v = s.image_op(spv.OpImageSampleExplicitLod, four, [from, at], with)
+            s.as_floats(t, v, 4)
+        }
+        op.ImageRead => {
+            let at = s.def(u.ir.arg(i, 1))
+            let lod = s.def(u.ir.arg(i, 2))
+            let sample = s.def(u.ir.arg(i, 3))
+            if t.is_storage {
+                if u.profile.supports_image_load_store_lod { with.add(spv.ImageOperandsLodMask, lod) }
+                else if lod != 0 { fail Missing { what: "spirv: ImageRead of a level" } }
+                let image = s.load(t.image_type, t.id)
+                let v = s.image_op(spv.OpImageRead, four, [image, at], with)
+                return s.as_floats(t, v, 4)
+            }
+            let image = s.load(t.image_type, t.id)
+            if t.view == image_type.Color2DMsaa {
+                // The game's hardware wraps a sample number that is too large.
+                if sample != 0 {
+                    let count = s.op(spv.OpImageQuerySamples, s.u[1], [image])
+                    with.add(spv.ImageOperandsSampleMask, s.op(spv.OpUMod, s.u[1], [sample, count]))
+                }
+            } else {
+                with.add(spv.ImageOperandsLodMask, lod)
+                with.add(spv.ImageOperandsSampleMask, sample)
+            }
+            let v = s.image_op(spv.OpImageFetch, four, [image, at], with)
+            s.as_floats(t, v, 4)
+        }
+        op.ImageWrite => {
+            let at = s.def(u.ir.arg(i, 1))
+            let lod = s.def(u.ir.arg(i, 2))
+            let sample = s.def(u.ir.arg(i, 3))
+            let color = s.def(u.ir.arg(i, 4))
+            with.add(spv.ImageOperandsSampleMask, sample)
+            let from = t.id
+            if u.profile.supports_image_load_store_lod { with.add(spv.ImageOperandsLodMask, lod) }
+            else if lod != 0 { from = s.op(spv.OpAccessChain, s.pointer(spv.StorageClassUniformConstant, t.image_type), [from, lod]) }
+            let image = s.load(t.image_type, from)
+            let texel = if t.class == number_class.Float { color } else { s.op(spv.OpBitcast, four, [color]) }
+            let w: [u32; 9] = [image, at, texel, with.mask, 0, 0, 0, 0, 0]
+            for k in 0..with.n { w[k + 4] = with.w[k] }
+            s.act(spv.OpImageWrite, w[0..with.n + 4])
+            0
+        }
+        _ => fail Missing { what: "spirv: ${op.NAME[o]}" }
+    }
+}

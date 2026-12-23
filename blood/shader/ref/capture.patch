@@ -1,0 +1,792 @@
+diff --git a/gpu/shadps4/shader_recompiler/recompiler.cpp b/gpu/shadps4/shader_recompiler/recompiler.cpp
+index 6ceae6b..27c523b 100644
+--- a/gpu/shadps4/shader_recompiler/recompiler.cpp
++++ b/gpu/shadps4/shader_recompiler/recompiler.cpp
+@@ -14,6 +14,8 @@
+ 
+ namespace Shader {
+ 
++void (*stage_hook)(const StageView& view) = nullptr;
++
+ IR::BlockList GenerateBlocks(const IR::AbstractSyntaxList& syntax_list) {
+     size_t num_syntax_blocks{};
+     for (const auto& [_, type] : syntax_list) {
+@@ -86,16 +88,28 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
+     Gcn::CFG cfg{gcn_block_pool, program.ins_list};
+     EmitControlFlowGraph(program, pools, cfg, runtime_info, profile);
+ 
++    const Optimization::ResourceDiscoveryList* resource_list{};
++    const auto done = [&](Stage stage) {
++        if (stage_hook) [[unlikely]] {
++            stage_hook({stage, program, runtime_info, cfg, resource_list});
++        }
++    };
++    done(Stage::Translate);
++
+     // On NVIDIA GPUs HW interpolation of clip distance values seems broken, and we need to emulate
+     // it with expensive discard in PS.
+     Shader::InjectClipDistanceAttributes(program, runtime_info);
++    done(Stage::ClipDistance);
+ 
+     // Run optimization passes on unstructured graph
+     if (!profile.support_float64) {
+         Shader::Optimization::LowerFp64ToFp32(program);
++        done(Stage::Fp64);
+     }
+     Shader::Optimization::SsaRewritePass(program);
++    done(Stage::Ssa);
+     Shader::Optimization::ConstantPropagationPass(program.post_order_blocks);
++    done(Stage::ConstProp);
+     if (info.sw_stage == SwStage::TessellationControl) {
+         Shader::Optimization::TessellationPreprocess(program, runtime_info);
+         Shader::Optimization::HullShaderTransform(program, runtime_info);
+@@ -103,20 +117,35 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
+         Shader::Optimization::TessellationPreprocess(program, runtime_info);
+         Shader::Optimization::DomainShaderTransform(program, runtime_info);
+     }
++    done(Stage::Tessellation);
+     Shader::Optimization::RingAccessElimination(program, runtime_info);
++    done(Stage::Ring);
+     Shader::Optimization::ReadLaneEliminationPass(program);
++    done(Stage::ReadLane);
+     Shader::IR::DumpProgram(program, info, "pre-res-discover.");
+     auto resources = Shader::Optimization::ResourceDiscoverPass(program, profile);
++    resource_list = &resources;
++    done(Stage::Discover);
+     Shader::Optimization::FlattenExtendedUserdataPass(program);
++    done(Stage::Flatten);
+     Shader::IR::DumpProgram(program, info, "pre-res-patch.");
+     Shader::Optimization::ResourcePatchingPass(program.info, resources, profile);
++    resource_list = nullptr;
++    done(Stage::Patch);
+     Shader::Optimization::LowerBufferFormatToRaw(program);
++    done(Stage::BufferFormat);
+     Shader::Optimization::SharedMemorySimplifyPass(program, profile);
++    done(Stage::SharedSimplify);
+     Shader::Optimization::SharedMemoryToStoragePass(program, runtime_info, profile);
++    done(Stage::SharedStorage);
+     Shader::Optimization::LowerUserClipPlanes(program, runtime_info);
++    done(Stage::ClipPlanes);
+     Shader::Optimization::PhiSimplificationPass(program);
++    done(Stage::PhiSimplify);
+     Shader::Optimization::InverseBallotEliminationPass(program);
++    done(Stage::InverseBallot);
+     Shader::Optimization::LowerHardwareIntrinsics(program);
++    done(Stage::Intrinsics);
+     Shader::IR::DumpProgram(program, info, "pre-lower-phi.");
+ 
+     // Prepare for structurization by clearing flow graph and lowering phis
+@@ -126,24 +155,35 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
+         ir_block->ssa_state.Reset();
+     }
+     Shader::Optimization::LowerPhisToRegsPass(program);
++    done(Stage::LowerPhis);
+ 
+     // Structurize control flow graph and create program.
+     program.syntax_list = Shader::Gcn::BuildASL(pools, cfg, info);
+     program.blocks = GenerateBlocks(program.syntax_list);
+     program.post_order_blocks = Shader::IR::PostOrder(program.syntax_list.front().data.block);
++    done(Stage::Structure);
+ 
+     // Run optimization passes on structured graph
+     Shader::Optimization::SsaRepairPass(program);
++    done(Stage::SsaRepair);
+     Shader::Optimization::SsaRewritePass(program);
++    done(Stage::SsaAgain);
+     Shader::Optimization::SharedMemoryBarrierPass(program, runtime_info, profile);
++    done(Stage::SharedBarrier);
+     Shader::Optimization::DeadCodeEliminationPass(program);
++    done(Stage::DeadCode);
+     Shader::Optimization::LowerWave64BallotPass(program, runtime_info, profile);
++    done(Stage::Wave64);
+     Shader::Optimization::ConstantPropagationPass(program.post_order_blocks);
++    done(Stage::ConstPropAgain);
+     Shader::Optimization::DeadCodeEliminationPass(program);
++    done(Stage::DeadCodeAgain);
+     if (info.sw_stage == SwStage::Fragment && profile.needs_integer_interpolation_fix) {
+         Shader::Optimization::InterpolatedIntegerPass(program);
++        done(Stage::InterpInteger);
+     }
+     Shader::Optimization::CollectShaderInfoPass(program, profile);
++    done(Stage::Collect);
+     Shader::IR::DumpProgram(program, info);
+ 
+     return program;
+diff --git a/gpu/shadps4/shader_recompiler/recompiler.h b/gpu/shadps4/shader_recompiler/recompiler.h
+index 118d259..9e1aff9 100644
+--- a/gpu/shadps4/shader_recompiler/recompiler.h
++++ b/gpu/shadps4/shader_recompiler/recompiler.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include "common/object_pool.h"
++#include "shader_recompiler/ir/passes/resource_pass.h"
+ #include "shader_recompiler/ir/basic_block.h"
+ #include "shader_recompiler/ir/program.h"
+ 
+@@ -12,6 +13,53 @@ namespace Shader {
+ struct Profile;
+ struct RuntimeInfo;
+ 
++namespace Gcn {
++class CFG;
++}
++
++/// bbport: when set, called after every stage of a translation, by its number (blood/shader/ref/
++/// replay.cpp, which makes the golden data for the recompiler in Blood). Stages that do not run for
++/// a shader are left out.
++enum class Stage : u32 {
++    Translate,
++    ClipDistance,
++    Fp64,
++    Ssa,
++    ConstProp,
++    Tessellation,
++    Ring,
++    ReadLane,
++    Discover,
++    Flatten,
++    Patch,
++    BufferFormat,
++    SharedSimplify,
++    SharedStorage,
++    ClipPlanes,
++    PhiSimplify,
++    InverseBallot,
++    Intrinsics,
++    LowerPhis,
++    Structure,
++    SsaRepair,
++    SsaAgain,
++    SharedBarrier,
++    DeadCode,
++    Wave64,
++    ConstPropAgain,
++    DeadCodeAgain,
++    InterpInteger,
++    Collect,
++};
++struct StageView {
++    Stage stage;
++    const IR::Program& program;
++    const RuntimeInfo& runtime_info;
++    Gcn::CFG& cfg;
++    const Optimization::ResourceDiscoveryList* resources;
++};
++extern void (*stage_hook)(const StageView& view);
++
+ struct Pools {
+     static constexpr u32 InstPoolSize = 8192;
+     static constexpr u32 BlockPoolSize = 32;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index 945ef3e..edff91f 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -9,6 +9,7 @@
+ #include <utility>
+ #include <boost/container/small_vector.hpp>
+ 
++#include "bb_shader_capture.h"
+ #include "bbport_settings.h"
+ #include "common/assert.h"
+ #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
+@@ -169,10 +170,13 @@ GraphicsPipeline::GraphicsPipeline(
+                 sdata.tcs = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
+                     is_quad_list ? AuxShaderType::QuadListTCS : AuxShaderType::RectListTCS,
+                     fs_info);
++                BbShader::CaptureAux(is_quad_list ? 1 : 0,
++                                     runtime_infos[u32(Shader::SwStage::Fragment)], sdata.tcs);
+             }
+             if (!infos[u32(Shader::SwStage::TessellationEval)]) {
+                 sdata.tes = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
+                     AuxShaderType::PassthroughTES, fs_info);
++                BbShader::CaptureAux(2, runtime_infos[u32(Shader::SwStage::Fragment)], sdata.tes);
+             }
+         }
+     }
+@@ -181,6 +185,8 @@ GraphicsPipeline::GraphicsPipeline(
+     if (clip_discard) {
+         const auto& vs = runtime_infos[static_cast<u32>(Shader::SwStage::Vertex)].hw.vs;
+         sdata.fragment = Shader::Backend::SPIRV::EmitDiscardFragmentShader(vs.outputs);
++        BbShader::CaptureAux(3, runtime_infos[static_cast<u32>(Shader::SwStage::Vertex)],
++                             sdata.fragment);
+     }
+ 
+     if (deferred) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 11de39f..76daea6 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -16,6 +16,7 @@
+ #include <unordered_set>
+ 
+ #include "video_core/renderer_vulkan/vk_shader_hle.h"
++#include "bb_shader_capture.h"
+ #include "bbport_toggles.h"
+ #include "common/hash.h"
+ #include "common/io_file.h"
+@@ -1128,8 +1129,10 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
+     CompileTimer timer;
+ 
++    BbShader::Capture capture{info, runtime_info, profile, code, binding, perm_idx};
+     const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
+     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
++    capture.Finish(info, runtime_info, binding, spv);
+     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
+ 
+     vk::ShaderModule module;
+diff --git a/gpu/shim/bb_shader_capture.cpp b/gpu/shim/bb_shader_capture.cpp
+new file mode 100644
+index 0000000..843b431
+--- /dev/null
++++ b/gpu/shim/bb_shader_capture.cpp
+@@ -0,0 +1,172 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include "bb_shader_capture.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <string>
++#include "bb_shader_words.h"
++#include "bbport_guest_memory.h"
++#include "common/hash.h"
++#include "core/emulator_settings.h"
++#include "shader_recompiler/frontend/fetch_shader.h"
++
++namespace BbShader {
++
++static const std::string& Folder() {
++    static const std::string folder = [] {
++        const char* value = std::getenv("BB_SHADER_CAPTURE");
++        std::string path = value ? value : "";
++        if (!path.empty()) {
++            std::error_code error;
++            std::filesystem::create_directories(path, error);
++            std::printf("Shaders: captured to %s\n", path.c_str());
++        }
++        return path;
++    }();
++    return folder;
++}
++
++static void Save(const std::string& name, const std::vector<u32>& words) {
++    const std::string path = Folder() + "/" + name;
++    if (std::FILE* file = std::fopen(path.c_str(), "wb")) {
++        std::fwrite(words.data(), 4, words.size(), file);
++        std::fclose(file);
++    }
++}
++
++/// Guest memory the recompiler reads through the user data: address (two words), count, words.
++static void AddRegion(std::vector<u32>& regions, u64 address, u32 bytes) {
++    if (address < 0x10000) {
++        return;
++    }
++    std::vector<u32> data((bytes + 3) / 4);
++    if (!BbGuest::Read(data.data(), address, data.size() * 4)) {
++        return;
++    }
++    WordWriter w{regions};
++    w(address), w(u32(data.size()));
++    regions.insert(regions.end(), data.begin(), data.end());
++    ++regions[0];
++}
++
++static u64 UserPointer(const Shader::Info& info, u32 reg) {
++    u64 pointer;
++    std::memcpy(&pointer, &info.UserData()[reg], 8);
++    return pointer & 0xFFFFFFFFFFFFULL;
++}
++
++static std::vector<u32> RuntimeWords(const Shader::RuntimeInfo& runtime) {
++    std::vector<u32> words;
++    WordWriter w{words};
++    auto copy = runtime;
++    std::vector<u32> vs_copy;
++    if (runtime.hw_stage == Shader::HwStage::Geometry) {
++        vs_copy.assign(runtime.hw.gs.vs_copy.begin(), runtime.hw.gs.vs_copy.end());
++    }
++    Fields(w, copy, vs_copy);
++    return words;
++}
++
++Capture::Capture(const Shader::Info& info, const Shader::RuntimeInfo& runtime,
++                 const Shader::Profile& profile, std::span<const u32> code,
++                 const Shader::Backend::Bindings& binding, size_t perm_idx_)
++    : on{!Folder().empty()}, perm_idx{perm_idx_} {
++    if (!on) {
++        return;
++    }
++    Sections out;
++    std::vector<u32> words;
++    WordWriter w{words};
++    w(info.hw_stage), w(info.sw_stage), w(info.pgm_hash), w(u32(perm_idx)), w(info.pgm_base);
++    // The process-wide settings the recompiler looks at.
++    w(u32(EmulatorSettings.IsDirectMemoryAccessEnabled()));
++    w(u32(Shader::MotionVectors::storage_buffers));
++    w(u32(Shader::MotionVectors::positions_address != 0));
++    out.Add("meta", words);
++    out.Add("code", code);
++    words.clear();
++    auto profile_copy = profile;
++    Fields(w, profile_copy);
++    out.Add("profile", words);
++    out.Add("runtime", RuntimeWords(runtime));
++    words.clear();
++    auto binding_copy = binding;
++    Fields(w, binding_copy);
++    out.Add("binding", words);
++    out.Add("userdata", info.user_data);
++    before = std::move(out.words);
++}
++
++void Capture::Finish(const Shader::Info& info, const Shader::RuntimeInfo& runtime,
++                     const Shader::Backend::Bindings& binding, std::span<const u32> spv) {
++    if (!on) {
++        return;
++    }
++    Sections out;
++    out.words = std::move(before);
++    std::vector<u32> words{0};
++    if (info.has_fetch_shader) {
++        if (const auto fetch = Shader::Gcn::ParseFetchShader(info)) {
++            AddRegion(words, UserPointer(info, info.fetch_shader_sgpr_base), fetch->size);
++            for (const auto& attrib : fetch->attributes) {
++                AddRegion(words, UserPointer(info, attrib.sgpr_base) + attrib.dword_offset * 4, 16);
++            }
++        }
++    }
++    if (info.tess_consts_dword_offset >= 0) {
++        const auto reg = static_cast<u32>(info.tess_consts_ptr_base);
++        if (reg < Shader::IR::NumScalarRegs) {
++            AddRegion(words, UserPointer(info, reg) + info.tess_consts_dword_offset * 4, 16);
++        }
++        const auto buf = info.ReadUdReg<AmdGpu::Buffer>(reg, u32(info.tess_consts_dword_offset));
++        AddRegion(words, buf.base_address, sizeof(Shader::TessellationDataConstantBuffer));
++    }
++    out.Add("memory", words);
++    out.Add("flat", info.flattened_ud_buf);
++    words.clear();
++    WordWriter w{words};
++    auto info_copy = info;
++    Fields(w, info_copy);
++    out.Add("out.info", words);
++    // The walker's machine code: its size in bytes, then the bytes.
++    words.assign(1, u32(info.srt_info.walker_func_size));
++    words.resize(1 + (info.srt_info.walker_func_size + 3) / 4);
++    if (info.srt_info.walker_func_size) {
++        std::memcpy(&words[1], reinterpret_cast<const void*>(info.srt_info.walker_func),
++                    info.srt_info.walker_func_size);
++    }
++    out.Add("out.walker", words);
++    out.Add("out.runtime", RuntimeWords(runtime));
++    words.clear();
++    auto binding_copy = binding;
++    Fields(w, binding_copy);
++    out.Add("out.binding", words);
++    out.Add("out.spirv", spv);
++    char name[64];
++    std::snprintf(name, sizeof(name), "%016llx_%zu.shader",
++                  static_cast<unsigned long long>(info.pgm_hash), perm_idx);
++    Save(name, out.words);
++}
++
++void CaptureAux(u32 kind, const Shader::RuntimeInfo& runtime, std::span<const u32> spv) {
++    if (Folder().empty()) {
++        return;
++    }
++    Sections out;
++    const u32 kinds[]{kind};
++    out.Add("aux", kinds);
++    const auto words = RuntimeWords(runtime);
++    out.Add("runtime", words);
++    out.Add("out.spirv", spv);
++    u64 hash = kind;
++    for (const u32 word : words) {
++        hash = HashCombine(hash, u64(word));
++    }
++    char name[64];
++    std::snprintf(name, sizeof(name), "aux%u_%016llx.shader", kind,
++                  static_cast<unsigned long long>(hash));
++    Save(name, out.words);
++}
++
++} // namespace BbShader
+diff --git a/gpu/shim/bb_shader_capture.h b/gpu/shim/bb_shader_capture.h
+new file mode 100644
+index 0000000..cb665bd
+--- /dev/null
++++ b/gpu/shim/bb_shader_capture.h
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// bbport: BB_SHADER_CAPTURE=<folder> writes every shader the pipeline cache translates, with all the
++// recompiler read and what it made, to one file each: the golden data the recompiler in Blood is
++// tested with (blood/SHADER.md). Off by default. The files come from the game: never share them.
++#pragma once
++
++#include <optional>
++#include <span>
++#include <vector>
++#include "common/types.h"
++#include "shader_recompiler/backend/bindings.h"
++#include "shader_recompiler/info.h"
++#include "shader_recompiler/profile.h"
++#include "shader_recompiler/runtime_info.h"
++
++namespace BbShader {
++
++/// What was read before the translation changed it.
++class Capture {
++public:
++    Capture(const Shader::Info& info, const Shader::RuntimeInfo& runtime,
++            const Shader::Profile& profile, std::span<const u32> code,
++            const Shader::Backend::Bindings& binding, size_t perm_idx);
++    void Finish(const Shader::Info& info, const Shader::RuntimeInfo& runtime,
++                const Shader::Backend::Bindings& binding, std::span<const u32> spv);
++
++private:
++    bool on{};
++    size_t perm_idx{};
++    std::vector<u32> before;
++    u32 sections{};
++};
++
++/// One of the small shaders the pipelines add: `kind` 0..2 is AuxShaderType, 3 the discard shader.
++void CaptureAux(u32 kind, const Shader::RuntimeInfo& runtime, std::span<const u32> spv);
++
++} // namespace BbShader
+diff --git a/gpu/shim/bb_shader_words.h b/gpu/shim/bb_shader_words.h
+new file mode 100644
+index 0000000..ff55296
+--- /dev/null
++++ b/gpu/shim/bb_shader_words.h
+@@ -0,0 +1,327 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// bbport: the shader recompiler's inputs and outputs as 32-bit words, field by field. The golden
++// files (bb_shader_capture.cpp) and the calls to the recompiler in Blood (blood/shader/words.blood)
++// use the same order. Each `Fields` both writes and reads: 64-bit fields are two words, low first,
++// everything else is one.
++#pragma once
++
++#include <cstring>
++#include <type_traits>
++#include <vector>
++#include "shader_recompiler/backend/bindings.h"
++#include "shader_recompiler/info.h"
++#include "shader_recompiler/profile.h"
++#include "shader_recompiler/runtime_info.h"
++
++namespace BbShader {
++
++struct WordWriter {
++    static constexpr bool reading = false;
++    std::vector<u32>& out;
++
++    template <typename T>
++    void operator()(const T& value) {
++        static_assert(std::is_trivially_copyable_v<T> && sizeof(T) <= 8);
++        if constexpr (sizeof(T) == 8) {
++            u64 bits;
++            std::memcpy(&bits, &value, 8);
++            out.push_back(u32(bits));
++            out.push_back(u32(bits >> 32));
++        } else if constexpr (std::is_signed_v<T> && std::is_integral_v<T>) {
++            out.push_back(u32(s32(value)));
++        } else {
++            u32 bits{};
++            std::memcpy(&bits, &value, sizeof(T));
++            out.push_back(bits);
++        }
++    }
++};
++
++struct WordReader {
++    static constexpr bool reading = true;
++    const u32* at;
++    const u32* end;
++    bool failed{};
++
++    u32 Next() {
++        if (at == end) {
++            failed = true;
++            return 0;
++        }
++        return *at++;
++    }
++
++    template <typename T>
++    void operator()(T& value) {
++        if constexpr (sizeof(T) == 8) {
++            const u64 low = Next();
++            const u64 bits = low | u64(Next()) << 32;
++            std::memcpy(&value, &bits, 8);
++        } else {
++            const u32 bits = Next();
++            std::memcpy(&value, &bits, sizeof(T));
++        }
++    }
++};
++
++/// A bit-field: goes through a copy.
++#define BB_BITS(a, field)                                                                          \
++    do {                                                                                           \
++        u32 bits_ = static_cast<u32>(field);                                                       \
++        a(bits_);                                                                                  \
++        field = static_cast<std::remove_cvref_t<decltype(field)>>(bits_);                          \
++    } while (0)
++
++void Fields(auto& a, Shader::Profile& p) {
++    a(p.max_viewport_width), a(p.max_viewport_height), a(p.max_shared_memory_size);
++    a(p.supported_spirv), a(p.subgroup_size), a(p.sparse_page_shift);
++    a(p.support_int8), a(p.support_int16), a(p.support_int64);
++    a(p.support_float16), a(p.support_float64);
++    a(p.supports_denorm_behavior_independence), a(p.supports_rounding_mode_independence);
++    a(p.support_fp16_denorm_preserve), a(p.support_fp16_denorm_flush);
++    a(p.support_fp16_round_to_zero);
++    a(p.support_fp32_denorm_preserve), a(p.support_fp32_denorm_flush);
++    a(p.support_fp32_round_to_zero);
++    a(p.support_fp64_denorm_preserve), a(p.support_fp64_denorm_flush);
++    a(p.support_fp64_round_to_zero);
++    a(p.support_fp16_signed_zero_inf_nan_preserve);
++    a(p.support_fp32_signed_zero_inf_nan_preserve);
++    a(p.support_fp64_signed_zero_inf_nan_preserve);
++    a(p.supports_image_load_store_lod), a(p.supports_native_cube_calc);
++    a(p.supports_trinary_minmax), a(p.supports_buffer_fp32_atomic_min_max);
++    a(p.supports_image_fp32_atomic_min_max), a(p.supports_buffer_int64_atomics);
++    a(p.supports_shared_int64_atomics), a(p.supports_workgroup_explicit_memory_layout);
++    a(p.supports_amd_shader_explicit_vertex_parameter), a(p.supports_fragment_shader_barycentric);
++    a(p.supports_shader_subgroup_clock), a(p.has_broken_spirv_clamp);
++    a(p.lower_left_origin_mode), a(p.needs_manual_interpolation);
++    a(p.needs_integer_interpolation_fix), a(p.needs_lds_barriers), a(p.needs_buffer_offsets);
++    a(p.needs_unorm_fixup), a(p.needs_clip_distance_emulation);
++    a(p.supports_shader_stencil_export), a(p.gcn_float_rules), a(p.rt_nan_guard);
++}
++
++void Fields(auto& a, AmdGpu::CompMapping& m) {
++    for (auto& c : m.array) {
++        a(c);
++    }
++}
++
++void Fields(auto& a, std::array<Shader::OutputMap, 3>& outputs) {
++    for (auto& map : outputs) {
++        for (auto& output : map) {
++            a(output);
++        }
++    }
++}
++
++/// The copy shader of a geometry stage is kept outside (`vs_copy`).
++void Fields(auto& a, Shader::RuntimeInfo& r, std::vector<u32>& vs_copy) {
++    using namespace Shader;
++    a(r.sw_stage), a(r.hw_stage);
++    a(r.props.fp_denorm_mode32), a(r.props.fp_denorm_mode16_64);
++    a(r.props.fp_round_mode32), a(r.props.fp_round_mode16_64);
++    a(r.props.num_user_data), a(r.props.num_input_vgprs), a(r.props.num_allocated_vgprs);
++    switch (r.sw_stage) {
++    case SwStage::Vertex: {
++        auto& vs = r.sw.vs;
++        a(vs.step_rate_0), a(vs.step_rate_1), a(vs.vertex_sgpr_offset);
++        a(vs.instance_sgpr_offset), a(vs.tess_emulated_primitive);
++        break;
++    }
++    case SwStage::TessellationControl: {
++        auto& tcs = r.sw.tcs;
++        a(tcs.hs_output_cp_stride), a(tcs.num_input_control_points), a(tcs.num_threads);
++        a(tcs.tess_type), a(tcs.offchip_lds_enable), a(tcs.ls_stride), a(tcs.hs_output_base);
++        break;
++    }
++    case SwStage::TessellationEval: {
++        auto& tes = r.sw.tes;
++        a(tes.hs_output_cp_stride), a(tes.tess_type), a(tes.tess_topology);
++        a(tes.tess_partitioning);
++        break;
++    }
++    default:
++        break;
++    }
++    switch (r.hw_stage) {
++    case HwStage::Local:
++        a(r.hw.ls.ls_stride);
++        break;
++    case HwStage::Export:
++        a(r.hw.es.vertex_data_size);
++        break;
++    case HwStage::Vertex: {
++        auto& vs = r.hw.vs;
++        a(vs.num_outputs);
++        Fields(a, vs.outputs);
++        a(vs.emulate_depth_negative_one_to_one), a(vs.clip_disable), a(vs.user_clip_plane_mask);
++        a(vs.motion_vectors);
++        break;
++    }
++    case HwStage::Geometry: {
++        auto& gs = r.hw.gs;
++        a(gs.num_outputs);
++        Fields(a, gs.outputs);
++        a(gs.num_invocations), a(gs.output_vertices), a(gs.in_vertex_data_size);
++        a(gs.out_vertex_data_size), a(gs.in_primitive);
++        for (auto& type : gs.out_primitive) {
++            a(type);
++        }
++        a(gs.mode), a(gs.vs_copy_hash);
++        u32 size = u32(vs_copy.size());
++        a(size);
++        if constexpr (std::remove_cvref_t<decltype(a)>::reading) {
++            vs_copy.resize(std::min<size_t>(size, a.end - a.at));
++        }
++        for (auto& word : vs_copy) {
++            a(word);
++        }
++        break;
++    }
++    case HwStage::Fragment: {
++        auto& fs = r.hw.fs;
++        a(fs.en_flags), a(fs.addr_flags), a(fs.num_inputs);
++        for (auto& input : fs.inputs) {
++            a(input.param_index), a(input.is_default), a(input.is_flat), a(input.default_value);
++        }
++        for (auto& cb : fs.color_buffers) {
++            BB_BITS(a, cb.data_format);
++            BB_BITS(a, cb.num_format);
++            BB_BITS(a, cb.num_conversion);
++            BB_BITS(a, cb.export_format);
++            BB_BITS(a, cb.blend_self_scale);
++            Fields(a, cb.swizzle);
++        }
++        a(fs.z_export_format), a(fs.num_samples), a(fs.mrtz_mask), a(fs.front_face_all_bits);
++        a(fs.dual_source_blending), a(fs.clip_distance_emulation), a(fs.motion_vectors);
++        break;
++    }
++    case HwStage::Compute: {
++        auto& cs = r.hw.cs;
++        a(cs.shared_memory_size);
++        for (auto& size : cs.workgroup_size) {
++            a(size);
++        }
++        for (auto& enable : cs.tgid_enable) {
++            a(enable);
++        }
++        break;
++    }
++    default:
++        break;
++    }
++}
++
++void Fields(auto& a, Shader::Backend::Bindings& b) {
++    a(b.unified), a(b.buffer), a(b.user_data);
++}
++
++template <typename T>
++void Fields(auto& a, Shader::SharpFetch<T>& fetch) {
++    for (auto& word : fetch.immediates) {
++        a(word);
++    }
++    for (auto& offset : fetch.offsets) {
++        a(offset);
++    }
++    a(fetch.load_mask);
++}
++
++void Fields(auto& a, Shader::BufferResource& r) {
++    Fields(a, r.sharp_fetch);
++    a(r.used_types), a(r.buffer_type), a(r.is_written), a(r.is_formatted), a(r.post_op);
++    a(r.post_op_dw1_mask);
++}
++
++void Fields(auto& a, Shader::ImageResource& r) {
++    Fields(a, r.sharp_fetch);
++    a(r.is_depth), a(r.is_atomic), a(r.is_array), a(r.is_written), a(r.is_r128);
++    a(r.needs_native), a(r.constant_mip_index), a(r.mip_fallback_mode), a(r.post_op);
++}
++
++void Fields(auto& a, Shader::SamplerResource& r) {
++    Fields(a, r.sharp_fetch);
++    a(r.post_op), a(r.post_op_tsharp_dw3_off), a(r.is_depth);
++}
++
++void Fields(auto& a, Shader::FMaskResource& r) {
++    a(r.sharp_idx);
++}
++
++template <typename List>
++void ListFields(auto& a, List& list) {
++    u32 count = u32(list.size());
++    a(count);
++    if constexpr (std::remove_cvref_t<decltype(a)>::reading) {
++        list.resize(std::min<size_t>(count, list.capacity()));
++    }
++    for (auto& item : list) {
++        Fields(a, item);
++    }
++}
++
++/// What a translation leaves in Info. The flattened user data and its walker are apart.
++void Fields(auto& a, Shader::Info& i) {
++    a(i.hw_stage), a(i.sw_stage), a(i.pgm_hash);
++    ListFields(a, i.buffers);
++    ListFields(a, i.images);
++    ListFields(a, i.samplers);
++    ListFields(a, i.fmasks);
++    a(i.ud_mask.mask), a(i.fetch_shader_sgpr_base), a(i.shared_memory_scratch_size);
++    a(i.tess_consts_dword_offset), a(i.tess_consts_ptr_base);
++    a(i.mrt_mask), a(i.has_fetch_shader), a(i.has_bitwise_xor), a(i.uses_dma);
++    a(i.srt_info.flattened_bufsize_dw);
++    for (auto& flag : i.loads.flags) {
++        a(flag);
++    }
++    for (auto& flag : i.stores.flags) {
++        a(flag);
++    }
++    a(i.readconst_types);
++    a(i.gs_copy_data.num_attrs), a(i.gs_copy_data.output_vertices), a(i.gs_copy_data.num_comps);
++    u32 attrs = u32(i.gs_copy_data.attr_map.size());
++    a(attrs);
++    if constexpr (std::remove_cvref_t<decltype(a)>::reading) {
++        i.gs_copy_data.attr_map.clear();
++        for (u32 n = 0; n < attrs && !a.failed; ++n) {
++            u32 offset, attribute, comp;
++            a(offset), a(attribute), a(comp);
++            i.gs_copy_data.attr_map[offset] = {static_cast<Shader::IR::Attribute>(attribute), comp};
++        }
++    } else {
++        for (auto& [offset, target] : i.gs_copy_data.attr_map) {
++            a(offset), a(static_cast<u32>(target.first)), a(target.second);
++        }
++    }
++    a(i.uses_patches);
++    a(i.has_storage_images), a(i.has_discard), a(i.has_image_gather), a(i.has_image_query);
++    a(i.has_readconst), a(i.uses_buffer_atomic_float_min_max);
++    a(i.uses_image_atomic_float_min_max), a(i.uses_lane_id), a(i.uses_shader_clock);
++    a(i.uses_group_quad), a(i.uses_group_shuffle), a(i.uses_group_ballot);
++    a(i.shared_types), a(i.uses_fp16), a(i.uses_fp64), a(i.uses_pack_10_11_11);
++    a(i.uses_unpack_10_11_11), a(i.uses_buffer_int64_atomics), a(i.uses_shared_int64_atomics);
++    a(i.stores_tess_level_outer), a(i.stores_tess_level_inner), a(i.translation_failed);
++    for (auto& interp : i.fs_interpolation) {
++        a(interp.primary), a(interp.auxiliary);
++    }
++}
++
++/// Named sections of words: the golden files, and one call to the recompiler in Blood.
++struct Sections {
++    static constexpr u32 Magic = 0x48534242; // "BBSH"
++    static constexpr u32 Version = 1;
++    std::vector<u32> words{Magic, Version, 0};
++
++    /// `name`: up to 16 characters.
++    void Add(const char* name, std::span<const u32> data) {
++        char padded[16]{};
++        std::strncpy(padded, name, 16);
++        u32 head[4];
++        std::memcpy(head, padded, 16);
++        words.insert(words.end(), head, head + 4);
++        words.push_back(u32(data.size()));
++        words.insert(words.end(), data.begin(), data.end());
++        ++words[2];
++    }
++};
++
++} // namespace BbShader

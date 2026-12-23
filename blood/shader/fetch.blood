@@ -1,0 +1,90 @@
+/// The fetch shader: the few instructions of the game's library that load a vertex shader's inputs
+/// (frontend/fetch_shader.cpp).
+namespace shader
+
+@derive(Copy) pub struct VertexAttribute {
+    pub semantic: u32 = 0
+    pub dest_vgpr: u32 = 0
+    pub num_elements: u32 = 0
+    /// Where its V# is: the table in this register pair, and the word in it.
+    pub sgpr_base: u32 = 0
+    pub dword_offset: u32 = 0
+    pub inst_offset: u32 = 0
+    /// 0: a value per vertex; 1, 2: per instance divided by a step rate; 3: per instance.
+    pub instance_data: u32 = 0
+    /// 0, or formats that replace the V#'s.
+    pub data_format: u32 = 0
+    pub num_format: u32 = 0
+}
+pub struct FetchShader {
+    pub attributes: Vec<VertexAttribute> = []
+    /// The registers added to the vertex and instance number; NIL for none.
+    pub vertex_offset: u32 = NIL
+    pub instance_offset: u32 = NIL
+    priv loads: [u32; 104] = [0; 104]
+}
+priv fn low_8(x: u32) -> u32 { x & 0xff }
+
+/// The attributes of `u`'s fetch shader; none when it has none.
+pub fn FetchShader.read(mut f: FetchShader, u: Unit) needs { GuestMemory } fails { Missing } {
+    f.attributes.clear()
+    f.vertex_offset = NIL
+    f.instance_offset = NIL
+    if !u.info.has_fetch_shader { return () }
+    f.loads = [0; 104]
+    let base = u.info.fetch_shader_sgpr_base
+    let address = u.user_data[base].to_u64() | u.user_data[base + 1].to_u64() << 32
+    loop {
+        let code: [u32; 2] = [u.memory.word(address)?, 0]
+        // The last instruction may be the last word there is.
+        code[1] = try { u.memory.word(address + 4)? } catch { Missing { .. } => 0 }
+        let at: u64 = 0
+        let i = decode(code, mut at)?
+        address += i.length.to_u64()
+        if i.op == gcn.S_SETPC_B64 { return () }
+        if i.class == gcn.class.ScalarMemRd {
+            f.loads[i.dst[0].code] = low_8(i.bits(CTL_SMRD_OFFSET.0, CTL_SMRD_OFFSET.1)) | i.src[0].code * 2 << 8
+            continue
+        }
+        if i.op == gcn.V_ADD_I32 {
+            match i.dst[0].code {
+                0 => { f.vertex_offset = i.src[0].code }
+                3 => { f.instance_offset = i.src[0].code }
+                _ => { fail Missing { what: "fetch shader: an offset to another register" } }
+            }
+        }
+        if i.class == gcn.class.VectorMemBufFmt {
+            let load = f.loads[i.src[2].code * 4]
+            let a = VertexAttribute { semantic: f.attributes.len().to_u32(), dest_vgpr: low_8(i.src[1].code), num_elements: i.bits(CTL_BUF_COUNT.0, CTL_BUF_COUNT.1),
+                sgpr_base: load >> 8, dword_offset: low_8(load), inst_offset: low_8(i.bits(CTL_BUF_OFFSET.0, CTL_BUF_OFFSET.1)), instance_data: low_8(i.src[0].code) }
+            match i.op {
+                gcn.TBUFFER_LOAD_FORMAT_X | gcn.TBUFFER_LOAD_FORMAT_XY | gcn.TBUFFER_LOAD_FORMAT_XYZ | gcn.TBUFFER_LOAD_FORMAT_XYZW => {
+                    a.data_format = i.bits(CTL_MTBUF_DFMT.0, CTL_MTBUF_DFMT.1)
+                    a.num_format = i.bits(CTL_MTBUF_NFMT.0, CTL_MTBUF_NFMT.1)
+                }
+                _ => {}
+            }
+            f.attributes.push(a)
+        }
+    }
+}
+/// The words `offset` words into the table whose address is in user data `base`; 104 for the user data itself.
+/// A null table reads as zeros.
+pub fn Unit.read_table(u: Unit, base: u32, offset: u32, mut out: [u32]) needs { GuestMemory } fails { Missing } {
+    if base == 104 {
+        for i in 0..out.len() { out[i] = u.user_data[offset.to_u64() + i] }
+        return ()
+    }
+    let table = (u.user_data[base].to_u64() | u.user_data[base + 1].to_u64() << 32) & 0xffff_ffff_ffff
+    if table < 0x10000 { for i in 0..out.len() { out[i] = 0 }; return () }
+    u.memory.read(table + offset.to_u64() * 4, mut out)?
+}
+pub fn VertexAttribute.sharp(a: VertexAttribute, u: Unit) -> BufferSharp needs { GuestMemory } fails { Missing } {
+    let b = BufferSharp {}
+    u.read_table(a.sgpr_base, a.dword_offset, mut b.w)?
+    let base = (b.w[0].to_u64() | (b.w[1] & 0xff).to_u64() << 32) + a.inst_offset.to_u64()
+    b.w[0] = (base & 0xffff_ffff).to_u32()
+    b.w[1] = b.w[1] & 0xffff_ff00 | (base >> 32 & 0xff).to_u32()
+    if a.data_format != 0 { b.w[3] = b.w[3] & ~(0x7fu32 << 12) | (a.num_format & 7) << 12 | a.data_format << 15 }
+    b
+}

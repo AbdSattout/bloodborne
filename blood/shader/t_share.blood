@@ -1,0 +1,144 @@
+/// Memory that a group's invocations share, counters that all share, and swizzles between lanes
+/// (frontend/translate/data_share.cpp).
+namespace shader
+
+pub fn Unit.t_data_share(mut u: Unit, i: GcnInst) {
+    match i.op {
+        gcn.DS_ADD_U32 => { u.share_atomic(i, op.SharedAtomicIAdd32, false) }
+        gcn.DS_SUB_U32 => { u.share_atomic(i, op.SharedAtomicISub32, false) }
+        gcn.DS_INC_U32 => { u.share_atomic(i, op.SharedAtomicInc32, false) }
+        gcn.DS_DEC_U32 => { u.share_atomic(i, op.SharedAtomicDec32, false) }
+        gcn.DS_MIN_I32 => { u.share_atomic(i, op.SharedAtomicSMin32, false) }
+        gcn.DS_MAX_I32 => { u.share_atomic(i, op.SharedAtomicSMax32, false) }
+        gcn.DS_MIN_U32 => { u.share_atomic(i, op.SharedAtomicUMin32, false) }
+        gcn.DS_MAX_U32 => { u.share_atomic(i, op.SharedAtomicUMax32, false) }
+        gcn.DS_AND_B32 => { u.share_atomic(i, op.SharedAtomicAnd32, false) }
+        gcn.DS_OR_B32 => { u.share_atomic(i, op.SharedAtomicOr32, false) }
+        gcn.DS_XOR_B32 => { u.share_atomic(i, op.SharedAtomicXor32, false) }
+        gcn.DS_ADD_RTN_U32 => { u.share_atomic(i, op.SharedAtomicIAdd32, true) }
+        gcn.DS_SUB_RTN_U32 => { u.share_atomic(i, op.SharedAtomicISub32, true) }
+        gcn.DS_MIN_RTN_U32 => { u.share_atomic(i, op.SharedAtomicUMin32, true) }
+        gcn.DS_MAX_RTN_U32 => { u.share_atomic(i, op.SharedAtomicUMax32, true) }
+        gcn.DS_AND_RTN_B32 => { u.share_atomic(i, op.SharedAtomicAnd32, true) }
+        gcn.DS_OR_RTN_B32 => { u.share_atomic(i, op.SharedAtomicOr32, true) }
+        gcn.DS_XOR_RTN_B32 => { u.share_atomic(i, op.SharedAtomicXor32, true) }
+        gcn.DS_CMPST_B32 => { u.share_compare(i, false) }
+        gcn.DS_CMPST_RTN_B32 => { u.share_compare(i, true) }
+        gcn.DS_WRITE_B16 => { u.share_write(i, 16) }
+        gcn.DS_WRITE_B32 | gcn.DS_WRITE2_B32 | gcn.DS_WRITE2ST64_B32 => { u.share_write(i, 32) }
+        gcn.DS_WRITE_B64 | gcn.DS_WRITE2_B64 | gcn.DS_WRITE2ST64_B64 => { u.share_write(i, 64) }
+        gcn.DS_READ_U16 => { u.share_read(i, 16) }
+        gcn.DS_READ_B32 | gcn.DS_READ2_B32 | gcn.DS_READ2ST64_B32 => { u.share_read(i, 32) }
+        gcn.DS_READ_B64 | gcn.DS_READ2_B64 | gcn.DS_READ2ST64_B64 => { u.share_read(i, 64) }
+        gcn.DS_SWIZZLE_B32 => { u.share_swizzle(i) }
+        gcn.DS_APPEND => { u.share_counter(i, op.DataAppend) }
+        gcn.DS_CONSUME => { u.share_counter(i, op.DataConsume) }
+        // Among others atomics of 64 bits, which no shader has.
+        _ => { u.unknown(i) }
+    }
+}
+/// The offset of an instruction with one address.
+priv fn share_offset(i: GcnInst) -> u32 { i.ctl(CTL_DS_OFFSET1) << 8 | i.ctl(CTL_DS_OFFSET0) }
+priv fn share_gds(i: GcnInst) -> u64 { i.ctl(CTL_DS_GDS).to_u64() }
+
+priv fn Unit.share_atomic(mut u: Unit, i: GcnInst, o: u32, returns: bool) {
+    let address = u.src_u(i.src[0])
+    let counts = o == op.SharedAtomicInc32 || o == op.SharedAtomicDec32
+    let data = if counts { NONE } else { u.src_u(i.src[1]) }
+    let at = u.ir.iadd(address, imm(share_offset(i)))
+    let old = if counts { u.ir.emit_flags(o, share_gds(i), [at]) } else { u.ir.emit_flags(o, share_gds(i), [at, data]) }
+    if returns { u.set_dst(i.dst[0], old) }
+}
+priv fn Unit.share_compare(mut u: Unit, i: GcnInst, returns: bool) {
+    let at = u.ir.iadd(u.src_u(i.src[0]), imm(share_offset(i)))
+    let compare = u.src_u(i.src[1])
+    let new = u.src_u(i.src[2])
+    let old = u.ir.emit_flags(op.SharedAtomicCmpSwap32, share_gds(i), [at, new, compare])
+    if returns { u.set_dst(i.dst[0], old) }
+}
+/// How many bytes one step of the two offsets of a pair is.
+priv fn share_step(i: GcnInst, width: u32) -> u32 { width / 8 * if i.ctl(CTL_DS_STRIDE) != 0 { 64 } else { 1 } }
+
+/// In a fragment shader these are scratch memory, which lives in registers.
+priv fn Unit.share_scratch(mut u: Unit, i: GcnInst, width: u32) -> Option<u32> {
+    let offset = share_offset(i)
+    if i.ctl(CTL_DS_DUAL) != 0 || i.ctl(CTL_DS_STRIDE) != 0 || width != 32 || offset % 256 != 0 { u.ir.miss("share: scratch memory at $offset"); return .None }
+    .Some(u.scratch_vgpr(offset))
+}
+priv fn Unit.share_write(mut u: Unit, i: GcnInst, width: u32) {
+    let address = u.ir.get_vreg(i.src[0].code)
+    if u.info.hw_stage == hw.Fragment {
+        if u.share_scratch(i, width) is .Some(to) { u.ir.set_vreg(to, u.ir.get_vreg(i.src[1].code)) }
+        return ()
+    }
+    if i.ctl(CTL_DS_DUAL) == 0 && i.ctl(CTL_DS_STRIDE) == 0 { u.share_put(i, width, address, share_offset(i), i.src[1].code); return () }
+    let step = share_step(i, width)
+    u.share_put(i, width, address, i.ctl(CTL_DS_OFFSET0) * step, i.src[1].code)
+    u.share_put(i, width, address, i.ctl(CTL_DS_OFFSET1) * step, i.src[2].code)
+}
+priv fn Unit.share_put(mut u: Unit, i: GcnInst, width: u32, address: Value, offset: u32, from: u32) {
+    let at = u.ir.iadd(address, imm(offset))
+    let v = match width {
+        64 => u.ir.emit(op.PackUint2x32, [u.ir.construct([u.ir.get_vreg(from), u.ir.get_vreg(from + 1)])])
+        16 => u.ir.uconvert(16, u.ir.get_vreg(from))
+        _ => u.ir.get_vreg(from)
+    }
+    let _ = u.ir.emit_flags(match width { 64 => op.WriteSharedU64, 16 => op.WriteSharedU16, _ => op.WriteSharedU32 }, share_gds(i), [at, v])
+}
+priv fn Unit.share_read(mut u: Unit, i: GcnInst, width: u32) {
+    let address = u.ir.get_vreg(i.src[0].code)
+    let to = i.dst[0].code
+    if u.info.hw_stage == hw.Fragment {
+        if u.share_scratch(i, width) is .Some(from) { u.ir.set_vreg(to, u.ir.get_vreg(from)) }
+        return ()
+    }
+    if i.ctl(CTL_DS_DUAL) == 0 && i.ctl(CTL_DS_STRIDE) == 0 { u.share_take(i, width, address, share_offset(i), to); return () }
+    let step = share_step(i, width)
+    u.share_take(i, width, address, i.ctl(CTL_DS_OFFSET0) * step, to)
+    u.share_take(i, width, address, i.ctl(CTL_DS_OFFSET1) * step, to + width / 32)
+}
+priv fn Unit.share_take(mut u: Unit, i: GcnInst, width: u32, address: Value, offset: u32, to: u32) {
+    let at = u.ir.iadd(address, imm(offset))
+    let v = u.ir.emit_flags(match width { 64 => op.LoadSharedU64, 16 => op.LoadSharedU16, _ => op.LoadSharedU32 }, share_gds(i), [at])
+    match width {
+        64 => {
+            let both = u.ir.emit(op.UnpackUint2x32, [v])
+            u.ir.set_vreg(to, u.ir.extract(both, 0))
+            u.ir.set_vreg(to + 1, u.ir.extract(both, 1))
+        }
+        16 => { u.ir.set_vreg(to, u.ir.uconvert(32, v)) }
+        _ => { u.ir.set_vreg(to, v) }
+    }
+}
+/// A lane reads another one's register: one of its quad, or one whose number is made from its own.
+priv fn Unit.share_swizzle(mut u: Unit, i: GcnInst) {
+    let low = i.ctl(CTL_DS_OFFSET0)
+    let high = i.ctl(CTL_DS_OFFSET1)
+    let v = u.src_u(i.src[0])
+    let to = i.dst[0]
+    if high & 0x80 != 0 {
+        if low == 0 || low == 0x55 || low == 0xaa || low == 0xff { u.set_dst(to, u.ir.emit(op.QuadBroadcast, [v, imm(low & 3)])); return () }
+        let lane = u.ir.emit(op.LaneId, [])
+        let in_quad = u.ir.band(lane, imm(3))
+        let from = u.ir.shl(in_quad, imm(1))
+        let which = u.ir.bit_extract(imm(low), from, imm(2), false)
+        let quad = u.ir.band(lane, imm(0xffff_fffc))
+        u.set_dst(to, u.ir.emit(op.Shuffle, [v, u.ir.bor(quad, which)]))
+        return ()
+    }
+    let and_mask = low & 0x1f | 0xe0
+    let or_mask = low >> 5 | (high & 3) << 3
+    let xor_mask = high >> 2
+    if or_mask == 0 && and_mask == 0xff { u.set_dst(to, u.ir.emit(op.ShuffleXor, [v, imm(xor_mask)])); return () }
+    let lane = u.ir.emit(op.LaneId, [])
+    let local = u.ir.band(lane, imm(31))
+    let half = u.ir.band(lane, imm(0xffff_ffe0))
+    let index = u.ir.bxor(u.ir.bor(u.ir.band(local, imm(and_mask)), imm(or_mask)), imm(xor_mask))
+    u.set_dst(to, u.ir.emit(op.Shuffle, [v, u.ir.bor(index, half)]))
+}
+/// Counters in the memory all groups share: M0 says where they are.
+priv fn Unit.share_counter(mut u: Unit, i: GcnInst, o: u32) {
+    let base = u.ir.bit_extract(u.ir.emit(op.GetM0, []), imm(16), imm(16), false)
+    let at = u.ir.shr(u.ir.iadd(base, imm(share_offset(i))), imm(2))
+    u.set_dst(i.dst[0], u.ir.emit(o, [at, u.ir.emit(op.GetExec, [])]))
+}

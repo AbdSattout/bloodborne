@@ -1,0 +1,321 @@
+/// Discord status: "Playing Bloodborne - Cathedral Ward - Level 34 - 12,345 Echoes - Insight 7", or the boss
+/// during a boss fight, with the time since the game or the fight started. BB_DISCORD=0 turns it off, and
+/// BB_DISCORD_STATS=0 leaves the numbers out. A thread of its own talks to the Discord app's pipe
+/// (\\.\pipe\discord-ipc-N): a frame is { u32 opcode, u32 length, JSON }; opcode 0 is the handshake with the
+/// application id, 1 a command, 2 Discord closing. No Discord running: another try every 20 s.
+/// The way to Discord and where the game keeps its area and boss bar are BBSC's (CLS_AMG, GPL-2.0-or-later).
+///
+/// Names are the game's own, written by scripts/discord_names.py into BB_DISCORD_NAMES: "p <id> <place>"
+/// (id = area * 100 + block * 10), "b <id> <boss>" and "l <the word Level>". Replaces src/runtime_discord.c.
+namespace runtime
+
+const DISCORD: u64 = guest.V_SERVICES + 0x8000
+const DISCORD_IMAGE: u64 = DISCORD
+/// "Bloodborne" (the port's Discord application): none yet, so nothing runs without BB_DISCORD_APP_ID.
+const DISCORD_APPLICATION: str = ""
+
+/// -> +0x10 maps, +0x20 index; entries 0xA0 apart.
+const CURRENT_MAP_LIST: u64 = 0x553_b148
+/// -> slots 0x14 apart: +0x1658 name id, +0x165C handle.
+const BOSS_GAUGE: u64 = 0x556_2878
+const PLAYER_ECHOES: u64 = 0x94
+const MAX_NAMES: u64 = 512
+const NO_PIPE: u64 = 0xffff_ffff_ffff_ffff
+/// More than any answer of Discord's.
+const MAX_ANSWER: u32 = 0x10_0000
+
+@target(os: "windows")
+pub shareable extern service DiscordHost {
+    fn thread(sec: u64, stack: u64, start: std.ffi.CFn<u64>, arg: u64, flags: u32, id: u64) -> u64 = "CreateThread";
+    fn this_process() -> u64 = "GetCurrentProcess";
+    fn process_id() -> u32 = "GetCurrentProcessId";
+    fn tick() -> u64 = "GetTickCount64";
+    fn read_memory(process: u64, at: u64, mut out: u64, bytes: u64, mut got: u64) -> i32 = "ReadProcessMemory";
+    fn peek(pipe: u64, out: u64, n: u64, got: u64, mut available: u32, left: u64) -> i32 = "PeekNamedPipe";
+}
+
+bundle DiscordOs = { guest.Sys, TextFile, DiscordHost }
+
+struct Name { id: i32, text: Vec<u8> }
+struct Names { places: Vec<Name>, bosses: Vec<Name>, level: Vec<u8> }
+
+// The game's structures come and go while this thread reads them, so Windows does the reading: it fails
+// where a plain read would crash.
+priv fn peek64(at: u64) -> u64 needs { DiscordOs } {
+    let v: u64 = 0
+    let got: u64 = 0
+    if DiscordHost.read_memory(DiscordHost.this_process(), at, mut v, 8, mut got) != 0 { v } else { 0 }
+}
+
+/// -1 when it cannot be read.
+priv fn peek32(at: u64) -> i32 needs { DiscordOs } {
+    let v: u64 = 0
+    let got: u64 = 0
+    if DiscordHost.read_memory(DiscordHost.this_process(), at, mut v, 4, mut got) == 0 { return -1 }
+    let low = v & 0xffff_ffff
+    if low < 0x8000_0000 { low.to_i32() } else { (low.to_i64() - 0x1_0000_0000).to_i32() }
+}
+
+priv fn bytes_of(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// As much as the original keeps.
+priv fn cut(line: [u8], from: u64, most: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in from..std.num.min(line.len(), from + most) { v.push(line[i]) }
+    v
+}
+
+priv fn load_names() -> Names needs { DiscordOs } {
+    let names = Names { places: [], bosses: [], level: bytes_of("Level") }
+    let path = guest.env("BB_DISCORD_NAMES") ?? ""
+    if path == "" { return names }
+    let .Some(data) = textfile_read(path) else { return names }
+    let at: u64 = 0
+    while at < data.len() {
+        let end = textfile_line(data, at, 256)
+        let line: Vec<u8> = data.slice(at, end)
+        at = end
+        while line.len() > 0 && (line[line.len() - 1] == '\n' || line[line.len() - 1] == '\r') { line.truncate(line.len() - 1) }
+        if line.len() < 2 { continue }
+        if line[0] == 'l' && line[1] == ' ' { names.level = cut(line, 2, 47); continue }
+        let i: u64 = 1
+        let id = std.num.clamp(textfile_number(line, mut i) ?? 0, -0x8000_0000, 0x7fff_ffff)
+        if i >= line.len() || line[i] != ' ' { continue }
+        let name = Name { id: id.to_i32(), text: cut(line, i + 1, 95) }
+        if line[0] == 'p' && names.places.len() < MAX_NAMES { names.places.push(move name) }
+        else if line[0] == 'b' && names.bosses.len() < MAX_NAMES { names.bosses.push(move name) }
+    }
+    names
+}
+
+priv fn find_name(list: Vec<Name>, id: i32) -> Option<Vec<u8>> {
+    for n in list { if n.id == id { return .Some(n.text.clone()) } }
+    .None
+}
+
+/// The area the player is in: m<area>_<block> as the game packs it. 0: none, at the title.
+priv fn current_map() -> u32 needs { DiscordOs } {
+    let list = peek64(guest.r64(DISCORD_IMAGE) + CURRENT_MAP_LIST)
+    if list == 0 { return 0 }
+    let index = peek32(list.wrapping_add(0x20))
+    let maps = peek64(list.wrapping_add(0x10))
+    if index < 0 || maps == 0 || index >= peek32(maps.wrapping_add(0x18)) { return 0 }
+    let entries = peek64(maps.wrapping_add(0x20))
+    if entries == 0 { return 0 }
+    let v: u64 = 0
+    let got: u64 = 0
+    let at = entries.wrapping_add(index.to_u64() * 0xa0 + 8)
+    if DiscordHost.read_memory(DiscordHost.this_process(), at, mut v, 4, mut got) == 0 { return 0 }
+    let packed = (v & 0xffff_ffff).to_u32()
+    if packed == 0xffff_ffff { 0 } else { packed }
+}
+
+priv fn area_name(names: Names, packed: u32) -> Vec<u8> {
+    let area = (packed >> 24).to_i32()
+    let block = (packed >> 16 & 0xff).to_i32()
+    if find_name(names.places, area * 100 + block * 10) is .Some(name) { return name }
+    if find_name(names.places, area * 100) is .Some(name) { return name }
+    if area == 29 { return bytes_of("Chalice Dungeon") }
+    bytes_of("m${two(area)}_${two(block)}")
+}
+
+priv fn two(v: i32) -> str { if v < 10 { "0$v" } else { "$v" } }
+
+/// The boss whose bar is shown, -1 for none.
+priv fn current_boss() -> i32 needs { DiscordOs } {
+    let gauge = peek64(guest.r64(DISCORD_IMAGE) + BOSS_GAUGE)
+    if gauge == 0 { return -1 }
+    for slot in 0..3 {
+        if peek32(gauge.wrapping_add(0x165c + slot * 0x14)) != -1 { return peek32(gauge.wrapping_add(0x1658 + slot * 0x14)) }
+    }
+    -1
+}
+
+/// "Level 34 • 12,345 Echoes • Insight 7". Only when every attribute is 1-99 and the level is their sum less
+/// 50, so a half-loaded player or a menu shows no numbers.
+priv fn player_stats(names: Names) -> Option<Vec<u8>> needs { DiscordOs } {
+    let manager = peek64(guest.r64(DISCORD_IMAGE) + GAME_DATA_MAN)
+    let player = if manager == 0 { 0 } else { peek64(manager.wrapping_add(8)) }
+    if player == 0 { return .None }
+    let sum: i32 = 0
+    for a in ATTRIBUTE {
+        let value = peek32(player.wrapping_add(a))
+        if value < 1 || value > 99 { return .None }
+        sum += value
+    }
+    let level = peek32(player.wrapping_add(PLAYER_LEVEL))
+    if level != sum - 50 { return .None }
+    let echoes = peek32(player.wrapping_add(PLAYER_ECHOES))
+    let insight = peek32(player.wrapping_add(PLAYER_INSIGHT))
+    if echoes < 0 || echoes > 999_999_999 || insight < 0 || insight > 999 { return .None }
+    let text = names.level.clone()
+    text.append_move(bytes_of(" $level \u{2022} ${grouped(echoes)} Echoes \u{2022} Insight $insight"))
+    .Some(move text)
+}
+
+/// 12345 -> "12,345".
+priv fn grouped(value: i32) -> str {
+    let digits = "$value"
+    let out = ""
+    for i in 0..digits.len() {
+        if i != 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+priv fn json_text(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = ['"']
+    for c in text {
+        if c == '"' || c == '\\' { out.push('\\') }
+        out.push(if c < 0x20 { ' ' } else { c })
+    }
+    out.push('"')
+    out
+}
+
+priv fn pipe_close(mut pipe: u64) needs { DiscordOs } {
+    if pipe != NO_PIPE { let _ = guest.Kernel.close(pipe) }
+    pipe = NO_PIPE
+}
+
+priv fn pipe_send(pipe: u64, opcode: u32, json: [u8]) -> bool needs { DiscordOs } {
+    let frame: Vec<u8> = Vec.with_capacity(8 + json.len())
+    for v in [opcode.to_u64(), json.len()] { for k in 0..4 { frame.push(((v >> (k * 8)) & 255).to_u8()) } }
+    for b in json { frame.push(b) }
+    let done: u32 = 0
+    guest.Kernel.write_file(pipe, frame, frame.len().to_u32(), mut done, 0) != 0 && done.to_u64() == frame.len()
+}
+
+/// Reads what Discord sent, so the pipe never fills. `wait`: one frame at least (the handshake's answer).
+/// False, with the pipe closed: it is gone, or Discord closed it.
+priv fn pipe_drain(mut pipe: u64, wait: bool) -> bool needs { DiscordOs } {
+    let must = wait
+    while true {
+        let available: u32 = 0
+        if DiscordHost.peek(pipe, 0, 0, 0, mut available, 0) == 0 { pipe_close(mut pipe); return false }
+        if available < 8 && !must { return true }
+        let header: Vec<u8> = Vec.zeroed_u8(8)
+        let got: u32 = 0
+        if TextFile.read(pipe, mut header, 8, mut got, 0) == 0 || got != 8 { pipe_close(mut pipe); return false }
+        let length = std.bytes.load_u32_le(header, 4)
+        if length > MAX_ANSWER { pipe_close(mut pipe); return false }
+        let body: Vec<u8> = Vec.zeroed_u8(length.to_u64())
+        if length != 0 && (TextFile.read(pipe, mut body, length, mut got, 0) == 0 || got != length) { pipe_close(mut pipe); return false }
+        if std.bytes.load_u32_le(header, 0) == 2 {
+            guest.say("Discord status: Discord closed the connection: ${std.text.from_utf8_lossy(body.view_of())}")
+            pipe_close(mut pipe)
+            return false
+        }
+        must = false
+    }
+    true
+}
+
+priv fn pipe_connect(mut pipe: u64, application: str) -> bool needs { DiscordOs } {
+    for i in 0..10 {
+        // GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING
+        pipe = TextFile.open(guest.wide("\\\\.\\pipe\\discord-ipc-$i"), 0xc000_0000, 0, 0, 3, 0, 0)
+        if pipe != NO_PIPE { break }
+    }
+    if pipe == NO_PIPE { return false }
+    if !pipe_send(pipe, 0, bytes_of("{\"v\":1,\"client_id\":\"$application\"}")) { pipe_close(mut pipe); return false }
+    pipe_drain(mut pipe, true)
+}
+
+priv fn application_id() -> str needs { guest.Sys } {
+    let id = guest.env("BB_DISCORD_APP_ID") ?? ""
+    let id = if id == "" { DISCORD_APPLICATION } else { id }
+    id[0..id.floor_char_boundary(std.num.min(id.len(), 31))].clone()
+}
+
+priv fn unix_seconds() -> i64 needs { guest.Kernel } { (unix_us() / 1_000_000).to_i64() }
+
+@target(os: "windows")
+@c_fn("bb_discord_thread")
+pub fn discord_thread(_argument: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, TextFile, DiscordHost } { discord_run() } }
+    0
+}
+
+/// Never ends: the thread goes with the process.
+priv fn discord_run() needs { DiscordOs } {
+    let application = application_id()
+    let game_start = unix_seconds()
+    let boss_start: i64 = 0
+    let last_boss: i32 = -1
+    let pipe = NO_PIPE
+    let sent: Vec<u8> = []
+    let logged: Vec<u8> = []
+    let nonce: u64 = 0
+    let next_try: u64 = 0
+    let said = false
+    let names = load_names()
+    let show_stats = !(guest.env("BB_DISCORD_STATS") ?? "").starts_with("0")
+    while true {
+        guest.Kernel.sleep(2000)
+        let map = current_map()
+        let boss = if map != 0 { current_boss() } else { -1 }
+        if boss != last_boss { boss_start = unix_seconds() }
+        last_boss = boss
+        let area: Vec<u8> = if map != 0 { area_name(names, map) } else { [] }
+        let details: Vec<u8> = []
+        if boss != -1 { details = json_text(find_name(names.bosses, boss) ?? area.clone()) }
+        else if map != 0 { details = json_text(area) }
+        let state: Vec<u8> = []
+        if show_stats && map != 0 { if player_stats(names) is .Some(text) { state = json_text(text) } }
+
+        let activity = bytes_of("{")
+        if details.len() != 0 { activity.append_move(bytes_of("\"details\":")); activity.append_copy(details); activity.push(',') }
+        if state.len() != 0 { activity.append_move(bytes_of("\"state\":")); activity.append_copy(state); activity.push(',') }
+        activity.append_move(bytes_of("\"timestamps\":{\"start\":${if boss != -1 { boss_start } else { game_start }}},\"assets\":{\"large_image\":\"bloodborne\",\"large_text\":"))
+        activity.append_move(json_text(if boss != -1 && map != 0 { area.clone() } else { bytes_of("Bloodborne") }))
+        activity.append_move(bytes_of("}}"))
+
+        // In the log when it changes: reports show what Discord was told.
+        let line: Vec<u8> = if details.len() != 0 { details.clone() } else { ['-'] }
+        line.append_move(bytes_of(" | "))
+        line.append_move(if state.len() != 0 { state.clone() } else { ['-'] })
+        if line != logged {
+            guest.say("Discord status: ${std.text.from_utf8_lossy(line.view_of())}")
+            logged = move line
+        }
+
+        if pipe == NO_PIPE {
+            if DiscordHost.tick() < next_try { continue }
+            if !pipe_connect(mut pipe, application) { next_try = DiscordHost.tick() + 20_000; continue }
+            if !said { guest.say("Discord status: connected to Discord"); said = true }
+            sent.clear()
+        }
+        if !pipe_drain(mut pipe, false) || activity == sent { continue }
+        nonce += 1
+        let command = bytes_of("{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":${DiscordHost.process_id()},\"activity\":")
+        command.append_copy(activity)
+        command.append_move(bytes_of("},\"nonce\":\"$nonce\"}"))
+        if pipe_send(pipe, 1, command) { sent = move activity } else { pipe_close(mut pipe) }
+    }
+}
+
+@target(os: "windows")
+@c_fn("bb_discord_start")
+pub fn discord_start(base: u64) {
+    provide { std.Unsafe } { provide { guest.Os, DiscordHost, DiscordOwn } {
+        guest.w64(DISCORD_IMAGE, base)
+        if (guest.env("BB_DISCORD") ?? "").starts_with("0") || application_id() == "" { return }
+        let thread = DiscordHost.thread(0, 0, DiscordOwn.thread(), 0, 0, 0)
+        if thread != 0 {
+            let _ = guest.Kernel.close(thread)
+            guest.say("Discord status: on (shown while the Discord app runs; BB_DISCORD=0 turns it off)")
+        }
+    } }
+}
+
+@target(os: "windows")
+pub shareable extern service DiscordOwn {
+    @c_symbol("bb_discord_start") fn start() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_discord_thread") fn thread() -> std.ffi.CFn<u64>;
+}
+
+pub fn discord_ports() -> Vec<guest.Port> needs { DiscordOwn } {
+    [guest.Port { name: "runtime_discord_start", at: DiscordOwn.start().raw() }]
+}

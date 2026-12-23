@@ -1,0 +1,161 @@
+/// Finds what buffers, images and samplers a shader uses (resource_discover_pass.cpp, resource_pass.h).
+namespace shader
+
+pub fn is_buffer_atomic(o: u32) -> bool { o >= op.BufferAtomicIAdd32 && o <= op.BufferAtomicFCmpSwap32 }
+pub fn is_buffer_store(o: u32) -> bool { o >= op.StoreBufferU8 && o <= op.StoreBufferFormatF32 || is_buffer_atomic(o) }
+pub fn is_buffer(o: u32) -> bool { o == op.ReadConstBuffer || o >= op.LoadBufferU8 && o <= op.LoadBufferFormatF32 || is_buffer_store(o) }
+pub fn is_image_atomic(o: u32) -> bool { o >= op.ImageAtomicIAdd32 && o <= op.ImageAtomicCmpSwap32 }
+pub fn is_image(o: u32) -> bool {
+    match o { op.ImageRead | op.ImageWrite | op.ImageQueryDimensions | op.ImageQueryLod | op.ImageSampleRaw => true, _ => is_image_atomic(o) }
+}
+/// Whether an instruction reaches the global data share.
+pub fn is_data_ring(i: Inst) -> bool {
+    i.op == op.DataAppend || i.op == op.DataConsume || i.op >= op.LoadSharedU16 && i.op <= op.SharedAtomicCmpSwap64 && i.flags & 1 != 0
+}
+
+/// Argument `n` of `i`, which has to be there: descriptors are read apart by position.
+pub fn Ir.part(ir: Ir, i: u32, n: u32) -> Value fails { Missing } {
+    if i == NIL { fail Missing { what: "resources: a constant where a vector should be" } }
+    if n >= ir.num_args(i) { fail Missing { what: "resources: ${op.NAME[ir.insts[i].op]} where a vector should be" } }
+    ir.arg(i, n)
+}
+/// Appends the words of a descriptor, or of half of one.
+priv fn discover_words(ir: Ir, handle: u32, room: u32, mut s: Sharp) fails { Missing } {
+    if handle == NIL { fail Missing { what: "discover: a descriptor that is a constant" } }
+    let n = ir.num_args(handle)
+    if s.num_dwords + n > room { fail Missing { what: "discover: a descriptor of too many words" } }
+    for k in 0..n { s.dwords[s.num_dwords + k] = ir.arg(handle, k) }
+    s.num_dwords += n
+}
+/// Every word has to come from user data or a table by now. Those from a buffer are marked, so that Flatten takes
+/// them along.
+priv fn discover_mark(mut ir: Ir, s: Sharp) fails { Missing } {
+    for k in 0..s.num_dwords {
+        let from = s.dwords[k].inst()
+        if from == NIL { continue }
+        match ir.insts[from].op {
+            op.GetUserData | op.ReadConst => {}
+            op.ReadConstBuffer => { ir.insts[from].flags = with_flag(ir.insts[from].flags, BUF_SHARP_SOURCE, 1) }
+            o => { fail Missing { what: "discover: a descriptor made by ${op.NAME[o]}" } }
+        }
+    }
+}
+/// The other argument of `o` when `v` is `o` with constant `x` as argument `n`; NONE when it is something else.
+priv fn discover_other(ir: Ir, v: Value, o: u32, n: u32, x: u32) -> Value {
+    if ir.op_of(v) != o || ir.arg(v.inst(), n) != imm(x) { return NONE }
+    ir.arg(v.inst(), 1 - n)
+}
+
+// Buffers
+
+/// Data behind the program itself: s_getpc_b64, then the distance added. The word is the distance from its start.
+@overflow(wrap) priv fn discover_inline(ir: Ir, v: Value) -> Value fails { Missing } {
+    if ir.op_of(v) != op.IAdd32 { return NONE }
+    let a = ir.arg(v.inst(), 0)
+    let b = ir.arg(v.inst(), 1)
+    if a.is_imm() == b.is_imm() { return NONE }
+    let (offset, pc) = if a.is_imm() { (a.u(), b.inst()) } else { (b.u(), a.inst()) }
+    if ir.insts[pc].op != op.GetPcLo { return NONE }
+    imm(ir.arg(pc, 0).u() + offset)
+}
+priv fn discover_buffer(mut ir: Ir, i: u32) -> Resource fails { Missing } {
+    let r = Resource { user: i }
+    let handle = ir.part(i, 0)?.inst()
+    discover_words(ir, handle, 4, mut r.sharps[0])?
+    for k in 0..r.sharps[0].num_dwords {
+        let v = r.sharps[0].dwords[k]
+        if ir.op_of(v) == op.ReadFirstLane { r.sharps[0].dwords[k] = ir.arg(v.inst(), 0) }
+    }
+    let inside = discover_inline(ir, r.sharps[0].dwords[0])?
+    if !inside.is_none() {
+        r.sharps[0].post_op = post_op.OffsetByProgramBase
+        r.sharps[0].dwords[0] = inside
+        r.sharps[0].dwords[1] = imm(0)
+    } else {
+        // A stride or-ed in: s_or_b32 s37, s101, 0x400000.
+        let v = ir.part(handle, 1)?
+        if ir.op_of(v) == op.BitwiseOr32 && ir.arg(v.inst(), 1).is_imm() {
+            r.sharps[0].post_op = post_op.BitwiseOrDw1WithImm
+            r.sharps[0].post_data = imm(ir.arg(v.inst(), 1).u())
+            r.sharps[0].dwords[1] = ir.arg(v.inst(), 0)
+        }
+    }
+    discover_mark(mut ir, r.sharps[0])?
+    r
+}
+
+// Images and samplers
+
+/// A cube looked at as an array of its faces: another type in word 3, six times the depth in word 4.
+priv fn discover_cube(ir: Ir, mut s: Sharp) {
+    let typed = discover_other(ir, s.dwords[3], op.BitwiseOr32, 0, 0xd000_0000)
+    let word3 = discover_other(ir, typed, op.BitwiseAnd32, 1, 0x0fff_ffff)
+    if word3.is_none() || ir.op_of(s.dwords[4]) != op.BitwiseOr32 { return () }
+    let both = s.dwords[4].inst()
+    if ir.arg(both, 0).is_imm() { return () }
+    let word4 = discover_other(ir, ir.arg(both, 1), op.BitwiseAnd32, 1, 0xffff_e000)
+    if word4.is_none() { return () }
+    s.post_op = post_op.ConvertCubeTo2DArray
+    s.dwords[3] = word3
+    s.dwords[4] = word4
+}
+/// No anisotropy for an image with one level: a choice between word 0 and that without its ratio, by the levels
+/// in the image's word 3.
+priv fn discover_aniso(ir: Ir, mut s: Sharp) -> bool fails { Missing } {
+    if ir.op_of(s.dwords[0]) != op.SelectU32 { return false }
+    let choice = s.dwords[0].inst()
+    let cond = ir.arg(choice, 0)
+    if cond.is_imm() { fail Missing { what: "discover: a sampler chosen by a constant" } }
+    if ir.op_of(cond) != op.IEqual32 || ir.arg(cond.inst(), 1) != imm(0) { return false }
+    let levels = ir.arg(cond.inst(), 0).inst()
+    if levels == NIL || ir.insts[levels].op == op.Phi { fail Missing { what: "discover: a sampler chosen by a phi" } }
+    if ir.insts[levels].op != op.BitFieldUExtract || ir.arg(levels, 1) != imm(12) || ir.arg(levels, 2) != imm(8) { return false }
+    if discover_other(ir, ir.arg(choice, 1), op.BitwiseAnd32, 1, 0xffff_f1ff).is_none() { return false }
+    let word = ir.arg(choice, 2)
+    if word.is_imm() || ir.op_of(word) == op.Phi { fail Missing { what: "discover: a sampler that is a phi" } }
+    s.post_op = post_op.DisableAnisoIfSingleLod
+    s.post_data = ir.arg(levels, 0)
+    s.dwords[0] = word
+    true
+}
+priv fn discover_sampler(ir: Ir, mut s: Sharp) fails { Missing } {
+    if discover_aniso(ir, mut s)? { return () }
+    let word = s.dwords[0]
+    // The clamps cleared: all wrap. With 0x12 or-ed in, x and y clamp to the last texel.
+    let wrap = discover_other(ir, word, op.BitwiseAnd32, 0, 0xffff_fe00)
+    if !wrap.is_none() { s.post_op = post_op.ForceRepeatXyzClamp; s.dwords[0] = wrap; return () }
+    let last = discover_other(ir, discover_other(ir, word, op.BitwiseOr32, 0, 0x12), op.BitwiseAnd32, 0, 0xffff_fe00)
+    if !last.is_none() { s.post_op = post_op.ForceLastTexelXyClamp; s.dwords[0] = last; return () }
+    let plain = discover_other(ir, word, op.BitwiseAnd32, 1, 0xfff8_f1ff)
+    if !plain.is_none() { s.post_op = post_op.ClearAnisoRatioAndThreshold; s.dwords[0] = plain }
+}
+priv fn discover_image(mut ir: Ir, i: u32) -> Resource fails { Missing } {
+    let r = Resource { user: i }
+    let handle = ir.part(i, 0)?
+    if ir.op_of(handle) != op.ImageHandle { fail Missing { what: "discover: an image without a descriptor" } }
+    discover_words(ir, ir.arg(handle.inst(), 0).inst(), 8, mut r.sharps[0])?
+    let high = ir.arg(handle.inst(), 1).inst()
+    if high != NIL { discover_words(ir, high, 8, mut r.sharps[0])? }
+    discover_cube(ir, mut r.sharps[0])
+    discover_mark(mut ir, r.sharps[0])?
+    if ir.insts[i].op != op.ImageSampleRaw { return r }
+    discover_words(ir, ir.arg(i, 1).inst(), 4, mut r.sharps[1])?
+    discover_sampler(ir, mut r.sharps[1])?
+    discover_mark(mut ir, r.sharps[1])?
+    r
+}
+
+/// Leaves `u.resources`, in the order of the program, and marks reads of descriptors (BUF_SHARP_SOURCE).
+pub fn pass_discover(mut u: Unit) fails { Missing } {
+    u.resources.clear()
+    for k in 0..u.ir.order.len() {
+        let i = u.ir.blocks[u.ir.order[k]].first
+        while i != NIL {
+            let x = u.ir.insts[i]
+            if is_buffer(x.op) { u.resources.push(discover_buffer(mut u.ir, i)?) }
+            else if is_image(x.op) { u.resources.push(discover_image(mut u.ir, i)?) }
+            else if is_data_ring(x) { u.resources.push(Resource { user: i }) }
+            i = x.next
+        }
+    }
+}
