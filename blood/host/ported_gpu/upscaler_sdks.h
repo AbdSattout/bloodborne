@@ -1,4 +1,4 @@
-// What Blood's upscaler (gpu/upscaler_doors.blood has the same list) needs of C++: the SDKs behind FSR, DLSS and frame
+// What Blood's upscaler (gpu/upscaler_doors.blood has the same list) needs of C++: the SDKs behind FSR 3, DLSS and frame
 // generation, the shaders, what the device can, and the scheduler's operations on its own thread.
 #pragma once
 #include <memory>
@@ -48,13 +48,7 @@ inline void Facts(const Instance *i, u64 *out) {
 }
 
 
-// ---- FSR 4, DLSS, frame generation
-inline Fsr4Upscaler *Fsr4New(const Instance *i, Scheduler *s, u32 refresh) { return new Fsr4Upscaler(*i, *s, refresh != 0); }
-inline void Fsr4Free(Fsr4Upscaler *f) { delete f; }
-inline u32 Fsr4Record(Fsr4Upscaler *f, Fsr4Upscaler::Frame *frame) { return f->Record(*frame); }
-inline void Fsr4Release(Fsr4Upscaler *f, VkCommandBuffer cmdbuf) { f->ReleaseOutput(cmdbuf); }
-inline const char *Fsr4Problem(const Fsr4Upscaler *f) { return f->Problem(); }
-inline u32 Fsr4Fatal(const Fsr4Upscaler *f) { return f->Fatal(); }
+// ---- DLSS, frame generation
 inline Dlss *DlssGet() { return Dlss::Get(); }
 inline u32 DlssAvailable(const Dlss *d) { return d->Available(); }
 inline const char *DlssProblem(const Dlss *d) {
@@ -85,9 +79,8 @@ inline void Sdks(u64 (&doors)[75]) {
     doors[0] = u64(&runtime_disabled_optimizations);
     u64 *at = doors + 14;
     for (u64 door : {u64(&Int8), u64(&Fsr411Method), u64(&Fsr411Why), u64(&WritesWithoutFormat), u64(&Facts)}) *at++ = door;
-    at = doors + 34;
+    at = doors + 40;
     for (u64 door : {
-        u64(&Fsr4New), u64(&Fsr4Free), u64(&Fsr4Record), u64(&Fsr4Release), u64(&Fsr4Problem), u64(&Fsr4Fatal),
         u64(&DlssGet), u64(&DlssAvailable), u64(&DlssProblem), u64(&DlssQuality), u64(&DlssHas), u64(&DlssCreate), u64(&DlssEvaluate), u64(&DlssRelease),
         u64(&GenWanted), u64(&GenBegin), u64(&GenEnd), u64(&GenHudless),
         u64(&ffxVkPortableValidateUpscaleCreateInfo), u64(&ffxVkPortableUpscaleContextCreate), u64(&ffxVkPortableUpscaleContextGetMemoryUsage),
