@@ -1,0 +1,493 @@
+/// The settings menu, one window. What the player changes applies at once (settings.blood) and is saved when the menu
+/// closes; what patches apply at the start needs a restart.
+namespace gpu
+
+const UPSCALER_NAMES: [str; 7] = ["Off", "FSR 3.1", "FSR 4 (INT8)", "FSR 4.1.1 (experimental)", "TAA (native anti-aliasing)",
+    "DLSS (NVIDIA RTX)", "FSR 4.1.2 (experimental)"]
+/// 4.1.1 and 4.1.2 are one entry, with a window to choose between their methods.
+const UPSCALER_ORDER: [i32; 6] = [UPSCALER_OFF, UPSCALER_FSR3, UPSCALER_FSR4, UPSCALER_FSR412, UPSCALER_TAA, UPSCALER_DLSS]
+const FRAME_GEN_NAMES: [str; 5] = ["Off", "FSR 3.1 (any GPU)", "DLSS (NVIDIA RTX 40/50)", "AMD ML-FG 4.0.1 (RX 9000, 2x SDR, experimental)",
+    "AMD ML-FG 4.0.2 (RX 9000, 2x SDR, experimental)"]
+const OUTPUT_NAMES: [str; 10] = ["1280 x 720", "1920 x 1080", "2560 x 1440", "3840 x 2160", "2560 x 1080 (21:9)", "3440 x 1440 (21:9)",
+    "3840 x 1600 (21:9)", "5120 x 2160 (21:9)", "3840 x 1080 (32:9)", "5120 x 1440 (32:9)"]
+const LIVE_NAMES: [str; 3] = ["Auto (based on GPU)", "Off (faster)", "On"]
+const LOD_NAMES: [str; 4] = ["Highest (-2)", "Original", "Lower (1)", "Lowest (2)"]
+const LOD_VALUES: [i32; 4] = [-2, 0, 1, 2]
+const PROMPT_NAMES: [str; 5] = ["Follow the device in use", "PlayStation", "Keyboard and mouse", "Xbox", "Nintendo Switch"]
+/// In the order of EFFECTS.
+const EFFECT_LABELS: [str; 25] = ["Chromatic aberration", "Depth of field (DoF)", "Motion blur", "Ambient occlusion (SSAO)",
+    "Game anti-aliasing", "Dynamic shadows", "Screen-space reflections (SSR)", "Skip intro logos and movie", "Free camera (Cross + L3)",
+    "Debug menu (requires font files)", "Cheat: never die (minimum 1 HP)", "Cheat: enemies cannot see you", "Cheat: enemies cannot hear you",
+    "Cheat: Rally never decays", "Cheat: control targeted enemy (R3 / L3)", "Disable Rally (health recovery)", "Increase camera distance",
+    "Disable automatic camera rotation", "Run with less stick tilt", "Dark Souls-style ragdoll physics",
+    "Japanese/Asian buttons (Circle confirms)", "Quit to Desktop in the title and System menus", "PC Settings in the System menu",
+    "Rebirth at the Doll (5 Insight)", "Cloth as on PS4 (30 FPS)"]
+
+const FOV_GAME: i32 = 43
+const DEBUG_REACTIVE: i32 = 1
+const DEBUG_MOTION: i32 = 2
+/// An SDL_Event.
+const OV_QUIT_EVENT: u64 = V_OVERLAY + 0x1200
+
+// Settings that a widget changes: saved when the menu closes.
+
+priv fn ov_store(at: u64, v: i32) needs { std.Unsafe } { put_i(at, v); guest.w32(OV_DIRTY, 1) }
+priv fn ov_check(label: str, at: u64) needs { std.Unsafe, OvUi } {
+    let v: u8 = if set_b(at) { 1 } else { 0 }
+    if OvUi.checkbox(ov_b(label), mut v) != 0 { put_b(at, v != 0); guest.w32(OV_DIRTY, 1) }
+}
+priv fn ov_slide(label: str, at: u64, lo: f32, hi: f32) needs { std.Unsafe, OvUi } {
+    let v = set_f(at)
+    if OvUi.slider(ov_b(label), mut v, lo, hi) != 0 { put_f(at, v); guest.w32(OV_DIRTY, 1) }
+}
+/// A slider for the field of view and for the HUD's place. A mistake of the original, kept: it stores the value from
+/// before the player moved it (`Store(s.fov, fov, SliderInt(..., &fov, ...))` reads `fov` first), so that these two do not
+/// move, and the settings only count as changed. To mend it, store `moved`.
+priv fn ov_slide_kept(label: str, at: u64, lo: i32, hi: i32, format: str) needs { std.Unsafe, OvUi } {
+    let v = set_i(at)
+    let moved = v
+    if OvUi.slider_int(ov_b(label), mut moved, lo, hi, ov_b(format)) != 0 { ov_store(at, v) }
+}
+/// Switches one of the pictures for finding faults; not saved.
+priv fn ov_debug_view(label: str, view: i32) needs { std.Unsafe, OvUi } {
+    let v: u8 = if set_i(SETTINGS_DEBUG_VIEW) == view { 1 } else { 0 }
+    if OvUi.checkbox(ov_b(label), mut v) != 0 { put_i(SETTINGS_DEBUG_VIEW, if v != 0 { view } else { 0 }) }
+}
+/// A list of names; returns the one the player chose.
+priv fn ov_choose(label: str, names: [str], now: i32) -> Option<i32> needs { OvUi } {
+    let chosen: Option<i32> = .None
+    if OvUi.combo(ov_b(label), ov_b(names[set_clamp(now, 0, names.len().to_i32() - 1).to_u64()])) != 0 {
+        for i in 0..names.len() { if OvUi.selectable(ov_b(names[i]), ov_yes(i.to_i32() == now)) != 0 { chosen = .Some(i.to_i32()) } }
+        OvUi.combo_end()
+    }
+    chosen
+}
+
+/// "(?)" behind the last item, with a text while the mouse is on it.
+priv fn ov_hint(text: str) needs { OvUi } {
+    ov_same_line()
+    ov_dim("(?)")
+    if OvUi.tooltip(1) != 0 { ov_tip(text) }
+}
+priv fn ov_tip(text: str) needs { OvUi } {
+    OvUi.wrap(OvUi.font_size() * 30.0)
+    ov_text(text)
+    OvUi.wrap_end()
+    OvUi.tooltip_end()
+}
+priv fn ov_problem(text: str) needs { OvUi } { OvUi.colored(1.0, 0.5, 0.3, ov_b(text)) }
+priv fn ov_problem_wrapped(text: str) needs { OvUi } { OvUi.wrap(0.0); ov_problem(text); OvUi.wrap_end() }
+priv fn ov_amber(text: str) needs { OvUi } { OvUi.colored(1.0, 0.75, 0.3, ov_b(text)) }
+/// A text that C++ left in the settings, or nothing.
+priv fn ov_given(at: u64) -> Option<str> needs { guest.Sys } {
+    let text = guest.r64(SETTINGS + at)
+    if text == 0 { .None } else { .Some(guest.text(text)) }
+}
+
+/// The presented frame rate; with frame generation also the game's own.
+priv fn ov_rate_text() -> str needs { std.Unsafe } {
+    let average = guest.rf32(OV_AVERAGE)
+    let shown = if average > 0.0 { 1000.0f32 / average } else { 0.0f32 }
+    let game = set_f(SETTINGS_GAME_FPS)
+    let rate = ov_fixed(shown.to_f64(), 0)
+    if set_i(SETTINGS_FRAME_GEN) != FRAME_GEN_OFF && set_i(SETTINGS_FRAME_GEN_NOW) > 0 && game > 0.0 {
+        return "$rate FPS (game ${ov_fixed(game.to_f64(), 0)}, frame gen ${ov_min(shown / game + 0.5, 2.0e9).to_i32()}x)"
+    }
+    "$rate FPS"
+}
+
+// FSR 4.1: two versions, each by AMD's Vulkan or DX12 code.
+
+struct FsrRoute { version: i32, backend: i32, hint: u64 }
+const FSR41_ROUTES: [FsrRoute; 4] = [
+    FsrRoute { version: 6, backend: 0, hint: FSR41_HINT412_VK },
+    FsrRoute { version: 6, backend: 1, hint: FSR41_HINT412_DX },
+    FsrRoute { version: 3, backend: 1, hint: FSR41_HINT411_DX },
+    FsrRoute { version: 3, backend: 0, hint: FSR41_HINT411_VK },
+]
+const FSR41_TITLES: [str; 4] = ["FSR 4.1.2 - AMD Vulkan", "FSR 4.1.2 - AMD DX12", "FSR 4.1.1 - AMD DX12", "FSR 4.1.1 - Vulkan (fsr4vk)"]
+const FSR41_METHODS: [str; 4] = ["AMD Vulkan", "AMD DX12", "AMD DX12", "Vulkan (fsr4vk)"]
+
+priv fn ov_is_fsr41(upscaler: i32) -> bool { upscaler == UPSCALER_FSR411 || upscaler == UPSCALER_FSR412 }
+priv fn ov_fsr41_place(version: i32, backend: i32) -> u64 { (if version == UPSCALER_FSR412 { 2u64 } else { 0 }) + (if backend != 0 { 1u64 } else { 0 }) }
+priv fn ov_fsr41_can(version: i32, backend: i32) -> bool needs { std.Unsafe } { set_b(SETTINGS_FSR41_BACKEND_SUPPORTED + ov_fsr41_place(version, backend)) }
+priv fn ov_fsr41_any() -> bool needs { std.Unsafe } {
+    for r in FSR41_ROUTES { if ov_fsr41_can(r.version, r.backend) { return true } }
+    false
+}
+priv fn ov_fsr41_take(r: FsrRoute) needs { std.Unsafe } {
+    ov_store(SETTINGS_FSR41_VERSION, r.version)
+    ov_store(SETTINGS_FSR411_BACKEND, r.backend)
+    ov_store(SETTINGS_UPSCALER, r.version)
+}
+
+priv fn ov_fsr41_window() needs { OvSys } {
+    let scale = ov_scale()
+    let most = ov_max(300.0, ov_view()[2] - 60.0 * scale)
+    OvUi.next_size(ov_min(420.0 * scale, most), 0.0, UI_APPEARING)
+    // As large as what is in it, without a title.
+    if OvUi.popup(ov_b("${ov_fsr41(FSR41_SETTINGS)}###FSR41Settings"), 0x41) == 0 { return }
+    ov_text(ov_fsr41(FSR41_SETTINGS))
+    OvUi.spacing()
+    if OvUi.table(b"FSR41Methods", 2, 0x6000) != 0 {
+        OvUi.table_column(b"Method", 8, 1.1)
+        OvUi.table_column(b"Support", 8, 1.0)
+        for i in 0u64..4 {
+            let r = FSR41_ROUTES[i]
+            let new = r.version == UPSCALER_FSR412
+            if i % 2 == 0 {
+                OvUi.table_row()
+                OvUi.table_at(0)
+                ov_dim(if new { "FSR 4.1.2" } else { "FSR 4.1.1" })
+            }
+            let ready = ov_fsr41_can(r.version, r.backend)
+            let selected = set_i(SETTINGS_UPSCALER) == r.version && set_i(SETTINGS_FSR411_BACKEND) == r.backend
+            // 0 when it runs, or why not: 1 to 9.
+            let status = if ready { 0 } else { set_i(SETTINGS_FSR41_STATUS + ov_fsr41_place(r.version, r.backend) * 4) }
+            if status < 0 || status > 9 || !ready && status == 0 { status = 5 }
+            OvUi.table_row()
+            OvUi.table_at(0)
+            if selected { OvUi.table_color(1, 0xff22_2a2d) }
+            OvUi.disable(ov_yes(!ready))
+            let title = FSR41_TITLES[i].clone()
+            if OvUi.radio(ov_b("${FSR41_METHODS[i]}###$title"), ov_yes(selected)) != 0 {
+                ov_fsr41_take(r)
+                upscaler_select(r.version)
+            }
+            OvUi.disable_end()
+            ov_same_line()
+            OvUi.id(ov_b(title))
+            let _ = OvUi.small_button(b"(i)")
+            if OvUi.hovered(0x10000) != 0 || OvUi.focused() != 0 {
+                let _ = OvUi.tooltip(0)
+                ov_tip(ov_fsr41(r.hint))
+            }
+            OvUi.id_end()
+            OvUi.table_at(1)
+            let c: [f32; 3] = match status {
+                0 => [0.47, 0.74, 0.57],
+                1 => [0.88, 0.47, 0.44],
+                5 | 6 | 8 => [0.54, 0.55, 0.56],
+                _ => [0.85, 0.64, 0.25],
+            }
+            OvUi.wrap(0.0)
+            OvUi.colored(c[0], c[1], c[2], ov_b(ov_fsr41(if status == 9 { FSR41_RESTART_REQUIRED } else { FSR41_SUPPORTED + status.to_u64() })))
+            OvUi.wrap_end()
+        }
+        OvUi.table_end()
+    }
+    OvUi.spacing()
+    if OvUi.button(ov_b(ov_fsr41(FSR41_CLOSE))) != 0 { OvUi.popup_close() }
+    OvUi.popup_end()
+}
+
+priv fn ov_upscaler() needs { OvSys } {
+    let now = set_i(SETTINGS_UPSCALER)
+    let shown = if ov_is_fsr41(now) { ov_fsr41(FSR41_FAMILY) } else { UPSCALER_NAMES[set_clamp(now, 0, 6).to_u64()].clone() }
+    if OvUi.combo(b"Upscaler", ov_b(shown)) != 0 {
+        for i in UPSCALER_ORDER {
+            let family = i == UPSCALER_FSR412
+            let supported = match i { 2 => set_b(SETTINGS_FSR4_SUPPORTED), 5 => set_b(SETTINGS_DLSS_SUPPORTED), 6 => ov_fsr41_any(), _ => true }
+            OvUi.disable(ov_yes(!supported))
+            let name = if family { ov_fsr41(FSR41_FAMILY) } else { UPSCALER_NAMES[i.to_u64()].clone() }
+            if OvUi.selectable(ov_b(name), ov_yes(if family { ov_is_fsr41(now) } else { i == now })) != 0 {
+                if !family { ov_store(SETTINGS_UPSCALER, i) } else if !ov_is_fsr41(now) {
+                    // The method used last, or the first that this PC can do.
+                    let last = set_i(SETTINGS_FSR41_VERSION)
+                    if ov_fsr41_can(last, set_i(SETTINGS_FSR411_BACKEND)) { ov_store(SETTINGS_UPSCALER, last) } else {
+                        for r in FSR41_ROUTES { if ov_fsr41_can(r.version, r.backend) { ov_fsr41_take(r); break } }
+                    }
+                }
+                upscaler_select(set_i(SETTINGS_UPSCALER))
+            }
+            OvUi.disable_end()
+            if !supported {
+                ov_same_line()
+                ov_dim(if family { "- ${ov_fsr41(FSR41_UNAVAILABLE)}" } else { "- unsupported by this GPU" })
+            }
+        }
+        OvUi.disable(1)
+        let _ = OvUi.selectable(b"XeSS", 0)
+        OvUi.disable_end()
+        ov_same_line()
+        ov_dim("- in development")
+        OvUi.combo_end()
+    }
+    let fsr41 = ov_is_fsr41(set_i(SETTINGS_UPSCALER))
+    OvUi.disable(ov_yes(!fsr41))
+    if OvUi.button(ov_b("${ov_fsr41(FSR41_SETTINGS)}##FSR41SettingsButton")) != 0 { OvUi.popup_open(b"###FSR41Settings") }
+    OvUi.disable_end()
+    if fsr41 {
+        ov_same_line()
+        for i in 0u64..4 {
+            let r = FSR41_ROUTES[i]
+            if r.version == set_i(SETTINGS_UPSCALER) && r.backend == set_i(SETTINGS_FSR411_BACKEND) { ov_dim("${ov_fsr41(FSR41_SELECTED)}: ${FSR41_TITLES[i]}") }
+        }
+    } else if !ov_fsr41_any() { ov_dim(ov_fsr41(FSR41_UNAVAILABLE)) }
+    ov_fsr41_window()
+    if fsr41 { if ov_given(SETTINGS_FSR4_METHOD_PROBLEM) is .Some(why) { ov_problem_wrapped(why) } }
+    if now == UPSCALER_DLSS { if ov_given(SETTINGS_DLSS_PROBLEM) is .Some(why) { ov_problem("DLSS: $why") } }
+    if ov_given(SETTINGS_FSR4_PROBLEM) is .Some(why) {
+        OvUi.wrap(0.0)
+        ov_problem("FSR 4 unavailable: $why")
+        if !is_fsr4(set_i(SETTINGS_UPSCALER)) { ov_text("The selected mode is active. You can select FSR 4 again.") }
+        OvUi.wrap_end()
+    }
+    if upscaler_fallback_active() {
+        OvUi.wrapped(ov_b(ov_fsr41(FSR41_FALLBACK_ACTIVE)))
+        if OvUi.button(ov_b(ov_fsr41(FSR41_RETRY))) != 0 { upscaler_select(set_i(SETTINGS_UPSCALER)) }
+    }
+    let upscaler = set_i(SETTINGS_UPSCALER)
+    if !is_fsr4(upscaler) { return }
+    ov_hint(match upscaler {
+        6 => "FSR 4.1.2 uses AMD SDK 2.4 through Vulkan or the AMD DX12 bridge. Both FSR 4.1.1 methods remain available.",
+        3 => "FSR 4.1.1 temporal upscaling uses the method selected above. AMD DX12 is included in the Windows package; Vulkan assets can be downloaded in the launcher. Quality presets and sharpening apply to both methods.",
+        _ => "FSR 4 INT8 uses the v07 model from the AMD FidelityFX SDK. Higher quality than FSR 3.1, with more GPU work. Changing presets rebuilds the model and may pause briefly. Assets: tools/fetch_fsr4_assets.sh.",
+    })
+    // AMD's own code always has the automatic exposure: shown so, with the player's choice kept for the others.
+    let fixed = upscaler == UPSCALER_FSR412 || upscaler == UPSCALER_FSR411 && set_i(SETTINGS_FSR411_BACKEND) == 1
+    if fixed {
+        let on = 1u8
+        OvUi.disable(1)
+        let _ = OvUi.checkbox(b"FSR 4: auto exposure", mut on)
+        OvUi.disable_end()
+        ov_dim(ov_fsr41(FSR41_AUTO_EXPOSURE_AUTOMATIC))
+    } else { ov_check("FSR 4: auto exposure", SETTINGS_FSR4_AUTO_EXPOSURE) }
+    ov_check("FSR 4: invert jitter", SETTINGS_FSR4_INVERT_JITTER)
+    if !fixed { ov_hint("Ghosting diagnostics: FSR 4 uses exposure to normalize color and decide when to discard history. These options apply immediately.") }
+}
+
+/// One side of the scene for a preset: even.
+priv fn ov_scene(size: i32, scale: f32) -> i32 { ((size.to_f32() / scale / 2.0).to_f64() + 0.5).to_i32() * 2 }
+
+priv fn ov_scene_settings() needs { OvSys } {
+    let taa = set_i(SETTINGS_UPSCALER) == UPSCALER_TAA
+    OvUi.disable(ov_yes(set_i(SETTINGS_UPSCALER) == UPSCALER_OFF))
+    OvUi.disable(ov_yes(taa))
+    let preset = if taa { 0 } else { set_i(SETTINGS_PRESET) }
+    if OvUi.combo(b"Preset", ov_b("${PRESETS[set_clamp(preset, 0, 4).to_u64()]} (x${ov_fixed(preset_scale(preset).to_f64(), 1)})")) != 0 {
+        for i in 0i32..5 {
+            let scale = preset_scale(i)
+            let output = set_clamp(set_i(SETTINGS_OUTPUT_RES), 0, 9).to_u64()
+            let label = "${PRESETS[i.to_u64()]} (x${ov_fixed(scale.to_f64(), 1)}, render ${ov_scene(OUTPUT_WIDTHS[output], scale)}x${ov_scene(OUTPUT_HEIGHTS[output], scale)})"
+            if OvUi.selectable(ov_b(label), ov_yes(i == preset)) != 0 { ov_store(SETTINGS_PRESET, i) }
+        }
+        OvUi.combo_end()
+    }
+    OvUi.disable_end()
+    if taa { OvUi.wrapped(b"TAA smooths the scene at output resolution without FSR upscaling. The saved upscaling preset returns when you select an upscaler.") }
+    ov_text("Active scene resolution: ${set_i(SETTINGS_ACTIVE_RENDER_WIDTH)} x ${set_i(SETTINGS_ACTIVE_RENDER_HEIGHT)}")
+    if fixed_render_session() {
+        ov_text("Startup preset: ${PRESETS[set_clamp(set_i(SETTINGS_STARTUP_PRESET), 0, 4).to_u64()]}")
+        ov_hint(if (guest.env("BB_AUTO_RENDER_RES") ?? "").starts_with("1") {
+            "At outputs other than 1080p, the scene resolution is patched at startup. Changes to the preset or output require a restart. This saves GPU work on older GPUs. Non-16:9 outputs always use this path to keep camera and HUD geometry synchronized."
+        } else {
+            "BB_RENDER_RES fixes the scene resolution at startup. Remove this explicit override to allow live resolution and preset changes. Changes to aspect ratio still require a restart."
+        })
+    } else {
+        ov_hint("Native AA uses the upscaler for anti-aliasing. Other presets reduce scene resolution relative to the output. The HUD is drawn at output resolution. Preset changes apply on the next frame in a live session.")
+    }
+    ov_check("Sharpening (RCAS)", SETTINGS_SHARPEN)
+    OvUi.disable(ov_yes(!set_b(SETTINGS_SHARPEN)))
+    ov_slide("Sharpness", SETTINGS_SHARPNESS, 0.0, 2.0)
+    ov_hint("Up to 1 uses the upscaler sharpening pass (RCAS). Values above 1 add another RCAS pass. Ctrl+click the slider to enter an exact value.")
+    OvUi.disable_end()
+    ov_check("Subpixel jitter", SETTINGS_JITTER)
+    ov_hint("The camera shifts by a fraction of a pixel each frame so the upscaler can recover detail across multiple frames. Without jitter, it only smooths using frame history.")
+
+    OvUi.heading(b"Reactive mask")
+    OvUi.disable(ov_yes(taa))
+    ov_check("Enable mask", SETTINGS_REACTIVE)
+    ov_hint("Marks transparent effects such as particles and fog so the upscaler relies less on history. Reduces trails, but can increase shimmer behind those effects.")
+    OvUi.disable(ov_yes(!set_b(SETTINGS_REACTIVE)))
+    ov_slide("Scale", SETTINGS_REACTIVE_SCALE, 0.0, 4.0)
+    ov_slide("Threshold", SETTINGS_REACTIVE_THRESHOLD, 0.0, 1.0)
+    ov_slide("Maximum", SETTINGS_REACTIVE_MAX, 0.0, 1.0)
+    ov_debug_view("Show mask (debug)", DEBUG_REACTIVE)
+    OvUi.disable_end()
+    OvUi.disable_end()
+    // Some graphics cards run without it whatever the setting says: grey, with the reason.
+    let without = ov_given(SETTINGS_OBJECT_MOTION_UNAVAILABLE)
+    let motion = without.is_none()
+    OvUi.disable(ov_yes(!motion))
+    ov_check("Object motion vectors", SETTINGS_OBJECT_MOTION)
+    OvUi.disable_end()
+    if without is .Some(why) { ov_dim(why) }
+    ov_hint("Accurate vectors for animated objects reduce breakup on clothing and weapons during movement. Static geometry receives no extra pass. Changes require a restart.")
+    let upscaler = set_i(SETTINGS_UPSCALER)
+    let cache = motion && set_b(SETTINGS_OBJECT_MOTION) && (upscaler == UPSCALER_FSR3 || is_fsr4(upscaler))
+    OvUi.disable(ov_yes(!cache))
+    ov_check(ov_fsr41(FSR41_MOTION_CACHE_LABEL), SETTINGS_OBJECT_MOTION_CACHE)
+    OvUi.disable_end()
+    ov_hint(ov_fsr41(FSR41_MOTION_CACHE_HELP))
+    if cache && fsr_needs_restart() {
+        let began = set_i(SETTINGS_STARTUP_UPSCALER)
+        let on = set_b(SETTINGS_STARTUP_OBJECT_MOTION_CACHE) && set_b(SETTINGS_STARTUP_OBJECT_MOTION) && (began == UPSCALER_FSR3 || is_fsr4(began))
+        ov_dim("Startup cache mode: ${if on { "On" } else { "Off" }}; changes apply after restart")
+    }
+    ov_debug_view("Show motion vectors (debug)", DEBUG_MOTION)
+    ov_hint("Red/green: horizontal/vertical motion magnitude (8 render pixels per frame = full brightness). Blue: current-frame object-target coverage; depth validity is checked separately. Static surfaces use camera motion.")
+    OvUi.disable_end()
+}
+
+priv fn ov_frame_gen() needs { OvSys } {
+    let now = set_i(SETTINGS_FRAME_GEN)
+    if OvUi.combo(b"Frame generation", ov_b(FRAME_GEN_NAMES[set_clamp(now, 0, 4).to_u64()])) != 0 {
+        for i in 0i32..5 {
+            let ml = is_ml_frame_gen(i)
+            let second = i == FRAME_GEN_FSR402
+            let supported = if ml { set_b(if second { SETTINGS_FG402_SUPPORTED } else { SETTINGS_FG401_SUPPORTED }) } else { i != FRAME_GEN_DLSS || set_i(SETTINGS_DLSSG_MAX_MULTIPLIER) > 1 }
+            OvUi.disable(ov_yes(!supported))
+            if OvUi.selectable(ov_b(FRAME_GEN_NAMES[i.to_u64()]), ov_yes(i == now)) != 0 {
+                frame_gen_select(i)
+                guest.w32(OV_DIRTY, 1)
+            }
+            OvUi.disable_end()
+            if !supported {
+                ov_same_line()
+                ov_dim(if ml { "- unavailable" } else { "- unsupported by this GPU" })
+                if ml { if ov_given(if second { SETTINGS_FG402_PROBLEM } else { SETTINGS_FG401_PROBLEM }) is .Some(why) { ov_hint(why) } }
+            }
+        }
+        OvUi.combo_end()
+    }
+    ov_hint("Generates frames between two of the game's frames: 60 FPS on screen becomes 120. Needs a display with that refresh rate (120 Hz or more at 60 FPS); it pauses when the display cannot show the extra frames, and 3x/4x drop to what it can. Adds a little input latency. Menus and movies are not generated.")
+    let selected = set_i(SETTINGS_FRAME_GEN)
+    let most = if selected == FRAME_GEN_DLSS { set_i(SETTINGS_DLSSG_MAX_MULTIPLIER) } else { 2 }
+    OvUi.disable(ov_yes(selected == FRAME_GEN_OFF || most <= 2))
+    let multiplier = std.num.min(set_i(SETTINGS_FRAME_GEN_MULTIPLIER), most)
+    if OvUi.slider_int(b"Multiplier", mut multiplier, 2, std.num.max(most, 2), b"%dx") != 0 { ov_store(SETTINGS_FRAME_GEN_MULTIPLIER, multiplier) }
+    OvUi.disable_end()
+    OvUi.disable(ov_yes(selected == FRAME_GEN_OFF))
+    ov_check("Fit to display refresh", SETTINGS_FRAME_GEN_FIT_DISPLAY)
+    OvUi.disable_end()
+    ov_hint("On: no more frames than the display shows (an uncapped game gets fewer generated frames, and the GPU does less). Off: the multiplier as chosen; past the refresh rate the display shows the newest frames.")
+    // What runs now: with "fit", at most the frames the display shows between two of the game's.
+    let hdr = set_b(SETTINGS_FRAME_GEN_HDR)
+    let hz = set_i(SETTINGS_FRAME_GEN_DISPLAY_HZ)
+    let fallback = set_i(SETTINGS_FG401_FALLBACK)
+    let active = if is_ml_frame_gen(selected) && set_i(SETTINGS_FG401_FALLBACK_SOURCE) == selected && fallback >= 0 { fallback } else { selected }
+    if active != FRAME_GEN_OFF && !hdr && hz > 0 {
+        let frames = std.num.min(set_i(SETTINGS_FRAME_GEN_NOW), multiplier - 1)
+        let limit = set_i(SETTINGS_FRAME_GEN_FLIP_LIMIT)
+        ov_dim(if frames > 0 && limit > 0 { "Now ${frames + 1}x on a $hz Hz display; V-Sync (FIFO) caps the game at $limit FPS" }
+            else if frames > 0 { "Now ${frames + 1}x on a $hz Hz display" }
+            else if set_b(SETTINGS_FRAME_GEN_FIT_DISPLAY) { "Paused: no room on a $hz Hz display at this frame rate" }
+            else { "Paused: presenting fell behind (V-Sync on a slower display?)" })
+    }
+    if is_ml_frame_gen(selected) {
+        if ov_given(if selected == FRAME_GEN_FSR402 { SETTINGS_FG402_PROBLEM } else { SETTINGS_FG401_PROBLEM }) is .Some(why) { ov_problem_wrapped(why) }
+        if hdr { ov_dim("ML-FG paused: HDR output.") }
+    }
+    if !hdr { if ov_given(SETTINGS_FRAME_GEN_PROBLEM) is .Some(why) { ov_problem(why) } }
+}
+
+priv fn ov_output() needs { OvSys } {
+    if ov_choose("Output resolution", OUTPUT_NAMES, set_i(SETTINGS_OUTPUT_RES)) is .Some(i) { ov_store(SETTINGS_OUTPUT_RES, i) }
+    if settings_ultrawide(set_i(SETTINGS_OUTPUT_RES)) {
+        let hud = set_i(SETTINGS_HUD_POSITION)
+        ov_slide_kept("HUD position", SETTINGS_HUD_POSITION, 0, 100, match hud { 0 => "Centred (16:9)", 100 => "Screen edges", _ => "%d%%" })
+        ov_hint("Ultrawide (21:9, 32:9): moves the health, items and Blood Echoes from the centred 16:9 area toward the screen edges. Changes require a restart.")
+    }
+    ov_hint(if fixed_render_session() {
+        "Final image and HUD resolution. The preset controls scene resolution relative to the output. 4K Performance is approximately 1920x1080. Changes require a restart."
+    } else {
+        "Output and HUD resolution changes at the next frame boundary. The preset controls scene resolution relative to the output. Resizing resets upscaler history and may pause briefly."
+    })
+    if ov_choose("Live resolution changes", LIVE_NAMES, set_i(SETTINGS_LIVE_RESOLUTION) + 1) is .Some(i) { ov_store(SETTINGS_LIVE_RESOLUTION, i - 1) }
+    ov_hint("On: output and presets change without restarting, while game post-processing stays at 1080p. Off: the scene is patched to the preset resolution at startup. Auto enables the live path on capable discrete GPUs, except for outputs above 1080p with depth of field on (the live path blurs those scenes). Changes apply after restarting the game.")
+}
+
+priv fn ov_effects() needs { OvSys } {
+    let lod = 1i32
+    for i in 0i32..4 { if LOD_VALUES[i.to_u64()] == set_i(SETTINGS_MODEL_LOD) { lod = i } }
+    if ov_choose("Model detail", LOD_NAMES, lod) is .Some(i) { ov_store(SETTINGS_MODEL_LOD, LOD_VALUES[i.to_u64()]) }
+    ov_hint("Model LOD game patch. Highest (-2) asks for a detail level some armor parts don't have: capes vanish and some armor looks wrong.")
+    if set_i(SETTINGS_MODEL_LOD) == -2 { ov_amber("Highest can break armor and capes") }
+    ov_slide_kept("Field of view", SETTINGS_FOV, 30, 90, if set_i(SETTINGS_FOV) == FOV_GAME { "%d (game)" } else { "%d" })
+    ov_hint("Vertical field of view in degrees; the game's camera has 43. Every camera is scaled by the same amount (scripts/fov.py).")
+    for e in 0..EFFECT_LABELS.len() { ov_check(EFFECT_LABELS[e].clone(), SETTINGS_EFFECTS + e) }
+    ov_hint("Effects are applied through game patches at startup (patches/Bloodborne.xml). Motion blur and dynamic shadows can increase GPU load.")
+    ov_hint("Free camera: hold Cross and press L3 (keyboard: Space + Z). Debug menu: left touchpad / Tab. Requires DbgFont14h.ccm and DbgFont14h.tpf in dvdroot_ps4/font from the debug-font mod. Right touchpad: Backspace.")
+
+    let restart = fsr_needs_restart() || set_b(SETTINGS_OBJECT_MOTION) != set_b(SETTINGS_STARTUP_OBJECT_MOTION)
+        || set_i(SETTINGS_MODEL_LOD) != set_i(SETTINGS_STARTUP_MODEL_LOD) || set_i(SETTINGS_FOV) != set_i(SETTINGS_STARTUP_FOV)
+        || set_i(SETTINGS_LIVE_RESOLUTION) != set_i(SETTINGS_STARTUP_LIVE_RESOLUTION) || set_i(SETTINGS_FPS_MODE) != set_i(SETTINGS_STARTUP_FPS_MODE)
+        || set_i(SETTINGS_FRAME_CAP) != set_i(SETTINGS_STARTUP_FRAME_CAP) || resolution_needs_restart()
+    for e in 0..EFFECT_LABELS.len() { if set_b(SETTINGS_EFFECTS + e) != set_b(SETTINGS_STARTUP_EFFECTS + e) { restart = true } }
+    if restart {
+        ov_amber("Changes will apply after restarting the game")
+        if OvUi.button(b"Apply and restart") != 0 {
+            settings_save()
+            OvUi.restart()
+        }
+    }
+}
+
+priv fn ov_other() needs { OvSys } {
+    ov_dim("Counter (top right), one switch per line it shows:")
+    ov_check("FPS", SETTINGS_SHOW_FPS)
+    ov_same_line()
+    ov_check("Frame times", SETTINGS_SHOW_FRAME_TIMES)
+    ov_same_line()
+    ov_check("Render latency", SETTINGS_SHOW_LATENCY)
+    ov_same_line()
+    ov_check("VRAM", SETTINGS_SHOW_VRAM)
+    ov_check("GPU usage", SETTINGS_SHOW_GPU)
+    ov_same_line()
+    ov_check("CPU usage", SETTINGS_SHOW_CPU)
+    ov_same_line()
+    ov_check("RAM usage", SETTINGS_SHOW_RAM)
+    ov_check("Frame time graph", SETTINGS_SHOW_FPS_GRAPH)
+    ov_same_line()
+    ov_check("Colour-coded values", SETTINGS_COUNTER_COLORS)
+    ov_check("Mute when the game is in the background", SETTINGS_MUTE_UNFOCUSED)
+    if ov_choose("Button prompts", PROMPT_NAMES, set_i(SETTINGS_BUTTON_PROMPTS)) is .Some(i) { ov_store(SETTINGS_BUTTON_PROMPTS, i) }
+    ov_hint("The game's button icons: keyboard and mouse keys from input.ini while you play with them, the controller's (PlayStation, Xbox or Switch) while you use it.")
+}
+
+priv fn ov_menu() needs { OvSys } {
+    let v = ov_view()
+    let scale = ov_scale()
+    OvUi.next_place(v[0] + 40.0 * scale, v[1] + 40.0 * scale, UI_APPEARING, 0.0, 0.0)
+    OvUi.next_size(620.0 * scale, 0.0, UI_APPEARING)
+    // Never taller than the picture, or its last row (Close) would be outside: it scrolls instead.
+    OvUi.next_limits(0.0, 0.0, UI_ANY, ov_max(v[3] - 60.0 * scale, 200.0 * scale))
+    let open = 1u8
+    if OvUi.begin(ov_b("Bloodborne - Settings (${std.text.from_utf8_lossy(ov_kept(OV_OPENERS))})###settings"), mut open, 0x20) == 0 {
+        OvUi.close()
+        return
+    }
+    ov_text(ov_rate_text())
+    OvUi.heading(b"Temporal upscaling")
+    ov_upscaler()
+    ov_scene_settings()
+    OvUi.heading(b"Frame generation")
+    ov_frame_gen()
+    OvUi.heading(b"Output resolution")
+    ov_output()
+    OvUi.heading(b"Game effects (restart required)")
+    ov_effects()
+    OvUi.heading(b"Other")
+    ov_other()
+    OvUi.spacing()
+    if OvUi.button(b"Close") != 0 { open = 0 }
+    // Leaving the game from the pad: a second press confirms, and the window's thread closes as with the window's own
+    // cross. One id for both labels, or the button would lose the focus, and with it the first press.
+    ov_same_line()
+    let armed = guest.r32(OV_QUIT_ARMED) != 0
+    if OvUi.button(ov_b(if armed { "Press again to quit###bb_quit" } else { "Quit game###bb_quit" })) != 0 {
+        if armed {
+            let _ = guest.Kernel.fill(OV_QUIT_EVENT, 0, 128)
+            guest.w32(OV_QUIT_EVENT, EVENT_QUIT)
+            let _ = OvWin.push_event(OV_QUIT_EVENT)
+        }
+        armed = !armed
+    }
+    if armed && OvUi.focused() == 0 && OvUi.hovered(0) == 0 { armed = false }
+    guest.w32(OV_QUIT_ARMED, ov_yes(armed).to_u32())
+    ov_same_line()
+    ov_dim("Settings are saved to bbport.ini")
+    OvUi.close()
+    if open == 0 { ov_set_open(false) }
+}

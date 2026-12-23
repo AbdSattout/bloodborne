@@ -1,0 +1,201 @@
+/// Compute command buffers: parts of a ring that the game writes and the command thread reads. A packet may begin at the
+/// end of the ring and go on in the next submission, which is the ring's start; its first words lie in the queue's own
+/// memory until then. From `ProcessCompute` of amdgpu/liverpool.cpp; how a queue waits is as in graphics_packets.blood.
+namespace gpu
+
+const CP_TMP_WORDS: u64 = 1024
+
+/// The queue with the ring that `t` is a part of.
+@inline @overflow(wrap) priv fn compute_ring(cp: u64, t: u64) -> u64 needs { std.Unsafe } { guest.r64(cp + CP_ASC_QUEUES + CP_RINGS_VALUES) + guest.r64(t + CPT_VQID) * CP_RING_BYTES }
+
+/// Reads on in submission `t`. True when it is done.
+@overflow(wrap) priv fn compute_run(cp: u64, t: u64) -> bool needs { CpSys } {
+    loop {
+        let f = guest.r64(t + CPT_FRAME)
+        let wait = guest.r64(f + CPF_WAIT).to_u32()
+        if wait != 0 {
+            let at = guest.r64(f + CPF_HEADER)
+            let ready = match wait {
+                OP_MEM_SEMAPHORE => semaphore_step(at),
+                OP_REWIND => guest.load32(at + 4) >> 31 != 0,
+                _ => wait_test(cp, at),
+            }
+            if !ready { return false }
+            guest.w64(f + CPF_WAIT, 0)
+            wait_over(cp)
+            compute_after(cp, t, f)
+        }
+        match compute_packets(cp, t, f) {
+            STEP_WAIT => return false,
+            STEP_FRAME => continue,
+            _ => {}
+        }
+        let up = frame_close(f)
+        if up == 0 { return true }
+        guest.w64(t + CPT_FRAME, up)
+        compute_after(cp, t, up)
+    }
+    true
+}
+
+/// Goes on after the packet the frame is at.
+@inline priv fn compute_after(cp: u64, t: u64, f: u64) needs { guest.Sys } { compute_read(cp, t, f, guest.r64(f + CPF_NEXT)) }
+
+/// `words` words more of the buffer are read. The game waits for the ring's place to move.
+@inline @overflow(wrap) priv fn compute_read(cp: u64, t: u64, f: u64, words: u64) needs { guest.Sys } {
+    guest.w64(f + CPF_AT, guest.r64(f + CPF_AT) + words * 4)
+    if guest.r64(f + CPF_UP) != 0 { return }
+    let ring = compute_ring(cp, t)
+    let place = guest.r64(ring + CP_RING_READ_ADDR)
+    guest.w32(place, (guest.r32(place) + words.to_u32()) % guest.r32(ring + CP_RING_RING_SIZE_DW))
+}
+
+@overflow(wrap) priv fn compute_packets(cp: u64, t: u64, f: u64) -> u32 needs { CpSys } {
+    let r = guest.r64(cp + CP_RASTERIZER)
+    let end = guest.r64(f + CPF_END)
+    while guest.r64(f + CPF_AT) < end {
+        cp_commands(cp)
+        // Compute work uses the caches.
+        if r != 0 { cp_drain(r, DRAIN_COMPUTE, 1511) }
+        let at = guest.r64(f + CPF_AT)
+        guest.w64(CPV_AT, at)
+        let left = (end - at) / 4
+        let header = at
+        let next = pm4_words(guest.r32(at)).to_u64() + 1
+        // The rest of a packet that began in the submission before.
+        let ring = compute_ring(cp, t)
+        let begun = guest.r32(ring + CP_RING_TMP_DWORDS).to_u64()
+        let kept = ring + CP_RING_TMP_PACKET
+        if begun > 0 {
+            header = kept
+            next = (pm4_words(guest.r32(kept)) + 1 - begun.to_u32()).to_u64()
+            let have = std.num.min(next, left)
+            if begun + have > CP_TMP_WORDS { compute_too_long(begun + have) }
+            let _ = guest.Kernel.copy(kept + begun * 4, at, have * 4)
+            guest.w32(ring + CP_RING_TMP_DWORDS, 0)
+        }
+        if next > left {
+            if left > CP_TMP_WORDS { compute_too_long(left) }
+            let _ = guest.Kernel.copy(kept, at, left * 4)
+            guest.w32(ring + CP_RING_TMP_DWORDS, left.to_u32())
+            compute_read(cp, t, f, left)
+            break
+        }
+        let first = guest.r32(header)
+        if pm4_type(first) == 2 {
+            compute_read(cp, t, f, 1)
+            continue
+        }
+        if pm4_type(first) != 3 { unreachable("liverpool.cpp:1550 ProcessCompute", "Invalid PM4 type ${pm4_type(first)}") }
+        guest.w64(f + CPF_HEADER, header)
+        guest.w64(f + CPF_NEXT, next)
+        let step = compute_packet(cp, t, f, r, header)
+        if step != STEP_NEXT { return step }
+        compute_read(cp, t, f, next)
+    }
+    STEP_NEXT
+}
+
+/// The queue has room for a packet of 1,024 words that is split; the original wrote past it.
+@cold priv fn compute_too_long(words: u64) needs { guest.Sys } { assert_failed("liverpool.cpp:1521 ProcessCompute", "$words words of a packet that goes on in the next submission") }
+
+@overflow(wrap) priv fn compute_packet(cp: u64, t: u64, f: u64, r: u64, at: u64) -> u32 needs { CpSys } {
+    let header = guest.r32(at)
+    match pm4_opcode(header) {
+        OP_NOP | OP_ACQUIRE_MEM | OP_EVENT_WRITE => {}
+        OP_INDIRECT_BUFFER => {
+            guest.w64(t + CPT_FRAME, frame_nested(f, packet_address(at + 4), (guest.r32(at + 12) & 0xf_ffff).to_u64()))
+            return STEP_FRAME
+        }
+        OP_DMA_DATA => { if guest.r32(at + 16) != 0x3022c && r != 0 { compute_dma(f, r, at) } }
+        OP_REWIND => { if r != 0 && guest.load32(at + 4) >> 31 == 0 { return compute_waits(cp, f, at, OP_REWIND) } }
+        OP_MEM_SEMAPHORE => { if !semaphore_step(at) { return compute_waits(cp, f, at, OP_MEM_SEMAPHORE) } }
+        OP_WAIT_REG_MEM => {
+            if guest.r32(at + 4) & 0x100 != 0 { assert_failed("liverpool.cpp:1735 ProcessCompute", "") }
+            if !wait_test(cp, at) { return compute_waits(cp, f, at, OP_WAIT_REG_MEM) }
+        }
+        OP_SET_SH_REG => {
+            let offset = guest.r32(at + 4) & 0xffff
+            if offset >= CS_FIRST && offset <= CS_LAST {
+                compute_registers(queue_program(cp, guest.r64(t + CPT_VQID) + 1), at, offset, header, 1638)
+            } else {
+                set_registers(cp + CP_REGS, 0, at, SH, pm4_words(header))
+                // It comes between the graphics packets at no certain place, so the draw preparation cannot do it too:
+                // its checksums are to differ.
+                guest.w64(cp + CP_GFX_REG_CHECKSUM, pm4_hash(guest.r64(cp + CP_GFX_REG_CHECKSUM) ^ 0xa5c0_a5c0_a5c0, at, pm4_words(header) + 1))
+            }
+        }
+        OP_SET_QUEUE_REG => {
+            let v = guest.r32(at + 4)
+            log_warning("Render", "liverpool.cpp:1656 ProcessCompute", "Encountered compute SetQueueReg: vqid = ${(v >> 16) & 0x3ff}, reg_offset = ${pm4_place((v & 0xff).to_u64())}")
+        }
+        OP_DISPATCH_DIRECT => {
+            let patches = f + CPF_PATCHES
+            for i in 0..ring_count(patches) {
+                let p = ring_at(patches, i, 16)
+                if guest.r64(p) == at {
+                    let _ = CpOs.c5(cpx(CPX_DISPATCH_INDIRECT), r, guest.r64(p + 8), 0, UNMARKED, at)
+                    return STEP_NEXT
+                }
+            }
+            let program = queue_program(cp, guest.r32(cp + CP_CURR_QID).to_u64())
+            dispatch_size(program, at)
+            if r != 0 && guest.r32(program + CS_DISPATCH_INITIATOR) & 1 != 0 { let _ = CpOs.c3(cpx(CPX_DISPATCH), r, guest.r64(t + CPT_VQID), at) }
+        }
+        OP_DISPATCH_INDIRECT => {
+            let program = queue_program(cp, guest.r32(cp + CP_CURR_QID).to_u64())
+            if r != 0 && guest.r32(program + CS_DISPATCH_INITIATOR) & 1 != 0 {
+                let _ = CpOs.c5(cpx(CPX_DISPATCH_INDIRECT), r, packet_address(at + 4), 0, guest.r64(t + CPT_VQID), at)
+            }
+        }
+        OP_WRITE_DATA => {
+            compute_before_write(r)
+            write_data_check(at, 1712)
+            if guest.r32(at + 4) & 0x1_0000 != 0 { unreachable("liverpool.cpp:1717 ProcessCompute", "") }
+            write_words(at, header)
+        }
+        OP_RELEASE_MEM => {
+            compute_before_write(r)
+            if r != 0 { let _ = CpOs.c1(cpx(CPX_DOWNLOADS), r) }
+            release_mem(r, at, guest.r32(compute_ring(cp, t) + CP_RING_PIPE_ID))
+        }
+        _ => unreachable("liverpool.cpp:1767 ProcessCompute", "Unknown PM4 type 3 opcode ${pm4_place(pm4_opcode(header).to_u64())} with count ${pm4_words(header)}"),
+    }
+    STEP_NEXT
+}
+
+/// For a dispatch without a marker.
+const UNMARKED: u64 = NO_SEQ - 1
+
+/// Copies left to the recording thread come before writes the game sees, and so do fences of the graphics queue left to
+/// it (the draw recording thread has run dry before this packet).
+priv fn compute_before_write(r: u64) needs { CpSys } {
+    if r == 0 { return }
+    cp_wait_copies(r)
+    cp_wait_signals(r)
+}
+
+@cold priv fn compute_waits(cp: u64, f: u64, at: u64, op: u32) -> u32 needs { guest.Sys } {
+    guest.w64(f + CPF_WAIT, op.to_u64())
+    wait_note(cp, op, at, guest.r64(f + CPF_START))
+    STEP_WAIT
+}
+
+/// A DMA that writes the sizes of a dispatch further on in this buffer is not done: the dispatch takes them from where
+/// the DMA would have.
+@overflow(wrap) priv fn compute_dma(f: u64, r: u64, at: u64) needs { CpSys } {
+    if guest.r32(at + 24) & 0x800_0000 != 0 { assert_failed("liverpool.cpp:1578 ProcessCompute", "") }
+    if dma_target(at) == DMA_MEMORY && dma_source(at) == DMA_MEMORY {
+        let to = dma_to(at)
+        if to >= guest.r64(f + CPF_START) && to < guest.r64(f + CPF_END) && dma_bytes(at) == 12 {
+            let patched = guest.r32(to - 4)
+            if pm4_type(patched) == 3 && pm4_opcode(patched) == OP_DISPATCH_DIRECT {
+                let p = ring_push(f + CPF_PATCHES, 16)
+                guest.w64(p, to - 4)
+                guest.w64(p + 8, dma_from(at))
+                return
+            }
+        }
+    }
+    dma_run(r, at, 1615, "ProcessCompute")
+}

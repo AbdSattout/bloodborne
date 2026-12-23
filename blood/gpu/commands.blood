@@ -1,6 +1,7 @@
 /// BB_DCB_CHECK=1: whether the game changed a command buffer in its memory between submitting it and the GPU
-/// thread's reading it. From gpu/shim/bbport_command_buffers.h. The other half of that file, the copy a submission
-/// owns, is C++ as long as liverpool.cpp is, which also still compiles its own version of this.
+/// thread's reading it. From gpu/shim/bbport_command_buffers.h; the other half of that file, the copy a submission
+/// owns, is `submit_graphics` in queues.blood. And BB_DCB_STATS=1: what the command buffers are made of, from
+/// amdgpu/liverpool.cpp.
 namespace gpu
 
 const DCB: u64 = V_PAGES + 0x2800
@@ -73,3 +74,80 @@ priv fn dcb_place(v: u64) -> str {
         guest.say("DCB check: ${guest.r64(DCB_CHECKED)} buffers (${guest.r64(DCB_NESTED)} nested calls), ${guest.r64(DCB_CHANGED_START)} changed before the start, ${guest.r64(DCB_CHANGED_END)} during (outside NOP bodies)")
     }
 }
+
+/// BB_DCB_STATS: counts of the buffers submitted, then of those they call, DCS_BYTES each.
+const DCS: u64 = CPV + 0x2000
+const DCS_BUFFERS: u64 = 0
+const DCS_WITH_DRAWS: u64 = 8
+const DCS_DRAWS: u64 = 16
+const DCS_DISPATCHES: u64 = 24
+const DCS_MOST: u64 = 32
+const DCS_CLEAR_FIRST: u64 = 40
+/// Registers set before the first draw.
+const DCS_CONTEXT: u64 = 48
+const DCS_SHADER: u64 = 56
+const DCS_NESTED: u64 = 64
+const DCS_WORDS: u64 = 72
+/// Buffers with 0, 1 to 9, up to 99, 499, 1,999 and more draws.
+const DCS_BUCKETS: u64 = 80
+const DCS_BYTES: u64 = 128
+/// When they were last printed.
+const DCB_WINDOW: u64 = DCS + DCS_BYTES * 2
+
+/// `depth`: 0 for a submitted buffer.
+@cold @overflow(wrap) priv fn dcb_scan(start: u64, end: u64, depth: u64) needs { guest.Sys } {
+    let st = DCS + if depth > 0 { DCS_BYTES } else { 0 }
+    let draws: u64 = 0
+    let dispatches: u64 = 0
+    let context: u64 = 0
+    let shader: u64 = 0
+    let nested: u64 = 0
+    let clear: u64 = 0
+    let at = start
+    while at < end {
+        let h = guest.r32(at)
+        if pm4_type(h) == 2 { at += 4; continue }
+        if pm4_type(h) != 3 { break }
+        let words = pm4_words(h).to_u64()
+        match pm4_opcode(h) {
+            OP_DRAW_INDEX_2 | OP_DRAW_INDEX_OFFSET_2 | OP_DRAW_INDEX_AUTO | OP_DRAW_INDIRECT | OP_DRAW_INDIRECT_MULTI | OP_DRAW_INDEX_INDIRECT | OP_DRAW_INDEX_INDIRECT_MULTI | OP_DRAW_INDEX_INDIRECT_COUNT_MULTI => draws += 1,
+            OP_DISPATCH_DIRECT | OP_DISPATCH_INDIRECT => dispatches += 1,
+            OP_INDIRECT_BUFFER => nested += 1,
+            OP_CLEAR_STATE => { if draws == 0 { clear = 1 } }
+            OP_SET_CONTEXT_REG => { if draws == 0 { context += (words - 1) & 0xffff_ffff } }
+            OP_SET_SH_REG => { if draws == 0 { shader += (words - 1) & 0xffff_ffff } }
+            _ => {}
+        }
+        at += words * 4 + 4
+    }
+    dcs_add(st + DCS_WORDS, (end - start) / 4)
+    dcs_add(st + DCS_BUFFERS, 1)
+    dcs_add(st + DCS_DRAWS, draws)
+    dcs_add(st + DCS_DISPATCHES, dispatches)
+    dcs_add(st + DCS_NESTED, nested)
+    guest.w64(st + DCS_MOST, std.num.max(guest.r64(st + DCS_MOST), draws))
+    if draws != 0 {
+        dcs_add(st + DCS_WITH_DRAWS, 1)
+        dcs_add(st + DCS_CLEAR_FIRST, clear)
+        dcs_add(st + DCS_CONTEXT, context)
+        dcs_add(st + DCS_SHADER, shader)
+    }
+    let bucket: u64 = if draws == 0 { 0 } else if draws < 10 { 1 } else if draws < 100 { 2 } else if draws < 500 { 3 } else if draws < 2000 { 4 } else { 5 }
+    dcs_add(st + DCS_BUCKETS + bucket * 8, 1)
+    if depth != 0 { return }
+    let now = hang_ticks()
+    let clock: u64 = 0
+    let _ = guest.Kernel.frequency(mut clock)
+    let seconds = (now - guest.r64(DCB_WINDOW)).to_f64() / clock.to_f64()
+    if seconds < 5.0 { return }
+    for k in 0u64..2 {
+        let s = DCS + k * DCS_BYTES
+        let with = std.num.max(guest.r64(s + DCS_WITH_DRAWS), 1).to_f64()
+        let b = s + DCS_BUCKETS
+        guest.say("DCB stats ${if k != 0 { "indirect" } else { "submitted" }}: ${dcs_per(s + DCS_BUFFERS, seconds)} buffers/s (${dcs_per(s + DCS_WITH_DRAWS, seconds)} with draws), ${dcs_per(s + DCS_DRAWS, seconds)} draws/s, ${dcs_per(s + DCS_DISPATCHES, seconds)} dispatches/s, max ${guest.r64(s + DCS_MOST)} draws in one buffer, ${dcs_per(s + DCS_NESTED, seconds)} IBs/s, ${hang_fixed(guest.r64(s + DCS_WORDS).to_f64() / seconds / 1000.0, 0)} kdw/s; draw buffers: ${hang_fixed(100.0 * guest.r64(s + DCS_CLEAR_FIRST).to_f64() / with, 0)}% start with ClearState, ${dcs_per(s + DCS_CONTEXT, with)} ctx + ${dcs_per(s + DCS_SHADER, with)} sh reg writes before first draw; draws/buffer hist 0:${guest.r64(b)} 1-9:${guest.r64(b + 8)} 10-99:${guest.r64(b + 16)} 100-499:${guest.r64(b + 24)} 500-1999:${guest.r64(b + 32)} 2000+:${guest.r64(b + 40)}")
+    }
+    let _ = guest.Kernel.fill(DCS, 0, DCS_BYTES * 2)
+    guest.w64(DCB_WINDOW, hang_ticks())
+}
+@inline @overflow(wrap) priv fn dcs_add(at: u64, n: u64) needs { std.Unsafe } { guest.w64(at, guest.r64(at) + n) }
+priv fn dcs_per(at: u64, by: f64) -> str needs { std.Unsafe } { hang_fixed(guest.r64(at).to_f64() / by, 0) }
