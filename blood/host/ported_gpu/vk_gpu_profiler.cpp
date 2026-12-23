@@ -27,10 +27,7 @@ void GpuProfiler::BeginFrame() { gpu_prof_frame(this); }
 using namespace Vulkan;
 extern "C" {
 GpuProfiler *bb_prof_new(const Instance *instance, Scheduler *scheduler) { return new GpuProfiler(*instance, *scheduler); }
-// Between two submissions.
-void bb_prof_between(GpuProfiler *self) {
-    self->Mark(0x5B317ull, [] { return std::string{"(between submissions: GPU idle)"}; });
-}
+void bb_prof_label(GpuProfiler *self, u64 key, const char *text) { self->described.try_emplace(key, text); }
 void bb_prof_head(double period_ns) { std::printf("GPU profile: on (timestamp period %.2f ns)\n", period_ns); }
 void bb_prof_sum(double ms, u64 frames, u64 labels) {
     std::printf("GPU profile: %.2f ms/frame over %llu frames, %zu labels\n", ms, (unsigned long long)frames, size_t(labels));

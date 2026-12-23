@@ -22,9 +22,15 @@
 #undef private
 #include "../../host/ported_gpu/vk_gpu_profiler.cpp"
 #include "../../host/ported_gpu/vk_scheduler.cpp"
+#include "../glue/vk_scheduler.cpp"
 #include <cstring>
 #define SIDE(name) blood_##name
 #define REF extern "C" __declspec(dllexport)
+// Blood runs a function at every submission, not C++'s callback.
+namespace Vulkan {
+BLOOD(void, gpu_sched_hook, (Scheduler * self, void (*run)(const SubmitFunc *, SubmitInfo *), const SubmitFunc *argument))
+}
+#define HOOK(s) if (s.on_submit) gpu_sched_hook(&s, [](const SubmitFunc *f, SubmitInfo *info) { (*f)(*info); }, &s.on_submit);
 #include "scheduler_script.h"
 namespace Vulkan {
 BLOOD(void, gpu_dyn_commit, (Scheduler * scheduler, u32 can))

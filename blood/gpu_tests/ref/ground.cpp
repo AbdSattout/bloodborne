@@ -33,7 +33,8 @@
 #include <tsl/robin_map.h>
 #include "video_core/renderer_vulkan/vk_common.h"
 #define private public // the tests compare what is inside
-#include "ground_doors.h"
+#include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_barrier_tracker.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #undef private
@@ -61,7 +62,7 @@ REF void ref_ground_open(u64 *out, u32 validation) {
         PFN_vkCreateDebugUtilsMessengerEXT(get(handle, "vkCreateDebugUtilsMessengerEXT"))(handle, &info, nullptr, &messenger);
     }
     const u64 all[] = {u64(get), u64(handle), u64(VkPhysicalDevice(instance->GetPhysicalDevice())), u64(VkDevice(instance->GetDevice())),
-        u64(instance->GetAllocator()), u64(instance), u64(new Scheduler(*instance)), u64(new Scheduler(*instance)), u64(GroundDoors::All()),
+        u64(instance->GetAllocator()), u64(instance), u64(new Scheduler(*instance)),
         instance->GetGraphicsQueueFamilyIndex(), instance->IsSmallGpu()};
     std::memcpy(out, all, sizeof(all));
 }

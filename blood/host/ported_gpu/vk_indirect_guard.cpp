@@ -1,7 +1,6 @@
 // video_core/renderer_vulkan/vk_indirect_guard.cpp is gpu/indirect_guard.blood now. Left here: its class for the rasterizer
 // and the shader, which the C++ build makes.
 #include "port_gpu.h"
-#include "video_core/host_shaders/indirect_dispatch_guard_comp.h"
 #define private public
 #include "video_core/renderer_vulkan/vk_indirect_guard.h"
 #undef private
@@ -20,8 +19,3 @@ Checked Checker::Prepare(vk::Buffer buffer, u64 offset, u64 hash, u64 address, s
     return {slot_buffer, at};
 }
 } // namespace Vulkan::IndirectGuard
-
-extern "C" const void *bb_gpu_rest_guard_code(u64 *bytes) {
-    *bytes = sizeof(INDIRECT_DISPATCH_GUARD_COMP);
-    return INDIRECT_DISPATCH_GUARD_COMP;
-}
