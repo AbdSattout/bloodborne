@@ -1,0 +1,214 @@
+/// What is installed: system modules, the title's own parameters, and add-ons. No add-on is mounted,
+/// downloaded or licensed. Replaces src/runtime_content.c.
+namespace runtime
+
+const CONTENT: u64 = guest.V_CONTENT
+const CONTENT_LOCK: u64 = CONTENT
+/// How often each of 65536 system modules is loaded, 4 bytes each; made with the first load.
+const CONTENT_MODULES: u64 = CONTENT + 8
+const CONTENT_CONFIGURED: u64 = CONTENT + 16
+const CONTENT_INITIALIZED: u64 = CONTENT + 20
+const CONTENT_QUERIES: u64 = CONTENT + 24
+const CONTENT_LISTS: u64 = CONTENT + 28
+/// The number of add-ons last printed.
+const CONTENT_REPORTED: u64 = CONTENT + 32
+/// Five numbers of the content profile.
+const CONTENT_VALUES: u64 = CONTENT + 64
+
+const MODULE_INVALID: u32 = 0x805a_1000
+const MODULE_NOT_LOADED: u32 = 0x805a_1001
+const CONTENT_PARAMETER: u32 = 0x80d9_0002
+const CONTENT_BUSY: u32 = 0x80d9_0003
+/// AppContent, the only module that needs the profile.
+const MODULE_CONTENT: u16 = 0xb4
+
+// An add-on in the game's list: its label of up to 16 characters and a zero, then its status.
+const ADDON_STATUS: u64 = 20
+const ADDON_BYTES: u64 = 24
+const ADDON_INSTALLED: u32 = 4
+const ADDON_LABEL: u64 = 16
+const MAX_ADDONS: u64 = 64
+
+priv fn content_refs(id: u16) -> u32 needs { guest.Sys } {
+    let modules = guest.load64(CONTENT_MODULES)
+    if modules == 0 { 0 } else { guest.r32(modules + id.to_u64() * 4) }
+}
+
+/// Ends the program unless AppContent is loaded, and initialized if `ready`.
+priv fn content_need(ready: bool) needs { guest.Sys } {
+    if guest.r32(CONTENT_CONFIGURED) == 0 { guest.halt("AppContent needs --content-profile") }
+    if content_refs(MODULE_CONTENT) == 0 { guest.halt("AppContent called before module load") }
+    if ready && guest.r32(CONTENT_INITIALIZED) == 0 { guest.halt("AppContent query before initialization") }
+}
+
+/// Every module is part of this program: loading one only counts.
+@target(os: "windows")
+@c_fn("bb_content_module_load")
+pub fn content_module_load(id: u16) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if id == 0 { return MODULE_INVALID }
+        if id == MODULE_CONTENT && guest.r32(CONTENT_CONFIGURED) == 0 { guest.halt("AppContent needs --content-profile") }
+        guest.Kernel.lock(CONTENT_LOCK)
+        if guest.r64(CONTENT_MODULES) == 0 { guest.store64(CONTENT_MODULES, guest.Kernel.calloc(0x1_0000, 4)) }
+        let modules = guest.r64(CONTENT_MODULES)
+        let refs = if modules == 0 { 0xffff_ffff } else { content_refs(id) }
+        if refs != 0xffff_ffff { refs += 1; guest.w32(modules + id.to_u64() * 4, refs) }
+        guest.Kernel.unlock(CONTENT_LOCK)
+        if refs == 0xffff_ffff { guest.halt("module reference overflow") }
+        if id == MODULE_CONTENT { guest.say("Runtime: AppContent host provider loaded; references=$refs") }
+        else { guest.say("Runtime: system module 0x${std.text.fmt_hex_u64(id.to_u64(), 1)} loaded (host implementation)") }
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_content_module_loaded")
+pub fn content_module_loaded(id: u16) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if id == 0 { MODULE_INVALID } else if content_refs(id) != 0 { 0 } else { MODULE_NOT_LOADED }
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_content_module_unload")
+pub fn content_module_unload(id: u16) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if id == 0 { return MODULE_INVALID }
+        guest.Kernel.lock(CONTENT_LOCK)
+        defer guest.Kernel.unlock(CONTENT_LOCK)
+        let refs = content_refs(id)
+        if refs == 0 { return MODULE_NOT_LOADED }
+        guest.w32(guest.r64(CONTENT_MODULES) + id.to_u64() * 4, refs - 1)
+        if id == MODULE_CONTENT && refs == 1 { guest.w32(CONTENT_INITIALIZED, 0) }
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_content_init")
+pub fn content_init(init: u64, boot: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        content_need(false)
+        if init == 0 || boot == 0 { return CONTENT_PARAMETER }
+        if guest.r32(CONTENT_INITIALIZED) != 0 { return CONTENT_BUSY }
+        // The parameters are 32 reserved bytes.
+        for i in 0..4 { if guest.r64(init + i * 8) != 0 { return CONTENT_PARAMETER } }
+        let _ = guest.Kernel.fill(boot, 0, 40)
+        guest.w32(CONTENT_INITIALIZED, 1)
+        guest.say("Runtime: AppContent initialized; offline base-game profile, no mounted add-ons")
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_content_param_int")
+pub fn content_param_int(id: u32, out: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        content_need(true)
+        if id > 4 || out == 0 { return CONTENT_PARAMETER }
+        let v = guest.ri32(CONTENT_VALUES + id.to_u64() * 4)
+        guest.wi32(out, v)
+        let _ = guest.add32(CONTENT_QUERIES, 1)
+        guest.say("Runtime: AppContent parameter $id = $v")
+        0
+    } }
+}
+
+/// Adds the add-ons in a host folder: each folder in it has an add-on's label as its name.
+priv fn content_labels(folder: str, mut labels: Vec<str>) needs { FileSys } {
+    let .Some(all) = file_list(folder) else { return }
+    for e in all {
+        if e.name.starts_with(".") || e.name.len() > ADDON_LABEL || labels.len() >= MAX_ADDONS || !e.dir { continue }
+        if !labels.contains(e.name) { labels.push(e.name.clone()) }
+    }
+}
+
+/// Add-ons are the folders <user>/addcont/<title id>/<label>, and <label> in BB_DLC_DIR (the launcher's
+/// folder); all are installed. The Old Hunters needs no more than that: its data came with patch 1.09.
+/// Without a list only their number is returned; what the list has room for beyond them is not touched.
+@target(os: "windows")
+@c_fn("bb_content_addon_list")
+pub fn content_addon_list(service: u32, list: u64, capacity: u32, hits: u64) -> u32 {
+    provide { std.Unsafe } { provide { FileOs } {
+        content_need(true)
+        if service != 0 { guest.halt("nonzero AppContent service label unsupported") }
+        let wanted = list != 0 && capacity != 0
+        if !wanted && hits == 0 { return CONTENT_PARAMETER }
+        let labels: Vec<str> = []
+        let root = "${file_user()}/addcont"
+        if file_list(root) is .Some(titles) {
+            for t in titles { if !t.name.starts_with(".") { content_labels("$root/${t.name}", mut labels) } }
+        }
+        if guest.env("BB_DLC_DIR") is .Some(folder) { if folder != "" { content_labels(folder, mut labels) } }
+        let found = labels.len().to_u32()
+        let count = if wanted { std.num.min(found, capacity) } else { found }
+        if wanted {
+            for i in 0..count.to_u64() {
+                let at = list + i * ADDON_BYTES
+                let _ = guest.Kernel.fill(at, 0, ADDON_BYTES)
+                guest.put_bytes(at, std.bytes.of_str(labels[i]))
+                guest.w32(at + ADDON_STATUS, ADDON_INSTALLED)
+            }
+        }
+        if hits != 0 { guest.w32(hits, count) }
+        if guest.r32(CONTENT_REPORTED) != found {
+            guest.w32(CONTENT_REPORTED, found)
+            guest.say("Runtime: AppContent add-ons reported installed: $found")
+        }
+        let _ = guest.add32(CONTENT_LISTS, 1)
+        0
+    } }
+}
+
+/// Takes the five numbers of the content profile, before the game starts.
+@target(os: "windows")
+@c_fn("bb_content_configure")
+pub fn content_configure(values: u64) {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let kind = guest.r32(values)
+        if content_refs(MODULE_CONTENT) != 0 || guest.r32(CONTENT_INITIALIZED) != 0 || kind != 1 && kind != 3 {
+            guest.complain("ERROR: invalid or late content profile")
+            guest.Kernel.exit(1)
+        }
+        let _ = guest.Kernel.copy(CONTENT_VALUES, values, 20)
+        guest.w32(CONTENT_CONFIGURED, 1)
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_content_report")
+pub fn content_report() {
+    provide { std.Unsafe } { provide { guest.Os } {
+        guest.say("Runtime: AppContent references=${content_refs(MODULE_CONTENT)}, initialized=${guest.r32(CONTENT_INITIALIZED)}, parameter queries=${guest.r32(CONTENT_QUERIES)}, list queries=${guest.r32(CONTENT_LISTS)}")
+    } }
+}
+
+@target(os: "windows")
+pub shareable extern service ContentOwn {
+    @c_symbol("bb_content_module_load") fn module_load() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_content_module_loaded") fn module_loaded() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_content_module_unload") fn module_unload() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_content_init") fn init() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_content_param_int") fn param_int() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_content_addon_list") fn addon_list() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_content_configure") fn configure() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_content_report") fn report() -> std.ffi.CFn<u64>;
+}
+
+pub fn content_imports() -> Vec<guest.Import> needs { ContentOwn } {
+    [
+        guest.Import { name: "sceSysmoduleLoadModule", sig: "i", at: ContentOwn.module_load().raw() }
+        guest.Import { name: "sceSysmoduleIsLoaded", sig: "i", at: ContentOwn.module_loaded().raw() }
+        guest.Import { name: "sceSysmoduleUnloadModule", sig: "i", at: ContentOwn.module_unload().raw() }
+        guest.Import { name: "sceAppContentInitialize", sig: "ii", at: ContentOwn.init().raw() }
+        guest.Import { name: "sceAppContentAppParamGetInt", sig: "ii", at: ContentOwn.param_int().raw() }
+        guest.Import { name: "sceAppContentGetAddcontInfoList", sig: "iiii", at: ContentOwn.addon_list().raw() }
+    ]
+}
+
+pub fn content_ports() -> Vec<guest.Port> needs { ContentOwn } {
+    [
+        guest.Port { name: "runtime_content_configure", at: ContentOwn.configure().raw() }
+        guest.Port { name: "runtime_content_report", at: ContentOwn.report().raw() }
+    ]
+}
