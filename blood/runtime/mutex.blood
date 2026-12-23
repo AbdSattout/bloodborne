@@ -1,0 +1,567 @@
+/// Mutexes and condition variables: handles to records with a Windows lock and its owner. The game calls nothing
+/// more often, so locking, waiting and waking allocate nothing.
+/// Replaces src/runtime_mutex.c. Results are those of its host library, winpthreads.
+namespace runtime
+
+const MUTEX: u64 = guest.V_MUTEX
+const COND: u64 = guest.V_MUTEX + 0x100
+const MUTEX_CREATED: u64 = guest.V_MUTEX + 0x200
+const COND_CREATED: u64 = guest.V_MUTEX + 0x208
+
+// A mutex. The Windows lock is first.
+/// The thread that holds it, or 0.
+const M_OWNER: u64 = 8
+/// How often the owner locked it.
+const M_COUNT: u64 = 12
+/// 1 finds errors, 2 is recursive, 3 checks nothing, 4 is as 1.
+const M_TYPE: u64 = 16
+/// Threads waiting with a deadline, which Windows' lock cannot do. They sleep on `M_TELL`.
+const M_TIMED: u64 = 20
+const M_TELL: u64 = 24
+const M_LOCKS: u64 = 32
+const M_UNLOCKS: u64 = 40
+
+// A condition variable. Windows' own is first.
+/// Low half: waiting threads. High half: how many of them have been woken and are still on their way out.
+/// The top bit: destroyed, and the last one out gives the record back.
+const C_WAITING: u64 = 8
+const C_WAITS: u64 = 16
+const C_WAKEUPS: u64 = 24
+const C_ONE: u64 = 0x1_0000_0000
+const C_DEAD: u64 = 0x8000_0000_0000_0000
+
+/// What the game's handle holds after the end. 0 or 1 are a mutex before its first use.
+const HANDLE_GONE: u64 = 2
+
+const FOREVER: u64 = 0xffff_ffff_ffff_ffff
+
+@target(os: "windows")
+priv shareable extern service MutexWait {
+    fn wait_while(address: u64, mut value: u32, bytes: u64, ms: u32) -> i32 = "WaitOnAddress";
+}
+
+/// POSIX functions return the bare errno.
+@inline priv fn posix(result: u32) -> u32 { result & 0xffff }
+
+@inline priv fn count(at: u64) needs { std.Unsafe } { guest.w64(at, guest.r64(at).wrapping_add(1)) }
+
+// Attributes: an allocated word with the type.
+
+priv fn attr_new(out: u64) -> u32 needs { guest.Sys } {
+    if out == 0 { return kernel_error(22) }
+    let a = guest.Kernel.calloc(1, 4)
+    if a == 0 { return kernel_error(12) }
+    guest.w32(a, 1)
+    guest.w64(out, a)
+    0
+}
+
+priv fn attr_type(attr: u64, kind: i32) -> u32 needs { guest.Sys } {
+    if attr == 0 || guest.r64(attr) == 0 || kind < 1 || kind > 4 { return kernel_error(22) }
+    guest.wi32(guest.r64(attr), kind)
+    0
+}
+
+priv fn attr_end(attr: u64) -> u32 needs { guest.Sys } {
+    if attr == 0 || guest.r64(attr) == 0 { return kernel_error(22) }
+    guest.Kernel.free(guest.r64(attr))
+    guest.w64(attr, 0)
+    0
+}
+
+// Mutexes.
+
+/// A new mutex's record, or 0. The caller holds the pool's lock.
+priv fn mutex_new(kind: u32) -> u64 needs { guest.Sys } {
+    let m = pool_take(MUTEX)
+    if m != 0 { guest.w32(m + M_TYPE, kind); count(MUTEX_CREATED) }
+    m
+}
+
+priv fn mutex_make(out: u64, attr: u64) -> u32 needs { guest.Sys } {
+    if out == 0 || (attr != 0 && guest.r64(attr) == 0) { return kernel_error(22) }
+    let kind = if attr == 0 { 1 } else { guest.r32(guest.r64(attr)) }
+    if kind < 1 || kind > 4 { return kernel_error(22) }
+    guest.Kernel.lock(MUTEX + P_LOCK)
+    let m = mutex_new(kind)
+    guest.Kernel.unlock(MUTEX + P_LOCK)
+    if m == 0 { return kernel_error(12) }
+    guest.w64(out, m)
+    0
+}
+
+/// The record behind a handle, 0 when it is bad. A handle that was never initialized gets one now.
+@inline priv fn mutex_at(handle: u64) -> u64 needs { guest.Sys } {
+    if handle == 0 { return 0 }
+    let m = guest.r64(handle)
+    if pooled(MUTEX, m) { m } else { mutex_first(handle) }
+}
+
+@cold priv fn mutex_first(handle: u64) -> u64 needs { guest.Sys } {
+    guest.Kernel.lock(MUTEX + P_LOCK)
+    let m = guest.r64(handle)
+    if m < HANDLE_GONE {
+        m = mutex_new(1)
+        if m != 0 { guest.store64(handle, m) }
+    }
+    guest.Kernel.unlock(MUTEX + P_LOCK)
+    if pooled(MUTEX, m) { m } else { 0 }
+}
+
+@inline priv fn mutex_own(m: u64, me: u32) needs { std.Unsafe } {
+    guest.w32(m + M_OWNER, me)
+    guest.w32(m + M_COUNT, 1)
+    count(m + M_LOCKS)
+}
+
+/// The owner locks once more. `busy` is the error for a mutex that is not recursive.
+@inline(never) priv fn mutex_again(m: u64, busy: u32) -> u32 needs { std.Unsafe } {
+    if guest.r32(m + M_TYPE) != 2 { return kernel_error(busy) }
+    let n = guest.r32(m + M_COUNT)
+    if n == 0xffff_ffff { return kernel_error(35) }
+    guest.w32(m + M_COUNT, n + 1)
+    count(m + M_LOCKS)
+    0
+}
+
+@inline priv fn mutex_enter(handle: u64) -> u32 needs { guest.Sys } {
+    let m = mutex_at(handle)
+    if m == 0 { return kernel_error(22) }
+    let me = guest.Kernel.thread_id()
+    // Type 3 waits for itself forever, as on the PS4.
+    if guest.r32(m + M_OWNER) == me && guest.r32(m + M_TYPE) != 3 { return mutex_again(m, 11) }
+    guest.Kernel.lock(m)
+    mutex_own(m, me)
+    0
+}
+
+@inline priv fn mutex_try(handle: u64) -> u32 needs { guest.Sys } {
+    let m = mutex_at(handle)
+    if m == 0 { return kernel_error(22) }
+    let me = guest.Kernel.thread_id()
+    if guest.r32(m + M_OWNER) == me { return mutex_again(m, 16) }
+    if guest.Kernel.try_lock(m) == 0 { return kernel_error(16) }
+    mutex_own(m, me)
+    0
+}
+
+priv fn mutex_until(handle: u64, usec: u32) -> u32 needs { guest.Sys, MutexWait } {
+    let m = mutex_at(handle)
+    if m == 0 { return kernel_error(22) }
+    let me = guest.Kernel.thread_id()
+    if guest.r32(m + M_OWNER) == me && guest.r32(m + M_TYPE) != 3 { return mutex_again(m, 11) }
+    if guest.Kernel.try_lock(m) != 0 { mutex_own(m, me); return 0 }
+    let end = now_ns() + usec.to_u64() * 1000
+    let _ = guest.add32(m + M_TIMED, 1)
+    defer { let _ = guest.add32(m + M_TIMED, 0xffff_ffff) }
+    loop {
+        let told = guest.load32(m + M_TELL)
+        if guest.Kernel.try_lock(m) != 0 { mutex_own(m, me); return 0 }
+        let now = now_ns()
+        if now >= end { return kernel_error(60) }
+        // A wait on a condition variable gives the mutex up without telling: look again now and then.
+        let _ = MutexWait.wait_while(m + M_TELL, mut told, 4, std.num.min(ms_until(end, now), 10))
+        continue()
+    }
+}
+
+@inline priv fn mutex_leave(handle: u64) -> u32 needs { guest.Sys } {
+    if handle == 0 { return kernel_error(22) }
+    let m = guest.r64(handle)
+    if !pooled(MUTEX, m) { return kernel_error(if m < HANDLE_GONE { 1 } else { 22 }) }
+    let owner = guest.r32(m + M_OWNER)
+    if owner != guest.Kernel.thread_id() {
+        // Another thread may unlock type 3, and unlocking it twice does nothing.
+        if guest.r32(m + M_TYPE) != 3 { return kernel_error(1) }
+        if owner == 0 { return 0 }
+    }
+    count(m + M_UNLOCKS)
+    let n = guest.r32(m + M_COUNT)
+    if n > 1 { guest.w32(m + M_COUNT, n - 1); return 0 }
+    guest.w32(m + M_OWNER, 0)
+    guest.Kernel.unlock(m)
+    // From here on the mutex may be gone, but its record can still be read.
+    if guest.r32(m + M_TIMED) != 0 {
+        let _ = guest.add32(m + M_TELL, 1)
+        guest.Kernel.wake_one_at(m + M_TELL)
+    }
+    0
+}
+
+priv fn mutex_end(handle: u64) -> u32 needs { guest.Sys } {
+    if handle == 0 { return kernel_error(22) }
+    let m = guest.r64(handle)
+    if m < HANDLE_GONE { return 0 }
+    if !pooled(MUTEX, m) { return kernel_error(22) }
+    guest.Kernel.lock(MUTEX + P_LOCK)
+    defer guest.Kernel.unlock(MUTEX + P_LOCK)
+    if guest.Kernel.try_lock(m) == 0 { return kernel_error(16) }
+    guest.w64(handle, HANDLE_GONE)
+    guest.Kernel.unlock(m)
+    pool_give(MUTEX, m)
+    0
+}
+
+// Condition variables.
+
+priv fn cond_make(out: u64) -> u32 needs { guest.Sys } {
+    if out == 0 { return kernel_error(22) }
+    guest.Kernel.lock(COND + P_LOCK)
+    let c = pool_take(COND)
+    if c != 0 { count(COND_CREATED) }
+    guest.Kernel.unlock(COND + P_LOCK)
+    if c == 0 { return kernel_error(12) }
+    guest.w64(out, c)
+    0
+}
+
+@inline priv fn cond_at(handle: u64) -> u64 needs { guest.Sys } {
+    if handle == 0 { return 0 }
+    let c = guest.r64(handle)
+    if pooled(COND, c) { c } else { cond_first(handle) }
+}
+
+@cold priv fn cond_first(handle: u64) -> u64 needs { guest.Sys } {
+    guest.Kernel.lock(COND + P_LOCK)
+    defer guest.Kernel.unlock(COND + P_LOCK)
+    let c = guest.r64(handle)
+    if c < HANDLE_GONE {
+        c = pool_take(COND)
+        if c != 0 { count(COND_CREATED); guest.store64(handle, c) }
+    }
+    if pooled(COND, c) { c } else { 0 }
+}
+
+/// Milliseconds to sleep to reach `end`: rounded up, and never Windows' "forever".
+priv fn ms_until(end: u64, now: u64) -> u32 {
+    if now >= end { return 0 }
+    let rest = end - now
+    std.num.min(rest / 1_000_000 + (if rest % 1_000_000 == 0 { 0 } else { 1 }), 0xffff_fffe).to_u32()
+}
+
+/// Waits for `rest` nanoseconds at most, or `FOREVER`.
+priv fn cond_sleep(cond: u64, mutex: u64, rest: u64) -> u32 needs { guest.Sys } {
+    let c = cond_at(cond)
+    if c == 0 || mutex == 0 { return kernel_error(22) }
+    let m = guest.r64(mutex)
+    if !pooled(MUTEX, m) { return kernel_error(22) }
+    let me = guest.Kernel.thread_id()
+    let owner = guest.r32(m + M_OWNER)
+    if owner != me {
+        if guest.r32(m + M_TYPE) != 3 {
+            // The original's library fails too, and holds the mutex afterwards.
+            guest.Kernel.lock(m)
+            mutex_own(m, me)
+            return kernel_error(1)
+        }
+        if owner == 0 { guest.Kernel.lock(m) }
+    }
+    let end = if rest == FOREVER { FOREVER } else { now_ns() + std.num.min(rest, 0x7fff_ffff_ffff_ffff) }
+    let _ = guest.add64(c + C_WAITING, 1)
+    count(c + C_WAITS)
+    // A recursive mutex is given up whole.
+    let locked = guest.r32(m + M_COUNT)
+    guest.w32(m + M_OWNER, 0)
+    let result: u32 = 0
+    while true {
+        let ms = if end == FOREVER { 0xffff_ffff } else { ms_until(end, now_ns()) }
+        if guest.Kernel.sleep_on(c, m, ms, 0) != 0 { break }
+        // Windows' timer may be early by a tick.
+        if end != FOREVER && now_ns() >= end { result = kernel_error(60); break }
+    }
+    guest.w32(m + M_OWNER, me)
+    guest.w32(m + M_COUNT, std.num.max(locked, 1))
+    cond_out(c)
+    result
+}
+
+/// A waiter has woken, for whatever reason.
+priv fn cond_out(c: u64) needs { guest.Sys } {
+    let old = guest.load64(c + C_WAITING)
+    while true {
+        let next = old - 1 - (if (old & ~C_DEAD) >= C_ONE { C_ONE } else { 0 })
+        let seen = guest.cas64(c + C_WAITING, old, next)
+        if seen == old { if next == C_DEAD { cond_give(c) }; return }
+        old = seen
+    }
+}
+
+priv fn cond_give(c: u64) needs { guest.Sys } {
+    guest.Kernel.lock(COND + P_LOCK)
+    guest.w64(c + C_WAITING, 0)
+    pool_give(COND, c)
+    guest.Kernel.unlock(COND + P_LOCK)
+}
+
+@inline priv fn cond_tell(cond: u64, all: bool) -> u32 needs { guest.Sys } {
+    let c = cond_at(cond)
+    if c == 0 { return kernel_error(22) }
+    // Mostly nobody waits.
+    if guest.r32(c + C_WAITING) != 0 { cond_wake(c, all) }
+    0
+}
+
+@inline(never) priv fn cond_wake(c: u64, all: bool) needs { guest.Sys } {
+    count(c + C_WAKEUPS)
+    let old = guest.load64(c + C_WAITING)
+    while true {
+        let waiting = old & 0xffff_ffff
+        let woken = (old & ~C_DEAD) >> 32
+        let next = (old & C_DEAD) | waiting | ((if all { waiting } else { std.num.min(woken + 1, waiting) }) << 32)
+        let seen = guest.cas64(c + C_WAITING, old, next)
+        if seen == old { break }
+        old = seen
+    }
+    if all { guest.Kernel.wake_all(c) } else { guest.Kernel.wake(c) }
+}
+
+priv fn cond_end(cond: u64) -> u32 needs { guest.Sys } {
+    if cond == 0 { return kernel_error(22) }
+    let c = guest.r64(cond)
+    if c < HANDLE_GONE { return 0 }
+    if !pooled(COND, c) { return kernel_error(22) }
+    let old = guest.load64(c + C_WAITING)
+    while true {
+        if (old & 0xffff_ffff) > (old >> 32) { return kernel_error(16) }
+        let seen = guest.cas64(c + C_WAITING, old, old | C_DEAD)
+        if seen == old { break }
+        old = seen
+    }
+    guest.w64(cond, 0)
+    if old == 0 { cond_give(c) }
+    0
+}
+
+/// Nanoseconds left until the time in a PS4 `timespec`, or nothing if it is not a time.
+priv fn time_left(at: u64) -> Option<u64> needs { guest.Sys } {
+    if at == 0 { return .None }
+    let sec = guest.ri64(at)
+    let nsec = guest.ri64(at + 8)
+    if nsec < 0 || nsec >= 1_000_000_000 { return .None }
+    // Further away than any game runs.
+    if sec > 1_000_000_000_000 { return .Some(0x7fff_ffff_ffff_ffff) }
+    let end = if sec < 0 { 0 } else { sec.to_u64() * 1_000_000 + nsec.to_u64() / 1000 }
+    let now = unix_us()
+    .Some(if now >= end { 0 } else { std.num.min(end - now, 0x1f_ffff_ffff_ffff) * 1000 })
+}
+
+// The functions.
+
+@target(os: "windows")
+@c_fn("bb_mutexattr_init")
+pub fn mutexattr_init(out: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { attr_new(out) } } }
+
+@target(os: "windows")
+@c_fn("bb_mutexattr_settype")
+pub fn mutexattr_settype(attr: u64, kind: i32) -> u32 { provide { std.Unsafe } { provide { guest.Os } { attr_type(attr, kind) } } }
+
+@target(os: "windows")
+@c_fn("bb_mutexattr_destroy")
+pub fn mutexattr_destroy(attr: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { attr_end(attr) } } }
+
+/// Priorities need a PS4 scheduler: the value is only checked.
+@target(os: "windows")
+@c_fn("bb_mutexattr_setprotocol")
+pub fn mutexattr_setprotocol(attr: u64, protocol: i32) -> u32 {
+    provide { std.Unsafe } { if attr == 0 || guest.r64(attr) == 0 || protocol < 0 || protocol > 2 { kernel_error(22) } else { 0 } }
+}
+
+@target(os: "windows")
+@c_fn("bb_mutex_init")
+pub fn mutex_init(out: u64, attr: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { mutex_make(out, attr) } } }
+
+@target(os: "windows")
+@c_fn("bb_mutex_destroy")
+pub fn mutex_destroy(handle: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { mutex_end(handle) } } }
+
+@target(os: "windows")
+@c_fn("bb_mutex_lock")
+pub fn mutex_lock(handle: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { mutex_enter(handle) } } }
+
+@target(os: "windows")
+@c_fn("bb_mutex_trylock")
+pub fn mutex_trylock(handle: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { mutex_try(handle) } } }
+
+@target(os: "windows")
+@c_fn("bb_mutex_timedlock")
+pub fn mutex_timedlock(handle: u64, usec: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, MutexWait } { mutex_until(handle, usec) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_mutex_unlock")
+pub fn mutex_unlock(handle: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { mutex_leave(handle) } } }
+
+@target(os: "windows")
+@c_fn("bb_cond_init")
+pub fn cond_init(out: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { cond_make(out) } } }
+
+@target(os: "windows")
+@c_fn("bb_cond_destroy")
+pub fn cond_destroy(cond: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { cond_end(cond) } } }
+
+@target(os: "windows")
+@c_fn("bb_cond_wait")
+pub fn cond_wait(cond: u64, mutex: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { cond_sleep(cond, mutex, FOREVER) } } }
+
+/// `usec` is how long, not until when.
+@target(os: "windows")
+@c_fn("bb_cond_timedwait")
+pub fn cond_timedwait(cond: u64, mutex: u64, usec: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { cond_sleep(cond, mutex, usec.to_u64() * 1000) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_cond_signal")
+pub fn cond_signal(cond: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { cond_tell(cond, false) } } }
+
+@target(os: "windows")
+@c_fn("bb_cond_broadcast")
+pub fn cond_broadcast(cond: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { cond_tell(cond, true) } } }
+
+@target(os: "windows")
+@c_fn("bb_posix_mutexattr_init")
+pub fn posix_mutexattr_init(out: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { posix(attr_new(out)) } } }
+
+@target(os: "windows")
+@c_fn("bb_posix_mutexattr_settype")
+pub fn posix_mutexattr_settype(attr: u64, kind: i32) -> u32 { provide { std.Unsafe } { provide { guest.Os } { posix(attr_type(attr, kind)) } } }
+
+@target(os: "windows")
+@c_fn("bb_posix_mutexattr_destroy")
+pub fn posix_mutexattr_destroy(attr: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { posix(attr_end(attr)) } } }
+
+@target(os: "windows")
+@c_fn("bb_posix_mutex_init")
+pub fn posix_mutex_init(out: u64, attr: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { posix(mutex_make(out, attr)) } } }
+
+@target(os: "windows")
+@c_fn("bb_posix_mutex_destroy")
+pub fn posix_mutex_destroy(handle: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { posix(mutex_end(handle)) } } }
+
+@target(os: "windows")
+@c_fn("bb_posix_mutex_lock")
+pub fn posix_mutex_lock(handle: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { posix(mutex_enter(handle)) } } }
+
+@target(os: "windows")
+@c_fn("bb_posix_mutex_trylock")
+pub fn posix_mutex_trylock(handle: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { posix(mutex_try(handle)) } } }
+
+@target(os: "windows")
+@c_fn("bb_posix_mutex_unlock")
+pub fn posix_mutex_unlock(handle: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { posix(mutex_leave(handle)) } } }
+
+@target(os: "windows")
+@c_fn("bb_posix_cond_init")
+pub fn posix_cond_init(out: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { posix(cond_make(out)) } } }
+
+@target(os: "windows")
+@c_fn("bb_posix_cond_destroy")
+pub fn posix_cond_destroy(cond: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { posix(cond_end(cond)) } } }
+
+@target(os: "windows")
+@c_fn("bb_posix_cond_wait")
+pub fn posix_cond_wait(cond: u64, mutex: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { posix(cond_sleep(cond, mutex, FOREVER)) } }
+}
+
+/// `until` is a time of day.
+@target(os: "windows")
+@c_fn("bb_posix_cond_timedwait")
+pub fn posix_cond_timedwait(cond: u64, mutex: u64, until: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let .Some(rest) = time_left(until) else { return 22 }
+        posix(cond_sleep(cond, mutex, rest))
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_posix_cond_signal")
+pub fn posix_cond_signal(cond: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { posix(cond_tell(cond, false)) } } }
+
+@target(os: "windows")
+@c_fn("bb_posix_cond_broadcast")
+pub fn posix_cond_broadcast(cond: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { posix(cond_tell(cond, true)) } } }
+
+@target(os: "windows")
+@c_fn("bb_mutex_report")
+pub fn mutex_report() {
+    provide { std.Unsafe } { provide { guest.Os } {
+        guest.say("Runtime: mutexes created=${guest.r64(MUTEX_CREATED)}, locks=${pool_sum(MUTEX, M_LOCKS)}, unlocks=${pool_sum(MUTEX, M_UNLOCKS)}")
+        guest.say("Runtime: condition variables created=${guest.r64(COND_CREATED)}, waits=${pool_sum(COND, C_WAITS)}, wakeups=${pool_sum(COND, C_WAKEUPS)}")
+    } }
+}
+
+@target(os: "windows")
+pub shareable extern service MutexOwn {
+    @c_symbol("bb_mutexattr_init") fn attr_init() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_mutexattr_settype") fn attr_settype() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_mutexattr_destroy") fn attr_destroy() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_mutexattr_setprotocol") fn attr_setprotocol() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_mutex_init") fn init() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_mutex_destroy") fn destroy() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_mutex_lock") fn lock() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_mutex_trylock") fn trylock() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_mutex_timedlock") fn timedlock() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_mutex_unlock") fn unlock() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_cond_init") fn cond_init() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_cond_destroy") fn cond_destroy() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_cond_wait") fn cond_wait() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_cond_timedwait") fn cond_timedwait() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_cond_signal") fn cond_signal() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_cond_broadcast") fn cond_broadcast() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_mutexattr_init") fn posix_attr_init() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_mutexattr_settype") fn posix_attr_settype() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_mutexattr_destroy") fn posix_attr_destroy() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_mutex_init") fn posix_init() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_mutex_destroy") fn posix_destroy() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_mutex_lock") fn posix_lock() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_mutex_trylock") fn posix_trylock() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_mutex_unlock") fn posix_unlock() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_cond_init") fn posix_cond_init() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_cond_destroy") fn posix_cond_destroy() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_cond_wait") fn posix_cond_wait() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_cond_timedwait") fn posix_cond_timedwait() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_cond_signal") fn posix_cond_signal() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_posix_cond_broadcast") fn posix_cond_broadcast() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_mutex_report") fn report() -> std.ffi.CFn<u64>;
+}
+
+pub fn mutex_imports() -> Vec<guest.Import> needs { MutexOwn } {
+    [
+        guest.Import { name: "F8bUHwAG284#p#J", sig: "i", at: MutexOwn.attr_init().raw() }
+        guest.Import { name: "iMp8QpE+XO4#p#J", sig: "ii", at: MutexOwn.attr_settype().raw() }
+        guest.Import { name: "smWEktiyyG0#p#J", sig: "i", at: MutexOwn.attr_destroy().raw() }
+        guest.Import { name: "1FGvU0i9saQ#p#J", sig: "ii", at: MutexOwn.attr_setprotocol().raw() }
+        guest.Import { name: "cmo1RIYva9o#p#J", sig: "ii", at: MutexOwn.init().raw() }
+        guest.Import { name: "2Of0f+3mhhE#p#J", sig: "i", at: MutexOwn.destroy().raw() }
+        guest.Import { name: "9UK1vLZQft4#p#J", sig: "i", at: MutexOwn.lock().raw() }
+        guest.Import { name: "upoVrzMHFeE#p#J", sig: "i", at: MutexOwn.trylock().raw() }
+        guest.Import { name: "IafI2PxcPnQ#p#J", sig: "ii", at: MutexOwn.timedlock().raw() }
+        guest.Import { name: "tn3VlD0hG60#p#J", sig: "i", at: MutexOwn.unlock().raw() }
+        guest.Import { name: "2Tb92quprl0#p#J", sig: "i", at: MutexOwn.cond_init().raw() }
+        guest.Import { name: "g+PZd2hiacg#p#J", sig: "i", at: MutexOwn.cond_destroy().raw() }
+        guest.Import { name: "WKAXJ4XBPQ4#p#J", sig: "ii", at: MutexOwn.cond_wait().raw() }
+        guest.Import { name: "BmMjYxmew1w#p#J", sig: "iii", at: MutexOwn.cond_timedwait().raw() }
+        guest.Import { name: "kDh-NfxgMtE#p#J", sig: "i", at: MutexOwn.cond_signal().raw() }
+        guest.Import { name: "JGgj7Uvrl+A#p#J", sig: "i", at: MutexOwn.cond_broadcast().raw() }
+        guest.Import { name: "dQHWEsJtoE4#I#J", sig: "i", at: MutexOwn.posix_attr_init().raw() }
+        guest.Import { name: "mDmgMOGVUqg#I#J", sig: "ii", at: MutexOwn.posix_attr_settype().raw() }
+        guest.Import { name: "HF7lK46xzjY#I#J", sig: "i", at: MutexOwn.posix_attr_destroy().raw() }
+        guest.Import { name: "ttHNfU+qDBU#I#J", sig: "ii", at: MutexOwn.posix_init().raw() }
+        guest.Import { name: "ltCfaGr2JGE#I#J", sig: "i", at: MutexOwn.posix_destroy().raw() }
+        guest.Import { name: "7H0iTOciTLo#I#J", sig: "i", at: MutexOwn.posix_lock().raw() }
+        guest.Import { name: "K-jXhbt2gn4#I#J", sig: "i", at: MutexOwn.posix_trylock().raw() }
+        guest.Import { name: "2Z+PpY6CaJg#I#J", sig: "i", at: MutexOwn.posix_unlock().raw() }
+        guest.Import { name: "0TyVk4MSLt0#I#J", sig: "i", at: MutexOwn.posix_cond_init().raw() }
+        guest.Import { name: "RXXqi4CtF8w#I#J", sig: "i", at: MutexOwn.posix_cond_destroy().raw() }
+        guest.Import { name: "Op8TBGY5KHg#I#J", sig: "ii", at: MutexOwn.posix_cond_wait().raw() }
+        guest.Import { name: "27bAgiJmOh0#I#J", sig: "iii", at: MutexOwn.posix_cond_timedwait().raw() }
+        guest.Import { name: "2MOy+rUfuhQ#I#J", sig: "i", at: MutexOwn.posix_cond_signal().raw() }
+        guest.Import { name: "mkx2fVhNMsg#I#J", sig: "i", at: MutexOwn.posix_cond_broadcast().raw() }
+    ]
+}
+
+pub fn mutex_ports() -> Vec<guest.Port> needs { MutexOwn } {
+    [guest.Port { name: "runtime_mutex_report", at: MutexOwn.report().raw() }]
+}

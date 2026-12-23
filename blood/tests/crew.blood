@@ -1,0 +1,162 @@
+/// Threads for tests of locks: they call the game's functions as the game's threads do.
+namespace tests
+
+@target(os: "windows")
+pub shareable extern service Crew {
+    @c_symbol("bb_tests_member") fn member() -> std.ffi.CFn<u64>;
+}
+
+// What a thread is given: what to do, with which handles, how often. `J_F` are the game's functions.
+const J_JOB: u64 = 0
+const J_ENTER: u64 = 8
+const J_THREAD: u64 = 16
+const J_A: u64 = 24
+const J_B: u64 = 32
+const J_N: u64 = 40
+/// Words all threads of a scenario use.
+const J_SHARED: u64 = 48
+/// Calls that failed, unless the job says otherwise.
+const J_RESULT: u64 = 56
+const J_F: u64 = 64
+const J_BYTES: u64 = 128
+
+// Jobs. The number after a function is its place in `J_F`.
+/// Runs machine code 0 with the arguments (N, A, 1, 2, SHARED).
+const JOB_LOOP: u64 = 1
+/// One call of 0 with (A, B). The result is what it returns.
+const JOB_CALL: u64 = 2
+/// N times: lock 0, wait 1 until there is work, take one, unlock 2.
+const JOB_TAKE: u64 = 3
+/// N times: lock 0, put one, signal 1, unlock 2.
+const JOB_PUT: u64 = 4
+/// N times: waits 1 for its turn under lock 0, hands over to the other with broadcast 3, unlocks 2.
+const JOB_TURNS: u64 = 5
+/// N times: read-lock 0 (A, B), two words must be equal, unlock 1.
+const JOB_READ: u64 = 6
+/// N times: write-lock 0 (A, B), both words count, unlock 1.
+const JOB_WRITE: u64 = 7
+/// Lock 0, counts itself in, waits 1 until the word at SHARED + 8 is set, unlocks 2.
+const JOB_GATE: u64 = 8
+
+/// Machine code in the game's convention. `pairs(n, handle, enter, leave, counter)`: n times enter, add 1 to
+/// the counter, leave. The addition is not atomic: the counter is right only if the lock works.
+/// `calls(n, f, a, b, c)`: n times f(a, b, c).
+@derive(Copy)
+pub struct Loops { pub pairs: u64, pub calls: u64 }
+
+pub fn loops() -> Loops needs { Os, std.Unsafe } {
+    let at = guest.Kernel.alloc(0, 0x1000, 0x3000, 0x40)
+    guest.put_bytes(at, b"\x53\x41\x54\x41\x55\x41\x56\x41\x57\x48\x89\xfb\x49\x89\xf4\x49\x89\xd5\x49\x89\xce\x4d\x89\xc7\x4c\x89\xe7\x41\xff\xd5\x49\x8b\x07\x48\xff\xc0\x49\x89\x07\x4c\x89\xe7\x41\xff\xd6\x48\xff\xcb\x75\xe6\x41\x5f\x41\x5e\x41\x5d\x41\x5c\x5b\xc3")
+    guest.put_bytes(at + 128, b"\x53\x41\x54\x41\x55\x41\x56\x41\x57\x48\x89\xfb\x49\x89\xf4\x49\x89\xd5\x49\x89\xce\x4d\x89\xc7\x4c\x89\xef\x4c\x89\xf6\x4c\x89\xfa\x41\xff\xd4\x48\xff\xcb\x75\xef\x41\x5f\x41\x5e\x41\x5d\x41\x5c\x5b\xc3")
+    Loops { pairs: at, calls: at + 128 }
+}
+
+/// A thread's work, not started yet.
+pub fn Side.job(s: Side, what: u64, a: u64, b: u64, n: u64, shared: u64, functions: [u64]) -> u64 needs { Os, std.Unsafe } {
+    let j = guest.Kernel.calloc(1, J_BYTES)
+    guest.w64(j + J_JOB, what)
+    guest.w64(j + J_ENTER, s.enter)
+    guest.w64(j + J_A, a)
+    guest.w64(j + J_B, b)
+    guest.w64(j + J_N, n)
+    guest.w64(j + J_SHARED, shared)
+    for i in 0..functions.len() { guest.w64(j + J_F + i * 8, functions[i]) }
+    j
+}
+
+pub fn start(jobs: [u64]) needs { Os, std.Unsafe } {
+    for j in jobs { guest.w64(j + J_THREAD, bridge.Win.thread(0, 0, Crew.member(), j, 0, 0)) }
+}
+
+/// Waits for them and returns their results, added up.
+pub fn finish(jobs: [u64]) -> u64 needs { Os, std.Unsafe } {
+    let sum: u64 = 0
+    for j in jobs {
+        if bridge.Win.wait(guest.r64(j + J_THREAD), 60_000) != 0 { guest.halt("a thread hangs in job ${guest.r64(j + J_JOB)}") }
+        let _ = bridge.Win.close(guest.r64(j + J_THREAD))
+        sum += guest.r64(j + J_RESULT)
+        guest.Kernel.free(j)
+    }
+    sum
+}
+
+pub fn work(jobs: [u64]) -> u64 needs { Os, std.Unsafe } { start(jobs); finish(jobs) }
+
+/// Calls function `f` of the job. Results are 32 bits.
+priv fn does(j: u64, f: u64, a: u64, b: u64) -> u64 needs { Ref, std.Unsafe } {
+    let regs: [u64; 11] = [0u64; 11]
+    regs[0] = a
+    regs[1] = b
+    Ref.enter(guest.r64(j + J_ENTER), guest.r64(j + J_F + f * 8), mut regs[0..11]) & 0xffff_ffff
+}
+
+priv fn bad(j: u64, result: u64) needs { std.Unsafe } { if result != 0 { guest.w64(j + J_RESULT, guest.r64(j + J_RESULT) + 1) } }
+
+@target(os: "windows")
+@c_fn("bb_tests_member")
+pub fn member(j: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, Ref } {
+        let a = guest.r64(j + J_A)
+        let b = guest.r64(j + J_B)
+        let n = guest.r64(j + J_N)
+        let shared = guest.r64(j + J_SHARED)
+        match guest.r64(j + J_JOB) {
+            1 => {
+                let regs: [u64; 11] = [0u64; 11]
+                regs[0] = n
+                regs[1] = a
+                regs[2] = guest.r64(j + J_F + 8)
+                regs[3] = guest.r64(j + J_F + 16)
+                regs[4] = shared
+                let _ = Ref.enter(guest.r64(j + J_ENTER), guest.r64(j + J_F), mut regs[0..11])
+            },
+            2 => guest.w64(j + J_RESULT, does(j, 0, a, b)),
+            3 => for _ in 0..n {
+                bad(j, does(j, 0, a, 0))
+                while guest.load64(shared) == 0 { bad(j, does(j, 1, b, a)) }
+                guest.w64(shared, guest.r64(shared) - 1)
+                guest.w64(shared + 8, guest.r64(shared + 8) + 1)
+                bad(j, does(j, 2, a, 0))
+            },
+            4 => for _ in 0..n {
+                bad(j, does(j, 0, a, 0))
+                guest.w64(shared, guest.r64(shared) + 1)
+                bad(j, does(j, 1, b, 0))
+                bad(j, does(j, 2, a, 0))
+            },
+            5 => for i in 0..n {
+                bad(j, does(j, 0, a, 0))
+                // Its turns are the odd or the even ones: whether `J_F + 32` is 0 or 1.
+                while guest.load64(shared) % 2 != guest.r64(j + J_F + 32) { bad(j, does(j, 1, b, a)) }
+                guest.w64(shared, guest.r64(shared) + 1)
+                bad(j, does(j, 3, b, 0))
+                bad(j, does(j, 2, a, 0))
+            },
+            6 => for _ in 0..n {
+                bad(j, does(j, 0, a, b))
+                if guest.load64(shared) != guest.load64(shared + 8) { bad(j, 1) }
+                bad(j, does(j, 1, a, 0))
+            },
+            7 => for _ in 0..n {
+                bad(j, does(j, 0, a, b))
+                guest.w64(shared, guest.r64(shared) + 1)
+                guest.pause()
+                guest.w64(shared + 8, guest.r64(shared + 8) + 1)
+                bad(j, does(j, 1, a, 0))
+            },
+            _ => {
+                bad(j, does(j, 0, a, 0))
+                guest.w64(shared, guest.r64(shared) + 1)
+                while guest.load64(shared + 8) == 0 { bad(j, does(j, 1, b, a)) }
+                bad(j, does(j, 2, a, 0))
+            },
+        }
+        0
+    } }
+}
+
+/// Waits until the word at `at` is `value`: for threads that are on their way into a wait.
+pub fn until(at: u64, value: u64) needs { Os, std.Unsafe } {
+    while guest.load64(at) != value { guest.Kernel.sleep(1) }
+    guest.Kernel.sleep(20)
+}

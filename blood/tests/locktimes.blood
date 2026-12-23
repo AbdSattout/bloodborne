@@ -1,0 +1,93 @@
+/// `locktimes`: nanoseconds per call of the locks and the clock, from the game's side. Compares nothing.
+namespace tests
+
+/// The best of several runs, in tenths of a nanosecond per round.
+fn Side.per_round(s: Side, code: Loops, handle: u64, enter: str, leave: str, n: u64) -> u64 needs { Os, std.Unsafe } {
+    let room = guest.Kernel.calloc(1, 8)
+    let best: u64 = 0xffff_ffff_ffff
+    for _ in 0..400 {
+        let from = runtime.now_ns()
+        let _ = s.call_at(code.pairs, [n, handle, s.find(enter), s.find(leave), room])
+        best = std.num.min(best, runtime.now_ns() - from)
+    }
+    guest.Kernel.free(room)
+    best * 10 / n
+}
+
+fn Side.per_call(s: Side, code: Loops, f: str, a: u64, b: u64, c: u64, n: u64) -> u64 needs { Os, std.Unsafe } {
+    let best: u64 = 0xffff_ffff_ffff
+    for _ in 0..400 {
+        let from = runtime.now_ns()
+        let _ = s.call_at(code.calls, [n, s.find(f), a, b, c])
+        best = std.num.min(best, runtime.now_ns() - from)
+    }
+    best * 10 / n
+}
+
+fn Side.tell(s: Side, what: str, tenths: u64) needs { guest.Sys } {
+    guest.say("  ${if s.blood { "Blood" } else { "C    " }} $what: ${tenths / 10}.${tenths % 10} ns")
+}
+
+/// `n` threads that do nothing else: time for all rounds of all of them. The middle one of 7 runs.
+fn Side.crowd(s: Side, code: Loops, handle: u64, enter: str, leave: str, threads: u64, n: u64) -> u64 needs { Os, std.Unsafe } {
+    let shared = guest.Kernel.calloc(16, 8)
+    let runs: Vec<u64> = []
+    for _ in 0..7 {
+        let jobs = [s.job(JOB_LOOP, handle, 0, n, shared, [code.pairs, s.find(enter), s.find(leave)]) for _ in 0..threads]
+        let from = runtime.now_ns()
+        let _ = work(jobs)
+        runs.push(runtime.now_ns() - from)
+    }
+    guest.Kernel.free(shared)
+    runs.sort()
+    runs[3] * 10 / (n * threads)
+}
+
+pub fn locktimes(mut s: Side) needs { Os, std.Unsafe } {
+    let code = loops()
+    let room = guest.Kernel.calloc(64, 8)
+    let m = room
+    let r = room + 8
+    let c = room + 16
+    let attr = room + 24
+    let l = room + 32
+    let shared = room + 128
+    // Short runs, many times: some of them nothing else disturbs.
+    let n: u64 = 20_000
+    let _ = s.call(ATTR_INIT, [attr])
+    let _ = s.call(ATTR_TYPE, [attr, 2])
+    let _ = s.call(MUTEX_INIT, [r, attr, 0])
+    s.tell("mutex lock + unlock", s.per_round(code, m, MUTEX_LOCK, MUTEX_UNLOCK, n))
+    s.tell("posix lock + unlock", s.per_round(code, m, POSIX_MUTEX_LOCK, POSIX_MUTEX_UNLOCK, n))
+    s.tell("trylock + unlock", s.per_round(code, m, MUTEX_TRYLOCK, MUTEX_UNLOCK, n))
+    s.tell("recursive mutex, first lock + unlock", s.per_round(code, r, MUTEX_LOCK, MUTEX_UNLOCK, n))
+    let _ = s.call(MUTEX_LOCK, [r])
+    s.tell("recursive mutex, second lock + unlock", s.per_round(code, r, MUTEX_LOCK, MUTEX_UNLOCK, n))
+    let _ = s.call(MUTEX_UNLOCK, [r])
+    s.tell("rdlock + unlock", s.per_round(code, l, RW_READ, RW_UNLOCK, n))
+    s.tell("wrlock + unlock", s.per_round(code, l, RW_WRITE, RW_UNLOCK, n))
+    let _ = s.call(RW_READ, [l])
+    s.tell("rdlock again + unlock", s.per_round(code, l, RW_READ, RW_UNLOCK, n))
+    let _ = s.call(RW_UNLOCK, [l])
+    s.tell("cond signal, nobody waits", s.per_call(code, COND_SIGNAL, c, 0, 0, n))
+    s.tell("cond broadcast, nobody waits", s.per_call(code, COND_BROADCAST, c, 0, 0, n))
+    s.tell("gettimeofday", s.per_call(code, TIMEOFDAY, room + 64, 0, 0, n))
+    for threads in [2u64, 4, 8] {
+        s.tell("$threads threads, one mutex", s.crowd(code, m, MUTEX_LOCK, MUTEX_UNLOCK, threads, 200_000))
+        s.tell("$threads threads, one rwlock, reading", s.crowd(code, l, RW_READ, RW_UNLOCK, threads, 200_000))
+        s.tell("$threads threads, one rwlock, writing", s.crowd(code, l, RW_WRITE, RW_UNLOCK, threads, 200_000))
+    }
+    // Two threads hand a turn to each other: a signal, a wait and the way back.
+    let best: u64 = 0xffff_ffff_ffff
+    for _ in 0..7 {
+        guest.w64(shared, 0)
+        let turns = [s.job(JOB_TURNS, m, c, 20_000, shared, [s.find(MUTEX_LOCK), s.find(COND_WAIT), s.find(MUTEX_UNLOCK), s.find(COND_SIGNAL), who]) for who in 0..2]
+        let from = runtime.now_ns()
+        let _ = work(turns)
+        best = std.num.min(best, runtime.now_ns() - from)
+    }
+    s.tell("signal + wait, from thread to thread", best * 10 / 40_000)
+    let _ = s.host("runtime_mutex_report", [])
+    let _ = s.host("runtime_rwlock_report", [])
+    s.note("measured")
+}

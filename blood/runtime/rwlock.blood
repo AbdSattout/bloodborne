@@ -1,0 +1,299 @@
+/// Reader-writer locks: handles to records with a Windows lock. Each thread keeps a list of the locks it
+/// holds, for the errors, and because a thread that reads a lock may read it again even while a writer waits.
+/// Replaces src/runtime_rwlock.c.
+namespace runtime
+
+const RWLOCK: u64 = guest.V_RWLOCK
+/// The thread-local slot with the thread's list: a TLS slot, the fastest to read. The FLS slot has the same,
+/// for its callback when the thread ends.
+const RW_SLOT: u64 = guest.V_RWLOCK + 8
+const RW_END: u64 = guest.V_RWLOCK + 12
+const RW_CREATED: u64 = guest.V_RWLOCK + 0x100
+const RW_READS: u64 = guest.V_RWLOCK + 0x140
+const RW_WRITES: u64 = guest.V_RWLOCK + 0x148
+const RW_UNLOCKS: u64 = guest.V_RWLOCK + 0x150
+
+// A lock. The Windows lock is first.
+/// 1 from init to destroy. Changes only while the Windows lock is held.
+const R_LIVE: u64 = 8
+
+// A thread's list: how many it holds and has room for, what it has not yet added to the totals, the locks.
+const T_COUNT: u64 = 0
+const T_ROOM: u64 = 8
+const T_READS: u64 = 16
+const T_WRITES: u64 = 24
+const T_UNLOCKS: u64 = 32
+const T_HELD: u64 = 64
+// A lock it holds: reading it so many times, or 0 when writing.
+const H_LOCK: u64 = 0
+const H_READERS: u64 = 8
+const H_BYTES: u64 = 16
+
+/// What the game's handle holds after the end. 0 is a lock before its first use.
+const RW_GONE: u64 = 1
+
+/// Totals are written every 256th time, so that threads do not fight over them.
+@inline priv fn count_far(at: u64, total: u64) needs { guest.Sys } {
+    let n = guest.r64(at) + 1
+    if n == 256 { let _ = guest.add64(total, 256); n = 0 }
+    guest.w64(at, n)
+}
+
+/// The caller holds the pool's lock.
+priv fn rw_new() -> u64 needs { guest.Sys, RwlockOwn } {
+    if guest.r64(RW_CREATED) == 0 {
+        let slot = guest.Kernel.tls_new()
+        let end = guest.Kernel.fls_new(RwlockOwn.thread_end().raw())
+        if slot == 0xffff_ffff || end == 0xffff_ffff { return 0 }
+        guest.w32(RW_SLOT, slot)
+        guest.w32(RW_END, end)
+    }
+    let r = pool_take(RWLOCK)
+    if r != 0 { guest.w32(r + R_LIVE, 1); count(RW_CREATED) }
+    r
+}
+
+/// The lock behind a handle if it is one. A handle that was never initialized gets one now.
+@inline priv fn rw_at(handle: u64) -> u64 needs { guest.Sys, RwlockOwn } {
+    let r = guest.r64(handle)
+    if r == 0 { r = rw_first(handle) }
+    if rw_live(r) { r } else { 0 }
+}
+
+@inline priv fn rw_live(r: u64) -> bool needs { std.Unsafe } { pooled(RWLOCK, r) && r % 64 == 0 && guest.r32(r + R_LIVE) != 0 }
+
+@cold priv fn rw_first(handle: u64) -> u64 needs { guest.Sys, RwlockOwn } {
+    guest.Kernel.lock(RWLOCK + P_LOCK)
+    defer guest.Kernel.unlock(RWLOCK + P_LOCK)
+    let r = guest.r64(handle)
+    if r == 0 {
+        r = rw_new()
+        if r != 0 { guest.store64(handle, r) }
+    }
+    r
+}
+
+/// The calling thread's list. There is a slot once there is a lock.
+@inline priv fn rw_thread() -> u64 needs { guest.Sys } {
+    let t = guest.Kernel.tls_get(guest.r32(RW_SLOT))
+    if t != 0 { t } else { rw_list(0) }
+}
+
+/// A list with room for twice as many locks as `old`, which it replaces. 0 when there is no memory.
+@inline(never) priv fn rw_list(old: u64) -> u64 needs { guest.Sys } {
+    let room = if old == 0 { 8 } else { guest.r64(old + T_ROOM) * 2 }
+    let t = guest.Kernel.calloc(1, T_HELD + room * H_BYTES)
+    if t == 0 { return 0 }
+    if old != 0 { let _ = guest.Kernel.copy(t, old, T_HELD + guest.r64(old + T_COUNT) * H_BYTES) }
+    guest.w64(t + T_ROOM, room)
+    let _ = guest.Kernel.tls_set(guest.r32(RW_SLOT), t)
+    let _ = guest.Kernel.fls_set(guest.r32(RW_END), t)
+    guest.Kernel.free(old)
+    t
+}
+
+/// Where the thread's list has `r`, or 0.
+@inline priv fn rw_held(t: u64, r: u64) -> u64 needs { std.Unsafe } {
+    let h = t + T_HELD
+    let end = h + guest.r64(t + T_COUNT) * H_BYTES
+    while h < end { if guest.r64(h + H_LOCK) == r { return h }; h += H_BYTES }
+    0
+}
+
+priv enum Patience { Forever, None, Until { at: u64 } }
+
+@inline priv fn rw_grab(r: u64, writer: bool) -> bool needs { guest.Kernel } {
+    (if writer { guest.Kernel.try_lock(r) } else { guest.Kernel.try_lock_shared(r) }) != 0
+}
+
+@inline priv fn rw_drop(r: u64, writer: bool) needs { guest.Kernel } {
+    if writer { guest.Kernel.unlock(r) } else { guest.Kernel.unlock_shared(r) }
+}
+
+@inline priv fn rw_enter(handle: u64, writer: bool, patience: Patience) -> u32 needs { guest.Sys, RwlockOwn } {
+    if handle == 0 { return kernel_error(22) }
+    let r = rw_at(handle)
+    if r == 0 { return kernel_error(22) }
+    let t = rw_thread()
+    if t == 0 { return kernel_error(12) }
+    let h = rw_held(t, r)
+    if h != 0 {
+        let readers = guest.r64(h + H_READERS)
+        if writer || readers == 0 { return kernel_error(if patience is .None { 16 } else { 11 }) }
+        guest.w64(h + H_READERS, readers + 1)
+        count_far(t + T_READS, RW_READS)
+        return 0
+    }
+    if guest.r64(t + T_COUNT) == guest.r64(t + T_ROOM) {
+        t = rw_list(t)
+        if t == 0 { return kernel_error(12) }
+    }
+    match patience {
+        .Forever => if writer { guest.Kernel.lock(r) } else { guest.Kernel.lock_shared(r) },
+        .None => if !rw_grab(r, writer) { return kernel_error(16) },
+        .Until { at } => if !rw_grab(r, writer) {
+            let error = rw_until(r, writer, at)
+            if error != 0 { return kernel_error(error) }
+        },
+    }
+    // Destroyed while this thread was on its way.
+    if guest.r32(r + R_LIVE) == 0 { rw_drop(r, writer); return kernel_error(22) }
+    let n = guest.r64(t + T_COUNT)
+    guest.w64(t + T_HELD + n * H_BYTES + H_LOCK, r)
+    guest.w64(t + T_HELD + n * H_BYTES + H_READERS, if writer { 0 } else { 1 })
+    guest.w64(t + T_COUNT, n + 1)
+    if writer { count_far(t + T_WRITES, RW_WRITES) } else { count_far(t + T_READS, RW_READS) }
+    0
+}
+
+/// Tries until the time in the `timespec` at `at`: Windows' lock has no such wait. Yields first, then naps.
+@inline(never) priv fn rw_until(r: u64, writer: bool, at: u64) -> u32 needs { guest.Sys } {
+    let tries: u64 = 0
+    while !rw_grab(r, writer) {
+        let .Some(rest) = time_left(at) else { return 22 }
+        if rest == 0 { return 60 }
+        if tries < 64 { let _ = guest.Kernel.yield() } else { guest.Kernel.sleep(1) }
+        tries += 1
+    }
+    0
+}
+
+@inline priv fn rw_leave(handle: u64) -> u32 needs { guest.Sys } {
+    if handle == 0 { return kernel_error(22) }
+    let r = guest.r64(handle)
+    if !pooled(RWLOCK, r) { return kernel_error(22) }
+    let t = rw_thread()
+    let h = if t == 0 { 0 } else { rw_held(t, r) }
+    if h == 0 { return kernel_error(if rw_live(r) { 1 } else { 22 }) }
+    count_far(t + T_UNLOCKS, RW_UNLOCKS)
+    let readers = guest.r64(h + H_READERS)
+    if readers > 1 { guest.w64(h + H_READERS, readers - 1); return 0 }
+    rw_drop(r, readers == 0)
+    let n = guest.r64(t + T_COUNT) - 1
+    guest.w64(t + T_COUNT, n)
+    let last = t + T_HELD + n * H_BYTES
+    guest.w64(h + H_LOCK, guest.r64(last + H_LOCK))
+    guest.w64(h + H_READERS, guest.r64(last + H_READERS))
+    0
+}
+
+@target(os: "windows")
+@c_fn("bb_rwlock_init")
+pub fn rwlock_init(out: u64, attr: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, RwlockOwn } {
+        if out == 0 || (attr != 0 && guest.r64(attr) == 0) { return kernel_error(22) }
+        if attr != 0 { guest.halt("non-default PS4 rwlock attributes are not implemented") }
+        guest.Kernel.lock(RWLOCK + P_LOCK)
+        let r = rw_new()
+        guest.Kernel.unlock(RWLOCK + P_LOCK)
+        if r == 0 { return kernel_error(12) }
+        guest.w64(out, r)
+        0
+    } }
+}
+
+/// Only a lock nobody holds is destroyed.
+@target(os: "windows")
+@c_fn("bb_rwlock_destroy")
+pub fn rwlock_destroy(handle: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if handle == 0 { return kernel_error(22) }
+        guest.Kernel.lock(RWLOCK + P_LOCK)
+        defer guest.Kernel.unlock(RWLOCK + P_LOCK)
+        let r = guest.r64(handle)
+        if r == 0 { return 0 }
+        if !rw_live(r) { return kernel_error(22) }
+        if guest.Kernel.try_lock(r) == 0 { return kernel_error(16) }
+        guest.w32(r + R_LIVE, 0)
+        guest.Kernel.unlock(r)
+        pool_give(RWLOCK, r)
+        guest.w64(handle, RW_GONE)
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_rwlock_rdlock")
+pub fn rwlock_rdlock(handle: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, RwlockOwn } { rw_enter(handle, false, .Forever) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_rwlock_wrlock")
+pub fn rwlock_wrlock(handle: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, RwlockOwn } { rw_enter(handle, true, .Forever) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_rwlock_tryrdlock")
+pub fn rwlock_tryrdlock(handle: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, RwlockOwn } { rw_enter(handle, false, .None) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_rwlock_trywrlock")
+pub fn rwlock_trywrlock(handle: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, RwlockOwn } { rw_enter(handle, true, .None) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_rwlock_timedrdlock")
+pub fn rwlock_timedrdlock(handle: u64, until: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, RwlockOwn } { rw_enter(handle, false, .Until { at: until }) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_rwlock_timedwrlock")
+pub fn rwlock_timedwrlock(handle: u64, until: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, RwlockOwn } { rw_enter(handle, true, .Until { at: until }) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_rwlock_unlock")
+pub fn rwlock_unlock(handle: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { rw_leave(handle) } } }
+
+/// Windows calls it with the thread's list when a thread ends.
+@target(os: "windows")
+@c_fn("bb_rwlock_thread_end", signal_safe: true)
+pub fn rwlock_thread_end(list: u64) needs { guest.Kernel } { guest.Kernel.free(list) }
+
+@target(os: "windows")
+@c_fn("bb_rwlock_report")
+pub fn rwlock_report() {
+    provide { std.Unsafe } { provide { guest.Os } {
+        guest.say("Runtime: rwlocks created=${guest.r64(RW_CREATED)}, reads=${guest.r64(RW_READS)}, writes=${guest.r64(RW_WRITES)}, unlocks=${guest.r64(RW_UNLOCKS)}")
+    } }
+}
+
+@target(os: "windows")
+pub shareable extern service RwlockOwn {
+    @c_symbol("bb_rwlock_init") fn init() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rwlock_destroy") fn destroy() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rwlock_rdlock") fn rdlock() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rwlock_wrlock") fn wrlock() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rwlock_tryrdlock") fn tryrdlock() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rwlock_trywrlock") fn trywrlock() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rwlock_timedrdlock") fn timedrdlock() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rwlock_timedwrlock") fn timedwrlock() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rwlock_unlock") fn unlock() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rwlock_thread_end") fn thread_end() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rwlock_report") fn report() -> std.ffi.CFn<u64>;
+}
+
+pub fn rwlock_imports() -> Vec<guest.Import> needs { RwlockOwn } {
+    [
+        guest.Import { name: "6ULAa0fq4jA#p#J", sig: "ii", at: RwlockOwn.init().raw() }
+        guest.Import { name: "BB+kb08Tl9A#p#J", sig: "i", at: RwlockOwn.destroy().raw() }
+        guest.Import { name: "Ox9i0c7L5w0#p#J", sig: "i", at: RwlockOwn.rdlock().raw() }
+        guest.Import { name: "mqdNorrB+gI#p#J", sig: "i", at: RwlockOwn.wrlock().raw() }
+        guest.Import { name: "XD3mDeybCnk#p#J", sig: "i", at: RwlockOwn.tryrdlock().raw() }
+        guest.Import { name: "bIHoZCTomsI#p#J", sig: "i", at: RwlockOwn.trywrlock().raw() }
+        guest.Import { name: "iPtZRWICjrM#p#J", sig: "ii", at: RwlockOwn.timedrdlock().raw() }
+        guest.Import { name: "adh--6nIqTk#p#J", sig: "ii", at: RwlockOwn.timedwrlock().raw() }
+        guest.Import { name: "+L98PIbGttk#p#J", sig: "i", at: RwlockOwn.unlock().raw() }
+    ]
+}
+
+pub fn rwlock_ports() -> Vec<guest.Port> needs { RwlockOwn } {
+    [guest.Port { name: "runtime_rwlock_report", at: RwlockOwn.report().raw() }]
+}

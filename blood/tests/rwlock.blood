@@ -1,0 +1,134 @@
+/// Reader-writer locks: results of calls with good and bad arguments, then readers against writers.
+namespace tests
+
+const RW_INIT: str = "6ULAa0fq4jA#p#J"
+const RW_DESTROY: str = "BB+kb08Tl9A#p#J"
+const RW_READ: str = "Ox9i0c7L5w0#p#J"
+const RW_WRITE: str = "mqdNorrB+gI#p#J"
+const RW_TRYREAD: str = "XD3mDeybCnk#p#J"
+const RW_TRYWRITE: str = "bIHoZCTomsI#p#J"
+const RW_TIMEDREAD: str = "iPtZRWICjrM#p#J"
+const RW_TIMEDWRITE: str = "adh--6nIqTk#p#J"
+const RW_UNLOCK: str = "+L98PIbGttk#p#J"
+
+pub fn rwlock(mut s: Side) needs { Os, std.Unsafe } {
+    let room = guest.Kernel.calloc(64, 8)
+    let l = room
+    let t = room + 16
+    let shared = room + 64
+    let takes = [RW_READ, RW_WRITE, RW_TRYREAD, RW_TRYWRITE, RW_TIMEDREAD, RW_TIMEDWRITE]
+    guest.w64(t, 1)
+    for f in takes { s.does("null $f", f, [0, t]) }
+    for f in [RW_INIT, RW_DESTROY, RW_UNLOCK] { s.does("null $f", f, [0, 0, 0]) }
+    s.does("empty attr", RW_INIT, [l, room + 8, 0])
+    s.does("destroy static", RW_DESTROY, [l])
+    s.does("unlock static", RW_UNLOCK, [l])
+    s.note("handle is ${guest.r64(l)}")
+    for v in [1u64, 2, 0x12345, 0x7fff_0000_0000] {
+        guest.w64(l, v)
+        for f in takes { s.does("handle $v $f", f, [l, t]) }
+        s.does("handle $v unlock", RW_UNLOCK, [l])
+        s.does("handle $v destroy", RW_DESTROY, [l])
+    }
+    for how in 0..2 {
+        for f in takes {
+            guest.w64(l, 0)
+            if how == 0 { s.does("init", RW_INIT, [l, 0, 0]) }
+            s.note("held by $f")
+            s.does("take", f, [l, t])
+            for g in [RW_TRYREAD, RW_TRYWRITE, RW_TIMEDREAD, RW_TIMEDWRITE, RW_READ, RW_WRITE] {
+                s.does("again $g", g, [l, t])
+            }
+            for g in [RW_TRYREAD, RW_TRYWRITE, RW_TIMEDREAD, RW_TIMEDWRITE] {
+                // A lock another thread gets is left behind by it, so only look where it cannot.
+                let reads = g == RW_TRYREAD || g == RW_TIMEDREAD
+                let shares = f == RW_READ || f == RW_TRYREAD || f == RW_TIMEDREAD
+                if !(reads && shares) { s.elsewhere(g, g, l, t) }
+            }
+            s.elsewhere("timed, no time", RW_TIMEDWRITE, l, 0)
+            s.elsewhere("unlock", RW_UNLOCK, l, 0)
+            s.elsewhere("destroy", RW_DESTROY, l, 0)
+            s.does("destroy", RW_DESTROY, [l])
+            for k in 0..6 { s.does("unlock $k", RW_UNLOCK, [l]) }
+            let old = guest.r64(l)
+            s.does("destroy", RW_DESTROY, [l])
+            s.note("handle is ${guest.r64(l)}")
+            s.does("destroy again", RW_DESTROY, [l])
+            guest.w64(l, old)
+            s.does("take a destroyed one", f, [l, t])
+            s.does("unlock a destroyed one", RW_UNLOCK, [l])
+        }
+    }
+    // Deadlines.
+    guest.w64(l, 0)
+    s.does("write", RW_WRITE, [l])
+    for f in [RW_TIMEDREAD, RW_TIMEDWRITE] {
+        guest.w64(t + 8, 1_000_000_000)
+        s.elsewhere("bad time", f, l, t)
+        guest.w64(t + 8, 0xffff_ffff_ffff_ffff)
+        s.elsewhere("bad time", f, l, t)
+        for ms in [0i64, 3, 50, -50] {
+            time_from_now(t, ms * 1000)
+            let from = runtime.now_ns()
+            s.elsewhere("$ms ms", f, l, t)
+            let took = (runtime.now_ns() - from) / 1_000_000
+            let least = std.num.max(ms, 0).to_u64()
+            s.note("in time: ${took + 1 >= least && took < least + 100}")
+        }
+    }
+    s.does("unlock", RW_UNLOCK, [l])
+    s.does("destroy", RW_DESTROY, [l])
+
+    // A thread may hold many at once, and give them back in any order.
+    let many = guest.Kernel.calloc(3000, 8)
+    let sum: u64 = 0
+    for i in 0..3000 { sum += s.call(if i % 3 == 0 { RW_WRITE } else { RW_READ }, [many + i * 8]) & 0xffff_ffff }
+    s.note("3000 held, errors $sum")
+    s.does("the first again", RW_READ, [many])
+    s.does("the second again", RW_READ, [many + 8])
+    s.does("the second", RW_UNLOCK, [many + 8])
+    for i in 0..3000 { sum += s.call(RW_UNLOCK, [many + (i * 7 % 3000) * 8]) & 0xffff_ffff }
+    for i in 0..3000 { sum += s.call(RW_DESTROY, [many + i * 8]) & 0xffff_ffff }
+    s.note("3000 given back, errors $sum")
+
+    // A reader that reads again while a writer waits must not stop.
+    guest.w64(l, 0)
+    guest.w64(shared, 0)
+    guest.w64(shared + 8, 0)
+    s.does("read", RW_READ, [l])
+    let w = [s.job(JOB_WRITE, l, 0, 1, shared, [s.find(RW_WRITE), s.find(RW_UNLOCK)])]
+    start(w)
+    guest.Kernel.sleep(50)
+    s.does("read again", RW_READ, [l])
+    s.does("unlock", RW_UNLOCK, [l])
+    s.note("the writer waits: ${guest.load64(shared) == 0}")
+    s.does("unlock", RW_UNLOCK, [l])
+    s.note("the writer's errors ${finish(w)}, sum ${guest.r64(shared)}")
+    s.does("destroy", RW_DESTROY, [l])
+
+    // Writers against readers, all three ways to wait.
+    let far = room + 128
+    guest.w64(far, 0xffff_ffff)
+    for f in [[RW_READ, RW_WRITE], [RW_TIMEDREAD, RW_TIMEDWRITE], [RW_READ, RW_TIMEDWRITE]] {
+        guest.w64(l, 0)
+        guest.w64(shared, 0)
+        guest.w64(shared + 8, 0)
+        let jobs: Vec<u64> = []
+        for _ in 0..3 {
+            jobs.push(s.job(JOB_WRITE, l, far, 20_000, shared, [s.find(f[1]), s.find(RW_UNLOCK)]))
+            jobs.push(s.job(JOB_READ, l, far, 20_000, shared, [s.find(f[0]), s.find(RW_UNLOCK)]))
+        }
+        s.note("3 write, 3 read: errors ${work(jobs)}, sums ${guest.r64(shared)} ${guest.r64(shared + 8)}")
+        s.does("destroy", RW_DESTROY, [l])
+    }
+    // Threads that come and go, for what a thread keeps.
+    guest.w64(l, 0)
+    guest.w64(shared, 0)
+    guest.w64(shared + 8, 0)
+    for _ in 0..40 {
+        let jobs = [s.job(JOB_WRITE, l, 0, 50, shared, [s.find(RW_WRITE), s.find(RW_UNLOCK)]) for _ in 0..4]
+        let _ = work(jobs)
+    }
+    s.note("160 threads: sums ${guest.r64(shared)} ${guest.r64(shared + 8)}")
+    s.does("destroy", RW_DESTROY, [l])
+}
