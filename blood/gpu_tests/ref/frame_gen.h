@@ -17,7 +17,7 @@ template <typename... A> u64 Fg(FgCall f, A... a) {
     std::memcpy(static_cast<void *>(&BbSettings::Get()), static_cast<void *>(blood_settings), sizeof(Settings));
     return r;
 }
-bool Set(const char *name) { const char *v = std::getenv(name); return v && *v && *v != '0'; }
+bool EnvSet(const char *name) { const char *v = std::getenv(name); return v && *v && *v != '0'; }
 
 // ---- a device with a second queue that shares with DirectX 12, as an RX 9000's is made: this GPU can do both
 
@@ -71,7 +71,7 @@ bool Import(HMODULE module, const char *name, void *f) {
 
 // ---- more of what is recorded
 
-void VKAPI_CALL OnFromBuffer(VkCommandBuffer cmd, VkBuffer from, VkImage to, VkImageLayout l, u32 n, const VkBufferImageCopy *r) {
+void VKAPI_CALL FgFromBuffer(VkCommandBuffer cmd, VkBuffer from, VkImage to, VkImageLayout l, u32 n, const VkBufferImageCopy *r) {
     static const auto real = Real<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage");
     {
         HOOKED for (u32 i = 0; i < n; ++i)
@@ -95,7 +95,7 @@ void VKAPI_CALL OnToBufferToo(VkCommandBuffer cmd, VkImage from, VkImageLayout l
     OnToBuffer(cmd, from, l, to, n, r);
 }
 // Semaphores that end soon would leave their numbers to others: only the values count.
-VkResult VKAPI_CALL OnSubmit(VkQueue q, u32 n, const VkSubmitInfo *s, VkFence f) {
+VkResult VKAPI_CALL FgSubmit(VkQueue q, u32 n, const VkSubmitInfo *s, VkFence f) {
     static const auto real = Real<PFN_vkQueueSubmit>("vkQueueSubmit");
     {
         HOOKED for (u32 i = 0; i < n; ++i) {
@@ -122,7 +122,7 @@ VkResult VKAPI_CALL OnImageToo(VkDevice d, const VkImageCreateInfo *c, const VkA
     }
     return r;
 }
-VkResult VKAPI_CALL OnMemory(VkDevice d, const VkMemoryAllocateInfo *c, const VkAllocationCallbacks *a, VkDeviceMemory *out) {
+VkResult VKAPI_CALL FgAllocate(VkDevice d, const VkMemoryAllocateInfo *c, const VkAllocationCallbacks *a, VkDeviceMemory *out) {
     static const auto real = Real<PFN_vkAllocateMemory>("vkAllocateMemory");
     HOOKED {
         std::string text = fmt::format("memory {} type {}", c->allocationSize, c->memoryTypeIndex);
@@ -143,9 +143,9 @@ VkResult VKAPI_CALL OnFence(VkDevice d, const VkImportSemaphoreWin32HandleInfoKH
     return real(d, c);
 }
 const Hook fg_hooks[] = {
-    {"vkCmdCopyBufferToImage", PFN_vkVoidFunction(&OnFromBuffer)}, {"vkCmdPipelineBarrier2", PFN_vkVoidFunction(&OnBarrierToo)}, {"vkCmdPipelineBarrier2KHR", PFN_vkVoidFunction(&OnBarrierToo)},
-    {"vkCmdCopyImageToBuffer", PFN_vkVoidFunction(&OnToBufferToo)}, {"vkQueueSubmit", PFN_vkVoidFunction(&OnSubmit)}, {"vkCreateImage", PFN_vkVoidFunction(&OnImageToo)},
-    {"vkAllocateMemory", PFN_vkVoidFunction(&OnMemory)}, {"vkImportSemaphoreWin32HandleKHR", PFN_vkVoidFunction(&OnFence)},
+    {"vkCmdCopyBufferToImage", PFN_vkVoidFunction(&FgFromBuffer)}, {"vkCmdPipelineBarrier2", PFN_vkVoidFunction(&OnBarrierToo)}, {"vkCmdPipelineBarrier2KHR", PFN_vkVoidFunction(&OnBarrierToo)},
+    {"vkCmdCopyImageToBuffer", PFN_vkVoidFunction(&OnToBufferToo)}, {"vkQueueSubmit", PFN_vkVoidFunction(&FgSubmit)}, {"vkCreateImage", PFN_vkVoidFunction(&OnImageToo)},
+    {"vkAllocateMemory", PFN_vkVoidFunction(&FgAllocate)}, {"vkImportSemaphoreWin32HandleKHR", PFN_vkVoidFunction(&OnFence)},
 };
 PFN_vkVoidFunction VKAPI_CALL FgDeviceProc(VkDevice d, const char *name) {
     for (const auto &h : fg_hooks) if (!std::strcmp(h.name, name)) return h.own;
@@ -582,7 +582,7 @@ REF void ref_fg_open(u64 *out, u64 (*blood)(u32, const u64 *), u64 *settings, u6
     HMODULE self;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&ref_fg_open), &self);
     find = reinterpret_cast<decltype(find)>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetProcAddress"));
-    if (Set("BB_TEST_ML")) Import(self, "GetProcAddress", reinterpret_cast<void *>(&OnProc));
+    if (EnvSet("BB_TEST_ML")) Import(self, "GetProcAddress", reinterpret_cast<void *>(&OnProc));
     const auto program = GetModuleHandleW(nullptr);
 #define THEIRS(name, f) Import(program, "ffxVkFsr3_3_1_6FrameGenerationContext" name, reinterpret_cast<void *>(&f))
     THEIRS("Create", FgCreate); THEIRS("Destroy", FgDestroy); THEIRS("GetMemoryUsage", FgMemory); THEIRS("RecordPrepare", FgPrepare); THEIRS("RecordDispatch", FgDispatch); THEIRS("RetireFrame", FgRetire);
@@ -596,9 +596,9 @@ REF void ref_fg_open(u64 *out, u64 (*blood)(u32, const u64 *), u64 *settings, u6
     if (Talk()) std::printf("%s", said.c_str());
     for (const char *d : {"fg_test_cpp", "fg_test_blood"}) { std::filesystem::remove_all(d); std::filesystem::create_directories(d); }
     auto &d = VULKAN_HPP_DEFAULT_DISPATCHER;
-    d.vkCmdCopyBufferToImage = &OnFromBuffer; d.vkCmdPipelineBarrier2 = &OnBarrierToo; d.vkCmdPipelineBarrier2KHR = &OnBarrierToo; d.vkCmdCopyImageToBuffer = &OnToBufferToo; d.vkQueueSubmit = &OnSubmit; d.vkCreateImage = &OnImageToo;
-    d.vkAllocateMemory = &OnMemory; d.vkImportSemaphoreWin32HandleKHR = &OnFence;
-    if (Set("BB_TEST_ML")) {
+    d.vkCmdCopyBufferToImage = &FgFromBuffer; d.vkCmdPipelineBarrier2 = &OnBarrierToo; d.vkCmdPipelineBarrier2KHR = &OnBarrierToo; d.vkCmdCopyImageToBuffer = &OnToBufferToo; d.vkQueueSubmit = &FgSubmit; d.vkCreateImage = &OnImageToo;
+    d.vkAllocateMemory = &FgAllocate; d.vkImportSemaphoreWin32HandleKHR = &OnFence;
+    if (EnvSet("BB_TEST_ML")) {
         instance->native_fsr411_async = true;
         instance->fg401_interop = true;
         instance->present_queue = instance->GetDevice().getQueue(instance->GetGraphicsQueueFamilyIndex(), 1);
@@ -675,7 +675,7 @@ REF u64 ref_fg_start(u64 *checks) {
             for (const bool second : {false, true}) probe(ids.data(), second, true);
         }
         Env("FAKE_FFX", "");
-        if (Set("BB_TEST_DISABLE")) {
+        if (EnvSet("BB_TEST_DISABLE")) {
             if (blood) Fg(DlssOff, "nobody wants it"); else if (dlss) dlss->Disable("nobody wants it");
             state("switched off");
         }
@@ -689,7 +689,7 @@ REF u64 ref_fg_start(u64 *checks) {
 }
 // Null: it needs what is not there.
 REF const char *ref_fg_name(u64 n) {
-    const int has = (Dlss::Get() && Dlss::Get()->Available() ? 1 : 0) | (Set("BB_TEST_ML") ? 2 : 0);
+    const int has = (Dlss::Get() && Dlss::Get()->Available() ? 1 : 0) | (EnvSet("BB_TEST_ML") ? 2 : 0);
     return (gen_cases[n].needs & ~has) ? nullptr : gen_cases[n].name;
 }
 

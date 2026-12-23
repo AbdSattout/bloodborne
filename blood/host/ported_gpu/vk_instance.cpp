@@ -1,5 +1,5 @@
 // CUT video_core/renderer_vulkan/vk_instance.cpp: Instance::~Instance() {
-// (That line only asks for this file's compiler flags, the include folder of FSR's SDK 2.4 among them.)
+// (That line only asks for this file's compiler flags.)
 // video_core/renderer_vulkan/vk_instance.cpp is gpu/device.blood and gpu/device_open.blood now. Left here: the
 // object's C++ members (made and ended by C++), and what Blood asks of C++ libraries (extern "C", for DeviceCpp).
 #include "port_gpu.h"
@@ -9,12 +9,6 @@
 #include <cstring>
 #include <fmt/format.h>
 #include "common/types.h"
-#include "fsr411_support.h"
-#include "imgui/renderer/imgui_core.h"
-#include "native_fsr411.h"
-#include "sdk24_upscaling.h"
-#include "sdl_window.h"
-#include "video_core/renderer_vulkan/vk_fsr4vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
@@ -56,17 +50,5 @@ void bb_device_cpp_instance(VkInstance instance) { VULKAN_HPP_DEFAULT_DISPATCHER
 void bb_device_cpp_device(vk::UniqueDevice *owner, VkDevice device) {
     VULKAN_HPP_DEFAULT_DISPATCHER.init(vk::Device(device));
     *owner = vk::UniqueDevice{vk::Device(device), {nullptr, VULKAN_HPP_DEFAULT_DISPATCHER}};
-}
-// 5 SDK 2.4's Vulkan runtime, 6 fsr4vk's files.
-u32 bb_device_wanted(u32 bit) { return bit == 5 ? FsrSdk24::VulkanRuntimePresent() : Fsr4Vk::FilesPresent(); }
-// fsr4vk's DLL.
-u32 bb_device_path(char *out, u32 size) { return text_out(Fsr4Vk::LibraryPathUtf8(), out, size); }
-// AMD's FSR through DX12: whether Vulkan can share with it (`luid` null), or whether 4.1.1 runs on that adapter.
-// Bit 0 supported, bits 8-15 the code, 16-23 the kind (1 files, 2 runtime, 0 other).
-u32 bb_device_probe_dx12(VkPhysicalDevice physical, const u8 *luid, char *detail, u32 size, u32 *length) {
-    const Fsr411Support s = luid ? ProbeFsr411Dx12(luid) : ProbeFsrDx12Interop(physical);
-    const std::string_view reason = s.reason ? s.reason : "";
-    *length = text_out(s.detail, detail, size);
-    return u32(s.supported) | u32(FsrSupportCode(s)) << 8 | (reason == "files" ? 1u : reason == "runtime" ? 2u : 0u) << 16;
 }
 }

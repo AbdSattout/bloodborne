@@ -32,6 +32,8 @@
 #include <vector>
 #include <fcntl.h>
 #include <io.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
 #include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
@@ -40,6 +42,7 @@
 #define private public // the tests compare what is inside
 #include <vk_mem_alloc.h>
 #include "upscaler_doors.h"
+#include "fsr411_support.h"
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_object_motion.h"
 #undef private
@@ -60,11 +63,14 @@ template <typename R, typename... A> R Blood(Port p, A... a) { return reinterpre
 struct Trace {
     std::vector<std::pair<std::string, u64>> values;
     std::string commands, made, log;
+    std::vector<double> took; // microseconds of each frame's upscaling, to record it
 };
 Trace traces[2];
 Trace *trace;
 
 // ---- what is recorded
+
+PFN_vkGetDeviceProcAddr device_proc; // the real one
 
 std::mutex log_mutex;
 bool logging;
@@ -81,7 +87,7 @@ template <typename... T> void Note(std::string &to, fmt::format_string<T...> f, 
 #define HOOKED std::scoped_lock lock{log_mutex}; if (logging)
 
 VkResult VKAPI_CALL OnView(VkDevice d, const VkImageViewCreateInfo *c, const VkAllocationCallbacks *a, VkImageView *out) {
-    const auto result = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(d, "vkCreateImageView");
+    const auto result = device_proc(d, "vkCreateImageView");
     const VkResult r = PFN_vkCreateImageView(result)(d, c, a, out);
     std::scoped_lock lock{log_mutex};
     named.erase(u64(*out));
@@ -96,18 +102,22 @@ VkResult VKAPI_CALL OnView(VkDevice d, const VkImageViewCreateInfo *c, const VkA
     }
     return r;
 }
+bool every_image; // with BB_TEST_AMD
 // A new image may get the handle of one that is gone, sooner or later as the GPU was fast or slow.
 VkResult VKAPI_CALL OnImage(VkDevice d, const VkImageCreateInfo *c, const VkAllocationCallbacks *a, VkImage *out) {
-    const auto r = PFN_vkCreateImage(VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(d, "vkCreateImage"))(d, c, a, out);
+    const auto r = PFN_vkCreateImage(device_proc(d, "vkCreateImage"))(d, c, a, out);
     std::scoped_lock lock{log_mutex};
     named.erase(u64(*out));
+    if (every_image && logging)
+        Note(trace->made, "image {}x{} format {} usage {:x} flags {:x} mips {} layers {} tiling {}, next {}", c->extent.width, c->extent.height, u32(c->format), c->usage, c->flags, c->mipLevels, c->arrayLayers,
+             u32(c->tiling), c->pNext != nullptr);
     return r;
 }
 // Images are made by the allocator, which has had its functions since the device was made: its own copy of this one
 // is found by its value and that of the next in VmaVulkanFunctions.
 void HookAllocator() {
     const auto device = VkDevice(instance->GetDevice());
-    const auto of = [&](const char *name) { return u64(VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(device, name)); };
+    const auto of = [&](const char *name) { return u64(device_proc(device, name)); };
     const u64 make = of("vkCreateImage"), destroy = of("vkDestroyImage");
     auto *at = reinterpret_cast<u64 *>(instance->GetAllocator());
     MEMORY_BASIC_INFORMATION around;
@@ -116,7 +126,7 @@ void HookAllocator() {
         if (at[0] == make && at[1] == destroy) { at[0] = u64(&OnImage); return; }
     std::printf("the allocator's vkCreateImage was not found\n");
 }
-template <typename F> F Real(const char *name) { return F(VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(instance->GetDevice(), name)); }
+template <typename F> F Real(const char *name) { return F(device_proc(instance->GetDevice(), name)); }
 VkResult VKAPI_CALL OnSetLayout(VkDevice d, const VkDescriptorSetLayoutCreateInfo *c, const VkAllocationCallbacks *a, VkDescriptorSetLayout *out) {
     static const auto real = Real<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout");
     HOOKED {
@@ -240,6 +250,8 @@ void VKAPI_CALL OnClearDepth(VkCommandBuffer cmd, VkImage image, VkImageLayout l
     real(cmd, image, l, v, n, r);
 }
 
+#include "upscaler_amd.h"
+
 struct Hook { const char *name; PFN_vkVoidFunction own; };
 const Hook hooks[] = {
     {"vkCreateImageView", PFN_vkVoidFunction(&OnView)}, {"vkCreateDescriptorSetLayout", PFN_vkVoidFunction(&OnSetLayout)},
@@ -251,12 +263,23 @@ const Hook hooks[] = {
     {"vkCmdCopyImageToBuffer", PFN_vkVoidFunction(&OnToBuffer)}, {"vkCmdClearColorImage", PFN_vkVoidFunction(&OnClear)},
     {"vkCmdClearDepthStencilImage", PFN_vkVoidFunction(&OnClearDepth)},
 };
+const Hook amd_hooks[] = {
+    {"vkCreateImage", PFN_vkVoidFunction(&OnImage)}, {"vkCreateBuffer", PFN_vkVoidFunction(&OnBuffer)}, {"vkAllocateMemory", PFN_vkVoidFunction(&OnMemory)},
+    {"vkCreateSemaphore", PFN_vkVoidFunction(&OnSemaphore)}, {"vkImportSemaphoreWin32HandleKHR", PFN_vkVoidFunction(&OnImportSemaphore)},
+    {"vkCreateShaderModule", PFN_vkVoidFunction(&OnShader)}, {"vkCreateQueryPool", PFN_vkVoidFunction(&OnQueryPool)}, {"vkCmdCopyBufferToImage", PFN_vkVoidFunction(&OnFromBuffer)},
+    {"vkCmdCopyBuffer", PFN_vkVoidFunction(&OnCopyBuffer)}, {"vkCmdFillBuffer", PFN_vkVoidFunction(&OnFillBuffer)}, {"vkCmdPipelineBarrier", PFN_vkVoidFunction(&OnOldBarrier)},
+    {"vkCmdBindDescriptorSets", PFN_vkVoidFunction(&OnBindSets)}, {"vkUpdateDescriptorSets", PFN_vkVoidFunction(&OnUpdateSets)}, {"vkCmdResetQueryPool", PFN_vkVoidFunction(&OnResetQueries)},
+    {"vkCmdWriteTimestamp", PFN_vkVoidFunction(&OnTimestamp)},
+};
 PFN_vkVoidFunction VKAPI_CALL DeviceProc(VkDevice d, const char *name) {
     for (const auto &h : hooks) if (!std::strcmp(h.name, name)) return h.own;
-    return VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(d, name);
+    if (amd) for (const auto &h : amd_hooks) if (!std::strcmp(h.name, name)) return h.own;
+    if (amd && !std::strcmp(name, "vkGetDeviceProcAddr")) return PFN_vkVoidFunction(&DeviceProc);
+    return device_proc(d, name);
 }
 PFN_vkVoidFunction VKAPI_CALL InstanceProc(VkInstance i, const char *name) {
     if (!std::strcmp(name, "vkGetDeviceProcAddr")) return PFN_vkVoidFunction(&DeviceProc);
+    if (amd && !std::strcmp(name, "vkGetPhysicalDeviceProperties2")) return PFN_vkVoidFunction(&OnProperties);
     return VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr(i, name);
 }
 
@@ -509,6 +532,7 @@ struct Case {
     std::vector<std::pair<const char *, const char *>> env{};
     u32 w = 1920, h = 1080;
     bool objects = false, generate = false;
+    const char *card = ""; // see Card
 };
 
 void Frame(World &w, Side &s, const Case &c, int f, char kind) {
@@ -566,7 +590,9 @@ void Frame(World &w, Side &s, const Case &c, int f, char kind) {
         s.Composited();
     }
     s.Compute(0x1234);
+    const auto start = std::chrono::steady_clock::now();
     s.Compute(0x9a9cf8a9);
+    if (world) trace->took.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count());
     s.Compute(0x9a9cf8a9);
     if (kind == '-') { Say(where + "changed", s.Start()); return; }
     s.Target(w.ldr);
@@ -778,6 +804,9 @@ const std::vector<Case> cases = {
     }, {}, 1920, 1080, true},
 };
 
+#include "upscaler_amd_cases.h"
+const std::vector<Case> &Cases() { return amd ? amd_cases : cases; }
+
 void Env(const char *name, const char *value) { _putenv_s(name, value); }
 
 // Everything on the standard output goes to a file while it lives.
@@ -801,6 +830,7 @@ struct Listen {
         std::ifstream in{Path, std::ios::binary};
         std::string all{std::istreambuf_iterator<char>{in}, {}};
         all = std::regex_replace(all, std::regex{"\r"}, "");
+        all = std::regex_replace(all, std::regex{"_ms=[0-9.]+"}, "_ms=T");
         return std::regex_replace(all, std::regex{"[0-9.]+ ms"}, "T ms");
     }
 };
@@ -835,8 +865,11 @@ REF void ref_up_open(u64 *out, const u64 *blood_ports, u64 *settings, u64 settin
     Env("VK_LAYER_DUPLICATE_MESSAGE_LIMIT", "0");
     Env("VK_LAYER_ENABLE_MESSAGE_LIMIT", "false");
     const auto validation = [] { const char *v = std::getenv("BB_TEST_VALIDATION"); return !v || v[0] != '0'; }();
+    every_image = amd;
+    if (amd) PatchImports([](const char *name) { return !std::strcmp(name, "vkGetPhysicalDeviceProperties2") ? reinterpret_cast<void *>(&OnProperties) : nullptr; });
     instance = new Instance(-1, validation);
     auto &d = VULKAN_HPP_DEFAULT_DISPATCHER;
+    device_proc = d.vkGetDeviceProcAddr;
     if (validation) {
         const VkDebugUtilsMessengerCreateInfoEXT info{.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
             .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT, .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT, .pfnUserCallback = Complain};
@@ -848,17 +881,28 @@ REF void ref_up_open(u64 *out, const u64 *blood_ports, u64 *settings, u64 settin
     OWN(vkCmdPipelineBarrier2, OnBarrier); OWN(vkCmdPipelineBarrier2KHR, OnBarrier); OWN(vkCmdBindPipeline, OnBind); OWN(vkCmdPushDescriptorSet, OnPushSet);
     OWN(vkCmdPushDescriptorSetKHR, OnPushSet); OWN(vkCmdPushConstants, OnPush); OWN(vkCmdDispatch, OnDispatch); OWN(vkCmdBlitImage, OnBlit); OWN(vkCmdCopyImage, OnCopy);
     OWN(vkCmdCopyImageToBuffer, OnToBuffer); OWN(vkCmdClearColorImage, OnClear); OWN(vkCmdClearDepthStencilImage, OnClearDepth);
-#undef OWN
     HookAllocator();
+    if (amd) {
+        OWN(vkCreateImage, OnImage); OWN(vkCreateBuffer, OnBuffer); OWN(vkAllocateMemory, OnMemory); OWN(vkCreateSemaphore, OnSemaphore); OWN(vkCreateShaderModule, OnShader);
+        OWN(vkImportSemaphoreWin32HandleKHR, OnImportSemaphore); OWN(vkCmdCopyBufferToImage, OnFromBuffer); OWN(vkCmdPipelineBarrier, OnOldBarrier); OWN(vkCmdCopyBuffer, OnCopyBuffer);
+        OWN(vkCmdFillBuffer, OnFillBuffer); OWN(vkQueueSubmit2, OnSubmit); OWN(vkQueueSubmit2KHR, OnSubmit); OWN(vkGetDeviceProcAddr, DeviceProc);
+        PatchImports([](const char *name) -> void * {
+            for (const auto &h : hooks) if (!std::strcmp(h.name, name)) return reinterpret_cast<void *>(h.own);
+            for (const auto &h : amd_hooks) if (!std::strcmp(h.name, name)) return reinterpret_cast<void *>(h.own);
+            return !std::strcmp(name, "vkGetDeviceProcAddr") ? reinterpret_cast<void *>(&DeviceProc) : nullptr;
+        });
+        PatchDirectX();
+    }
+#undef OWN
     const u64 all[] = {u64(&InstanceProc), u64(VkInstance(instance->GetInstance())), u64(VkPhysicalDevice(instance->GetPhysicalDevice())),
-        u64(VkDevice(instance->GetDevice())), u64(instance->GetAllocator()), cases.size(), validation};
+        u64(VkDevice(instance->GetDevice())), u64(instance->GetAllocator()), Cases().size(), validation};
     std::memcpy(out, all, sizeof(all));
 }
-REF const char *ref_up_name(u64 n) { return cases[n].name; }
+REF const char *ref_up_name(u64 n) { return Cases()[n].name; }
 
 // `slot`: whose place in the comparison the run takes.
 REF void ref_up_run(u64 n, u64 blood, u64 slot) {
-    const Case &c = cases[n];
+    const Case &c = Cases()[n];
     traces[slot] = {};
     {
         std::scoped_lock lock{log_mutex};
@@ -870,7 +914,13 @@ REF void ref_up_run(u64 n, u64 blood, u64 slot) {
     new (&BbSettings::Get()) Settings;
     runtime_disabled_optimizations = 0;
     Env("BB_DUMP_DIR", slot ? "up_test_blood" : "up_test_cpp");
-    for (const auto &[name, value] : c.env) Env(name, value);
+    std::vector<std::pair<const char *, std::string>> before;
+    for (const auto &[name, value] : c.env) {
+        const char *was = std::getenv(name);
+        before.emplace_back(name, was ? was : "");
+        Env(name, value);
+    }
+    const Card card{c.card};
     Listen listen;
     {
         World w{c.w, c.h};
@@ -903,7 +953,7 @@ REF void ref_up_run(u64 n, u64 blood, u64 slot) {
     }
     // DLSS keeps its history for the whole process: the next side begins without one.
     if (auto *dlss = Dlss::Get()) dlss->ReleaseFeature();
-    for (const auto &[name, value] : c.env) Env(name, "");
+    for (const auto &[name, value] : before) Env(name, value.c_str());
     runtime_disabled_optimizations = 0;
     std::string said = listen.End();
     std::scoped_lock lock{log_mutex};
@@ -912,6 +962,32 @@ REF void ref_up_run(u64 n, u64 blood, u64 slot) {
     trace->log = std::regex_replace(trace->log, std::regex{"0x[0-9a-f]+"}, "HANDLE");
     trace = nullptr;
     if (std::getenv("BB_TEST_TALK")) std::printf("%s", traces[slot].log.c_str());
+}
+
+// Case `n` of whether AMD's DLLs can run: which question and for which adapter, then the original's answer; 0: no more.
+// What makes it fail stays for Blood's question after it.
+REF u64 ref_up_probe(u64 n, u64 *out) {
+    static const struct { u64 which; const char *fake; u32 vendor; int adapter; } all[] = {
+        {0, "", AmdVendor, 0}, {0, "", 0x10de, 0}, {1, "", AmdVendor, 0}, {1, "", 0x10de, 0}, {1, "", AmdVendor, 1}, {1, "", AmdVendor, 2}, {1, "names1=3", AmdVendor, 0}, {1, "names2=3", AmdVendor, 0},
+        {1, "count=0", AmdVendor, 0}, {1, "count=65", AmdVendor, 0}, {1, "names=without", AmdVendor, 0}, {1, "", AmdVendor, 3}, {2, "", AmdVendor, 0}, {2, "", 0x10de, 0}, {2, "", AmdVendor, 1}, {2, "", AmdVendor, 2},
+        {2, "names1=3", AmdVendor, 0}, {2, "names2=3", AmdVendor, 0}, {2, "count=0", AmdVendor, 0}, {2, "count=65", AmdVendor, 0}, {2, "more=1", AmdVendor, 0}, {2, "names=without", AmdVendor, 0}, {2, "names=added", AmdVendor, 0},
+    };
+    std::error_code e;
+    std::filesystem::rename("gone.dll", "amd_fidelityfx_upscaler_dx12.dll", e);
+    if (n >= std::size(all)) { Env("BB_FAKE_FSR", ""); return 0; }
+    const auto &c = all[n];
+    Env("BB_FAKE_FSR", c.fake);
+    vendor = c.vendor;
+    u8 luid[8]{};
+    if (c.adapter == 0 || c.adapter == 3) std::memcpy(luid, adapter_luid, 8);
+    if (c.adapter == 2) luid[5] = 0x77;
+    if (c.adapter == 3) std::filesystem::rename("amd_fidelityfx_upscaler_dx12.dll", "gone.dll", e);
+    const auto answer = c.which == 0 ? ProbeFsrDx12Interop(instance->GetPhysicalDevice()) : c.which == 1 ? ProbeFsr411Dx12(luid) : ProbeFsr412Dx12(luid);
+    out[0] = c.which;
+    std::memcpy(out + 1, luid, 8);
+    out[2] = u32(FsrSupportCode(answer));
+    std::snprintf(reinterpret_cast<char *>(out + 8), 500, "%s", answer.detail.c_str());
+    return 1;
 }
 
 // Values compared, those that differ, pictures, lines of commands, the validation layer's complaints (Blood's and C++'s),
@@ -940,6 +1016,11 @@ REF void ref_up_compare(u64 n, u64 *out) {
     };
     bad += Differ("made", sorted(a.made), sorted(b.made));
     bad += Differ("log", a.log, b.log);
+    if (std::getenv("BB_TEST_RECORD") && a.took.size() > 1) {
+        // The first makes everything.
+        const auto best = [](const Trace &t) { return *std::min_element(t.took.begin() + 1, t.took.end()); };
+        std::printf("  recorded in %.1f us, C++ %.1f us; the first %.1f ms, C++ %.1f ms\n", best(a), best(b), a.took[0] / 1000, b.took[0] / 1000);
+    }
     const auto lines = [](const std::string &s, const std::string &what) { u64 k = 0; for (u64 at = 0; (at = s.find(what, at)) != std::string::npos; ++at) ++k; return k; };
     out[0] = a.values.size(); out[1] = bad; out[2] = images; out[3] = lines(a.commands, "\n") + lines(a.made, "\n"); out[4] = lines(a.log, "validation: "); out[5] = lines(b.log, "validation: "); out[6] = pictures;
     if (out[4]) { const auto at = a.log.find("validation: "); std::printf("  %s\n", a.log.substr(at, 700).c_str()); }

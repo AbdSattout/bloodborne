@@ -1,0 +1,478 @@
+/// FSR 4 for the upscaler: which way a frame goes, the change between the ways, and the model that came first (source
+/// v07, with whole numbers), through third_party/fsr-vulkan. From vk_fsr4.cpp; fsr4_doors.blood lists the other ways.
+///
+///     upscaler=fsr4             v07: its shaders and weights lie in fsr4_shaders (BB_FSR4_DIR)
+///     fsr411, backend dx12      fsr4_native.blood
+///     fsr411, backend vk        fsr4_provider.blood where it is installed, else fsr4_replay.blood
+///     fsr412, backend dx12      fsr4_native.blood
+///     fsr412, backend vk        driver412 in fsr4_sdk24.blood
+///
+/// The upscaler has one object of it, `f`, and makes it anew when the player chooses again after a failure.
+namespace gpu
+
+const F4_INSTANCE: u64 = 0
+const F4_SCHEDULER: u64 = 8
+/// v07: the backend's memory, its table of functions (V07_INTERFACE), the provider's context.
+const F4_SCRATCH: u64 = 16
+const F4_BACKEND: u64 = 24
+const F4_BACKEND_OK: u64 = 216
+const F4_CONTEXT: u64 = 224
+const F4_CONTEXT_OK: u64 = 232
+/// What the context was made for: preset or -1, output.
+const F4_MODEL: u64 = 236
+const F4_OUT: u64 = 240 // two u32
+/// Text: why the last frame failed.
+const F4_PROBLEM: u64 = 248
+/// It will not run in this session.
+const F4_FATAL: u64 = 256
+const F4_NEXT_FRAME: u64 = 264
+/// Frames in flight: the provider's numbers and the scheduler's ticks.
+const F4_FRAMES: u64 = 272
+const F4_FRAME_TICKS: u64 = 400
+/// The other ways, 0 until one is first taken.
+const F4_REPLAY: u64 = 528
+const F4_REPLAY_TICKS: u64 = 544
+const F4_NATIVE: u64 = 680
+const F4_PROVIDER: u64 = 688
+const F4_DRIVER: u64 = 696
+/// What was last said to run: a text, and the version through DirectX or -1.
+const F4_DESCRIBED: u64 = 672
+const F4_NATIVE_DESCRIBED: u64 = 704
+/// The way that works and the one tried last (SETTINGS_FSR411_BACKEND), or -1.
+const F4_ACTIVE: u64 = 708
+const F4_ATTEMPTED: u64 = 712
+const F4_BYTES: u64 = 768
+
+const WAY_VULKAN: i32 = 0
+const WAY_DX12: i32 = 1
+
+// ---- what this PC can run
+
+/// 4.1.2 for each way, once found to work: whether that is known, and the DLL it is known for (path, size, time).
+const KNOWN4_VALID: u64 = 0
+const KNOWN4_PATH: u64 = 8
+const KNOWN4_SIZE: u64 = 16
+const KNOWN4_TIME: u64 = 24
+const KNOWN4_THERE: u64 = 32
+const KNOWN4_BYTES: u64 = 40
+const KNOWN4_LOCK: u64 = FSR4_SUPPORT + 0x80
+/// Asks unless it is known and the file is the same: 0, or why it does not run. Only what works is kept. `again`: the
+/// player wants to know.
+priv fn fsr4_known(way: i32, folder: [u16], again: bool, instance: u64, luid: Option<u64>) -> (bool, i32) needs { Fsr4Sys } {
+    let k = FSR4_SUPPORT + way.to_u64() * KNOWN4_BYTES
+    let path = files_join(folder, if way == WAY_DX12 { SDK24_DX12 } else { SDK24_VULKAN })
+    let of: [u32; 9] = [0u32; 9]
+    let wide = guest.Kernel.calloc(path.len() + 1, 2)
+    let _ = files_put(wide, path)
+    let there: u64 = if FilesWin.attributes_ex(wide, 0, mut of) != 0 && of[0] & 0x10 == 0 { 1 } else { 0 }
+    guest.Kernel.free(wide)
+    let size = if there != 0 { of[7].to_u64() << 32 | of[8].to_u64() } else { 0 }
+    let time = if there != 0 { of[6].to_u64() << 32 | of[5].to_u64() } else { 0 }
+    // Another way to write the same folder is no other DLL; from the drive on and from here on are two.
+    let name = "${sdk24_whole(path)} ${guest.narrow(sdk24_absolute(path, true))}"
+    guest.Kernel.lock(KNOWN4_LOCK)
+    defer guest.Kernel.unlock(KNOWN4_LOCK)
+    if !again && guest.r8(k + KNOWN4_VALID) != 0 && guest.r64(k + KNOWN4_THERE) == there && guest.r64(k + KNOWN4_SIZE) == size && guest.r64(k + KNOWN4_TIME) == time && fsr4_text(k + KNOWN4_PATH) == name { return (true, 0) }
+    guest.w8(k + KNOWN4_VALID, 0)
+    let (runs, status) = if way == WAY_DX12 { fsr4_ask_dx12(instance, luid) } else { let s = driver412_status(instance); (s == 0, s) }
+    if runs && status == 0 {
+        guest.w64(k + KNOWN4_THERE, there)
+        guest.w64(k + KNOWN4_SIZE, size)
+        guest.w64(k + KNOWN4_TIME, time)
+        fsr4_keep(k + KNOWN4_PATH, name)
+        guest.w8(k + KNOWN4_VALID, 1)
+    }
+    (runs, status)
+}
+priv fn fsr4_ask_dx12(i: u64, luid: Option<u64>) -> (bool, i32) needs { Fsr4Sys } {
+    let status = if guest.r32(i + INST_PROPERTIES + 8) != DEVICE_AMD { fsr4_code(FSR4_NO_GPU) } else {
+        match luid { .None => fsr4_code(FSR4_NO_SHARING), .Some(id) => try { dx12_probe_412(id)?; 0 } catch { Fsr4Stop { kind, .. } => fsr4_code(kind) } }
+    }
+    (status == 0 && guest.r8(i + INST_NATIVE_FSR411_ASYNC) != 0, if status == 0 { guest.ri32(i + INST_FSR_DX12_INTEROP_STATUS) } else { status })
+}
+
+/// `refresh`: what is known of 4.1.2 is asked again.
+fn fsr4_new(instance: u64, scheduler: u64, refresh: bool) -> u64 needs { Fsr4Sys } {
+    fsr4_open()
+    let f = guest.Kernel.calloc(1, F4_BYTES)
+    guest.w64(f + F4_INSTANCE, instance)
+    guest.w64(f + F4_SCHEDULER, scheduler)
+    guest.w64(f + F4_NEXT_FRAME, 1)
+    for at in [F4_MODEL, F4_NATIVE_DESCRIBED, F4_ACTIVE, F4_ATTEMPTED] { guest.wi32(f + at, -1) }
+
+    let provider = guest.r8(instance + INST_FSR4VK) != 0
+    let dx12 = guest.r8(instance + INST_NATIVE_FSR411) != 0 && guest.r8(instance + INST_NATIVE_FSR411_ASYNC) != 0
+    put_b(SETTINGS_FSR41_BACKEND_SUPPORTED, provider)
+    put_b(SETTINGS_FSR41_BACKEND_SUPPORTED + 1, dx12)
+    let luid = fsr4_luid()
+    let folder: Vec<u16> = try { sdk24_folder()? } catch { Fsr4Stop { .. } => [] }
+    let (dx12_runs, dx12_status) = fsr4_known(WAY_DX12, folder, refresh, instance, luid)
+    let (vulkan_runs, vulkan_status) = fsr4_known(WAY_VULKAN, folder, refresh, instance, .None)
+    put_b(SETTINGS_FSR41_BACKEND_SUPPORTED + 3, dx12_runs)
+    put_b(SETTINGS_FSR41_BACKEND_SUPPORTED + 2, vulkan_runs)
+    put_i(SETTINGS_FSR41_STATUS + 8, vulkan_status)
+    put_i(SETTINGS_FSR41_STATUS + 4, guest.ri32(instance + INST_NATIVE_FSR411_STATUS))
+    put_i(SETTINGS_FSR41_STATUS + 12, dx12_status)
+    put_i(SETTINGS_FSR41_STATUS, guest.ri32(instance + INST_FSR4VK_STATUS))
+    f
+}
+fn fsr4_free(f: u64) needs { Fsr4Sys } {
+    if f == 0 { return }
+    put_text(SETTINGS_FSR4_METHOD_PROBLEM, 0)
+    v07_close(f, false)
+    driver412_free(guest.r64(f + F4_DRIVER))
+    provider4_free(guest.r64(f + F4_PROVIDER))
+    native4_free(guest.r64(f + F4_NATIVE))
+    replay_free(guest.r64(f + F4_REPLAY))
+    for at in [F4_PROBLEM, F4_DESCRIBED] { fsr4_keep(f + at, "") }
+    guest.Kernel.free(guest.r64(f + F4_SCRATCH))
+    guest.Kernel.free(f)
+}
+/// A C string, or 0 when the last frame worked.
+fn fsr4_problem(f: u64) -> u64 needs { std.Unsafe } { guest.r64(f + F4_PROBLEM) }
+fn fsr4_fatal(f: u64) -> bool needs { std.Unsafe } { guest.r8(f + F4_FATAL) != 0 }
+/// Everything that reads the last frame's output is recorded in `cmd`.
+fn fsr4_release(f: u64, cmd: u64) needs { Fsr4Sys } { if guest.r64(f + F4_NATIVE) != 0 { native4_give_back(guest.r64(f + F4_NATIVE), cmd) } }
+
+/// Always false. `permanent`: no use to try again in this session.
+priv fn fsr4_failed(f: u64, why: str, permanent: bool) -> bool needs { Fsr4Sys } {
+    if fsr4_text(f + F4_PROBLEM) != why { fsr4_say("Upscaler: FSR 4 unavailable: $why") }
+    fsr4_keep(f + F4_PROBLEM, why)
+    if permanent { guest.w8(f + F4_FATAL, 1) }
+    false
+}
+/// Always true.
+priv fn fsr4_done(f: u64) -> bool needs { Fsr4Sys } { fsr4_keep(f + F4_PROBLEM, ""); true }
+
+/// Records a frame of UpFsr4Frame at `frame`, whose command buffer and output may be others after it.
+fn fsr4_record(f: u64, frame: u64) -> bool needs { Fsr4Sys } {
+    let k = set_i(SETTINGS_UPSCALER)
+    if k == UPSCALER_FSR411 || k == UPSCALER_FSR412 { fsr4_switched(f, frame) } else { v07_record(f, frame) }
+}
+
+// ---- 4.1.1 and 4.1.2
+
+const F4_SHARPEN_AT: u64 = 176
+const F4_RESET_AT: u64 = 177
+const F4_OUTPUT_AT: u64 = 104
+@inline priv fn fsr4_way(way: i32) -> str { if way != 0 { "dx12" } else { "vk" } }
+
+/// Records with the way the player chose. One that does not work is left again for the one that did.
+priv fn fsr4_switched(f: u64, frame: u64) -> bool needs { Fsr4Sys } {
+    let wanted = set_i(SETTINGS_FSR411_BACKEND)
+    let before = guest.ri32(f + F4_ACTIVE)
+    let last = if before >= 0 { before } else { wanted }
+    if guest.ri32(f + F4_ATTEMPTED) == wanted { return fsr4_take(f, frame, last) }
+    guest.wi32(f + F4_ATTEMPTED, wanted)
+    put_text(SETTINGS_FSR4_METHOD_PROBLEM, 0)
+    if before == wanted { return fsr4_take(f, frame, before) }
+    let k = set_i(SETTINGS_UPSCALER)
+    if before >= 0 && !set_b(SETTINGS_FSR41_BACKEND_SUPPORTED + (if k == UPSCALER_FSR412 { 2u64 } else { 0 }) + (if wanted != 0 { 1u64 } else { 0 })) {
+        fsr4_tell(if wanted == WAY_DX12 { 0 } else { 1 })
+        return fsr4_take(f, frame, last)
+    }
+    if before >= 0 { fsr4_drop_ways(f, frame) }
+    let output = vk.get<UpImage>(frame + F4_OUTPUT_AT)
+    guest.w8(f + F4_FATAL, 0)
+    if fsr4_take(f, frame, wanted) {
+        guest.wi32(f + F4_ACTIVE, wanted)
+        put_i(SETTINGS_ACTIVE_FSR411_BACKEND, wanted)
+        let live: u32 = 0
+        for at in [F4_NATIVE, F4_PROVIDER, F4_DRIVER] { if guest.r64(f + at) != 0 { live += 1 } }
+        fsr4_say("FSR method active: ${UPSCALERS[set_clamp(k, 0, 6).to_u64()]} ${fsr4_way(wanted)}; live contexts=$live")
+        return true
+    }
+    if before < 0 { return false }
+    let why = fsr4_text(f + F4_PROBLEM)
+    fsr4_drop_ways(f, frame)
+    guest.w8(f + F4_FATAL, 0)
+    fsr4_put(frame + F4_OUTPUT_AT, output)
+    if !fsr4_take(f, frame, before) { return false }
+    guest.wi32(f + F4_ACTIVE, before)
+    put_i(SETTINGS_ACTIVE_FSR411_BACKEND, before)
+    fsr4_tell(if wanted == WAY_DX12 { 2 } else { 3 })
+    fsr4_say("FSR method switch: restored ${UPSCALERS[set_clamp(k, 0, 6).to_u64()]} ${fsr4_way(before)} after $why")
+    true
+}
+/// The menu's thread reads these at any time: they stay.
+const FSR4_TELLS: [str; 4] = ["AMD DX12 unavailable; previous method remains active.", "Vulkan provider unavailable; previous method remains active.",
+    "AMD DX12 failed; Vulkan remains active. See log.", "Vulkan failed; AMD DX12 remains active. See log."]
+priv fn fsr4_tell(i: u64) needs { Fsr4Sys } {
+    let at = FSR4_TOLD + i * 8
+    if guest.r64(at) == 0 { guest.w64(at, guest.cstr(FSR4_TELLS[i])) }
+    put_text(SETTINGS_FSR4_METHOD_PROBLEM, guest.r64(at))
+}
+/// Waits for what was shown, then nothing is left of any way but the replay.
+priv fn fsr4_drop_ways(f: u64, frame: u64) needs { Fsr4Sys } {
+    let s = guest.r64(f + F4_SCHEDULER)
+    if guest.r64(f + F4_NATIVE) != 0 { native4_give_back(guest.r64(f + F4_NATIVE), fsr4_commands(s)) }
+    fsr4_finish(s, F4_AT_RELEASE)
+    native4_free(guest.r64(f + F4_NATIVE))
+    provider4_free(guest.r64(f + F4_PROVIDER))
+    driver412_free(guest.r64(f + F4_DRIVER))
+    for at in [F4_NATIVE, F4_PROVIDER, F4_DRIVER] { guest.w64(f + at, 0) }
+    guest.wi32(f + F4_NATIVE_DESCRIBED, -1)
+    fsr4_keep(f + F4_DESCRIBED, "")
+    guest.w64(frame, fsr4_commands(s))
+    guest.w8(frame + F4_RESET_AT, 1)
+}
+
+/// The text of a libc++ string.
+priv fn fsr4_string(at: u64) -> str needs { guest.Sys } { guest.text(if guest.r8(at) & 1 != 0 { guest.r64(at + 16) } else { at + 1 }) }
+
+/// Records a frame one way. The upscaler sharpens after all but the replay.
+priv fn fsr4_take(f: u64, frame: u64, way: i32) -> bool needs { Fsr4Sys } {
+    let i = guest.r64(f + F4_INSTANCE)
+    let s = guest.r64(f + F4_SCHEDULER)
+    let k = set_i(SETTINGS_UPSCALER)
+    if k == UPSCALER_FSR412 && way == WAY_VULKAN {
+        guest.w8(frame + F4_SHARPEN_AT, 0)
+        if guest.r64(f + F4_DRIVER) == 0 { guest.w64(f + F4_DRIVER, driver412_new(i, s)) }
+        let d = guest.r64(f + F4_DRIVER)
+        return if driver412_record(d, frame) { fsr4_done(f) } else { fsr4_failed(f, fsr4_text(d + D4_ERROR), true) }
+    }
+    let version = if k == UPSCALER_FSR412 { "4.1.2" } else { "4.1.1" }
+    if way == WAY_DX12 {
+        guest.w8(frame + F4_SHARPEN_AT, 0)
+        if guest.r8(i + INST_NATIVE_FSR411_ASYNC) == 0 {
+            let why = fsr4_string(i + INST_NATIVE_FSR411_PROBLEM)
+            return fsr4_failed(f, "FSR $version: ${if why.is_empty() { "AMD DX12 shared GPU-fence support unavailable on this device" } else { why }}", true)
+        }
+        if guest.r64(f + F4_NATIVE) == 0 { guest.w64(f + F4_NATIVE, native4_new(i, s)) }
+        let n = guest.r64(f + F4_NATIVE)
+        if !native4_record(n, frame) { return fsr4_failed(f, "FSR $version AMD DX12: ${fsr4_text(n + N4_ERROR)}", true) }
+        if guest.ri32(f + F4_NATIVE_DESCRIBED) != k {
+            let out = vk.get<UpImage>(frame + F4_OUTPUT_AT)
+            fsr4_say("Upscaler: FSR $version through AMD DX12 GPU fences, output ${out.width}x${out.height}")
+            guest.wi32(f + F4_NATIVE_DESCRIBED, k)
+        }
+        return fsr4_done(f)
+    }
+    if guest.r8(i + INST_FSR4VK) != 0 {
+        guest.w8(frame + F4_SHARPEN_AT, 0)
+        if guest.r64(f + F4_PROVIDER) == 0 { guest.w64(f + F4_PROVIDER, provider4_new(i, s)) }
+        let p = guest.r64(f + F4_PROVIDER)
+        if !provider4_record(p, frame) {
+            let why = fsr4_text(p + P4_PROBLEM)
+            return fsr4_failed(f, if why.is_empty() { "fsr4vk failed" } else { why }, guest.r8(p + P4_FATAL) != 0)
+        }
+        let what = fsr4_text(p + P4_DESCRIBED)
+        if what != fsr4_text(f + F4_DESCRIBED) {
+            fsr4_keep(f + F4_DESCRIBED, what)
+            fsr4_say("Upscaler: FSR 4.1.1 through fsr4vk, $what")
+        }
+        return fsr4_done(f)
+    }
+    if guest.r8(i + INST_NATIVE_FSR411) == 0 || guest.r8(i + INST_NATIVE_FSR411_ASYNC) == 0 {
+        return fsr4_failed(f, "FSR 4.1.1 needs INT8 dot products and VK_VALVE_shader_mixed_float_dot_product", true)
+    }
+    if guest.r64(f + F4_REPLAY) == 0 {
+        let folder = replay_folder()
+        guest.w64(f + F4_REPLAY, replay_new(folder))
+        let recorded = replay_version(folder)
+        if !recorded.is_empty() { fsr4_say("FSR 4.1.1: set $folder was recorded from $recorded") }
+    }
+    let r = guest.r64(f + F4_REPLAY)
+    let ticks = f + F4_REPLAY_TICKS
+    while guest.r64(ticks) >= REPLAY_FRAMES {
+        fsr4_wait(s, guest.r64(ticks + 8), F4_AT_REPLAY)
+        fsr4_pop(ticks)
+    }
+    if !replay_record(r, vk.get<UpFsr4Frame>(frame)) {
+        let why = fsr4_text(r + R4_ERROR)
+        return fsr4_failed(f, "FSR 4.1.1: $why", why.starts_with("missing"))
+    }
+    fsr4_push(ticks, fsr4_tick(s))
+    let what = "FSR 4.1.1 replay, ${replay_describe(r)}"
+    if what != fsr4_text(f + F4_DESCRIBED) {
+        fsr4_keep(f + F4_DESCRIBED, what)
+        fsr4_say("Upscaler: $what")
+    }
+    fsr4_done(f)
+}
+
+// ---- v07
+
+const V07_PASSES: u64 = 16
+const V07_INITIALIZER_BYTES: u64 = 89216
+const V07_WEIGHTS_BYTES: u64 = 1024
+/// Of FfxFsr4V07AssetSet: the tier's name, then names of files, 96 bytes each: those of the passes in order (before,
+/// twelve of the model, after, sharpening, exposure), the model's start, the first pass's weights.
+const V07_SET_TIER: u64 = 4
+const V07_SET_MODEL: u64 = 105
+const V07_SET_FILES: [u64; 18] = [9, 105, 201, 297, 393, 489, 585, 681, 777, 873, 969, 1065, 1161, 1257, 1545, 1641, 1353, 1449]
+const V07_SET_BYTES: u64 = 1744
+@repr(C) @derive(Copy) struct V07Shader { code: u64, size: u64, entry: u64 }
+@repr(C) @derive(Copy)
+struct V07Create {
+    device: u64
+    physical: u64
+    allocator: u64 = 0
+    shaders: [V07Shader; 16]
+    initializer: u64
+    initializer_size: u64
+    weights: u64
+    weights_size: u64
+    scratch: u64
+    scratch_size: u64
+}
+@repr(C) @derive(Copy)
+struct V07Image {
+    size: u32 = 48
+    image: u64
+    view: u64
+    layout: u32 = vk.IMAGE_LAYOUT_GENERAL
+    stage: u32 = vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    access: u32
+    after_layout: u32 = vk.IMAGE_LAYOUT_GENERAL
+    after_stage: u32 = vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    after_access: u32
+}
+
+/// `recording`: a frame's command buffer is open and stays so.
+priv fn v07_close(f: u64, recording: bool) needs { Fsr4Sys } {
+    let backend = guest.r8(f + F4_BACKEND_OK) != 0
+    let context = guest.r8(f + F4_CONTEXT_OK) != 0
+    if !backend && !context { return }
+    let s = guest.r64(f + F4_SCHEDULER)
+    if recording { fsr4_wait_submitted(s, F4_AT_DESTROY_OPEN) } else { fsr4_finish(s, F4_AT_DESTROY) }
+    if context { let _ = fsr4_call(V07_DESTROY, f + F4_CONTEXT, 0) }
+    guest.w8(f + F4_CONTEXT_OK, 0)
+    if backend { let _ = fsr4_call(V07_BACKEND_END, guest.r64(f + F4_SCRATCH)) }
+    guest.w8(f + F4_BACKEND_OK, 0)
+    let _ = guest.Kernel.fill(f + F4_BACKEND, 0, 192)
+    guest.w64(f + F4_FRAMES, 0)
+    guest.w64(f + F4_FRAME_TICKS, 0)
+    guest.wi32(f + F4_MODEL, -1)
+}
+
+priv fn v07_free_files(mut files: [Fsr4File; 18]) needs { guest.Sys } { for i in 0u64..18 { guest.Kernel.free(files[i].at); files[i].at = 0 } }
+/// Makes the context for a preset and an output, or says why not.
+priv fn v07_open(f: u64, preset: i32, w: u32, h: u32) -> bool needs { Fsr4Sys } {
+    let files: [Fsr4File; 18] = [Fsr4File { at: 0, size: 0 }; 18]
+    let s = vk.Scratch.new(4096)
+    let why = try { v07_make(f, preset, w, h, mut files, mut s)?; "" } catch { Fsr4Stop { why, .. } => why }
+    v07_free_files(mut files)
+    up_done(mut s)
+    if why.is_empty() { true } else { fsr4_failed(f, why, true) }
+}
+priv fn v07_make(f: u64, preset: i32, w: u32, h: u32, mut files: [Fsr4File; 18], mut s: vk.Scratch) needs { Fsr4Sys } fails { Fsr4Stop } {
+    let set = s.room(V07_SET_BYTES)
+    if fsr4_call(V07_ASSETS, preset.to_u64(), w.to_u64(), h.to_u64(), set) & 0xff == 0 { fail Fsr4Stop { kind: 0, why: "output size is not supported by the v07 model" } }
+    let given = guest.env("BB_FSR4_DIR") ?? ""
+    let folder = "${if given.is_empty() { "fsr4_shaders" } else { given }}/"
+    // Better passes that tools/fsr4_optimize.sh put beside the originals.
+    let better = !fsr4_env("BB_FSR4_OPT", '0')
+    let taken: u32 = 0
+    for i in 0u64..18 {
+        let name = guest.text(set + V07_SET_FILES[i])
+        if better { files[i] = fsr4_read("${folder}opt/$name") }
+        if files[i].at != 0 { taken += 1; continue }
+        files[i] = fsr4_read("$folder$name")
+        if files[i].at == 0 { fail Fsr4Stop { kind: 0, why: "missing $folder$name (run tools/fetch_fsr4_assets.sh)" } }
+    }
+    if files[16].size != V07_INITIALIZER_BYTES || files[17].size != V07_WEIGHTS_BYTES { fail Fsr4Stop { kind: 0, why: "model weights have an unexpected size" } }
+    if taken != 0 { fsr4_say("Upscaler: FSR 4, $taken passes from ${folder}opt/") }
+    let entry = s.put(0x6e69_616du64) // "main"
+    let shaders: [V07Shader; 16] = [V07Shader { code: 0, size: 0, entry }; 16]
+    for i in 0u64..V07_PASSES {
+        if files[i].size % 4 != 0 { fail Fsr4Stop { kind: 0, why: "invalid SPIR-V asset" } }
+        if i >= 1 && i <= 12 {
+            entry = s.room(32)
+            guest.put_bytes(entry, std.bytes.of_str("fsr4_model_v07_i8_pass$i\0"))
+        }
+        shaders[i] = V07Shader { code: files[i].at, size: files[i].size, entry: if i >= 1 && i <= 12 { entry } else { shaders[i].entry } }
+    }
+    let size = fsr4_call(V07_SCRATCH)
+    guest.Kernel.free(guest.r64(f + F4_SCRATCH))
+    guest.w64(f + F4_SCRATCH, guest.Kernel.calloc(1, size))
+    let create = s.put(V07Create {
+        device: device(), physical: physical_device(), shaders, initializer: files[16].at, initializer_size: files[16].size, weights: files[17].at, weights_size: files[17].size,
+        scratch: guest.r64(f + F4_SCRATCH), scratch_size: size,
+    })
+    let result = fsr4_i32(fsr4_call(V07_BACKEND, create, f + F4_BACKEND))
+    if result != vk.SUCCESS {
+        let _ = guest.Kernel.fill(f + F4_BACKEND, 0, 192)
+        fail Fsr4Stop { kind: 0, why: "Vulkan backend creation failed ($result)" }
+    }
+    guest.w8(f + F4_BACKEND_OK, 1)
+    // The scene at every preset's size fits: only the output's makes it anew.
+    let most = [replay_whole(w), replay_whole(h)]
+    let ask = s.put(FfxUpscale { next: 0, flags: FFX_HDR | FFX_AUTO_EXPOSURE, render: most, output: most })
+    let _ = fsr4_call(V07_USE_BACKEND, f + F4_BACKEND)
+    let code = (fsr4_call(V07_CREATE, f + F4_CONTEXT, ask, 0) & 0xffff_ffff).to_u32()
+    let _ = fsr4_call(V07_USE_BACKEND, 0)
+    if code != 0 { fail Fsr4Stop { kind: 0, why: "provider context creation failed ($code)" } }
+    guest.w8(f + F4_CONTEXT_OK, 1)
+    guest.wi32(f + F4_MODEL, preset)
+    guest.w32(f + F4_OUT, w)
+    guest.w32(f + F4_OUT + 4, h)
+    fsr4_say("Upscaler: FSR 4 v07 INT8 ${guest.text(fsr4_call(V07_PRESET_NAME, preset.to_u64()))} model, ${guest.text(set + V07_SET_TIER)} tier, output ${w}x${h}")
+}
+
+priv fn v07_retire(f: u64) needs { Fsr4Sys } {
+    while guest.r64(f + F4_FRAMES) != 0 && fsr4_is_free(guest.r64(f + F4_SCHEDULER), guest.r64(f + F4_FRAME_TICKS + 8)) {
+        let _ = fsr4_call(V07_RETIRE, f + F4_BACKEND, guest.r64(f + F4_FRAMES + 8))
+        fsr4_pop(f + F4_FRAMES)
+        fsr4_pop(f + F4_FRAME_TICKS)
+    }
+}
+/// Whether the model can run at all: whole numbers of 8 bits, and derivatives in compute shaders.
+fn v07_supported(i: u64) -> bool needs { std.Unsafe } {
+    let base = vk.get<vk.PhysicalDeviceFeatures>(i + INST_FEATURES)
+    let v12 = vk.get<vk.PhysicalDeviceVulkan12Features>(i + INST_VK12_FEATURES)
+    v12.shader_float16 != 0 && v12.shader_int8 != 0 && base.shader_int16 != 0 && vk.get<vk.PhysicalDeviceVulkan13Features>(i + INST_VK13_FEATURES).shader_integer_dot_product != 0
+        && guest.r8(i + INST_COMPUTE_SHADER_DERIVATIVES) != 0
+        && vk.get<vk.PhysicalDeviceComputeShaderDerivativesFeaturesKHR>(i + INST_COMPUTE_SHADER_DERIVATIVES_FEATURES).compute_derivative_group_linear != 0
+        && base.shader_storage_image_extended_formats != 0
+}
+priv fn v07_record(f: u64, frame: u64) -> bool needs { Fsr4Sys } {
+    if guest.r8(f + F4_FATAL) != 0 { return false }
+    if !v07_supported(guest.r64(f + F4_INSTANCE)) { return fsr4_failed(f, "the GPU lacks INT8 dot product / compute derivative support", true) }
+    let a = vk.get<UpFsr4Frame>(frame)
+    let s = guest.r64(f + F4_SCHEDULER)
+    let preset = set_clamp(a.preset, 0, 4)
+    if guest.r8(f + F4_CONTEXT_OK) == 0 || preset != guest.ri32(f + F4_MODEL) || a.output.width != guest.r32(f + F4_OUT) || a.output.height != guest.r32(f + F4_OUT + 4) {
+        v07_close(f, true)
+        if !v07_open(f, preset, a.output.width, a.output.height) {
+            v07_close(f, true)
+            return false
+        }
+    }
+    v07_retire(f)
+    let number = guest.r64(f + F4_NEXT_FRAME)
+    guest.w64(f + F4_NEXT_FRAME, number + 1)
+    let begun = fsr4_i32(fsr4_call(V07_BEGIN, f + F4_BACKEND, number))
+    while begun == vk.NOT_READY && guest.r64(f + F4_FRAMES) != 0 {
+        fsr4_wait(s, guest.r64(f + F4_FRAME_TICKS + 8), F4_AT_FRAME)
+        v07_retire(f)
+        begun = fsr4_i32(fsr4_call(V07_BEGIN, f + F4_BACKEND, number))
+    }
+    if begun != vk.SUCCESS { return fsr4_failed(f, "no free provider frame ($begun)", false) }
+    // From here on the frame must be retired later, also one that records nothing: else no other can begin.
+    let good = v07_dispatch(f, a)
+    fsr4_push(f + F4_FRAMES, number)
+    fsr4_push(f + F4_FRAME_TICKS, fsr4_tick(s))
+    good && fsr4_done(f)
+}
+priv fn v07_dispatch(f: u64, a: UpFsr4Frame) -> bool needs { Fsr4Sys } {
+    let s = vk.Scratch.new(1024)
+    defer up_done(mut s)
+    let images = [a.color, a.depth, a.motion, a.output]
+    let names = ["color", "depth", "motion", "output"]
+    let read = vk.ACCESS_SHADER_READ_BIT
+    for i in 0u64..4 {
+        let access = if i == 3 { read | vk.ACCESS_SHADER_WRITE_BIT } else { read }
+        let result = fsr4_i32(fsr4_call(V07_IMAGE, f + F4_BACKEND, s.put(V07Image { image: images[i].image, view: images[i].view, access, after_access: access })))
+        if result != vk.SUCCESS { return fsr4_failed(f, "external image registration failed (${names[i]}, $result)", false) }
+    }
+    let d = ffx_frame(a, a.commands, ffx_image(a.color.view, FFX_RGBA16F, a.color.width, a.color.height, FFX_READ), ffx_image(a.depth.view, FFX_R32F, a.depth.width, a.depth.height, FFX_READ),
+        ffx_image(a.motion.view, FFX_RG16F, a.motion.width, a.motion.height, FFX_READ), ffx_image(a.output.view, FFX_RGBA16F, a.output.width, a.output.height, FFX_WRITE))
+    d.sharpen = if a.sharpen != 0 && a.sharpness > 0.0 { 1 } else { 0 }
+    d.sharpness = a.sharpness
+    d.auto_exposure = a.auto_exposure
+    d.flags = 0
+    let code = (fsr4_call(V07_DISPATCH, f + F4_CONTEXT, s.put(d)) & 0xffff_ffff).to_u32()
+    if code != 0 { return fsr4_failed(f, "dispatch failed ($code)", false) }
+    true
+}

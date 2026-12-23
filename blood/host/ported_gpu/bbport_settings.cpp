@@ -9,8 +9,5 @@ __attribute__((constructor)) static void gpu_settings_values_add() {
     host_port_add(&slot);
 }
 static_assert(sizeof(Values) == 408); // gpu/layouts/settings.txt
-BLOOD(u64, gpu_settings, (u32 what, int i, u64 a, u64 b))
 Values &Get() { return *gpu_settings_values; }
-// What FSR 4 asks.
-const char *UpscalerName(int i) { return reinterpret_cast<const char *>(gpu_settings(15, i, 0, 0)); }
 } // namespace BbSettings

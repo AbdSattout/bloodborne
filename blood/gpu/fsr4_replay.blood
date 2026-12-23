@@ -1,0 +1,599 @@
+/// FSR 4.1.1 as AMD's DLL was seen to run it on DirectX 12: 29 dispatches with the shaders and weights that
+/// tools/fsr4cap took from a recording (the folder fsr4_411, or BB_FSR411_DIR). They are the exposure, a prepass, twelve
+/// passes of the model with a clearing of their tensors' borders after each, a postpass and the sharpening. From
+/// fsr411/fsr411.cpp; its 4.1.2 is for Linux.
+///
+/// The caller keeps the images in the general layout and has waited for the frame that is REPLAY_FRAMES back.
+namespace gpu
+
+const REPLAY_PASSES: u64 = 29
+const REPLAY_NAMES: [str; 29] = ["spd", "prepass", "pass0_post", "pass1", "pass1_post", "pass2", "pass2_post", "pass3", "pass3_post", "pass4", "pass4_post", "pass5", "pass5_post", "pass6",
+    "pass6_post", "pass7", "pass7_post", "pass8", "pass8_post", "pass9", "pass9_post", "pass10", "pass10_post", "pass11", "pass11_post", "pass12", "pass12_post", "postpass", "rcas"]
+const REPLAY_SPD: u64 = 0
+const REPLAY_PREPASS: u64 = 1
+const REPLAY_FIRST_CLEAR: u64 = 2 // pass k is at 1 + 2k, its clear one after
+const REPLAY_POSTPASS: u64 = 27
+const REPLAY_RCAS: u64 = 28
+/// The output is halved this often for a pass of the model, and for its clear.
+const REPLAY_LEVELS: [u32; 13] = [1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 2, 2, 1]
+const REPLAY_CLEAR_LEVELS: [u32; 13] = [1, 1, 1, 2, 2, 2, 3, 3, 3, 2, 2, 1, 1]
+const REPLAY_TENSOR_LEVELS: [u32; 17] = [1, 0, 1, 1, 2, 2, 2, 3, 3, 3, 2, 2, 1, 1, 0, 0, 0]
+/// Constants are kept for this many.
+const REPLAY_FRAMES: u64 = 8
+const REPLAY_WEIGHTS: u64 = 131072
+
+// ---- what a shader wants
+
+/// What a shader can name, each with one number for its reading and writing name.
+const REPLAY_WORDS: [str; 23] = ["r_input_color", "r_velocity", "r_depth", "r_history_color", "rw_history_color", "r_reprojected_color", "rw_reprojected_color", "r_recurrent_0", "rw_recurrent_0",
+    "r_auto_exposure_texture", "rw_auto_exposure_texture", "rw_spd_global_atomic", "rw_autoexp_mip_5", "rw_mlsr_output_color", "r_rcas_input", "rw_rcas_output",
+    "ScratchBuffer", "InitializerBuffer", "MLSR_Optimized_Constants", "AutoExposureSPDConstants", "cbRCAS", "CsTensorSizes", ""]
+const RW_COLOR: u32 = 0
+const RW_MOTION: u32 = 1
+const RW_DEPTH: u32 = 2
+const RW_HISTORY: u32 = 3
+const RW_REPROJECTED: u32 = 5
+const RW_RECURRENT: u32 = 7
+const RW_EXPOSURE_READ: u32 = 9
+const RW_EXPOSURE: u32 = 10
+const RW_ATOMIC: u32 = 11
+const RW_MIP5: u32 = 12
+const RW_MODEL_OUTPUT: u32 = 13
+const RW_SHARPEN_INPUT: u32 = 14
+const RW_OUTPUT: u32 = 15
+const RW_FIRST_BUFFER: u32 = 16
+const RW_SCRATCH: u32 = 16
+const RW_WEIGHTS: u32 = 17
+const RW_MODEL_CONSTANTS: u32 = 18
+const RW_SPD_CONSTANTS: u32 = 19
+const RW_RCAS_CONSTANTS: u32 = 20
+const RW_TENSOR_SIZES: u32 = 21
+const RW_NONE: u32 = 0xffff_ffff
+
+struct ReplayBinding { binding: u32, kind: u32, name: str }
+struct ReplayShader { entry: str, local_x: u32, bindings: Vec<ReplayBinding> }
+@derive(Copy) struct SpirvType { op: u32 = 0, a: u32 = 0, b: u32 = 0, c: u32 = 0 }
+
+/// The word at `i`, or 0 after the end.
+@inline priv fn spirv_word(at: u64, words: u64, i: u64) -> u32 needs { std.Unsafe } { if i < words { guest.r32(at + i * 4) } else { 0 } }
+priv fn spirv_text(at: u64, from: u64, end: u64) -> str needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    for i in from * 4..end * 4 {
+        let b = guest.r8(at + i)
+        if b == 0 { break }
+        out.push(b)
+    }
+    std.text.from_utf8_lossy(out)
+}
+/// Reads names, types and bindings out of SPIR-V.
+fn replay_reflect(at: u64, words: u64) -> ReplayShader needs { std.Unsafe } fails { Fsr4Stop } {
+    if words < 5 || guest.r32(at) != 0x0723_0203 { fail Fsr4Stop { kind: 0, why: "not SPIR-V" } }
+    let out = ReplayShader { entry: "main", local_x: 1, bindings: [] }
+    let names: Map<u32, str> = Map.new()
+    let bound: Map<u32, u32> = Map.new()
+    let types: Map<u32, SpirvType> = Map.new()
+    let variables: Vec<(u32, u32, u32)> = [] // number, type, storage
+    let i: u64 = 5
+    while i < words {
+        let head = guest.r32(at + i * 4)
+        let count = (head >> 16).to_u64()
+        let op = head & 0xffff
+        if count == 0 || i + count > words { fail Fsr4Stop { kind: 0, why: "malformed SPIR-V" } }
+        let (a, b, c) = (spirv_word(at, words, i + 1), spirv_word(at, words, i + 2), spirv_word(at, words, i + 3))
+        match op {
+            5 => { let _ = names.put(a, spirv_text(at, i + 2, i + count)) } // OpName
+            15 => { out.entry = spirv_text(at, i + 3, i + count) } // OpEntryPoint
+            16 => { if count >= 6 && b == 17 { out.local_x = c } } // OpExecutionMode LocalSize
+            25 => { let _ = types.put(a, SpirvType { op, a: b, b: c, c: spirv_word(at, words, i + 7) }) } // OpTypeImage: its dimension, whether it is written
+            26 | 30 => { let _ = types.put(a, SpirvType { op }) } // OpTypeSampler, OpTypeStruct
+            32 => { let _ = types.put(a, SpirvType { op, a: b, b: c }) } // OpTypePointer
+            59 => variables.push((b, a, c)) // OpVariable
+            71 => { if count >= 4 && b == 33 { let _ = bound.put(a, c) } } // OpDecorate Binding
+            _ => {}
+        }
+        i += count
+    }
+    for (id, kind, storage) in variables {
+        let .Some(binding) = bound.get_cloned(id) else { continue }
+        let what = types.get_cloned((types.get_cloned(kind) ?? SpirvType {}).b) ?? SpirvType {}
+        let texels = what.b == 5
+        let descriptor = if storage == 2 { vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER } else if storage == 12 { vk.DESCRIPTOR_TYPE_STORAGE_BUFFER } else if what.op == 26 { vk.DESCRIPTOR_TYPE_SAMPLER }
+            else if what.op != 25 { continue }
+            else if what.c == 2 { if texels { vk.DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER } else { vk.DESCRIPTOR_TYPE_STORAGE_IMAGE } }
+            else if texels { vk.DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER } else { vk.DESCRIPTOR_TYPE_SAMPLED_IMAGE }
+        // One resource may be declared twice, as two views of a buffer.
+        let seen = false
+        for b in out.bindings { if b.binding == binding { seen = true } }
+        if seen { continue }
+        let name = names.get_cloned(id) ?? ""
+        if (std.text.find(name, "_1") ?? 0xffff_ffff) + 2 == name.len() { name = std.text.strip_suffix(name, "_1") ?? "" }
+        out.bindings.push(ReplayBinding { binding, kind: descriptor, name })
+    }
+    move out
+}
+
+// ---- the object
+
+/// Texts: the folder, why the last frame failed, the set of shaders in use (as t2160_m0).
+const R4_DIR: u64 = 0
+const R4_ERROR: u64 = 8
+const R4_SET: u64 = 16
+/// The device's push of descriptors, by its older name.
+const R4_PUSH: u64 = 24
+const R4_ALIGN: u64 = 32
+const R4_OUT: u64 = 40 // two u32
+const R4_READY: u64 = 48
+const R4_UPLOADED: u64 = 49
+const R4_LAST_EXPOSURE: u64 = 52
+const R4_FRAME: u64 = 56
+const R4_SAMPLER: u64 = 64
+/// BB_FSR4_PROFILE=1: a query pool, a tick in ns, frames counted.
+const R4_POOL: u64 = 72
+const R4_PERIOD: u64 = 80
+const R4_PROFILED: u64 = 88
+const R4_IMAGES: u64 = 96 // eight: image, view, memory
+const R4_BUFFERS: u64 = 288 // five: buffer, memory, where it is mapped
+const R4_PROGRAMS: u64 = 408
+const R4_COUNTS: u64 = R4_PROGRAMS + REPLAY_PASSES * RP_BYTES // eight u32
+const R4_ORDER: u64 = R4_COUNTS + 32 // eight times 29 bytes: which pass
+const R4_TIMES: u64 = R4_ORDER + 232 // 29 f64
+const R4_BYTES: u64 = R4_TIMES + 232
+// A pass.
+const RP_SET_LAYOUT: u64 = 0
+const RP_LAYOUT: u64 = 8
+const RP_PIPELINE: u64 = 16
+const RP_BINDINGS: u64 = 24
+const RP_COUNT: u64 = 32
+const RP_LOCAL_X: u64 = 36
+const RP_BYTES: u64 = 40
+// A binding: number, type, which of REPLAY_WORDS, and the name when it is none of them.
+const RB_BINDING: u64 = 0
+const RB_KIND: u64 = 4
+const RB_WORD: u64 = 8
+const RB_NAME: u64 = 16
+const RB_BYTES: u64 = 24
+
+const RI_RECURRENT: u64 = 0
+const RI_HISTORY: u64 = 1
+const RI_REPROJECTED: u64 = 2
+const RI_MODEL_OUTPUT: u64 = 3
+const RI_EXPOSURE: u64 = 4
+const RI_EXPOSURE_ONE: u64 = 5
+const RI_ATOMIC: u64 = 6
+const RI_MIP5: u64 = 7
+const RX_SCRATCH: u64 = 0
+const RX_WEIGHTS: u64 = 1
+const RX_STAGING: u64 = 2
+const RX_CONSTANTS: u64 = 3
+const RX_TENSORS: u64 = 4
+priv fn replay_image(r: u64, i: u64) -> u64 { r + R4_IMAGES + i * 24 }
+priv fn replay_buffer(r: u64, i: u64) -> u64 { r + R4_BUFFERS + i * 24 }
+
+@repr(C) @derive(Copy)
+struct ReplayModel {
+    inverse_size: [f32; 2]
+    scale: [f32; 2]
+    inverse_scale: [f32; 2]
+    jitter: [f32; 2]
+    motion_scale: [f32; 2]
+    texture_size: [f32; 2]
+    most_render: [f32; 2]
+    cancel: [f32; 2] = [0.0f32; 2]
+    size: [u32; 2]
+    reset: u32
+    render: [u32; 2]
+    exposure: f32
+    last_exposure: f32
+    sharpen: u32
+    sharpness: f32
+    pad: f32 = 0.0
+}
+@repr(C) @derive(Copy) struct ReplaySpd { mips: u32, groups: u32, offset: [u32; 2] = [0u32; 2], inverse_size: [f32; 2], exposure: f32, pad: f32 = 0.0 }
+@repr(C) @derive(Copy) struct ReplayRcas { linear: f32, halves: u32, rest: [u32; 2] = [0u32; 2], exposure: f32, pad: [u32; 3] = [0u32; 3] }
+
+fn replay_folder() -> str needs { guest.Sys } { let given = guest.env("BB_FSR411_DIR") ?? ""; if given.is_empty() { "fsr4_411" } else { move given } }
+/// The first line of the folder's version.txt: which provider of the DLL was recorded.
+fn replay_version(folder: str) -> str needs { Fsr4Sys } {
+    let file = fsr4_read("$folder/version.txt")
+    if file.at == 0 { return "" }
+    let end: u64 = 0
+    while end < file.size && guest.r8(file.at + end) != 10 { end += 1 }
+    while end != 0 && (guest.r8(file.at + end - 1) == 13 || guest.r8(file.at + end - 1) == 32) { end -= 1 }
+    let line = std.text.from_utf8_lossy(guest.bytes(file.at, end))
+    guest.Kernel.free(file.at)
+    move line
+}
+
+fn replay_new(folder: str) -> u64 needs { Fsr4Sys } {
+    let r = guest.Kernel.calloc(1, R4_BYTES)
+    fsr4_keep(r + R4_DIR, folder)
+    let s = vk.Scratch.new(2048)
+    let of = s.put(vk.PhysicalDeviceProperties {})
+    vk.get_physical_device_properties(physical_device(), of)
+    let limits = vk.get<vk.PhysicalDeviceProperties>(of).limits
+    guest.w64(r + R4_ALIGN, std.num.max(256, limits.min_uniform_buffer_offset_alignment))
+    fsr4_put(r + R4_PERIOD, limits.timestamp_period.to_f64())
+    let name = guest.cstr("vkCmdPushDescriptorSetKHR")
+    guest.w64(r + R4_PUSH, vk.get_device_proc_addr(device(), name))
+    guest.Kernel.free(name)
+    if fsr4_env("BB_FSR4_PROFILE", '1') {
+        let info = vk.QueryPoolCreateInfo { query_type: vk.QUERY_TYPE_TIMESTAMP, query_count: (REPLAY_FRAMES * (REPLAY_PASSES + 1)).to_u32() }
+        if vk.create_query_pool(device(), s.put(info), 0, r + R4_POOL) != vk.SUCCESS { guest.w64(r + R4_POOL, 0) }
+    }
+    up_done(mut s)
+    r
+}
+fn replay_free(r: u64) needs { Fsr4Sys } {
+    if r == 0 { return }
+    replay_clear(r)
+    if guest.r64(r + R4_POOL) != 0 { vk.destroy_query_pool(device(), guest.r64(r + R4_POOL), 0) }
+    for at in [R4_DIR, R4_ERROR] { fsr4_keep(r + at, "") }
+    guest.Kernel.free(r)
+}
+fn replay_describe(r: u64) -> str needs { Fsr4Sys } { "${fsr4_text(r + R4_SET)} output ${guest.r32(r + R4_OUT)}x${guest.r32(r + R4_OUT + 4)}" }
+
+/// Everything of one set and size.
+priv fn replay_clear(r: u64) needs { Fsr4Sys } {
+    let d = device()
+    for i in 0u64..REPLAY_PASSES {
+        let p = r + R4_PROGRAMS + i * RP_BYTES
+        if guest.r64(p + RP_PIPELINE) != 0 { vk.destroy_pipeline(d, guest.r64(p + RP_PIPELINE), 0) }
+        if guest.r64(p + RP_LAYOUT) != 0 { vk.destroy_pipeline_layout(d, guest.r64(p + RP_LAYOUT), 0) }
+        if guest.r64(p + RP_SET_LAYOUT) != 0 { vk.destroy_descriptor_set_layout(d, guest.r64(p + RP_SET_LAYOUT), 0) }
+        let bindings = guest.r64(p + RP_BINDINGS)
+        for b in 0..guest.r32(p + RP_COUNT).to_u64() { guest.Kernel.free(guest.r64(bindings + b * RB_BYTES + RB_NAME)) }
+        guest.Kernel.free(bindings)
+        let _ = guest.Kernel.fill(p, 0, RP_BYTES)
+    }
+    if guest.r64(r + R4_SAMPLER) != 0 { vk.destroy_sampler(d, guest.r64(r + R4_SAMPLER), 0) }
+    guest.w64(r + R4_SAMPLER, 0)
+    let _ = guest.Kernel.fill(r + R4_COUNTS, 0, 32)
+    for i in 0u64..8 {
+        let at = replay_image(r, i)
+        if guest.r64(at + 8) != 0 { vk.destroy_image_view(d, guest.r64(at + 8), 0) }
+        if guest.r64(at) != 0 { vk.destroy_image(d, guest.r64(at), 0) }
+        if guest.r64(at + 16) != 0 { vk.free_memory(d, guest.r64(at + 16), 0) }
+    }
+    for i in 0u64..5 {
+        let at = replay_buffer(r, i)
+        if guest.r64(at) != 0 { vk.destroy_buffer(d, guest.r64(at), 0) }
+        if guest.r64(at + 8) != 0 { vk.free_memory(d, guest.r64(at + 8), 0) }
+    }
+    let _ = guest.Kernel.fill(r + R4_IMAGES, 0, 8 * 24 + 5 * 24)
+    guest.w8(r + R4_READY, 0)
+    guest.w8(r + R4_UPLOADED, 0)
+    fsr4_keep(r + R4_SET, "")
+}
+
+// ---- made for a size
+
+priv fn replay_stop(why: str) fails { Fsr4Stop } { fail Fsr4Stop { kind: 0, why: why.clone() } }
+priv fn replay_allocate(mut s: vk.Scratch, wanted_at: u64, flags: u32, out: u64) needs { Fsr4Sys } fails { Fsr4Stop } {
+    let wanted = vk.get<vk.MemoryRequirements>(wanted_at)
+    let all = s.room(1024)
+    vk.get_physical_device_memory_properties(physical_device(), all)
+    let i: u32 = 0
+    while i < guest.r32(all) && !(wanted.memory_type_bits >> i & 1 != 0 && guest.r32(all + 4 + i.to_u64() * 8) & flags == flags) { i += 1 }
+    if i >= guest.r32(all) { replay_stop("no memory type")? }
+    if vk.allocate_memory(device(), s.put(vk.MemoryAllocateInfo { allocation_size: wanted.size, memory_type_index: i }), 0, out) != vk.SUCCESS { replay_stop("out of memory")? }
+}
+priv fn replay_make_buffer(r: u64, i: u64, size: u64, usage: u32, mapped: bool) needs { Fsr4Sys } fails { Fsr4Stop } {
+    let at = replay_buffer(r, i)
+    let s = vk.Scratch.new(2048)
+    defer up_done(mut s)
+    if vk.create_buffer(device(), s.put(vk.BufferCreateInfo { size, usage }), 0, at) != vk.SUCCESS { replay_stop("buffer creation failed")? }
+    let wanted = s.put(vk.MemoryRequirements {})
+    vk.get_buffer_memory_requirements(device(), guest.r64(at), wanted)
+    let flags = if mapped { vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT } else { vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT }
+    replay_allocate(mut s, wanted, flags, at + 8)?
+    if vk.bind_buffer_memory(device(), guest.r64(at), guest.r64(at + 8), 0) != vk.SUCCESS { replay_stop("")? }
+    if mapped && vk.map_memory(device(), guest.r64(at + 8), 0, N4_WHOLE, 0, at + 16) != vk.SUCCESS { replay_stop("map failed")? }
+}
+priv fn replay_make_image(r: u64, i: u64, format: u32, w: u32, h: u32) needs { Fsr4Sys } fails { Fsr4Stop } {
+    let at = replay_image(r, i)
+    let s = vk.Scratch.new(2048)
+    defer up_done(mut s)
+    let info = vk.ImageCreateInfo {
+        image_type: vk.IMAGE_TYPE_2D, format, extent: vk.Extent3D { width: w, height: h, depth: 1 }, mip_levels: 1, array_layers: 1, samples: vk.SAMPLE_COUNT_1_BIT, tiling: vk.IMAGE_TILING_OPTIMAL,
+        usage: vk.IMAGE_USAGE_STORAGE_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_TRANSFER_SRC_BIT,
+    }
+    if vk.create_image(device(), s.put(info), 0, at) != vk.SUCCESS { replay_stop("image creation failed")? }
+    let wanted = s.put(vk.MemoryRequirements {})
+    vk.get_image_memory_requirements(device(), guest.r64(at), wanted)
+    replay_allocate(mut s, wanted, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT, at + 16)?
+    if vk.bind_image_memory(device(), guest.r64(at), guest.r64(at + 16), 0) != vk.SUCCESS { replay_stop("")? }
+    let view = vk.ImageViewCreateInfo { image: guest.r64(at), view_type: vk.IMAGE_VIEW_TYPE_2D, format, subresource_range: fsr4_range() }
+    if vk.create_image_view(device(), s.put(view), 0, at + 8) != vk.SUCCESS { replay_stop("image view creation failed")? }
+}
+
+priv fn replay_load(r: u64, index: u64) needs { Fsr4Sys } fails { Fsr4Stop } {
+    let path = "${fsr4_text(r + R4_DIR)}/${fsr4_text(r + R4_SET)}/${REPLAY_NAMES[index]}.spv"
+    let file = fsr4_read(path)
+    defer guest.Kernel.free(file.at)
+    if file.at == 0 || file.size % 4 != 0 { replay_stop("missing $path (tools/fsr4cap: capture and extract the FSR 4.1.1 assets)")? }
+    let shader = try { replay_reflect(file.at, file.size / 4)? } catch { Fsr4Stop { why, .. } => { fail Fsr4Stop { kind: 0, why: "$path: $why" } } }
+    let p = r + R4_PROGRAMS + index * RP_BYTES
+    let count = shader.bindings.len()
+    let kept = guest.Kernel.calloc(count + 1, RB_BYTES)
+    guest.w64(p + RP_BINDINGS, kept)
+    guest.w32(p + RP_COUNT, count.to_u32())
+    guest.w32(p + RP_LOCAL_X, shader.local_x)
+    let s = vk.Scratch.new(2048 + count * 32)
+    defer up_done(mut s)
+    let layouts: Vec<vk.DescriptorSetLayoutBinding> = []
+    for i in 0..count {
+        let (binding, kind, word) = (shader.bindings[i].binding, shader.bindings[i].kind, replay_word(shader.bindings[i].name))
+        let sampler = kind == vk.DESCRIPTOR_TYPE_SAMPLER
+        layouts.push(vk.DescriptorSetLayoutBinding { binding, descriptor_type: kind, descriptor_count: 1, stage_flags: vk.SHADER_STAGE_COMPUTE_BIT, p_immutable_samplers: if sampler { r + R4_SAMPLER } else { 0 } })
+        let at = kept + i * RB_BYTES
+        guest.w32(at + RB_BINDING, binding)
+        guest.w32(at + RB_KIND, kind)
+        guest.w32(at + RB_WORD, word)
+        if word == RW_NONE { guest.w64(at + RB_NAME, guest.cstr(shader.bindings[i].name)) }
+    }
+    let set_info = vk.DescriptorSetLayoutCreateInfo { flags: vk.DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT, binding_count: count.to_u32(), p_bindings: s.put_all(layouts) }
+    let code = s.room(8)
+    if vk.create_descriptor_set_layout(device(), s.put(set_info), 0, p + RP_SET_LAYOUT) != vk.SUCCESS
+        || vk.create_pipeline_layout(device(), s.put(vk.PipelineLayoutCreateInfo { set_layout_count: 1, p_set_layouts: p + RP_SET_LAYOUT }), 0, p + RP_LAYOUT) != vk.SUCCESS
+        || vk.create_shader_module(device(), s.put(vk.ShaderModuleCreateInfo { code_size: file.size, p_code: file.at }), 0, code) != vk.SUCCESS { replay_stop("$path: layout or module creation failed")? }
+    let entry = guest.cstr(shader.entry)
+    defer guest.Kernel.free(entry)
+    let stage = vk.PipelineShaderStageCreateInfo { stage: vk.SHADER_STAGE_COMPUTE_BIT, r#module: guest.r64(code), p_name: entry }
+    let made = vk.create_compute_pipelines(device(), 0, 1, s.put(vk.ComputePipelineCreateInfo { stage, layout: guest.r64(p + RP_LAYOUT) }), 0, p + RP_PIPELINE)
+    vk.destroy_shader_module(device(), guest.r64(code), 0)
+    if made != vk.SUCCESS { replay_stop("$path: pipeline creation failed ($made)")? }
+}
+priv fn replay_word(name: str) -> u32 {
+    for i in 0u64..22 { if REPLAY_WORDS[i] == name { return if i == 4 || i == 6 || i == 8 { i.to_u32() - 1 } else { i.to_u32() } } }
+    RW_NONE
+}
+
+priv fn replay_create(r: u64, set: str, ow: u32, oh: u32) needs { Fsr4Sys } fails { Fsr4Stop } {
+    replay_clear(r)
+    if guest.r64(r + R4_PUSH) == 0 { replay_stop("VK_KHR_push_descriptor is required")? }
+    fsr4_keep(r + R4_SET, set)
+    guest.w32(r + R4_OUT, ow)
+    guest.w32(r + R4_OUT + 4, oh)
+    let edge = vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+    let s = vk.Scratch.new(256)
+    let linear = vk.SamplerCreateInfo { mag_filter: vk.FILTER_LINEAR, min_filter: vk.FILTER_LINEAR, mipmap_mode: vk.SAMPLER_MIPMAP_MODE_LINEAR, address_mode_u: edge, address_mode_v: edge, address_mode_w: edge, max_lod: 1000.0 }
+    let sampled = vk.create_sampler(device(), s.put(linear), 0, r + R4_SAMPLER)
+    up_done(mut s)
+    if sampled != vk.SUCCESS { replay_stop("sampler creation failed")? }
+    for i in 0u64..REPLAY_PASSES { replay_load(r, i)? }
+    let path = "${fsr4_text(r + R4_DIR)}/$set/initializer.bin"
+    let weights = fsr4_read(path)
+    defer guest.Kernel.free(weights.at)
+    if weights.at == 0 || weights.size != REPLAY_WEIGHTS { replay_stop("missing or wrong $path")? }
+    let half = vk.FORMAT_R16G16B16A16_SFLOAT
+    let float = vk.FORMAT_R32_SFLOAT
+    replay_make_image(r, RI_RECURRENT, vk.FORMAT_R8G8B8A8_UNORM, ow, oh)?
+    for i in [RI_HISTORY, RI_REPROJECTED, RI_MODEL_OUTPUT] { replay_make_image(r, i, half, ow, oh)? }
+    replay_make_image(r, RI_EXPOSURE, float, 2, 1)?
+    replay_make_image(r, RI_EXPOSURE_ONE, float, 2, 1)?
+    replay_make_image(r, RI_ATOMIC, vk.FORMAT_R32_UINT, 1, 1)?
+    replay_make_image(r, RI_MIP5, float, (ow + 15) / 16, (oh + 15) / 16)?
+    let written = vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT
+    replay_make_buffer(r, RX_SCRATCH, if replay_large(ow, oh) { 83232256 } else { 20880256 }, written, false)?
+    replay_make_buffer(r, RX_WEIGHTS, REPLAY_WEIGHTS, written, false)?
+    replay_make_buffer(r, RX_STAGING, REPLAY_WEIGHTS, vk.BUFFER_USAGE_TRANSFER_SRC_BIT, true)?
+    replay_make_buffer(r, RX_CONSTANTS, REPLAY_FRAMES * 4 * guest.r64(r + R4_ALIGN), vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT, true)?
+    replay_make_buffer(r, RX_TENSORS, 512, vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT, true)?
+    let _ = guest.Kernel.copy(guest.r64(replay_buffer(r, RX_STAGING) + 16), weights.at, REPLAY_WEIGHTS)
+    let sizes = guest.r64(replay_buffer(r, RX_TENSORS) + 16)
+    let _ = guest.Kernel.fill(sizes, 0, 512)
+    for i in 0u64..17 {
+        guest.w32(sizes + i * 16, replay_whole(ow) >> REPLAY_TENSOR_LEVELS[i])
+        guest.w32(sizes + i * 16 + 4, replay_whole(oh) >> REPLAY_TENSOR_LEVELS[i])
+    }
+    guest.w8(r + R4_READY, 1)
+    fsr4_put(r + R4_LAST_EXPOSURE, 0.0f32)
+}
+@inline fn replay_large(w: u32, h: u32) -> bool { w > 1920 || h > 1080 }
+/// The model works on blocks of eight.
+@inline fn replay_whole(size: u32) -> u32 { (size + 7) & 0xffff_fff8 }
+
+/// Before the first frame: the weights, and nothing in all the rest.
+priv fn replay_upload(r: u64, cmd: u64) needs { Fsr4Sys } {
+    let s = vk.Scratch.new(2048)
+    let general = vk.IMAGE_LAYOUT_GENERAL
+    let changes: [vk.ImageMemoryBarrier; 8] = [vk.ImageMemoryBarrier { dst_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT, new_layout: general, src_queue_family_index: FSR4_IGNORED, dst_queue_family_index: FSR4_IGNORED, subresource_range: fsr4_range() }; 8]
+    for i in 0u64..8 { changes[i].image = guest.r64(replay_image(r, i)) }
+    vk.cmd_pipeline_barrier(cmd, vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0, 0, 0, 0, 0, 8, s.put_all(changes))
+    let range = s.put(fsr4_range())
+    let zero = s.put([0.0f32; 4])
+    let one = s.put([1.0f32; 4])
+    for i in [RI_RECURRENT, RI_HISTORY, RI_REPROJECTED, RI_MODEL_OUTPUT, RI_EXPOSURE, RI_ATOMIC, RI_MIP5] { vk.cmd_clear_color_image(cmd, guest.r64(replay_image(r, i)), general, zero, 1, range) }
+    vk.cmd_clear_color_image(cmd, guest.r64(replay_image(r, RI_EXPOSURE_ONE)), general, one, 1, range)
+    vk.cmd_fill_buffer(cmd, guest.r64(replay_buffer(r, RX_SCRATCH)), 0, N4_WHOLE, 0)
+    vk.cmd_copy_buffer(cmd, guest.r64(replay_buffer(r, RX_STAGING)), guest.r64(replay_buffer(r, RX_WEIGHTS)), 1, s.put(vk.BufferCopy { size: REPLAY_WEIGHTS }))
+    let done = s.put(vk.MemoryBarrier { src_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT, dst_access_mask: vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT })
+    vk.cmd_pipeline_barrier(cmd, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, done, 0, 0, 0, 0)
+    up_done(mut s)
+    guest.w8(r + R4_UPLOADED, 1)
+}
+
+// ---- a frame
+
+/// Records a frame. When it cannot, R4_ERROR says why.
+fn replay_record(r: u64, f: UpFsr4Frame) -> bool needs { Fsr4Sys } {
+    let good = true
+    let why = try { replay_try(r, f)?; "" } catch { Fsr4Stop { why, .. } => { good = false; why } }
+    fsr4_keep(r + R4_ERROR, why)
+    good
+}
+priv fn replay_try(r: u64, f: UpFsr4Frame) needs { Fsr4Sys } fails { Fsr4Stop } {
+    let (ow, oh, rw, rh) = (f.output.width, f.output.height, f.render_width, f.render_height)
+    if ow == 0 || oh == 0 || rw == 0 || rh == 0 || rw > ow || rh > oh || ow > 3840 || oh > 2160 { replay_stop("unsupported size ${rw}x${rh} -> ${ow}x${oh}")? }
+    let large = replay_large(ow, oh)
+    let set = "${if large { "t2160" } else { "t1080" }}${if f.preset >= 4 { "_m1" } else { "_m0" }}"
+    if guest.r8(r + R4_READY) == 0 || fsr4_text(r + R4_SET) != set || guest.r32(r + R4_OUT) != ow || guest.r32(r + R4_OUT + 4) != oh {
+        try { replay_create(r, set, ow, oh)? } catch { Fsr4Stop { why, .. } => { replay_clear(r); fail Fsr4Stop { kind: 0, why } } }
+    }
+    let cmd = f.commands
+    if guest.r8(r + R4_UPLOADED) == 0 { replay_upload(r, cmd) }
+    let sharpen = f.sharpen != 0 && f.sharpness > 0.0
+    let frame = guest.r64(r + R4_FRAME)
+    guest.w64(r + R4_FRAME, frame + 1)
+    let ring = frame % REPLAY_FRAMES
+    replay_collect(r, ring)
+    let pool = guest.r64(r + R4_POOL)
+    let query = (ring * (REPLAY_PASSES + 1)).to_u32()
+    let timed: u32 = 0
+    if pool != 0 {
+        vk.cmd_reset_query_pool(cmd, pool, query, 30)
+        vk.cmd_write_timestamp(cmd, vk.PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, query)
+    }
+    let align = guest.r64(r + R4_ALIGN)
+    let slot = ring * 4 * align
+    replay_constants(r, f, sharpen, guest.r64(replay_buffer(r, RX_CONSTANTS) + 16) + slot, align)
+
+    let s = vk.Scratch.new(8192)
+    defer up_done(mut s)
+    for index in 0u64..REPLAY_PASSES {
+        if index == REPLAY_SPD && f.auto_exposure == 0 || index == REPLAY_RCAS && !sharpen { continue }
+        let p = r + R4_PROGRAMS + index * RP_BYTES
+        s.reset()
+        let between = s.put(vk.MemoryBarrier { src_access_mask: vk.ACCESS_SHADER_WRITE_BIT, dst_access_mask: vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT })
+        let count = guest.r32(p + RP_COUNT).to_u64()
+        let write_bytes = std.mem.size_of<vk.WriteDescriptorSet>()
+        if count > 60 { replay_stop("${REPLAY_NAMES[index]}: too many resources")? }
+        let writes = s.room(count * write_bytes)
+        let n: u64 = 0
+        for i in 0..count {
+            let b = guest.r64(p + RP_BINDINGS) + i * RB_BYTES
+            let kind = guest.r32(b + RB_KIND)
+            if kind == vk.DESCRIPTOR_TYPE_SAMPLER { continue }
+            let word = guest.r32(b + RB_WORD)
+            if word == RW_NONE { replay_stop("${REPLAY_NAMES[index]}: unknown resource ${fsr4_text(b + RB_NAME)}")? }
+            let w = vk.WriteDescriptorSet { dst_binding: guest.r32(b + RB_BINDING), descriptor_count: 1, descriptor_type: kind }
+            if word < RW_FIRST_BUFFER { w.p_image_info = s.put(vk.DescriptorImageInfo { image_view: replay_view(r, f, word, sharpen), image_layout: vk.IMAGE_LAYOUT_GENERAL }) }
+            else { w.p_buffer_info = s.put(replay_bytes(r, word, slot, align)) }
+            fsr4_put(writes + n * write_bytes, w)
+            n += 1
+        }
+        vk.cmd_bind_pipeline(cmd, vk.PIPELINE_BIND_POINT_COMPUTE, guest.r64(p + RP_PIPELINE))
+        let _ = Fsr4Os.call(guest.r64(r + R4_PUSH), cmd, vk.PIPELINE_BIND_POINT_COMPUTE.to_u64(), guest.r64(p + RP_LAYOUT), 0, n, writes, 0, 0, 0)
+        let (x, y) = replay_groups(index, rw, rh, replay_whole(ow), replay_whole(oh), large, guest.r32(p + RP_LOCAL_X))
+        vk.cmd_dispatch(cmd, x, y, 1)
+        if pool != 0 {
+            vk.cmd_write_timestamp(cmd, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, pool, query + 1 + timed)
+            guest.w8(r + R4_ORDER + ring * REPLAY_PASSES + timed.to_u64(), index.to_u8())
+            timed += 1
+        }
+        vk.cmd_pipeline_barrier(cmd, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, between, 0, 0, 0, 0)
+    }
+    guest.w32(r + R4_COUNTS + ring * 4, timed)
+}
+priv fn replay_view(r: u64, f: UpFsr4Frame, word: u32, sharpen: bool) -> u64 needs { std.Unsafe } {
+    let own = match word {
+        RW_COLOR => { return f.color.view }
+        RW_MOTION => { return f.motion.view }
+        RW_DEPTH => { return f.depth.view }
+        RW_OUTPUT => { return f.output.view }
+        RW_MODEL_OUTPUT => { if !sharpen { return f.output.view }; RI_MODEL_OUTPUT }
+        RW_SHARPEN_INPUT => RI_MODEL_OUTPUT
+        RW_HISTORY => RI_HISTORY
+        RW_REPROJECTED => RI_REPROJECTED
+        RW_RECURRENT => RI_RECURRENT
+        RW_EXPOSURE_READ => if f.auto_exposure != 0 { RI_EXPOSURE } else { RI_EXPOSURE_ONE }
+        RW_EXPOSURE => RI_EXPOSURE
+        RW_ATOMIC => RI_ATOMIC
+        _ => RI_MIP5
+    }
+    guest.r64(replay_image(r, own) + 8)
+}
+priv fn replay_bytes(r: u64, word: u32, slot: u64, align: u64) -> vk.DescriptorBufferInfo needs { std.Unsafe } {
+    let constants = guest.r64(replay_buffer(r, RX_CONSTANTS))
+    match word {
+        RW_SCRATCH => vk.DescriptorBufferInfo { buffer: guest.r64(replay_buffer(r, RX_SCRATCH)), range: N4_WHOLE }
+        RW_WEIGHTS => vk.DescriptorBufferInfo { buffer: guest.r64(replay_buffer(r, RX_WEIGHTS)), range: N4_WHOLE }
+        RW_MODEL_CONSTANTS => vk.DescriptorBufferInfo { buffer: constants, offset: slot, range: std.mem.size_of<ReplayModel>() }
+        RW_SPD_CONSTANTS => vk.DescriptorBufferInfo { buffer: constants, offset: slot + align, range: std.mem.size_of<ReplaySpd>() }
+        RW_RCAS_CONSTANTS => vk.DescriptorBufferInfo { buffer: constants, offset: slot + 2 * align, range: std.mem.size_of<ReplayRcas>() }
+        _ => vk.DescriptorBufferInfo { buffer: guest.r64(replay_buffer(r, RX_TENSORS)), range: 272 }
+    }
+}
+@inline fn replay_up(a: u32, b: u32) -> u32 { (a + b - 1) / b }
+/// How many groups a pass has: render size, the output in whole blocks.
+fn replay_groups(index: u64, rw: u32, rh: u32, aw: u32, ah: u32, large: bool, local_x: u32) -> (u32, u32) {
+    if index == REPLAY_SPD { return (replay_up(rw, 64), replay_up(rh, 64)) }
+    if index == REPLAY_PREPASS || index == REPLAY_RCAS { return (replay_up(aw, 16), replay_up(ah, 16)) }
+    if index == REPLAY_POSTPASS { return (replay_up(aw, 32), replay_up(ah, 32)) }
+    let pass = (index - 1) / 2
+    if index % 2 == 1 {
+        let level = REPLAY_LEVELS[pass]
+        return (replay_up(aw >> level, 64), ah >> level)
+    }
+    // A clear has a thread for each place outside the picture but in the tensor, and stops the rest itself.
+    let level = REPLAY_CLEAR_LEVELS[pass]
+    let (w, h) = (aw >> level, ah >> level)
+    let kx = std.num.min(((if large { 3840u32 } else { 1920 }) >> level) + 1 - w, 5)
+    let ky = std.num.min(((if large { 2160u32 } else { 1080 }) >> level) + 1 - h, 1)
+    (replay_up(w + 1 + kx + h + h * kx + (w + 1 + kx) * ky, std.num.max(local_x, 1)), 1)
+}
+
+priv fn replay_constants(r: u64, f: UpFsr4Frame, sharpen: bool, at: u64, align: u64) needs { Fsr4Sys } {
+    let (rw, rh) = (f.render_width, f.render_height)
+    let out = [f.output.width.to_f32(), f.output.height.to_f32()]
+    let scale = [out[0] / rw.to_f32(), out[1] / rh.to_f32()]
+    let exposure = 1.0f32
+    fsr4_put(at, ReplayModel {
+        inverse_size: [1.0 / out[0], 1.0 / out[1]], scale,
+        inverse_scale: [1.0 / scale[0], 1.0 / scale[1]], // as the DLL has it: the other way differs in the last bit
+        jitter: f.jitter, motion_scale: [1.0 / rw.to_f32(), 1.0 / rh.to_f32()], texture_size: out, most_render: out, size: [f.output.width, f.output.height], reset: if f.reset != 0 { 1 } else { 0 },
+        render: [rw, rh], exposure, last_exposure: guest.rf32(r + R4_LAST_EXPOSURE), sharpen: if sharpen { 1 } else { 0 }, sharpness: f.sharpness,
+    })
+    let mips: u32 = 0
+    let size = std.num.max(rw, rh)
+    while size > 1 && mips < 12 { mips += 1; size >>= 1 }
+    fsr4_put(at + align, ReplaySpd { mips, groups: replay_up(rw, 64) * replay_up(rh, 64), inverse_size: [1.0 / rw.to_f32(), 1.0 / rh.to_f32()], exposure })
+    let linear = Fsr4Os.exp2(-(2.0 - 2.0 * set_clamp_f(f.sharpness, 0.0, 1.0)))
+    let half = replay_half(linear)
+    fsr4_put(at + 2 * align, ReplayRcas { linear, halves: half | half << 16, exposure })
+    fsr4_put(r + R4_LAST_EXPOSURE, exposure)
+}
+/// To 16 bits, to the nearest and then the even one; what is too small is zero.
+fn replay_half(v: f32) -> u32 {
+    let x = std.f32.to_bits(v)
+    let sign = x >> 16 & 0x8000
+    let exponent = x >> 23 & 0xff
+    if exponent <= 112 { return sign }
+    if exponent >= 143 { return sign | 0x7c00 }
+    let h = sign | (exponent - 112) << 10 | (x & 0x7f_ffff) >> 13
+    let rest = x & 0x1fff
+    if rest > 0x1000 || rest == 0x1000 && h & 1 != 0 { h + 1 } else { h }
+}
+
+/// The times of the frame that had this place of the ring before.
+priv fn replay_collect(r: u64, ring: u64) needs { Fsr4Sys } {
+    let pool = guest.r64(r + R4_POOL)
+    let count = guest.r32(r + R4_COUNTS + ring * 4)
+    if pool == 0 || count == 0 { return }
+    guest.w32(r + R4_COUNTS + ring * 4, 0)
+    let s = vk.Scratch.new(256)
+    let at = s.room(240)
+    let result = vk.get_query_pool_results(device(), pool, (ring * (REPLAY_PASSES + 1)).to_u32(), count + 1, 240, at, 8, vk.QUERY_RESULT_64_BIT)
+    let ticks: [u64; 30] = [0u64; 30]
+    for i in 0u64..30 { ticks[i] = guest.r64(at + i * 8) }
+    up_done(mut s)
+    if result != vk.SUCCESS { return }
+    let period = vk.get<f64>(r + R4_PERIOD)
+    for i in 0..count.to_u64() {
+        let of = r + R4_TIMES + guest.r8(r + R4_ORDER + ring * REPLAY_PASSES + i).to_u64() * 8
+        fsr4_put(of, vk.get<f64>(of) + ticks[i + 1].wrapping_sub(ticks[i]).to_f64() * period * 1e-6)
+    }
+    let frames = guest.r64(r + R4_PROFILED) + 1
+    guest.w64(r + R4_PROFILED, frames)
+    if frames % 300 != 0 { return }
+    let total = 0.0f64
+    for i in 0u64..REPLAY_PASSES { total += vk.get<f64>(r + R4_TIMES + i * 8) }
+    fsr4_say("FSR 4.1.1 profile: ${std.text.fmt_f64_fixed_ties_even(total / 300.0, 3)} ms/frame")
+    for i in 0u64..REPLAY_PASSES {
+        let ms = vk.get<f64>(r + R4_TIMES + i * 8)
+        let text = std.text.fmt_f64_fixed_ties_even(ms / 300.0, 3)
+        while text.len() < 6 { text = " $text" }
+        if ms > 0.0 { fsr4_say("  $text ms/frame  ${REPLAY_NAMES[i]}") }
+        fsr4_put(r + R4_TIMES + i * 8, 0.0f64)
+    }
+}

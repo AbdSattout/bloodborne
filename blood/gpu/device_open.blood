@@ -250,12 +250,12 @@ priv fn device_rx9000(vendor: u32, name: str) -> bool {
 /// Returns whether the settings ask for it.
 priv fn DeviceOpen.fsr_dx12(mut d: DeviceOpen, vendor: u32) -> bool needs { DeviceSys } {
     let requested = device_env_starts("BB_FSR411_NATIVE", "1") || (guest.env("BB_FSR411_BACKEND") ?? "") == "dx12"
-    let detail: [u8; 4096] = [0u8; 4096]
-    let length: u32 = 0
-    let interop = DeviceCpp.probe_dx12(d.physical, 0, mut detail[0..4096], 4096, mut length)
-    let shares = interop & 1 != 0 && d.add("VK_KHR_external_memory_win32") && d.add("VK_KHR_external_semaphore_win32")
+    // Why not, 0 when it can.
+    let (kind, why) = try { dx12_probe_sharing(d.physical)?; (0u32, "") } catch { Fsr4Stop { kind, why } => (kind, why) }
+    let can = kind == 0
+    let shares = can && d.add("VK_KHR_external_memory_win32") && d.add("VK_KHR_external_semaphore_win32")
     d.flag(INST_NATIVE_FSR411_ASYNC, shares)
-    let interop_status: u32 = if shares { 0 } else if interop & 1 != 0 { 7 } else { (interop >> 8) & 0xff }
+    let interop_status: u32 = if shares { 0 } else if can { 7 } else { fsr4_code(kind).to_u32() }
     d.int(INST_FSR_DX12_INTEROP_STATUS, interop_status)
     d.int(INST_NATIVE_FSR411_STATUS, if vendor == DEVICE_AMD { 5 } else { 1 })
     let problem = ""
@@ -264,21 +264,20 @@ priv fn DeviceOpen.fsr_dx12(mut d: DeviceOpen, vendor: u32) -> bool needs { Devi
         let id = d.s.put(vk.PhysicalDeviceIDProperties {})
         let properties = d.s.put(vk.PhysicalDeviceProperties2 { p_next: id })
         vk.get_physical_device_properties2(d.physical, properties)
-        let support = interop
-        let why = ""
         if vendor != DEVICE_AMD {
-            support = 1 << 8
+            kind = FSR4_NO_GPU
             why = "AMD GPU required"
-        } else {
-            if interop & 1 != 0 { support = DeviceCpp.probe_dx12(d.physical, id + 48, mut detail[0..4096], 4096, mut length) }
-            why = std.text.from_utf8_lossy(detail[0..length.to_u64()])
+        } else if can {
+            let (k, w) = try { dx12_probe_411(guest.r64(id + 48))?; (0u32, "") } catch { Fsr4Stop { kind, why } => (kind, why) }
+            kind = k
+            why = w
         }
-        let supported = support & 1 != 0
+        let supported = kind == 0
         runs = supported && shares
-        d.int(INST_NATIVE_FSR411_STATUS, if supported { interop_status } else { (support >> 8) & 0xff })
+        d.int(INST_NATIVE_FSR411_STATUS, if supported { interop_status } else { fsr4_code(kind).to_u32() })
         if !supported {
-            let kind = match (support >> 16) & 0xff { 1 => "missing provider file", 2 => "runtime load failure", _ => "GPU/driver/provider requirement" }
-            problem = "AMD DX12: $kind - $why"
+            let what = match kind { FSR4_NO_FILES => "missing provider file", FSR4_NO_RUNTIME => "runtime load failure", _ => "GPU/driver/provider requirement" }
+            problem = "AMD DX12: $what - $why"
         } else if !runs { problem = "AMD DX12: GPU/driver lacks Vulkan/DX12 shared-memory support" }
     }
     d.flag(INST_NATIVE_FSR411, runs)
@@ -481,7 +480,7 @@ priv fn DeviceOpen.create(mut d: DeviceOpen, window: bool) needs { DeviceSys } {
     let v13 = vk.get<vk.PhysicalDeviceVulkan13Features>(v13_at)
     d.keep(INST_VK12_FEATURES, v12_at, std.mem.size_of<vk.PhysicalDeviceVulkan12Features>())
     d.keep(INST_VK13_FEATURES, v13_at, std.mem.size_of<vk.PhysicalDeviceVulkan13Features>())
-    let sdk = vendor == DEVICE_AMD && DeviceCpp.wanted(5) != 0
+    let sdk = vendor == DEVICE_AMD && sdk24_present()
     let float8 = vk.get<vk.PhysicalDeviceShaderFloat8FeaturesEXT>(float8_at)
     let has_matrix = d.has("VK_KHR_cooperative_matrix") && vk.get<vk.PhysicalDeviceCooperativeMatrixFeaturesKHR>(matrix_at).cooperative_matrix != 0
     let has_float8 = has_matrix && d.has("VK_EXT_shader_float8") && float8.shader_float8 != 0 && float8.shader_float8_cooperative_matrix != 0
@@ -504,7 +503,7 @@ priv fn DeviceOpen.create(mut d: DeviceOpen, window: bool) needs { DeviceSys } {
 
     // FSR 4.1.1 through fsr4vk's DLL: only when it is installed and the device has all it needs.
     let missing = d.fsr4vk_missing()
-    let files = DeviceCpp.wanted(6) != 0
+    let files = provider4_present()
     let fsr4vk = files && missing.is_empty()
     d.flag(INST_FSR4VK, fsr4vk)
     let disabled = device_env_starts("BB_FSR4VK", "0")
@@ -519,9 +518,7 @@ priv fn DeviceOpen.create(mut d: DeviceOpen, window: bool) needs { DeviceSys } {
     if fsr4vk {
         let _ = d.add("VK_EXT_mutable_descriptor_type")
         let _ = d.add("VK_EXT_descriptor_buffer")
-        let path: [u8; 4096] = [0u8; 4096]
-        let n = DeviceCpp.fsr4vk_path(mut path[0..4096], 4096).to_u64()
-        device_info("vk_instance.cpp:649 CreateDevice", "fsr4vk: ${std.text.from_utf8_lossy(path[0..n])} found, its device features are enabled")
+        device_info("vk_instance.cpp:649 CreateDevice", "fsr4vk: ${provider4_path()} found, its device features are enabled")
     }
 
     // DLSS brings its own extensions on NVIDIA's GPUs.
