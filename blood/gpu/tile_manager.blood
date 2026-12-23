@@ -13,7 +13,7 @@ const TILE_PARAMS: u64 = 67
 const TILE_JOB_WRITES: u64 = 96
 
 /// The descriptors' and the pipelines' layout, two handles at `out`.
-pub fn tile_open(out: u64) needs { vk.Sys, ImageCpp } {
+pub fn tile_open(out: u64) needs { AllSys } {
     let s = vk.Scratch.new(512)
     let start = s.room(0)
     let bindings: [vk.DescriptorSetLayoutBinding; 3] = [vk.DescriptorSetLayoutBinding {}; 3]
@@ -45,7 +45,7 @@ pub fn tile_close() needs { vk.Sys } {
     }
 }
 
-priv fn tile_pipeline(layout: u64, info: u64, tiler: bool) -> u64 needs { vk.Sys, ImageCpp } {
+priv fn tile_pipeline(layout: u64, info: u64, tiler: bool) -> u64 needs { AllSys } {
     let tile = guest.r32(info + INFO_TILE_MODE)
     let bits = guest.r32(info + INFO_NUM_BITS)
     let samples = guest.r32(info + INFO_NUM_SAMPLES)
@@ -61,7 +61,7 @@ priv fn tile_pipeline(layout: u64, info: u64, tiler: bool) -> u64 needs { vk.Sys
     guest.r64(at)
 }
 
-@cold priv fn tile_make_pipeline(layout: u64, info: u64, tile: u32, bits: u32, samples: u32, tiler: bool) -> u64 needs { vk.Sys, ImageCpp } {
+@cold priv fn tile_make_pipeline(layout: u64, info: u64, tile: u32, bits: u32, samples: u32, tiler: bool) -> u64 needs { AllSys } {
     let array = guest.r32(info + INFO_ARRAY_MODE)
     let micro = tile_micro_mode(tile)
     let macro = array_is_macro(array)
@@ -90,7 +90,7 @@ priv fn tile_pipeline(layout: u64, info: u64, tiler: bool) -> u64 needs { vk.Sys
     let s = vk.Scratch.new(1024)
     let start = s.room(0)
     let bytes: u64 = 0
-    let code = ImageCpp.tiling_code(bits, if macro { 1 } else { 0 }, mut bytes)
+    let code = CountersC.shader_code(SHADER_TILING + (if macro { 6 } else { 0 }) + (if bits > 64 { bits / 32 + 1 } else { bits.trailing_zeros() - 3 }), mut bytes)
     let out = s.room(16)
     let result = vk.create_shader_module(device(), s.put(vk.ShaderModuleCreateInfo { code_size: bytes, p_code: code }), 0, out)
     if result != vk.SUCCESS { image_failed("vk_shader_util.cpp:17 CompileSPV", "Failed to compile SPIR-V shader: ", result) }
@@ -137,7 +137,7 @@ const TILE_FRONT_STAGING: u32 = 2
 /// A place in a Vulkan buffer.
 @derive(Copy) pub struct TilePart { pub buffer: u64 = 0, pub offset: u64 = 0 }
 
-priv fn tile_dispatch(manager: u64, info: u64, tiler: bool, tiled: TilePart, linear: TilePart, params: TilePart, how: u32) needs { vk.Sys, ImageCpp, ImageOwn } {
+priv fn tile_dispatch(manager: u64, info: u64, tiler: bool, tiled: TilePart, linear: TilePart, params: TilePart, how: u32) needs { AllSys } {
     let size = guest.r32(info + INFO_GUEST_SIZE)
     let layout = guest.r64(manager + TILE_MANAGER_PL_LAYOUT + UNIQUE_HANDLE)
     let groups = size / (guest.r32(info + INFO_NUM_BITS) / 8) / 64
@@ -154,7 +154,21 @@ priv fn tile_dispatch(manager: u64, info: u64, tiler: bool, tiled: TilePart, lin
     job[9] = params.offset
     job[10] = TILE_PARAMS * 4
     job[11] = groups.to_u64()
-    ImageCpp.record(manager, how, ImageOwn.tile_run().raw(), job)
+    tile_record(manager, how, ImageOwn.tile_run().raw(), job)
+}
+
+/// `f(words, command buffer)` later, on a copy of the words.
+priv fn tile_record(manager: u64, how: u32, f: u64, words: [u64; 36]) needs { ImageSys } {
+    let s = guest.r64(manager + TILE_MANAGER_SCHEDULER)
+    if how == TILE_IN_ORDER { sched_record(s, f, words) }
+    else { sched_front_add(s, if how == TILE_FRONT_COMPUTE { SCHED_FRONT_COMPUTE } else { SCHED_FRONT_STAGING }, f, words) }
+}
+/// Video memory for this submission.
+priv fn tile_request(manager: u64, bytes: u64) -> Staging needs { ImageSys } {
+    staging_request(guest.r64(manager + TILE_MANAGER_RUNTIME) + RUNTIME_STAGING_POOL, bytes, DEVICE_LOCAL, 0, false)
+}
+priv fn tile_wrote(manager: u64, buffer: u64, offset: u64, bytes: u64) needs { ImageSys } {
+    runtime_access(guest.r64(manager + TILE_MANAGER_RUNTIME), buffer, offset, bytes, vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, vk.ACCESS_2_SHADER_WRITE_BIT)
 }
 
 /// The first `mips` mips' places for the shader.
@@ -179,59 +193,64 @@ priv fn tile_params(manager: u64, info: u64, mips: u32) -> TilePart needs { Imag
         params[to + 2] = height
         params[to + 3] = guest.r32(from + 12)
     }
-    let at = TilePart {}
-    at.buffer = ImageCpp.params(manager, params, TILE_PARAMS * 4, mut at.offset)
-    at
+    let stream = guest.r64(manager + TILE_MANAGER_STREAM_BUFFER)
+    let step = vk.get<vk.PhysicalDeviceProperties>(guest.r64(manager + TILE_MANAGER_INSTANCE) + INST_PROPERTIES).limits.min_uniform_buffer_offset_alignment
+    let at = stream_map(stream, TILE_PARAMS * 4, step, true)
+    for i in 0u64..TILE_PARAMS { guest.w32(buffer_mapped(stream) + at + i * 4, params[i]) }
+    stream_commit(stream)
+    TilePart { buffer: buffer_handle(stream), offset: at }
 }
 
 /// The tiled image at `from`, as rows in video memory: the C++ buffer and the place in it go to `out`. `front`: ahead
 /// of the current command buffer.
-pub fn tile_detile(manager: u64, from: TilePart, info: u64, front: bool, out: u64) needs { vk.Sys, ImageCpp, ImageOwn } {
+pub fn tile_detile(manager: u64, from: TilePart, info: u64, front: bool, out: u64) needs { AllSys } {
     let params = tile_params(manager, info, guest.r32(info + INFO_RESOURCES_LEVELS))
     let bytes = guest.r32(info + INFO_GUEST_SIZE).to_u64()
     let linear = TilePart {}
-    let staging = ImageCpp.request(manager, bytes, mut linear.buffer, mut linear.offset)
+    let staging = tile_request(manager, bytes)
+    linear = TilePart { buffer: buffer_handle(staging.buffer), offset: staging.offset }
     let tiled = from
     if front {
         // First a copy to video memory in one go: the shader reads all over it, which over the bus takes three times as long.
-        let near = TilePart {}
-        let _ = ImageCpp.request(manager, bytes, mut near.buffer, mut near.offset)
+        let room = tile_request(manager, bytes)
+        let near = TilePart { buffer: buffer_handle(room.buffer), offset: room.offset }
         let job: [u64; 36] = [0; 36]
         job[0] = from.buffer
         job[1] = near.buffer
         job[2] = from.offset
         job[3] = near.offset
         job[4] = bytes
-        ImageCpp.record(manager, TILE_FRONT_STAGING, ImageOwn.tile_copy().raw(), job)
+        tile_record(manager, TILE_FRONT_STAGING, ImageOwn.tile_copy().raw(), job)
         tiled = near
     } else {
-        ImageCpp.end_rendering(manager)
-        ImageCpp.flush_barriers(manager)
+        sched_end_rendering(guest.r64(manager + TILE_MANAGER_SCHEDULER))
+        runtime_flush_barriers(guest.r64(manager + TILE_MANAGER_RUNTIME))
     }
     tile_dispatch(manager, info, false, tiled, linear, params, if front { TILE_FRONT_COMPUTE } else { TILE_IN_ORDER })
-    if !front { ImageCpp.wrote(manager, staging, linear.offset, bytes) }
-    guest.w64(out, staging)
+    if !front { tile_wrote(manager, staging.buffer, linear.offset, bytes) }
+    guest.w64(out, staging.buffer)
     guest.w64(out + 8, linear.offset)
 }
 
 /// An image's texels back to where the game has them: `copies`, `n` VkBufferImageCopy, one for each mip, into `to`,
 /// a C++ buffer that is `place.buffer` in Vulkan. Moves the copies' offsets.
-pub fn tile_tile(manager: u64, image: u64, copies: u64, n: u64, to: u64, place: TilePart) needs { vk.Sys, ImageCpp, ImageOwn } {
+pub fn tile_tile(manager: u64, image: u64, copies: u64, n: u64, to: u64, place: TilePart) needs { AllSys } {
     let info = image + IMAGE_INFO
     if guest.r32(info + INFO_PROPS) & PROP_TILED == 0 {
         tile_move(copies, n, place.offset)
-        ImageCpp.download(manager, image, to, copies, n)
+        runtime_download(guest.r64(manager + TILE_MANAGER_RUNTIME), image, to, copies, n)
         return
     }
     let params = tile_params(manager, info, n.to_u32())
     let bytes = guest.r32(info + INFO_GUEST_SIZE).to_u64()
     let linear = TilePart {}
-    let staging = ImageCpp.request(manager, bytes, mut linear.buffer, mut linear.offset)
+    let staging = tile_request(manager, bytes)
+    linear = TilePart { buffer: buffer_handle(staging.buffer), offset: staging.offset }
     tile_move(copies, n, linear.offset)
-    ImageCpp.download(manager, image, staging, copies, n)
-    ImageCpp.flush_barriers(manager)
+    runtime_download(guest.r64(manager + TILE_MANAGER_RUNTIME), image, staging.buffer, copies, n)
+    runtime_flush_barriers(guest.r64(manager + TILE_MANAGER_RUNTIME))
     tile_dispatch(manager, info, true, place, linear, params, TILE_IN_ORDER)
-    ImageCpp.wrote(manager, to, place.offset, bytes)
+    tile_wrote(manager, to, place.offset, bytes)
 }
 
 /// A VkBufferImageCopy has 56 bytes, the first word is the offset in the buffer.
@@ -261,11 +280,11 @@ pub fn tile_tile_c(manager: u64, image: u64, copies: u64, n: u64, to: u64, buffe
 
 @target(os: "windows")
 @c_fn("bb_gpu_tile_run")
-pub fn tile_run_c(commands: u64, job: u64) { provide { std.Unsafe } { provide { vk.Os } { tile_run(commands, job) } } }
+pub fn tile_run_c(job: u64, commands: u64) { provide { std.Unsafe } { provide { vk.Os } { tile_run(commands, job) } } }
 
 /// `job`: a buffer, another, and a VkBufferCopy.
 @target(os: "windows")
 @c_fn("bb_gpu_tile_copy")
-pub fn tile_copy_c(commands: u64, job: u64) {
+pub fn tile_copy_c(job: u64, commands: u64) {
     provide { std.Unsafe } { provide { vk.Os } { vk.cmd_copy_buffer(commands, guest.r64(job), guest.r64(job + 8), 1, job + 16) } }
 }

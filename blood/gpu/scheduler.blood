@@ -14,8 +14,6 @@
 ///     gpu.sched_defer(s, f, words)       // f(address of the words) once the GPU is done with what is recorded now
 namespace gpu
 
-const SCHED_SUBMIT_MUTEX: u64 = V_SCHEDULER + 0 // address of Scheduler::submit_mutex
-const SCHED_TOGGLES: u64 = V_SCHEDULER + 8 // address of runtime_disabled_optimizations
 const SCHED_NS: u64 = V_SCHEDULER + 16 // nanoseconds of one tick of the clock, as a fraction: over ...
 const SCHED_HZ: u64 = V_SCHEDULER + 24
 const SCHED_PREFETCH: u64 = V_SCHEDULER + 32 // machine code
@@ -27,14 +25,6 @@ const SCHED_TRACE: u64 = V_SCHEDULER + 72
 const SCHED_READY: u64 = V_SCHEDULER + 80
 const SCHED_LOCK: u64 = V_SCHEDULER + 88
 const SCHED_FRONT: u64 = V_SCHEDULER + 96 // BB_FRONT_UPLOADS: 0 off, 1 on, 2 not said
-// Addresses of BbStats' counters.
-const SCHED_STATS: u64 = V_SCHEDULER + 0x100
-const SCHED_STAT_SYNC: u64 = SCHED_STATS + 0
-const SCHED_STAT_COPIES_WAIT: u64 = SCHED_STATS + 8
-const SCHED_STAT_TICK_WAIT: u64 = SCHED_STATS + 16
-const SCHED_STAT_THREADS_WAIT: u64 = SCHED_STATS + 24
-const SCHED_STAT_COPY_WAITS: u64 = SCHED_STATS + 32
-const SCHED_STAT_COPIES_HELPED: u64 = SCHED_STATS + 40
 // Who calls CommandBuffer(), for BB_RECORDER_TRACE.
 const SCHED_TRACE_LOCK: u64 = V_SCHEDULER + 0x200
 const SCHED_TRACE_CALLS: u64 = V_SCHEDULER + 0x208
@@ -56,6 +46,13 @@ const SCHED_OWN_PRIORITY: u64 = 40
 const SCHED_OWN_STOP: u64 = 48 // two u32: the recorder's, the other's
 const SCHED_OWN_STOP_PRIORITY: u64 = 52
 const SCHED_OWN_SPARE_JOBS: u64 = 56
+/// The rasterizer whose draws this scheduler gets, or 0: what it has open ends before a submission.
+const SCHED_OWN_RASTERIZER: u64 = 64
+/// The same for others: a function and what it gets before the `SubmitInfo`. Only gpu_tests/ has one.
+const SCHED_OWN_HOOK: u64 = 72
+const SCHED_OWN_HOOK_FOR: u64 = 80
+/// Room for the data of a command that is made at once: a vector.
+const SCHED_OWN_ROOM: u64 = 88
 /// Room for one command that is made at once.
 const SCHED_OWN_COMMAND: u64 = 0x100
 const SCHED_COMMAND_ROOM: u64 = 0x700
@@ -65,8 +62,9 @@ const SCHED_OWN_JOBS: u64 = 0x1000
 const SCHED_JOB_BLOCKS: u64 = 1024
 const SCHED_OWN_BYTES: u64 = SCHED_OWN_JOBS + SCHED_JOB_BLOCKS * 8
 
-/// The room after a chunk's last member, where C++ never writes: the next chunk in a list.
+/// The room after a chunk's last member, where C++ never writes: the next chunk in a list, and where the memory begins.
 const CHUNK_LINK: u64 = CHUNK_LAST + 8
+const CHUNK_MEMORY: u64 = CHUNK_LAST + 16
 const SCHED_CHUNK_ROOM: u64 = CHUNK_USED
 
 // A command: its kind (C++: its table of functions), the next one, its values from 16 on.
@@ -85,28 +83,16 @@ const SCHED_CMD_COPY: u64 = 12
 const SCHED_CMD_SIGNAL: u64 = 13
 const SCHED_CMD_TIMESTAMP: u64 = 14
 const SCHED_CMD_CALL: u64 = 15
-const SCHED_CMD_KINDS: u64 = 16
+const SCHED_CMD_RUNTIME: u64 = 16 // the runtime's five words
+const SCHED_CMD_KINDS: u64 = 17
 
 /// C++'s part (host/ported_gpu/vk_scheduler.cpp).
 @target(os: "windows")
 pub shareable extern service SchedCpp {
-    fn cpus() -> u32 = "bb_sched_cpus";
-    fn shared(out: u64) = "bb_sched_shared";
-    fn chunk_new() -> u64 = "bb_sched_chunk_new";
-    fn chunk_free(chunk: u64) = "bb_sched_chunk_free";
-    fn retire(s: u64) = "bb_sched_retire";
-    fn commit(pool: u64) -> u64 = "bb_sched_commit";
-    fn tick_refresh(semaphore: u64) = "bb_sched_tick_refresh";
-    fn tick_wait(semaphore: u64, tick: u64) = "bb_sched_tick_wait";
-    fn note_wait(wher: u64, ns: u64) = "bb_sched_note_wait";
-    fn on_submit(callback: u64, info: u64) = "bb_sched_on_submit";
     fn pending_run(ops: u64) = "bb_sched_pending_run";
     fn priority_take(ops: u64, mut tick: u64) -> u64 = "bb_sched_priority_take";
     fn priority_run(op: u64, wanted: u32) = "bb_sched_priority_run";
-    fn front_run(callbacks: u64, cmdbuf: u64) = "bb_sched_front_run";
-    fn front_clear(lists: u64) = "bb_sched_front_clear";
     fn textures() = "bb_sched_textures";
-    fn between(profiler: u64) = "bb_prof_between";
     fn defer(s: u64, f: u64, words: u64, n: u64) = "bb_sched_defer";
     fn thread(sec: u64, stack: u64, start: u64, argument: u64, flags: u32, id: u64) -> u64 = "CreateThread";
     fn describe(thread: u64, @ptr name: [u16]) -> i32 = "SetThreadDescription";
@@ -117,6 +103,7 @@ pub shareable extern service SchedCpp {
     @c_symbol("bb_gpu_sched_signal") fn signal() -> std.ffi.CFn<u64>;
     @indirect fn run(fp: u64, command: u64, cmdbuf: u64);
     @indirect fn end(fp: u64, command: u64);
+    @indirect fn hook(fp: u64, argument: u64, info: u64);
     @indirect fn set(fp: u64, cmdbuf: u64, value: u32);
     @indirect fn face(fp: u64, cmdbuf: u64, faces: u32, value: u32);
     @indirect fn list(fp: u64, cmdbuf: u64, n: u32, all: u64);
@@ -125,11 +112,8 @@ pub shareable extern service SchedCpp {
 pub bundle SchedOs = { AllOs }
 pub bundle SchedSys = { SchedOs, std.Unsafe }
 
-/// Where the switched off optimizations are (BB_TOGGLE_FILE).
-pub fn sched_toggles_at() -> u64 needs { SchedSys } { sched_ready(); guest.r64(SCHED_TOGGLES) }
-
 @inline @overflow(wrap) priv fn sched_own(s: u64) -> u64 needs { std.Unsafe } { guest.r64(s + SCHED_PROFILER_SCOPE) }
-@inline priv fn sched_disabled(toggle: u64) -> bool needs { std.Unsafe } { guest.r64(guest.r64(SCHED_TOGGLES)) & toggle != 0 }
+@inline priv fn sched_disabled(toggle: u64) -> bool needs { std.Unsafe } { switched_off(toggle) }
 @inline @overflow(wrap) priv fn sched_now() -> u64 needs { SchedSys } {
     let t: u64 = 0
     let _ = guest.Kernel.counter(mut t)
@@ -141,7 +125,10 @@ priv fn sched_now_slow(t: u64) -> u64 needs { std.Unsafe } {
     let hz = guest.r64(SCHED_HZ)
     t / hz * 1_000_000_000 + t % hz * 1_000_000_000 / hz
 }
-@inline @overflow(wrap) priv fn sched_waited(stat: u64, since: u64) needs { SchedSys } { let _ = guest.add64(guest.r64(stat), sched_now() - since) }
+@inline @overflow(wrap) priv fn sched_waited(stat: u64, since: u64) needs { SchedSys } { let _ = guest.add64(counter(stat), sched_now() - since) }
+
+/// Every submission takes along what this rasterizer's barriers and buffer memory wait for.
+pub fn sched_serve(s: u64, rasterizer: u64) needs { std.Unsafe } { guest.w64(sched_own(s) + SCHED_OWN_RASTERIZER, rasterizer) }
 
 priv fn sched_setting(name: [u8]) -> u32 needs { SchedSys } {
     let at = DeviceCpp.env(name)
@@ -157,8 +144,7 @@ priv fn sched_ready() needs { SchedSys } {
         let _ = guest.Kernel.frequency(mut hz)
         guest.w64(SCHED_HZ, hz)
         guest.w64(SCHED_NS, if 1_000_000_000 % hz == 0 { 1_000_000_000 / hz } else { 0 })
-        SchedCpp.shared(SCHED_SUBMIT_MUTEX)
-        let cpus = SchedCpp.cpus()
+        let cpus = copy_cpus()
         guest.w64(SCHED_SPIN_NS, if cpus >= 12 { 200_000 } else { 20_000 })
         let help = sched_setting(b"BB_COPY_HELP\0")
         guest.w64(SCHED_HELP, if help == 0 { if cpus >= 6 { 1 } else { 0 } } else if help == 0x130 { 0 } else if help == 0x132 { 2 } else { 1 })
@@ -173,6 +159,7 @@ priv fn sched_ready() needs { SchedSys } {
         let old: u32 = 0
         if guest.Kernel.protect(code, 0x1000, 0x20, mut old) == 0 { guest.halt("cannot place the scheduler's code") }
         guest.w64(SCHED_PREFETCH, code)
+        for i in 0..WAIT_FILE_NAMES.len() { guest.put_bytes(WAIT_FILES + i * WAIT_FILE_ROOM, std.bytes.of_str(WAIT_FILE_NAMES[i])) }
         guest.store32(SCHED_READY, 1)
     }
     guest.Kernel.unlock(SCHED_LOCK)
@@ -200,7 +187,7 @@ pub fn sched_thread(start: u64, s: u64, name: str) -> u64 needs { SchedSys } {
     t
 }
 
-/// The destructor's own part: both threads end. The members stay for C++, which frees them.
+/// The destructor's own part: both threads end, and what Blood made goes. C++ destroys the other members.
 pub fn sched_close(s: u64) needs { SchedSys } {
     let own = sched_own(s)
     let recorder = guest.r64(own + SCHED_OWN_RECORDER)
@@ -226,9 +213,13 @@ pub fn sched_close(s: u64) needs { SchedSys } {
     let chunk = guest.r64(own + SCHED_OWN_FREE)
     while chunk != 0 {
         let next = guest.r64(chunk + CHUNK_LINK)
-        SchedCpp.chunk_free(chunk)
+        guest.Kernel.free(guest.r64(chunk + CHUNK_MEMORY))
         chunk = next
     }
+    let last = guest.r64(s + SCHED_RECORD_CHUNK)
+    if last != 0 { guest.Kernel.free(guest.r64(last + CHUNK_MEMORY)) }
+    guest.w64(s + SCHED_RECORD_CHUNK, 0)
+    for v in [SCHED_FULL_CHUNKS, SCHED_FRONT_STAGING, SCHED_FRONT_COMPUTE, SCHED_FRONT_BARRIERS, SCHED_FRONT_COPIES] { vector_free(s + v) }
     for i in 0..SCHED_JOB_BLOCKS { guest.Kernel.free(guest.r64(own + SCHED_OWN_JOBS + i * 8)) }
     let spare = guest.r64(own + SCHED_OWN_SPARE_JOBS)
     while spare != 0 {
@@ -236,6 +227,7 @@ pub fn sched_close(s: u64) needs { SchedSys } {
         guest.Kernel.free(spare)
         spare = next
     }
+    vector_free(own + SCHED_OWN_ROOM)
     guest.Kernel.free(own)
     guest.w64(s + SCHED_PROFILER_SCOPE, 0)
 }
@@ -254,9 +246,21 @@ priv fn sched_join(thread: u64) needs { SchedSys } {
     if chunk != 0 { guest.w64(own + SCHED_OWN_FREE, guest.r64(chunk + CHUNK_LINK)) }
     guest.Kernel.unlock(s + SCHED_RECORDER_MUTEX)
     if chunk != 0 { return chunk }
-    chunk = SchedCpp.chunk_new()
-    if chunk == 0 { guest.halt("cannot allocate room for Vulkan commands") }
+    let memory = guest.Kernel.malloc(CHUNK_BYTES + 64)
+    if memory == 0 { guest.halt("cannot allocate room for Vulkan commands") }
+    chunk = (memory + 63) & ~63u64
+    guest.w64(chunk + CHUNK_MEMORY, memory)
+    guest.w64(chunk + CHUNK_FIRST, 0)
+    guest.w64(chunk + CHUNK_LAST, 0)
+    guest.w64(chunk + CHUNK_USED, 0)
     chunk
+}
+
+/// The chunk is full: it waits for the next kick, and a new one takes its place.
+priv fn sched_retire(s: u64) needs { SchedSys } {
+    let next = sched_chunk(s)
+    guest.w64(vector_push(s + SCHED_FULL_CHUNKS, 8), guest.r64(s + SCHED_RECORD_CHUNK))
+    guest.w64(s + SCHED_RECORD_CHUNK, next)
 }
 
 /// Puts a chunk at the end of the recorder's queue. With the lock.
@@ -299,7 +303,7 @@ priv fn sched_join(thread: u64) needs { SchedSys } {
 }
 priv fn sched_command_slow(s: u64, kind: u64, bytes: u64) -> u64 needs { SchedSys } {
     if sched_deferred(s) {
-        SchedCpp.retire(s)
+        sched_retire(s)
         return sched_place(guest.r64(s + SCHED_RECORD_CHUNK), 0, 0, kind, bytes)
     }
     if guest.r8(s + SCHED_RECORDING_THREADED) != 0 && guest.r8(s + SCHED_DIRECT_MODE) == 0 {
@@ -333,6 +337,7 @@ priv fn sched_command_slow(s: u64, kind: u64, bytes: u64) -> u64 needs { SchedSy
         SCHED_CMD_SIGNAL => { if !copy_after(SchedCpp.signal().raw(), 0, c + 16) { sched_signal(c + 16) } }
         SCHED_CMD_TIMESTAMP => vk.cmd_write_timestamp2(cmdbuf, vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT, guest.r64(c + 16), guest.r32(c + 24)),
         SCHED_CMD_CALL => SchedCpp.run(guest.r64(c + 16), c + 24, cmdbuf),
+        SCHED_CMD_RUNTIME => runtime_job(c + 16, cmdbuf),
         _ => guest.halt("not a command of the scheduler"),
     }
 }
@@ -376,7 +381,7 @@ pub fn sched_defer(s: u64, f: u64, words: [u64]) needs { SchedSys } {
 pub fn sched_reserve(s: u64, bytes: u64) needs { SchedSys } {
     if !sched_deferred(s) { return }
     if bytes + 1024 > SCHED_CHUNK_ROOM { assert_failed("vk_scheduler.h:801 ReserveRecordData", "") }
-    if SCHED_CHUNK_ROOM - guest.r64(guest.r64(s + SCHED_RECORD_CHUNK) + CHUNK_USED) < bytes + 1024 { SchedCpp.retire(s) }
+    if SCHED_CHUNK_ROOM - guest.r64(guest.r64(s + SCHED_RECORD_CHUNK) + CHUNK_USED) < bytes + 1024 { sched_retire(s) }
 }
 
 /// A copy of `bytes` at `data` that lives until the next command is made; `data` itself when that is at once.
@@ -390,12 +395,31 @@ pub fn sched_data(s: u64, data: u64, bytes: u64, align: u64) -> u64 needs { Sche
     chunk + from
 }
 
+/// Room for `bytes` that the next command points to: it lives until that has run.
+pub fn sched_room(s: u64, bytes: u64) -> u64 needs { SchedSys } {
+    if sched_deferred(s) {
+        sched_reserve(s, bytes + 8)
+        let chunk = guest.r64(s + SCHED_RECORD_CHUNK)
+        let from = (guest.r64(chunk + CHUNK_USED) + 7) & ~7u64
+        guest.w64(chunk + CHUNK_USED, from + bytes)
+        return chunk + from
+    }
+    let v = sched_own(s) + SCHED_OWN_ROOM
+    vector_clear(v)
+    vector_push(v, bytes)
+}
+@inline priv fn sched_runtime(s: u64, words: [u64; 5]) needs { SchedSys } {
+    let c = sched_command(s, SCHED_CMD_RUNTIME, 56)
+    for i in 0u64..5 { guest.w64(c + 16 + i * 8, words[i]) }
+    sched_made(s, c)
+}
+
 /// The command buffer, for recording on the calling thread until the next `sched_kick`: all recorded before is in it.
 pub fn sched_command_buffer(s: u64) -> u64 needs { SchedSys } {
     if guest.r8(s + SCHED_RECORDING_THREADED) != 0 && guest.r8(s + SCHED_DIRECT_MODE) == 0 {
         sched_sync(s)
         guest.w8(s + SCHED_DIRECT_MODE, 1)
-        let _ = guest.add64(guest.r64(SCHED_STATS + 48), 1)
+        let _ = guest.add64(counter(N_DIRECT_RECORDINGS), 1)
     }
     guest.r64(s + SCHED_CURRENT_CMDBUF)
 }
@@ -442,7 +466,7 @@ pub fn sched_sync(s: u64) needs { SchedSys } {
         let _ = guest.Kernel.sleep_on(s + SCHED_RECORDER_IDLE_CV, s + SCHED_RECORDER_MUTEX, 0xffff_ffff, 0)
     }
     guest.Kernel.unlock(s + SCHED_RECORDER_MUTEX)
-    sched_waited(SCHED_STAT_SYNC, start)
+    sched_waited(N_SYNC_NS, start)
 }
 
 /// The recorder: makes the commands of one chunk after another.
@@ -506,7 +530,7 @@ priv fn sched_priority(s: u64) needs { SchedSys } {
         let tick: u64 = 0
         let op = SchedCpp.priority_take(ops, mut tick)
         guest.Kernel.unlock(lock)
-        SchedCpp.tick_wait(s + SCHED_WORK_SEMAPHORE, tick)
+        semaphore_wait(s + SCHED_WORK_SEMAPHORE, tick)
         let stop = guest.load32(own + SCHED_OWN_STOP_PRIORITY) != 0
         SchedCpp.priority_run(op, if stop { 0 } else { 1 })
         if stop { return }
@@ -588,7 +612,7 @@ pub fn sched_wait_host_copies(s: u64) needs { SchedSys } {
     let help = guest.r64(SCHED_HELP)
     if help != 0 && waited < issued && guest.load64(s + SCHED_HOST_COPIES_DONE) < issued {
         let start = sched_now()
-        let _ = guest.add64(guest.r64(SCHED_STAT_COPY_WAITS), 1)
+        let _ = guest.add64(counter(N_COPY_WAITS), 1)
         // What is recorded so far goes to the recorder first, so that it goes on while the copies run here.
         if help != 2 { sched_kick(s, true) }
         let own = sched_own(s)
@@ -602,20 +626,20 @@ pub fn sched_wait_host_copies(s: u64) needs { SchedSys } {
             }
             while guest.load32(job + SCHED_JOB_STATE) != 2 { guest.pause() }
         }
-        let _ = guest.add64(guest.r64(SCHED_STAT_COPIES_HELPED), helped)
-        sched_waited(SCHED_STAT_COPIES_WAIT, start)
+        let _ = guest.add64(counter(N_COPIES_HELPED), helped)
+        sched_waited(N_COPIES_WAIT_NS, start)
     } else if help == 0 && guest.load64(s + SCHED_HOST_COPIES_DONE) < issued {
         let start = sched_now()
-        let _ = guest.add64(guest.r64(SCHED_STAT_COPY_WAITS), 1)
+        let _ = guest.add64(counter(N_COPY_WAITS), 1)
         sched_kick(s, true)
         while guest.load64(s + SCHED_HOST_COPIES_DONE) < issued { let _ = guest.Kernel.yield() }
-        sched_waited(SCHED_STAT_COPIES_WAIT, start)
+        sched_waited(N_COPIES_WAIT_NS, start)
     }
     guest.w64(s + SCHED_HOST_COPIES_WAITED, issued)
     sched_jobs_passed(s)
     let start = sched_now()
     copy_wait()
-    sched_waited(SCHED_STAT_THREADS_WAIT, start)
+    sched_waited(N_COPY_THREADS_WAIT_NS, start)
 }
 
 /// Calls the C function `run` with a copy of the `bytes` at `data`, 32 at most, once the copies issued so far are done,
@@ -655,7 +679,7 @@ pub fn sched_wait_signals(s: u64) needs { SchedSys } {
         copy_wait()
         let _ = guest.Kernel.yield()
     }
-    sched_waited(SCHED_STAT_COPIES_WAIT, start)
+    sched_waited(N_COPIES_WAIT_NS, start)
 }
 
 /// BB_RECORDER_TRACE=1: every 2000 calls, who asks for the command buffer most and waits for the recorder.
@@ -735,6 +759,23 @@ pub fn sched_kick_c(s: u64, force: u32) { provide { std.Unsafe } { provide { Sch
 @target(os: "windows")
 @c_fn("bb_gpu_sched_sync")
 pub fn sched_sync_c(s: u64) { provide { std.Unsafe } { provide { SchedOs } { sched_sync(s) } } }
+/// For gpu_tests/, whose commands are C++ closures. `list`: 0 staging, 1 compute, 2 copies.
+@target(os: "windows")
+@c_fn("bb_gpu_sched_front")
+pub fn sched_front_c(s: u64, list: u32, f: u64, word: u64, barriers: u64, n: u64) {
+    provide { std.Unsafe } { provide { SchedOs } {
+        if list == 2 { sched_front_copy(s, barriers, n, f, [word], 0, 0) }
+        else { sched_front_add(s, if list == 0 { SCHED_FRONT_STAGING } else { SCHED_FRONT_COMPUTE }, f, [word]) }
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_sched_hook")
+pub fn sched_hook_c(s: u64, f: u64, argument: u64) {
+    provide { std.Unsafe } {
+        guest.w64(sched_own(s) + SCHED_OWN_HOOK_FOR, argument)
+        guest.w64(sched_own(s) + SCHED_OWN_HOOK, f)
+    }
+}
 @target(os: "windows")
 @c_fn("bb_gpu_sched_flush")
 pub fn sched_flush_c(s: u64) { provide { std.Unsafe } { provide { SchedOs } { sched_flush(s) } } }
@@ -775,6 +816,8 @@ pub shareable extern service SchedOwn {
     @c_symbol("bb_gpu_sched_wait_host_copies") fn wait_host_copies() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_sched_kick") fn kick() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_sched_sync") fn sync() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_sched_front") fn front() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_sched_hook") fn hook() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_sched_flush") fn flush() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_sched_submit") fn submit() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_sched_finish") fn finish() -> std.ffi.CFn<u64>;
@@ -799,6 +842,8 @@ pub fn sched_ports() -> Vec<guest.Port> needs { SchedOwn } {
         guest.Port { name: "gpu_sched_wait_host_copies", at: SchedOwn.wait_host_copies().raw() }
         guest.Port { name: "gpu_sched_kick", at: SchedOwn.kick().raw() }
         guest.Port { name: "gpu_sched_sync", at: SchedOwn.sync().raw() }
+        guest.Port { name: "gpu_sched_front", at: SchedOwn.front().raw() }
+        guest.Port { name: "gpu_sched_hook", at: SchedOwn.hook().raw() }
         guest.Port { name: "gpu_sched_flush", at: SchedOwn.flush().raw() }
         guest.Port { name: "gpu_sched_submit", at: SchedOwn.submit().raw() }
         guest.Port { name: "gpu_sched_finish", at: SchedOwn.finish().raw() }

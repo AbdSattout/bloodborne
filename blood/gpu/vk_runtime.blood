@@ -45,36 +45,9 @@ const IMAGE_BARRIER: u64 = 96
 const MEMORY_BARRIER: u64 = 48
 const DEPENDENCY: u64 = 64
 
-/// What this piece and the blits call in C++ (host/ported_gpu/vk_runtime.cpp): the scheduler `s` above all.
+/// What this piece and the blits call in C++.
 @target(os: "windows")
 pub shareable extern service RuntimeCpp {
-    fn end_rendering(s: u64) = "bb_gpu_run_end_rendering";
-    /// Room for what the next `record` points to: it lives until that has run.
-    fn room(s: u64, bytes: u64) -> u64 = "bb_gpu_run_room";
-    /// The same with a copy of `bytes` at `from`, or `from` itself where nothing is recorded for later.
-    fn data(s: u64, from: u64, bytes: u64) -> u64 = "bb_gpu_run_data";
-    /// `f(words, command buffer)` in the order of the commands, on a copy of the five words, maybe on the recording thread.
-    fn record(s: u64, f: u64, @ptr words: [u64]) = "bb_gpu_run_record";
-    /// `f` ahead of the current command buffer, after the barriers. The last of the words becomes the address of a copy
-    /// of the regions.
-    fn front_copy(s: u64, barriers: u64, n_barriers: u64, f: u64, @ptr words: [u64], regions: u64, n_regions: u64) = "bb_gpu_run_front_copy";
-    /// `f(a, b)` once the GPU is done with this submission.
-    fn defer_two(s: u64, f: u64, a: u64, b: u64) = "bb_gpu_run_defer";
-    /// A render pass with one attachment, cleared at its start.
-    fn begin(s: u64, view: u64, layout: u32, width: u32, height: u32, depth: u32) = "bb_gpu_run_begin";
-    /// The command buffer itself, for commands on this thread, and to say that they changed the dynamic state.
-    fn commands(s: u64) -> u64 = "bb_gpu_run_commands";
-    fn invalidate(s: u64) = "bb_gpu_run_invalidate";
-    fn native_access(targets: u64, image: u64, access: u64) = "bb_gpu_run_native_access";
-    fn copies_depth(instance: u64) -> u32 = "bb_gpu_run_maintenance8";
-    /// The image's backing with this many samples, or 0; and a new one, still without its Vulkan image.
-    fn backing(image: u64, samples: u32) -> u64 = "bb_gpu_run_backing";
-    fn new_backing(instance: u64, image: u64, samples: u32) -> u64 = "bb_gpu_run_new_backing";
-    /// BB_GPU_PROFILE: a segment for a transfer, 0 = up, 1 = down; gives what `unmark` needs, 0 for nothing.
-    fn mark(r: u64, which: u32, image: u64) -> u64 = "bb_gpu_run_mark";
-    fn unmark(resume: u64) = "bb_gpu_run_unmark";
-    /// The blits' shaders by number.
-    fn blit_code(which: u32, mut bytes: u64) -> u64 = "bb_gpu_run_blit_code";
     @indirect fn before(fp: u64, context: u64);
 }
 
@@ -100,7 +73,7 @@ const THROUGH_REGIONS: u64 = THROUGH_DEPENDENCY + DEPENDENCY
 
 @inline priv fn runtime_record(r: u64, kind: u64, a: u64, b: u64, c: u64, d: u64) needs { RuntimeSys } {
     let words: [u64; 5] = [kind, a, b, c, d]
-    RuntimeCpp.record(guest.r64(r + RUNTIME_SCHEDULER), RuntimeOwn.job().raw(), words)
+    sched_runtime(guest.r64(r + RUNTIME_SCHEDULER), words)
 }
 
 priv fn runtime_job(job: u64, commands: u64) needs { vk.Sys } {
@@ -111,7 +84,8 @@ priv fn runtime_job(job: u64, commands: u64) needs { vk.Sys } {
     match guest.r64(job) {
         RUN_COPY_BUFFER => vk.cmd_copy_buffer(commands, a, b, n, d),
         RUN_FILL => vk.cmd_fill_buffer(commands, a, b, guest.r64(job + 24), image_low(d)),
-        RUN_UPLOAD => vk.cmd_copy_buffer_to_image(commands, a, b, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, n, d),
+        // Ahead of the frame the regions follow the words.
+        RUN_UPLOAD => vk.cmd_copy_buffer_to_image(commands, a, b, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, n, if d == 0 { job + 40 } else { d }),
         RUN_DOWNLOAD => vk.cmd_copy_image_to_buffer(commands, a, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b, n, d),
         RUN_COPY_IMAGE => vk.cmd_copy_image(commands, a, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, n, d),
         RUN_RESOLVE => vk.cmd_resolve_image(commands, a, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, n, d),
@@ -231,12 +205,12 @@ pub fn runtime_open(r: u64) needs { guest.Sys, CopyOs } {
 }
 
 /// Before image state changes on this thread: the rasterizer joins the helper that also changes it.
-@inline pub fn runtime_before_images(r: u64) needs { std.Unsafe, RuntimeCpp } {
+@inline pub fn runtime_before_images(r: u64) needs { AllSys } {
     let f = guest.r64(r + RUNTIME_IMAGE_ACCESS_HOOK)
     if f != 0 { RuntimeCpp.before(f, guest.r64(r + RUNTIME_IMAGE_ACCESS_CONTEXT)) }
 }
 
-@inline priv fn runtime_end_rendering(r: u64) needs { std.Unsafe, RuntimeCpp } { RuntimeCpp.end_rendering(guest.r64(r + RUNTIME_SCHEDULER)) }
+@inline priv fn runtime_end_rendering(r: u64) needs { AllSys } { sched_end_rendering(guest.r64(r + RUNTIME_SCHEDULER)) }
 
 // What was read and written since the last barrier.
 
@@ -290,10 +264,10 @@ pub fn runtime_open(r: u64) needs { guest.Sys, CopyOs } {
 }
 
 /// The image will be used in this way. Whether it needs a barrier first, which the next flush brings.
-pub fn runtime_transit(r: u64, image: u64, layout: u32, stage: u64, access: u64, range: u64) -> bool needs { ImageSys, RuntimeCpp } {
+pub fn runtime_transit(r: u64, image: u64, layout: u32, stage: u64, access: u64, range: u64) -> bool needs { AllSys } {
     runtime_before_images(r)
     let targets = guest.r64(r + RUNTIME_SCENE_TARGETS)
-    if targets != 0 { RuntimeCpp.native_access(targets, image, access) }
+    if targets != 0 { scene_native(targets, image, access) }
     let n = guest.r64(r + RUNTIME_IMAGE_BARRIER_COUNT)
     image_barriers(image, r + RUNTIME_IMAGE_BARRIERS, layout, access, stage, range)
     guest.r64(r + RUNTIME_IMAGE_BARRIER_COUNT) != n
@@ -308,7 +282,7 @@ pub fn runtime_flush_barriers(r: u64) needs { RuntimeSys } {
     if memory == 0 && images == 0 { return }
     runtime_end_rendering(r)
     let bytes = images * IMAGE_BARRIER
-    let at = RuntimeCpp.room(guest.r64(r + RUNTIME_SCHEDULER), DEPENDENCY + MEMORY_BARRIER + bytes)
+    let at = sched_room(guest.r64(r + RUNTIME_SCHEDULER), DEPENDENCY + MEMORY_BARRIER + bytes)
     std.ffi.MutPtr.from_raw<vk.DependencyInfo>(at).write(vk.DependencyInfo {
         memory_barrier_count: memory, p_memory_barriers: at + DEPENDENCY
         image_memory_barrier_count: images.to_u32(), p_image_memory_barriers: at + DEPENDENCY + MEMORY_BARRIER
@@ -356,7 +330,7 @@ pub fn runtime_flush_barriers(r: u64) needs { RuntimeSys } {
     }
     if bounded { wait = runtime_is_accessed(r, src, src_min, src_max - src_min, false) || runtime_is_accessed(r, dst, dst_min, dst_max - dst_min, true) }
     if wait { runtime_flush_barriers(r) }
-    let regions = RuntimeCpp.data(guest.r64(r + RUNTIME_SCHEDULER), copies, n * BUFFER_COPY)
+    let regions = sched_data(guest.r64(r + RUNTIME_SCHEDULER), copies, n * BUFFER_COPY, 8)
     runtime_record(r, RUN_COPY_BUFFER, buffer_handle(src), buffer_handle(dst), n, regions)
     if bounded {
         runtime_copied(r, src, src_min, src_max - src_min, dst, dst_min, dst_max - dst_min)
@@ -383,33 +357,47 @@ pub fn runtime_fill_buffer(r: u64, dst: u64, offset: u64, bytes: u64, value: u32
 
 // Between buffers and images; `n` VkBufferImageCopy at `copies`.
 
-@inline priv fn runtime_to_source(r: u64, image: u64, stage: u64) -> bool needs { ImageSys, RuntimeCpp } {
+@inline priv fn runtime_to_source(r: u64, image: u64, stage: u64) -> bool needs { AllSys } {
     runtime_transit(r, image, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stage, vk.ACCESS_2_TRANSFER_READ_BIT, 0)
 }
-@inline priv fn runtime_to_target(r: u64, image: u64, stage: u64) -> bool needs { ImageSys, RuntimeCpp } {
+@inline priv fn runtime_to_target(r: u64, image: u64, stage: u64) -> bool needs { AllSys } {
     runtime_transit(r, image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, stage, vk.ACCESS_2_TRANSFER_WRITE_BIT, 0)
 }
 /// Both images of a copy; whether that takes a barrier.
-priv fn runtime_ready(r: u64, src: u64, dst: u64, stage: u64) -> bool needs { ImageSys, RuntimeCpp } {
+priv fn runtime_ready(r: u64, src: u64, dst: u64, stage: u64) -> bool needs { AllSys } {
     let wait = runtime_to_source(r, src, stage)
     runtime_to_target(r, dst, stage) || wait
+}
+
+/// BB_GPU_PROFILE: a segment for a transfer; what to go on with afterwards, 0 for nothing.
+priv fn runtime_mark(r: u64, what: str, image: u64) -> u64 needs { RuntimeSys } {
+    let p = guest.r64(PROF_OBJECT)
+    if p == 0 || guest.r64(p + PROF_SCHEDULER) != guest.r64(r + RUNTIME_SCHEDULER) { return 0 }
+    let resume = guest.r64(p + PROF_CURRENT)
+    let format = runtime_info(image, INFO_PIXEL_FORMAT)
+    let width = runtime_info(image, INFO_SIZE_WIDTH)
+    let height = runtime_info(image, INFO_SIZE_HEIGHT)
+    // The label's key: C++ has the text's address in it, here its length is enough.
+    let key = what.len() << 20 ^ format.to_u64() << 40 ^ width.to_u64() << 16 ^ height.to_u64() ^ 0x7a5f
+    prof_mark(p, key, "$what ${image_text(IMAGE_TEXT_FORMAT, format.to_u64())} ${width}x$height")
+    resume
 }
 
 pub fn runtime_upload(r: u64, dst: u64, src: u64, copies: u64, n: u64) needs { RuntimeSys } {
     runtime_set_samples(r, dst, runtime_info(dst, INFO_NUM_SAMPLES), false)
     runtime_end_rendering(r)
-    let resume = RuntimeCpp.mark(r, 0, dst)
+    let resume = runtime_mark(r, "image upload", dst)
     runtime_buffer_image(r, dst, src, copies, n, true)
     runtime_flags(dst, 0)
-    if resume != 0 { RuntimeCpp.unmark(resume) }
+    if resume != 0 { prof_write(guest.r64(PROF_OBJECT), resume) }
 }
 
 pub fn runtime_download(r: u64, src: u64, dst: u64, copies: u64, n: u64) needs { RuntimeSys } {
     runtime_set_samples(r, src, runtime_info(src, INFO_NUM_SAMPLES), true)
     runtime_end_rendering(r)
-    let resume = RuntimeCpp.mark(r, 1, src)
+    let resume = runtime_mark(r, "image download", src)
     runtime_buffer_image(r, src, dst, copies, n, false)
-    if resume != 0 { RuntimeCpp.unmark(resume) }
+    if resume != 0 { prof_write(guest.r64(PROF_OBJECT), resume) }
 }
 
 priv fn runtime_buffer_image(r: u64, image: u64, buffer: u64, copies: u64, n: u64, up: bool) needs { RuntimeSys } {
@@ -420,7 +408,7 @@ priv fn runtime_buffer_image(r: u64, image: u64, buffer: u64, copies: u64, n: u6
         wait = wait || runtime_is_accessed(r, buffer, guest.r64(c), runtime_copy_size(c, block).to_u64(), !up)
     }
     if wait { runtime_flush_barriers(r) }
-    let regions = RuntimeCpp.data(guest.r64(r + RUNTIME_SCHEDULER), copies, n * BUFFER_IMAGE_COPY)
+    let regions = sched_data(guest.r64(r + RUNTIME_SCHEDULER), copies, n * BUFFER_IMAGE_COPY, 8)
     let handle = buffer_handle(buffer)
     if up { runtime_record(r, RUN_UPLOAD, handle, runtime_image(image), n, regions) } else { runtime_record(r, RUN_DOWNLOAD, runtime_image(image), handle, n, regions) }
     let access = if up { vk.ACCESS_2_TRANSFER_READ_BIT } else { vk.ACCESS_2_TRANSFER_WRITE_BIT }
@@ -445,7 +433,7 @@ pub fn runtime_upload_front(r: u64, dst: u64, src: u64, copies: u64, n: u64) nee
         guest.w64(barriers + i * IMAGE_BARRIER + 24, 0)
     }
     let words: [u64; 5] = [RUN_UPLOAD, buffer_handle(src), runtime_image(dst), n, 0]
-    RuntimeCpp.front_copy(guest.r64(r + RUNTIME_SCHEDULER), barriers, more, RuntimeOwn.job().raw(), words, copies, n)
+    sched_front_copy(guest.r64(r + RUNTIME_SCHEDULER), barriers, more, RuntimeOwn.job().raw(), words, copies, n * BUFFER_IMAGE_COPY)
     guest.w64(r + RUNTIME_IMAGE_BARRIER_COUNT, had)
     runtime_flags(dst, 0)
 }
@@ -462,7 +450,7 @@ pub fn runtime_upload_front(r: u64, dst: u64, src: u64, copies: u64, n: u64) nee
 
 /// A copy of one region or, for it has the same fields, a resolve.
 priv fn runtime_record_copy(r: u64, kind: u64, src: u64, dst: u64, from: vk.ImageSubresourceLayers, to: vk.ImageSubresourceLayers, size: vk.Extent3D) needs { RuntimeSys } {
-    let at = RuntimeCpp.room(guest.r64(r + RUNTIME_SCHEDULER), IMAGE_COPY)
+    let at = sched_room(guest.r64(r + RUNTIME_SCHEDULER), IMAGE_COPY)
     std.ffi.MutPtr.from_raw<vk.ImageCopy>(at).write(vk.ImageCopy { src_subresource: from, dst_subresource: to, extent: size })
     runtime_record(r, kind, runtime_image(src), runtime_image(dst), 1, at)
 }
@@ -497,7 +485,7 @@ pub fn runtime_copy_image(r: u64, src: u64, dst: u64) needs { RuntimeSys } {
 
     let src_aspect = guest.r32(src + IMAGE_ASPECT_MASK) & ~vk.IMAGE_ASPECT_STENCIL_BIT
     let dst_aspect = guest.r32(dst + IMAGE_ASPECT_MASK) & ~vk.IMAGE_ASPECT_STENCIL_BIT
-    let at = RuntimeCpp.room(guest.r64(r + RUNTIME_SCHEDULER), mips.to_u64() * IMAGE_COPY)
+    let at = sched_room(guest.r64(r + RUNTIME_SCHEDULER), mips.to_u64() * IMAGE_COPY)
     for i in 0u32..mips {
         let n = layers[i.to_u64()]
         let deep: u32 = 1
@@ -536,7 +524,7 @@ pub fn runtime_copy_image(r: u64, src: u64, dst: u64) needs { RuntimeSys } {
     if wait || runtime_is_accessed(r, buffer, offset, bytes, false) { runtime_flush_barriers(r) }
 
     let regions = mips.to_u64() * BUFFER_IMAGE_COPY
-    let at = RuntimeCpp.room(guest.r64(r + RUNTIME_SCHEDULER), THROUGH_REGIONS + 2 * regions)
+    let at = sched_room(guest.r64(r + RUNTIME_SCHEDULER), THROUGH_REGIONS + 2 * regions)
     guest.w64(at, runtime_image(src))
     guest.w64(at + 8, runtime_image(dst))
     guest.w64(at + 16, buffer_handle(buffer))
@@ -606,7 +594,7 @@ pub fn runtime_copy_mip(r: u64, src: u64, dst: u64, mip: u32, slice: u32) needs 
     let from = runtime_samples(src)
     let to = runtime_samples(dst)
     if from == 1 && to == 1 {
-        if RuntimeCpp.copies_depth(guest.r64(r + RUNTIME_INSTANCE)) != 0 || (runtime_info(src, INFO_PROPS) ^ runtime_info(dst, INFO_PROPS)) & PROP_DEPTH == 0 {
+        if guest.r8(guest.r64(r + RUNTIME_INSTANCE) + INST_MAINTENANCE_8) != 0 || (runtime_info(src, INFO_PROPS) ^ runtime_info(dst, INFO_PROPS)) & PROP_DEPTH == 0 {
             runtime_copy_image(r, src, dst)
             return
         }
@@ -657,7 +645,7 @@ pub fn runtime_resolve(r: u64, src: u64, dst: u64, src_range: u64, dst_range: u6
 pub fn runtime_clear(r: u64, dst: u64, range: u64, color: u64) needs { RuntimeSys } {
     runtime_end_rendering(r)
     if runtime_transit(r, dst, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.PIPELINE_STAGE_2_CLEAR_BIT, vk.ACCESS_2_TRANSFER_WRITE_BIT, range) { runtime_flush_barriers(r) }
-    let at = RuntimeCpp.room(guest.r64(r + RUNTIME_SCHEDULER), 40)
+    let at = sched_room(guest.r64(r + RUNTIME_SCHEDULER), 40)
     guest.w64(at, guest.r64(color))
     guest.w64(at + 8, guest.r64(color + 8))
     std.ffi.MutPtr.from_raw<vk.ImageSubresourceRange>(at + 16).write(vk.ImageSubresourceRange {
@@ -680,7 +668,7 @@ pub fn runtime_set_samples(r: u64, image: u64, samples: u32, copy: bool) needs {
     if runtime_info(image, INFO_PROPS) & PROP_DEPTH != 0 {
         assert_failed("vk_runtime.cpp:733 SetBackingSamples", "Swapping samples is only valid for color images")
     }
-    let new = RuntimeCpp.backing(image, samples)
+    let new = image_backing_with(image, samples)
     if new == 0 { new = runtime_new_backing(r, image, old, samples) }
     if copy {
         runtime_end_rendering(r)
@@ -691,7 +679,7 @@ pub fn runtime_set_samples(r: u64, image: u64, samples: u32, copy: bool) needs {
         let access = vk.ACCESS_2_COLOR_ATTACHMENT_READ_BIT | vk.ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
         let from = guest.r64(old + BACKING_IMAGE + UNIQUE_IMAGE_IMAGE)
         let to = guest.r64(new + BACKING_IMAGE + UNIQUE_IMAGE_IMAGE)
-        std.ffi.MutPtr.from_raw<vk.ImageMemoryBarrier2>(ImageCpp.more_barriers(r + RUNTIME_IMAGE_BARRIERS)).write(vk.ImageMemoryBarrier2 {
+        std.ffi.MutPtr.from_raw<vk.ImageMemoryBarrier2>(small_push(r + RUNTIME_IMAGE_BARRIERS, IMAGE_BARRIER)).write(vk.ImageMemoryBarrier2 {
             src_stage_mask: vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT
             src_access_mask: vk.ACCESS_2_MEMORY_READ_BIT | vk.ACCESS_2_MEMORY_WRITE_BIT
             dst_stage_mask: vk.PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
@@ -714,7 +702,7 @@ pub fn runtime_set_samples(r: u64, image: u64, samples: u32, copy: bool) needs {
 }
 
 priv fn runtime_new_backing(r: u64, image: u64, old: u64, samples: u32) -> u64 needs { RuntimeSys } {
-    let new = RuntimeCpp.new_backing(guest.r64(r + RUNTIME_INSTANCE), image, samples)
+    let new = image_new_backing(guest.r64(r + RUNTIME_INSTANCE), image, samples)
     let own = new + BACKING_IMAGE
     let ci = own + UNIQUE_IMAGE_IMAGE_CI
     for i in 0u64..11 { guest.w64(ci + i * 8, guest.r64(old + BACKING_IMAGE + UNIQUE_IMAGE_IMAGE_CI + i * 8)) }

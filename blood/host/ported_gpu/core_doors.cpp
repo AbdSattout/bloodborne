@@ -3,6 +3,23 @@
 #include "bbport_guest_memory.h"
 #include "bbport_toggles.h"
 #include "common/signal_context.h"
+#include "video_core/host_shaders/color_to_ms_depth_frag.h"
+#include "video_core/host_shaders/fs_tri_vert.h"
+#include "video_core/host_shaders/indirect_dispatch_guard_comp.h"
+#include "video_core/host_shaders/ms_image_blit_frag.h"
+#include "video_core/host_shaders/ms_image_blit_msaa_frag.h"
+#include "video_core/host_shaders/tiling_macro_128_comp.h"
+#include "video_core/host_shaders/tiling_macro_16_comp.h"
+#include "video_core/host_shaders/tiling_macro_32_comp.h"
+#include "video_core/host_shaders/tiling_macro_64_comp.h"
+#include "video_core/host_shaders/tiling_macro_8_comp.h"
+#include "video_core/host_shaders/tiling_macro_96_comp.h"
+#include "video_core/host_shaders/tiling_micro_128_comp.h"
+#include "video_core/host_shaders/tiling_micro_16_comp.h"
+#include "video_core/host_shaders/tiling_micro_32_comp.h"
+#include "video_core/host_shaders/tiling_micro_64_comp.h"
+#include "video_core/host_shaders/tiling_micro_8_comp.h"
+#include "video_core/host_shaders/tiling_micro_96_comp.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include <xxhash.h>
@@ -27,9 +44,19 @@ void bb_gpu_counters(const void **out) noexcept {
         &Vulkan::Scheduler::direct_recordings, &tracker_faults, &hot_pages, &t_fault_region_wait, &t_gpu_region_wait, &t_upload_lock_held,
         &t_resident, &buffer_upload_bytes, &images_registered, &image_upload_bytes, &fault_tex_skips, &t_fault_tex_wait, &t_fault_tex, &t_refresh,
         &gpu_signal_faults, &write_faults, &t_write_faults, &read_faults, &t_read_faults, &t_protect, &protect_calls, &protect_pages,
-        &protect_revoke_calls, &protect_revoke_pages,
+        &protect_revoke_calls, &protect_revoke_pages, wait_sites, &t_image_create,
     };
     std::memcpy(out, all, sizeof(all));
+}
+// SHADER_ there.
+const u32 *bb_gpu_shader_code(u32 which, u64 *bytes) noexcept {
+    const std::span<const u32> all[] = {
+        FS_TRI_VERT, COLOR_TO_MS_DEPTH_FRAG, MS_IMAGE_BLIT_MSAA_FRAG, MS_IMAGE_BLIT_FRAG,
+        TILING_MICRO_8_COMP, TILING_MICRO_16_COMP, TILING_MICRO_32_COMP, TILING_MICRO_64_COMP, TILING_MICRO_96_COMP, TILING_MICRO_128_COMP,
+        TILING_MACRO_8_COMP, TILING_MACRO_16_COMP, TILING_MACRO_32_COMP, TILING_MACRO_64_COMP, TILING_MACRO_96_COMP, TILING_MACRO_128_COMP,
+        INDIRECT_DISPATCH_GUARD_COMP};
+    *bytes = all[which].size_bytes();
+    return all[which].data();
 }
 // Memory of the game that may not be there: 0 then, and `to` is empty.
 u32 bb_gpu_guest_read(void *to, u64 from, u64 bytes) noexcept { return BbGuest::Read(to, from, bytes); }

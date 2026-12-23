@@ -107,6 +107,7 @@ REF void SIDE(sched_script)(Scheduler *sp, u64 seed, u32 steps, u64 *toggles) {
         s.Record([n](vk::CommandBuffer c) { c.dispatch(n, 9, 9); });
         if (++n % 3 == 0) info.AddWait(vk::Semaphore(VkSemaphore(0xe000 + n)), n);
     });
+    HOOK(s)
     mock_say("front %d deferred %d\n", s.FrontUploads(), s.IsRecordingDeferred());
     u32 done = 0;
     for (u32 step = 0; step < steps; ++step) switch (r(28)) {

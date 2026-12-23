@@ -8,7 +8,6 @@ priv struct GroundTest {
     instance: u64
     /// Blood's and C++'s.
     schedulers: [u64; 2]
-    doors: u64
     family: u32
     s: vk.Scratch
 }
@@ -18,11 +17,11 @@ pub fn ground(mut t: Test) needs { Os, std.Unsafe } {
     let out = room(4096)
     let _ = Ref.call(t.original("ref_ground_open"), out, 1, 0, 0, 0)
     gpu.device_ready(guest.r64(out), guest.r64(out + 8), guest.r64(out + 16), guest.r64(out + 24), guest.r64(out + 32))
+    sched_give(t)
     let g = GroundTest {
-        r: Random.new(0x6eed), instance: guest.r64(out + 40), schedulers: [guest.r64(out + 48), guest.r64(out + 56)], doors: guest.r64(out + 64),
-        family: guest.r32(out + 72), s: vk.Scratch.new(0x1_0000),
+        r: Random.new(0x6eed), instance: guest.r64(out + 40), schedulers: [Ref.call(sched_door(t, true, "new"), guest.r64(out + 40), 0, 0, 0, 0), guest.r64(out + 48)],
+        family: guest.r32(out + 56), s: vk.Scratch.new(0x1_0000),
     }
-    gpu.ground_open(g.doors)
     ground_semaphores(mut t, mut g)
     ground_commands(mut t, mut g)
     ground_descriptors(mut t, mut g)
@@ -45,6 +44,10 @@ priv fn ground_same_vectors(mut t: Test, what: str, a: u64, b: u64) needs { Os, 
     if gpu.vector_bytes(a) == gpu.vector_bytes(b) && gpu.vector_bytes(a) != 0 {
         t.same(what, if guest.Kernel.compare(gpu.vector_begin(a), gpu.vector_begin(b), gpu.vector_bytes(a)) == 0 { 0 } else { 1 }, 0)
     }
+}
+priv fn ground_finish(g: GroundTest, finish: u64) needs { Os, std.Unsafe } {
+    gpu.sched_finish(g.schedulers[0], 0)
+    let _ = Ref.call(finish, g.schedulers[1], 0, 0, 0, 0)
 }
 priv fn ground_flag(b: bool) -> u64 { if b { 1 } else { 0 } }
 
@@ -176,10 +179,11 @@ priv fn ground_semaphores(mut t: Test, mut g: GroundTest) needs { Os, std.Unsafe
         t.same("step $step: free", ground_flag(gpu.semaphore_is_free(p[0], reached)), ground_flag(gpu.semaphore_is_free(p[1], reached)))
     }
     // A real wait: for the GPU, on the schedulers' own semaphores, for work submitted just before.
-    let own = [Ref.call(t.original("ref_scheduler_semaphore"), g.schedulers[0], 0, 0, 0, 0), Ref.call(t.original("ref_scheduler_semaphore"), g.schedulers[1], 0, 0, 0, 0)]
+    let own = [g.schedulers[0] + gpu.SCHED_WORK_SEMAPHORE, Ref.call(t.original("ref_scheduler_semaphore"), g.schedulers[1], 0, 0, 0, 0)]
     for _ in 0u32..50 {
         let tick = gpu.semaphore_tick(own[0])
-        for x in g.schedulers { let _ = Ref.call(t.original("ref_scheduler_flush"), x, 0, 0, 0, 0) }
+        gpu.sched_flush(g.schedulers[0])
+        let _ = Ref.call(t.original("ref_scheduler_flush"), g.schedulers[1], 0, 0, 0, 0)
         gpu.semaphore_wait(own[0], tick)
         let _ = Ref.call(wait, own[1], tick, 0, 0, 0)
         for x in own { t.same("the GPU reached the tick", guest.r64(x + gpu.SEMAPHORE_GPU_TICK), tick) }
@@ -403,14 +407,14 @@ priv fn ground_same_streams(mut t: Test, what: str, a: u64, b: u64) needs { Os, 
                 gpu.stream_commit(a)
                 let _ = Ref.call(commit, b, 0, 0, 0, 0)
                 if fits {
-                    ground_copy(mut g, Ref.call(commands, g.schedulers[0], 0, 0, 0, 0), gpu.buffer_handle(a), ours, gpu.buffer_handle(copies[0]), filled, bytes)
+                    ground_copy(mut g, gpu.sched_command_buffer(g.schedulers[0]), gpu.buffer_handle(a), ours, gpu.buffer_handle(copies[0]), filled, bytes)
                     ground_copy(mut g, Ref.call(commands, g.schedulers[1], 0, 0, 0, 0), gpu.buffer_handle(b), ours, gpu.buffer_handle(copies[1]), filled, bytes)
                     filled += bytes
                 }
             }
             ground_same_streams(mut t, what, a, b)
             if g.r.below(20) == 0 {
-                for s in g.schedulers { let _ = Ref.call(finish, s, 0, 0, 0, 0) }
+                ground_finish(g, finish)
                 for c in copies {
                     gpu.buffer_invalidate(c, 0, size)
                     if filled != 0 { t.same("$what: what the GPU read", if guest.Kernel.compare(gpu.buffer_mapped(c), written, filled) == 0 { 0 } else { 1 }, 0) }
@@ -418,7 +422,7 @@ priv fn ground_same_streams(mut t: Test, what: str, a: u64, b: u64) needs { Os, 
                 filled = 0
             }
         }
-        for s in g.schedulers { let _ = Ref.call(finish, s, 0, 0, 0, 0) }
+        ground_finish(g, finish)
         if kind == gpu.STREAM && coherent {
             let n: u64 = 1000
             let ours: u64 = 0
@@ -435,7 +439,7 @@ priv fn ground_same_streams(mut t: Test, what: str, a: u64, b: u64) needs { Os, 
                 theirs += std.perf.now_ns() - t1
                 ours += t1 - t0
                 t.same("sum of the offsets", sum, other)
-                for s in g.schedulers { let _ = Ref.call(finish, s, 0, 0, 0, 0) }
+                ground_finish(g, finish)
             }
             ground_same_streams(mut t, "stream after the timing", a, b)
             guest.say("  stream, map and commit: Blood ${tenths(ours, n * 1000)} ns, C++ ${tenths(theirs, n * 1000)} ns")
@@ -531,7 +535,7 @@ priv fn ground_same_pools(mut t: Test, what: str, a: u64, b: u64) needs { Os, st
         }
         // The GPU is done with all or with nothing, so that both sides see the same.
         // Seldom in a burst, so that the rings get full.
-        if g.r.below(if burst { 25 } else { 4 }) == 0 { for s in g.schedulers { let _ = Ref.call(finish, s, 0, 0, 0, 0) } }
+        if g.r.below(if burst { 25 } else { 4 }) == 0 { ground_finish(g, finish) }
         // The two sides read the clock at different times, so for some frames one may have given up video memory that the
         // other still has. After two long frames they agree again.
         let racing = frame % 3400 >= 600 && frame % 3400 <= 1000
@@ -552,7 +556,7 @@ priv fn ground_same_pools(mut t: Test, what: str, a: u64, b: u64) needs { Os, st
         for i in 0..n / 20 { let _ = Ref.call(request, b, out, 256 + (i & 255), 1, 64) }
         theirs += std.perf.now_ns() - t1
         ours += t1 - t0
-        for s in g.schedulers { let _ = Ref.call(finish, s, 0, 0, 0, 0) }
+        ground_finish(g, finish)
     }
     ground_same_pools(mut t, "staging after the timing", a, b)
     guest.say("  staging, a request: Blood ${tenths(ours, n)} ns, C++ ${tenths(theirs, n)} ns; the VRAM ring had up to $most blocks and ended with $left")

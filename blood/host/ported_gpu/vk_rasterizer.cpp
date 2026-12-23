@@ -34,7 +34,7 @@ PageManager::~PageManager() = default;
 namespace Vulkan {
 BLOOD(DrawPreparation *, gpu_prep_new, (PipelineCache * cache))
 DrawPreparation::~DrawPreparation() = default;
-BLOOD(void, gpu_ras_open, (const u64 *doors))
+BLOOD(void, gpu_ras_open, (Rasterizer * self, const u64 *doors))
 BLOOD(void, gpu_ras_draw, (Rasterizer * self, u32 indexed, u32 first, const PreparedDraw *prepared))
 BLOOD(void, gpu_ras_draw_indirect, (Rasterizer * self, u32 indexed, u64 args, u64 count, u32 stride, u32 most, u64 sgprs))
 BLOOD(void, gpu_ras_dispatch, (Rasterizer * self))
@@ -132,7 +132,7 @@ u32 VerifyInterval() {
     return env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 0u;
 }
 
-void OpenDoors(const Instance &instance) {
+void OpenDoors(Rasterizer *self, const Instance &instance) {
     static const char *const whats[] = {"draw vs/ps/indices", "draw indirect vs/ps/count", "dispatch cs/groups", "dispatch indirect cs"};
     static const VideoCore::TextureCache::ImageDesc no_description{};
     alignas(64) static u8 room[128 << 10];
@@ -181,7 +181,7 @@ void OpenDoors(const Instance &instance) {
         VerifyInterval(),
     };
     static_assert(std::size(doors) == 30);
-    gpu_ras_open(doors);
+    gpu_ras_open(self, doors);
 }
 } // namespace
 
@@ -194,7 +194,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
       pipeline_cache{instance, scheduler, liverpool, buffer_cache.GetSparsePageShift()},
       host_markers_enabled{EmulatorSettings.IsVkHostMarkersEnabled()},
       guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
-    OpenDoors(instance);
+    OpenDoors(this, instance);
     if (BindHelperWanted()) StartBindHelper(bind_helper);
     // Before the rasterizer is bound: Liverpool enqueues buffers only once it sees it.
     draw_prep.reset(gpu_prep_new(&pipeline_cache));
@@ -220,11 +220,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         draw_pipe = NewDrawPipe(&RunDrawPacket, this);
     }
     // bbport: this thread joins the texture binding helper before it changes image state.
-    runtime.SetImageAccessHook(&JoinBindHelper, this);
-    scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
-        runtime.FlushBarriers();
-        buffer_cache.SubmitPendingArenaBinds(info);
-    });
+    if (BindHelperWanted()) runtime.SetImageAccessHook(&JoinBindHelper, this);
 }
 Rasterizer::~Rasterizer() = default;
 
