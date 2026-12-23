@@ -41,8 +41,7 @@ blood build loader.main -o "$work/app/game/bb-blood.exe" --release --lto thin
 python tools/finish.py "$work/app/game/bb-blood.exe" "blood-borne: the game" "$version"
 blood build prep.main -o "$work/app/game/bb-prep.exe" --release --lto thin
 python tools/finish.py "$work/app/game/bb-prep.exe" "blood-borne: preparing the game" "$version"
-cp -- out/bin/*.dll "$work/app/game/"
-rm -f "$work/app/game/"{bbref,padref}.dll
+python tools/dlls.py out/bin "$work/app/game" "$work/app/game/"bb-{blood,prep}.exe
 mkdir -p "$work/app/game/LocalChalice"
 cp -- ../data/local_chalice/* "$work/app/game/LocalChalice/"
 
