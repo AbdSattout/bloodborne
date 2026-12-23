@@ -1,0 +1,232 @@
+/// What else touches the game's memory that the GPU knows: fills and copies by the command processor, and the game's own
+/// writes and reads of pages the caches watch (the C++ original: FillBuffer to UnmapMemory of vk_rasterizer.cpp).
+namespace gpu
+
+/// What `RestCpp.buf_changed` does with a range of the game's memory; the first two write it, the last reads it.
+const REST_BUF_WRITTEN: u32 = 0
+const REST_BUF_FAULT: u32 = 1
+const REST_BUF_AROUND: u32 = 2
+const REST_BUF_READ: u32 = 3
+/// What `RestCpp.meta` asks of the texture cache's list of surfaces that describe others.
+const REST_META_IS: u32 = 0
+const REST_META_IS_CLEARED: u32 = 1
+const REST_META_CLEAR: u32 = 2
+const REST_META_USED: u32 = 3
+
+/// Where in its buffer the last range lies that was asked for.
+const REST_OFFSET: u64 = V_REST + 0x3a0
+/// A VkBufferCopy.
+const REST_COPY: u64 = V_REST + 0x3a8
+/// BB_FAULT_MERGE=0: 2, else 1.
+const REST_APART: u64 = V_REST + 0x3c0
+
+// ---- by the command processor
+
+pub fn rast_fill(r: u64, address: u64, bytes: u32, value: u32, gds: bool) needs { RestSys } {
+    rast_drain(r, PIPE_REASON_RASTERIZER, 3209)
+    if (address | bytes.to_u64()) & 3 != 0 { assert_failed("vk_rasterizer.cpp:3211 FillBuffer", "FillBuffer address and size must be a multiple of 4 bytes") }
+    let b = r + RAS_BUFFER_CACHE
+    let to = RestCpp.buf_gds(b)
+    let offset = address
+    if !gds {
+        let _ = RestCpp.meta(r + RAS_TEXTURE_CACHE, REST_META_CLEAR, address, 0)
+        if RestCpp.buf_written(b, address, bytes.to_u64()) == 0 {
+            rest_words(address, bytes.to_u64(), value)
+            return
+        }
+        to = RestCpp.buf_obtain(b, address, bytes, 1, 0, REST_OFFSET)
+        offset = guest.r64(REST_OFFSET)
+    }
+    runtime_fill_buffer(guest.r64(r + RAS_RUNTIME), to, offset, bytes.to_u64(), value)
+    RestCpp.buf_close(b)
+}
+@overflow(wrap) priv fn rest_words(address: u64, bytes: u64, value: u32) needs { guest.Sys } {
+    if (value & 0xff) * 0x0101_0101 == value {
+        let _ = guest.Kernel.fill(address, (value & 0xff).to_i32(), bytes)
+        return
+    }
+    let at = address
+    let two = value.to_u64() | value.to_u64() << 32
+    while at + 8 <= address + bytes { guest.w64(at, two); at += 8 }
+    if at < address + bytes { guest.w32(at, value) }
+}
+
+/// Either end is the game's memory or the GPU's own 64 KiB (GDS).
+pub fn rast_copy(r: u64, dst: u64, src: u64, bytes: u32, dst_gds: bool, src_gds: bool) needs { RestSys } {
+    rast_drain(r, PIPE_REASON_RASTERIZER, 3231)
+    let b = r + RAS_BUFFER_CACHE
+    let c = r + RAS_TEXTURE_CACHE
+    let n = bytes.to_u64()
+    // What the GPU has not seen yet is copied here.
+    if !dst_gds && !src_gds && RestCpp.buf_written(b, dst, n) == 0 && RestCpp.buf_written(b, src, n) == 0 && textures_find_range(c, src, n, true) == TEX_NONE {
+        let _ = guest.Kernel.copy(dst, src, n)
+        return
+    }
+    textures_invalidate_gpu(c, dst, n)
+    let from = RestCpp.buf_gds(b)
+    let to = from
+    let from_offset = src
+    let to_offset = dst
+    if !src_gds {
+        from = RestCpp.buf_obtain(b, src, bytes, 0, 1, REST_OFFSET)
+        from_offset = guest.r64(REST_OFFSET)
+    }
+    if !dst_gds {
+        to = RestCpp.buf_obtain(b, dst, bytes, 1, 1, REST_OFFSET)
+        to_offset = guest.r64(REST_OFFSET)
+    }
+    guest.w64(REST_COPY, from_offset)
+    guest.w64(REST_COPY + 8, to_offset)
+    guest.w64(REST_COPY + 16, n)
+    runtime_copy_buffer(guest.r64(r + RAS_RUNTIME), from, to, REST_COPY, 1)
+    RestCpp.buf_close(b)
+}
+
+pub fn rast_read_gds(r: u64, offset: u32) -> u32 needs { RestSys } {
+    rast_drain(r, PIPE_REASON_RASTERIZER, 3264)
+    guest.r32(buffer_mapped(RestCpp.buf_gds(r + RAS_BUFFER_CACHE)) + offset.to_u64())
+}
+
+pub fn rast_downloads(r: u64) needs { RestSys } {
+    rast_drain(r, PIPE_REASON_RASTERIZER, 3323)
+    textures_downloads(r + RAS_TEXTURE_CACHE)
+}
+
+// ---- by the game
+
+/// The buffer cache's part of a write, with its time when C++ counts times. `held`: the fault's thread keeps others out.
+@overflow(wrap) priv fn rest_buffers_changed(r: u64, address: u64, bytes: u64, how: u32, held: bool) needs { RestSys } {
+    let timed = rest_timed()
+    let from = if timed { sched_now() } else { 0 }
+    let _ = RestCpp.buf_changed(r + RAS_BUFFER_CACHE, address, bytes, how, if held { 1 } else { 0 })
+    if timed { let _ = guest.add64(guest.r64(REST_FAULT_TIME), sched_now() - from) }
+}
+
+/// The game or the emulator wrote here. False when the GPU does not know the memory.
+pub fn rast_invalidate(r: u64, address: u64, bytes: u64, held: bool) -> bool needs { RestSys } {
+    rast_drain(r, PIPE_REASON_RASTERIZER, 3272)
+    if !rast_is_mapped(address, bytes) { return false }
+    rest_buffers_changed(r, address, bytes, REST_BUF_WRITTEN, held)
+    textures_invalidate(r + RAS_TEXTURE_CACHE, address, bytes)
+    true
+}
+
+/// The game writes to a watched page. It and those around it are released at once, or one after the other with
+/// BB_FAULT_MERGE=0.
+pub fn rast_write_fault(r: u64, address: u64, held: bool) -> bool needs { RestSys } {
+    rast_drain(r, PIPE_REASON_RASTERIZER, 3286)
+    if rest_setting(REST_APART, b"BB_FAULT_MERGE\0", 0x30) {
+        if !rast_invalidate(r, address, 8, held) { return false }
+        rest_buffers_changed(r, address, 0, REST_BUF_AROUND, held)
+        return true
+    }
+    if !rast_is_mapped(address, 8) { return false }
+    rest_buffers_changed(r, address, 8, REST_BUF_FAULT, held)
+    textures_invalidate(r + RAS_TEXTURE_CACHE, address, 8)
+    true
+}
+
+/// The game reads what the GPU wrote.
+pub fn rast_read(r: u64, address: u64, bytes: u64, held: bool) -> bool needs { RestSys } {
+    rast_drain(r, PIPE_REASON_RASTERIZER, 3313)
+    if !rast_is_mapped(address, bytes) { return false }
+    let _ = RestCpp.buf_changed(r + RAS_BUFFER_CACHE, address, bytes, REST_BUF_READ, if held { 1 } else { 0 })
+    true
+}
+
+// ---- which memory the GPU knows
+
+/// A lock, and a vector of (begin, end) in order. Ranges that touch are one.
+const REST_MAPPED_LOCK: u64 = V_REST + 0xe0
+const REST_MAPPED: u64 = V_REST + 0xe8
+
+/// The first range that ends at `address` or later.
+@inline @overflow(wrap) priv fn rest_mapped_at(address: u64) -> u64 needs { std.Unsafe } {
+    let first = vector_begin(REST_MAPPED)
+    let low: u64 = 0
+    let high = vector_bytes(REST_MAPPED) / 16
+    while low < high {
+        let middle = (low + high) / 2
+        if guest.r64(first + middle * 16 + 8) < address { low = middle + 1 } else { high = middle }
+    }
+    first + low * 16
+}
+
+/// Whether the GPU knows all of it.
+@overflow(wrap) pub fn rast_is_mapped(address: u64, bytes: u64) -> bool needs { guest.Sys } {
+    let end = address + bytes
+    if end <= address { return false }
+    guest.Kernel.lock_shared(REST_MAPPED_LOCK)
+    let at = rest_mapped_at(address + 1)
+    let known = at < vector_end(REST_MAPPED) && guest.r64(at) <= address && end <= guest.r64(at + 8)
+    guest.Kernel.unlock_shared(REST_MAPPED_LOCK)
+    known
+}
+
+@overflow(wrap) pub fn rast_map(address: u64, bytes: u64) needs { guest.Sys } {
+    let end = address + bytes
+    if end <= address { return }
+    guest.Kernel.lock(REST_MAPPED_LOCK)
+    // Those it touches become part of it.
+    let from = rest_mapped_at(address)
+    let to = from
+    let stop = vector_end(REST_MAPPED)
+    let begin = address
+    while to < stop && guest.r64(to) <= end {
+        begin = std.num.min(begin, guest.r64(to))
+        end = std.num.max(end, guest.r64(to + 8))
+        to += 16
+    }
+    let at = rest_mapped_replace(from, to, 1)
+    guest.w64(at, begin)
+    guest.w64(at + 8, end)
+    guest.Kernel.unlock(REST_MAPPED_LOCK)
+}
+
+@overflow(wrap) priv fn rest_forget(address: u64, bytes: u64) needs { guest.Sys } {
+    let end = address + bytes
+    if end <= address { return }
+    guest.Kernel.lock(REST_MAPPED_LOCK)
+    let from = rest_mapped_at(address + 1)
+    let to = from
+    let stop = vector_end(REST_MAPPED)
+    while to < stop && guest.r64(to) < end { to += 16 }
+    if to != from {
+        // What the first one had before it stays, and the last one behind.
+        let begin = guest.r64(from)
+        let last = guest.r64(to - 8)
+        let head = begin < address
+        let tail = last > end
+        let at = rest_mapped_replace(from, to, (if head { 1 } else { 0 }) + if tail { 1 } else { 0 })
+        if head {
+            guest.w64(at, begin)
+            guest.w64(at + 8, address)
+            at += 16
+        }
+        if tail {
+            guest.w64(at, end)
+            guest.w64(at + 8, last)
+        }
+    }
+    guest.Kernel.unlock(REST_MAPPED_LOCK)
+}
+
+/// Makes room for `n` ranges instead of those from `from` to `to`; returns where it is.
+@overflow(wrap) priv fn rest_mapped_replace(from: u64, to: u64, n: u64) -> u64 needs { guest.Sys } {
+    let first = from - vector_begin(REST_MAPPED)
+    let rest = vector_end(REST_MAPPED) - to
+    let after = to + n * 16 - (to - from) - vector_begin(REST_MAPPED) // where the ones behind go
+    if after > first + (to - from) { let _ = vector_push(REST_MAPPED, 16) }
+    let base = vector_begin(REST_MAPPED)
+    let _ = guest.Kernel.copy(base + after, base + first + (to - from), rest)
+    guest.w64(REST_MAPPED + 8, base + after + rest)
+    base + first
+}
+
+/// The game gives memory back.
+pub fn rast_unmap(r: u64, address: u64, bytes: u64) needs { RestSys } {
+    rast_drain(r, PIPE_REASON_RASTERIZER, 3354)
+    let _ = RestCpp.buf_changed(r + RAS_BUFFER_CACHE, address, bytes, REST_BUF_WRITTEN, 0)
+    textures_unmap(r + RAS_TEXTURE_CACHE, address, bytes)
+    rest_forget(address, bytes)
+}
