@@ -1,0 +1,143 @@
+/// The scene as AMD's Vulkan DLLs want it (vk_fsr4vk.cpp and vk_fsr412_driver.cpp, which had the same twice): color as
+/// 16 bit floats and depth from far to near as floats, both made by one shader (fsr4vk_prepare.comp) at the size the
+/// scene is drawn at; and the inputs' change to read-only and back around the DLL's own commands.
+namespace gpu
+
+// Two u32: the size of the images, 0 before the first.
+const IN4_WIDTH: u64 = 0
+const IN4_HEIGHT: u64 = 4
+const IN4_COLOR_VIEW: u64 = 8
+const IN4_DEPTH_VIEW: u64 = 16
+const IN4_SET_LAYOUT: u64 = 24
+const IN4_LAYOUT: u64 = 32
+const IN4_PIPELINE: u64 = 40
+const IN4_SAMPLER: u64 = 48
+const IN4_COLOR: u64 = 64
+const IN4_DEPTH: u64 = IN4_COLOR + UNIQUE_IMAGE_BYTES
+const IN4_BYTES: u64 = IN4_DEPTH + UNIQUE_IMAGE_BYTES
+
+/// The caller waited for the GPU.
+fn inputs_free(n: u64) needs { Fsr4Sys } {
+    let d = device()
+    if guest.r64(n + IN4_SAMPLER) != 0 { vk.destroy_sampler(d, guest.r64(n + IN4_SAMPLER), 0) }
+    if guest.r64(n + IN4_PIPELINE) != 0 { vk.destroy_pipeline(d, guest.r64(n + IN4_PIPELINE), 0) }
+    if guest.r64(n + IN4_LAYOUT) != 0 { vk.destroy_pipeline_layout(d, guest.r64(n + IN4_LAYOUT), 0) }
+    if guest.r64(n + IN4_SET_LAYOUT) != 0 { vk.destroy_descriptor_set_layout(d, guest.r64(n + IN4_SET_LAYOUT), 0) }
+    for view in [IN4_DEPTH_VIEW, IN4_COLOR_VIEW] { if guest.r64(n + view) != 0 { vk.destroy_image_view(d, guest.r64(n + view), 0) } }
+    motion_image_destroy(n + IN4_DEPTH)
+    motion_image_destroy(n + IN4_COLOR)
+}
+
+fn fsr4_range() -> vk.ImageSubresourceRange { vk.ImageSubresourceRange { aspect_mask: vk.IMAGE_ASPECT_COLOR_BIT, level_count: 1, layer_count: 1 } }
+const FSR4_IGNORED: u32 = 0xffff_ffff
+const FSR4_ANY_ACCESS: u64 = vk.ACCESS_2_MEMORY_READ_BIT | vk.ACCESS_2_MEMORY_WRITE_BIT
+
+priv fn inputs_pipeline(n: u64) needs { Fsr4Sys } {
+    if guest.r64(n + IN4_PIPELINE) != 0 { return }
+    let s = vk.Scratch.new(2048)
+    let bindings: [vk.DescriptorSetLayoutBinding; 4] = [vk.DescriptorSetLayoutBinding {}; 4]
+    for i in 0u64..4 {
+        bindings[i] = vk.DescriptorSetLayoutBinding { binding: i.to_u32(), descriptor_type: inputs_kind(i), descriptor_count: 1, stage_flags: vk.SHADER_STAGE_COMPUTE_BIT }
+    }
+    let set_info = vk.DescriptorSetLayoutCreateInfo { flags: vk.DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT, binding_count: 4, p_bindings: s.put_all(bindings) }
+    vk.check(vk.create_descriptor_set_layout(device(), s.put(set_info), 0, n + IN4_SET_LAYOUT), "create descriptor set layout")
+    let push = s.put(vk.PushConstantRange { stage_flags: vk.SHADER_STAGE_COMPUTE_BIT, size: 16 })
+    let info = vk.PipelineLayoutCreateInfo { set_layout_count: 1, p_set_layouts: n + IN4_SET_LAYOUT, push_constant_range_count: 1, p_push_constant_ranges: push }
+    vk.check(vk.create_pipeline_layout(device(), s.put(info), 0, n + IN4_LAYOUT), "create pipeline layout")
+    let code = s.room(8)
+    vk.check(vk.create_shader_module(device(), s.put(vk.ShaderModuleCreateInfo { code_size: fsr4_door(FSR4_PREPARE + 1), p_code: fsr4_door(FSR4_PREPARE) }), 0, code), "compile SPIR-V shader")
+    let stage = vk.PipelineShaderStageCreateInfo { stage: vk.SHADER_STAGE_COMPUTE_BIT, r#module: guest.r64(code), p_name: s.put(0x6e69_616du64) } // "main"
+    vk.check(vk.create_compute_pipelines(device(), 0, 1, s.put(vk.ComputePipelineCreateInfo { stage, layout: guest.r64(n + IN4_LAYOUT) }), 0, n + IN4_PIPELINE), "create compute pipeline")
+    vk.destroy_shader_module(device(), guest.r64(code), 0)
+    let edge = vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+    let nearest = vk.SamplerCreateInfo { mag_filter: vk.FILTER_NEAREST, min_filter: vk.FILTER_NEAREST, mipmap_mode: vk.SAMPLER_MIPMAP_MODE_NEAREST, address_mode_u: edge, address_mode_v: edge, address_mode_w: edge }
+    vk.check(vk.create_sampler(device(), s.put(nearest), 0, n + IN4_SAMPLER), "create sampler")
+    up_done(mut s)
+}
+/// Color and depth are read, then their copies written.
+@inline priv fn inputs_kind(i: u64) -> u32 { if i < 2 { vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER } else { vk.DESCRIPTOR_TYPE_STORAGE_IMAGE } }
+
+priv fn inputs_image(n: u64, own: u64, view: u64, format: u32, w: u32, h: u32) needs { Fsr4Sys } {
+    if guest.r64(n + view) != 0 { vk.destroy_image_view(device(), guest.r64(n + view), 0) }
+    guest.w64(n + view, 0)
+    let at = n + own
+    motion_image_destroy(at)
+    guest.w64(at + UNIQUE_IMAGE_DEVICE, device())
+    guest.w64(at + UNIQUE_IMAGE_ALLOCATOR, allocator())
+    let s = vk.Scratch.new(256)
+    let _ = motion_image_create(at, s.put(vk.ImageCreateInfo {
+        image_type: vk.IMAGE_TYPE_2D, format, extent: vk.Extent3D { width: w, height: h, depth: 1 }, mip_levels: 1, array_layers: 1, samples: vk.SAMPLE_COUNT_1_BIT,
+        tiling: vk.IMAGE_TILING_OPTIMAL, usage: vk.IMAGE_USAGE_STORAGE_BIT | vk.IMAGE_USAGE_SAMPLED_BIT,
+    }), true)
+    let info = vk.ImageViewCreateInfo { image: guest.r64(at + UNIQUE_IMAGE_IMAGE), view_type: vk.IMAGE_VIEW_TYPE_2D, format, subresource_range: fsr4_range() }
+    vk.check(vk.create_image_view(device(), s.put(info), 0, n + view), "create image view")
+    up_done(mut s)
+}
+
+/// Records the copies' making. Gives their images: color, depth. `at`: who waits when the size changes.
+fn inputs_prepare(n: u64, scheduler: u64, f: UpFsr4Frame, at: u64) -> (u64, u64) needs { Fsr4Sys } {
+    inputs_pipeline(n)
+    let (w, h) = (f.render_width, f.render_height)
+    let resized = guest.r32(n + IN4_WIDTH) != w || guest.r32(n + IN4_HEIGHT) != h
+    if resized {
+        fsr4_wait_submitted(scheduler, at)
+        inputs_image(n, IN4_COLOR, IN4_COLOR_VIEW, vk.FORMAT_R16G16B16A16_SFLOAT, w, h)
+        inputs_image(n, IN4_DEPTH, IN4_DEPTH_VIEW, vk.FORMAT_R32_SFLOAT, w, h)
+        guest.w32(n + IN4_WIDTH, w)
+        guest.w32(n + IN4_HEIGHT, h)
+    }
+    let color = guest.r64(n + IN4_COLOR + UNIQUE_IMAGE_IMAGE)
+    let depth = guest.r64(n + IN4_DEPTH + UNIQUE_IMAGE_IMAGE)
+    let cmd = f.commands
+    let s = vk.Scratch.new(2048)
+    let change = vk.ImageMemoryBarrier2 {
+        src_stage_mask: vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT, src_access_mask: FSR4_ANY_ACCESS, dst_stage_mask: vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, dst_access_mask: vk.ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        old_layout: if resized { vk.IMAGE_LAYOUT_UNDEFINED } else { vk.IMAGE_LAYOUT_GENERAL }, new_layout: vk.IMAGE_LAYOUT_GENERAL,
+        src_queue_family_index: FSR4_IGNORED, dst_queue_family_index: FSR4_IGNORED, image: color, subresource_range: fsr4_range(),
+    }
+    let changes = [change, change]
+    changes[1].image = depth
+    vk.cmd_pipeline_barrier2(cmd, s.put(vk.DependencyInfo { image_memory_barrier_count: 2, p_image_memory_barriers: s.put_all(changes) }))
+    let views = [f.color.view, f.depth.view, guest.r64(n + IN4_COLOR_VIEW), guest.r64(n + IN4_DEPTH_VIEW)]
+    let writes: [vk.WriteDescriptorSet; 4] = [vk.WriteDescriptorSet {}; 4]
+    for i in 0u64..4 {
+        let info = s.put(vk.DescriptorImageInfo { sampler: if i < 2 { guest.r64(n + IN4_SAMPLER) } else { 0 }, image_view: views[i], image_layout: vk.IMAGE_LAYOUT_GENERAL })
+        writes[i] = vk.WriteDescriptorSet { dst_binding: i.to_u32(), descriptor_count: 1, descriptor_type: inputs_kind(i), p_image_info: info }
+    }
+    // The shader undoes what an sRGB image did when it was read, for colors that are to stay as they are.
+    let encode: u32 = if f.hdr == 0 && (f.color.format == vk.FORMAT_R8G8B8A8_SRGB || f.color.format == vk.FORMAT_B8G8R8A8_SRGB) { 1 } else { 0 }
+    let layout = guest.r64(n + IN4_LAYOUT)
+    vk.cmd_bind_pipeline(cmd, vk.PIPELINE_BIND_POINT_COMPUTE, guest.r64(n + IN4_PIPELINE))
+    vk.cmd_push_descriptor_set(cmd, vk.PIPELINE_BIND_POINT_COMPUTE, layout, 0, 4, s.put_all(writes))
+    vk.cmd_push_constants(cmd, layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, 16, s.put([w, h, encode, 0]))
+    vk.cmd_dispatch(cmd, (w + 7) / 8, (h + 7) / 8, 1)
+    up_done(mut s)
+    (color, depth)
+}
+
+/// Color, depth and motion become read-only images for the DLL's shaders, or general again; what it writes waits for
+/// what was recorded before, and is there for what follows.
+fn inputs_transition(cmd: u64, images: [u64; 3], reading: bool) needs { Fsr4Sys } {
+    let s = vk.Scratch.new(512)
+    let all = vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT
+    let shader = vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+    let general = vk.IMAGE_LAYOUT_GENERAL
+    let read_only = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    let change = if reading {
+        vk.ImageMemoryBarrier2 { src_stage_mask: all, src_access_mask: vk.ACCESS_2_MEMORY_WRITE_BIT, dst_stage_mask: shader, dst_access_mask: vk.ACCESS_2_SHADER_READ_BIT, old_layout: general, new_layout: read_only,
+            src_queue_family_index: FSR4_IGNORED, dst_queue_family_index: FSR4_IGNORED, subresource_range: fsr4_range() }
+    } else {
+        vk.ImageMemoryBarrier2 { src_stage_mask: shader, src_access_mask: vk.ACCESS_2_SHADER_READ_BIT, dst_stage_mask: all, dst_access_mask: FSR4_ANY_ACCESS, old_layout: read_only, new_layout: general,
+            src_queue_family_index: FSR4_IGNORED, dst_queue_family_index: FSR4_IGNORED, subresource_range: fsr4_range() }
+    }
+    let changes = [change, change, change]
+    for i in 0u64..3 { changes[i].image = images[i] }
+    let output = if reading {
+        vk.MemoryBarrier2 { src_stage_mask: all, src_access_mask: FSR4_ANY_ACCESS, dst_stage_mask: shader, dst_access_mask: vk.ACCESS_2_SHADER_STORAGE_READ_BIT | vk.ACCESS_2_SHADER_STORAGE_WRITE_BIT }
+    } else {
+        vk.MemoryBarrier2 { src_stage_mask: shader, src_access_mask: vk.ACCESS_2_SHADER_STORAGE_WRITE_BIT, dst_stage_mask: all, dst_access_mask: FSR4_ANY_ACCESS }
+    }
+    let info = vk.DependencyInfo { memory_barrier_count: 1, p_memory_barriers: s.put(output), image_memory_barrier_count: 3, p_image_memory_barriers: s.put_all(changes) }
+    vk.cmd_pipeline_barrier2(cmd, s.put(info))
+    up_done(mut s)
+}

@@ -1,0 +1,331 @@
+/// What FSR 4's files share: the calls of C++ and AMD's DLLs, small memory helpers, and the scheduler.
+///
+///     fsr4.blood         which method runs, the change between them, and the v07 model (third_party/fsr-vulkan)
+///     fsr4_sdk24.blood   AMD's SDK 2.4: its DLLs, and 4.1.2 through its Vulkan one
+///     fsr4_provider.blood  4.1.1 through the DLL of fsr4vk
+///     fsr4_post.blood    a faster store of the picture in that DLL's last shader
+///     fsr4_inputs.blood  the scene's color and depth as those two want them
+///     fsr4_native.blood  4.1.1 and 4.1.2 through AMD's DirectX 12 DLLs, on images that Vulkan shares: Vulkan's side
+///     fsr4_dx12.blood    the same: DirectX's side, and whether this PC can run it
+///     fsr4_replay.blood  4.1.1 and 4.1.2 from what AMD's DLL was seen to do, on GPUs with Valve's dot product
+///
+/// Everything of AMD's stays what it is and is called here. Without any of it installed only the questions are asked.
+///
+/// `f` is the object of the upscaler (fsr4.blood). A text at an address is a C string of its own, or 0 for none.
+namespace gpu
+
+const FSR4_DOORS: u64 = V_FSR4
+const FSR4_DOOR_COUNT: u64 = 23
+// third_party/fsr-vulkan, which is linked into the C++.
+const V07_ASSETS: u64 = 0
+const V07_SCRATCH: u64 = 1
+const V07_BACKEND: u64 = 2
+const V07_BACKEND_END: u64 = 3
+const V07_USE_BACKEND: u64 = 4
+const V07_CREATE: u64 = 5
+const V07_DESTROY: u64 = 6
+const V07_DISPATCH: u64 = 7
+const V07_BEGIN: u64 = 8
+const V07_RETIRE: u64 = 9
+const V07_IMAGE: u64 = 10
+const V07_PRESET_NAME: u64 = 11
+/// XXH3 of 128 bits: `f(memory, bytes, two words)`.
+const FSR4_HASH: u64 = 12
+/// The shader of fsr4_inputs.blood: address and bytes.
+const FSR4_PREPARE: u64 = 13
+/// The scheduler: 0 in the game, where it is Blood's own. gpu_tests' world has C++'s.
+const FSR4_COMMANDS: u64 = 15
+const FSR4_FINISH: u64 = 16
+const FSR4_WAIT_SUBMITTED: u64 = 17
+const FSR4_WAIT: u64 = 18
+const FSR4_IS_FREE: u64 = 19
+const FSR4_TICK: u64 = 20
+/// Submits, with a semaphore and its value for others to wait for.
+const FSR4_FLUSH: u64 = 21
+const FSR4_WAIT_EXTERNAL: u64 = 22
+
+/// Over what is made once for the process.
+const FSR4_LOCK: u64 = V_FSR4 + 0x100
+const FSR4_OPEN: u64 = V_FSR4 + 0x108
+/// Kept by fsr4_sdk24.blood: its two DLLs.
+const FSR4_SDKS: u64 = V_FSR4 + 0x200
+/// Kept by fsr4_post.blood.
+const FSR4_POST: u64 = V_FSR4 + 0x300
+/// Kept by fsr4.blood: what this device can run of 4.1.2.
+const FSR4_SUPPORT: u64 = V_FSR4 + 0x400
+/// Places that wait (`wait_place`).
+const FSR4_PLACES: u64 = V_FSR4 + 0x1000
+
+@target(os: "windows")
+pub shareable extern service Fsr4C {
+    fn doors(out: u64) = "bb_gpu_fsr4_doors";
+}
+@target(os: "windows")
+pub shareable extern service Fsr4Os {
+    /// Vulkan, FidelityFX and COM: whole numbers and pointers.
+    @indirect fn call(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64) -> u64;
+    fn load(@ptr path: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW";
+    fn load_system(@ptr path: [u16]) -> u64 = "LoadLibraryW";
+    fn unload(module: u64) -> i32 = "FreeLibrary";
+    fn proc(module: u64, @ptr name: [u8]) -> u64 = "GetProcAddress";
+    /// Of a module, or of the program with 0.
+    fn loaded(name: u64) -> u64 = "GetModuleHandleW";
+    fn module_path(module: u64, @ptr mut out: [u16], n: u32) -> u32 = "GetModuleFileNameW";
+    fn full_path(@ptr path: [u16], n: u32, @ptr mut out: [u16], name: u64) -> u32 = "GetFullPathNameW";
+    fn same_text(@ptr a: [u16], @ptr b: [u16]) -> i32 = "_wcsicmp";
+    fn same_name(a: u64, b: u64) -> i32 = "_stricmp";
+    fn event(security: u64, manual: i32, set: i32, name: u64) -> u64 = "CreateEventW";
+    fn error_mode(mode: u32, mut old: u32) -> i32 = "SetThreadErrorMode";
+    fn exp2(x: f32) -> f32 = "exp2f";
+}
+/// What the DLLs of fsr4vk and AMD call.
+@target(os: "windows")
+pub shareable extern service Fsr4Own {
+    @c_symbol("bb_gpu_fsr4_provider_message") fn provider_message() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_fsr4_sdk24_message") fn sdk24_message() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_fsr4_post_module") fn post_module() -> std.ffi.CFn<u64>;
+}
+pub bundle Fsr4Bundle = { AllOs }
+pub bundle Fsr4Sys = { Fsr4Bundle, std.Unsafe }
+
+/// Why it did not work.
+struct Fsr4Stop { kind: u32, why: str }
+/// Kinds of it, as the launcher and the menu number them (bbport_fsr41.py)...
+const FSR4_NO_GPU: u32 = 1
+const FSR4_NO_PROVIDER: u32 = 2
+const FSR4_NO_DRIVER: u32 = 3
+const FSR4_NO_FILES: u32 = 4
+const FSR4_NO_OTHER: u32 = 5
+const FSR4_NO_SHARING: u32 = 7
+/// ... where this one is FSR4_NO_OTHER.
+const FSR4_NO_RUNTIME: u32 = 0x105
+fn fsr4_code(kind: u32) -> i32 { (kind & 0xff).to_i32() }
+
+/// The table, at the first call that needs it.
+fn fsr4_open() needs { Fsr4Sys } {
+    guest.Kernel.lock(FSR4_LOCK)
+    if guest.r32(FSR4_OPEN) == 0 {
+        if guest.r64(FSR4_DOORS) == 0 { Fsr4C.doors(FSR4_DOORS) }
+        fsr4_places()
+        guest.w32(FSR4_OPEN, 1)
+    }
+    guest.Kernel.unlock(FSR4_LOCK)
+}
+
+@inline fn fsr4_door(which: u64) -> u64 needs { std.Unsafe } { guest.r64(FSR4_DOORS + which * 8) }
+fn fsr4_call(which: u64, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0) -> u64 needs { Fsr4Sys } {
+    Fsr4Os.call(fsr4_door(which), a, b, c, d, 0, 0, 0, 0, 0)
+}
+/// The `int`, `VkResult` or `HRESULT` that a call gave.
+fn fsr4_i32(v: u64) -> i32 { std.u32.cast_signed((v & 0xffff_ffff).to_u32()) }
+
+fn fsr4_put<T: std.Copy>(at: u64, move v: T) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(at).write(move v) }
+/// What AMD's Vulkan DLLs find the functions of the device with.
+fn fsr4_proc_addr() -> u64 needs { std.Unsafe } { guest.r64(vk.TABLE + vk.AT_GET_DEVICE_PROC_ADDR * 8) }
+
+// ---- texts in memory
+
+fn fsr4_text(at: u64) -> str needs { guest.Sys } { let t = guest.r64(at); if t == 0 { "" } else { guest.text(t) } }
+fn fsr4_keep(at: u64, text: str) needs { guest.Sys } {
+    let old = guest.r64(at)
+    guest.w64(at, if text.is_empty() { 0 } else { guest.cstr(text) })
+    guest.Kernel.free(old)
+}
+
+// ---- a few numbers in turn: how many, then up to FSR4_MOST of them
+
+const FSR4_MOST: u64 = 15
+const FSR4_QUEUE_BYTES: u64 = 128
+fn fsr4_push(q: u64, v: u64) needs { guest.Sys } {
+    let n = guest.r64(q)
+    if n >= FSR4_MOST { guest.halt("FSR 4: too many frames in flight") }
+    guest.w64(q + 8 + n * 8, v)
+    guest.w64(q, n + 1)
+}
+fn fsr4_pop(q: u64) needs { guest.Sys } {
+    let n = guest.r64(q)
+    if n == 0 { return }
+    let _ = guest.Kernel.copy(q + 8, q + 16, (n - 1) * 8)
+    guest.w64(q, n - 1)
+}
+
+// ---- the scheduler
+
+@inline fn fsr4_is_own() -> bool needs { std.Unsafe } { fsr4_door(FSR4_COMMANDS) == 0 }
+fn fsr4_commands(s: u64) -> u64 needs { Fsr4Sys } { if fsr4_is_own() { sched_command_buffer(s) } else { fsr4_call(FSR4_COMMANDS, s) } }
+/// Submits and waits for the GPU. `at`: who waits, for BB_FRAME_STATS.
+fn fsr4_finish(s: u64, at: u64) needs { Fsr4Sys } { if fsr4_is_own() { sched_finish(s, fsr4_place(at)) } else { let _ = fsr4_call(FSR4_FINISH, s, fsr4_place(at)) } }
+/// Waits for what is submitted; what is being recorded stays open.
+fn fsr4_wait_submitted(s: u64, at: u64) needs { Fsr4Sys } { if fsr4_is_own() { sched_wait_submitted(s, fsr4_place(at)) } else { let _ = fsr4_call(FSR4_WAIT_SUBMITTED, s, fsr4_place(at)) } }
+fn fsr4_wait(s: u64, tick: u64, at: u64) needs { Fsr4Sys } { if fsr4_is_own() { sched_wait(s, tick, fsr4_place(at)) } else { let _ = fsr4_call(FSR4_WAIT, s, tick, fsr4_place(at)) } }
+fn fsr4_is_free(s: u64, tick: u64) -> bool needs { Fsr4Sys } { if fsr4_is_own() { sched_is_free(s, tick) } else { fsr4_call(FSR4_IS_FREE, s, tick) & 0xff != 0 } }
+fn fsr4_tick(s: u64) -> u64 needs { Fsr4Sys } { if fsr4_is_own() { sched_tick(s) } else { fsr4_call(FSR4_TICK, s) } }
+fn fsr4_flush(s: u64, semaphore: u64, value: u64) needs { Fsr4Sys } {
+    if !fsr4_is_own() { let _ = fsr4_call(FSR4_FLUSH, s, semaphore, value); return }
+    let info = guest.Kernel.calloc(1, SUBMIT_BYTES)
+    submit_add_signal(info, semaphore, value)
+    sched_submit(s, info)
+    guest.Kernel.free(info)
+}
+fn fsr4_wait_external(s: u64, semaphore: u64, value: u64) needs { Fsr4Sys } {
+    if fsr4_is_own() { sched_wait_external(s, semaphore, value) } else { let _ = fsr4_call(FSR4_WAIT_EXTERNAL, s, semaphore, value) }
+}
+
+const F4_AT_DESTROY_OPEN: u64 = 0
+const F4_AT_DESTROY: u64 = 1
+const F4_AT_REPLAY: u64 = 2
+const F4_AT_RELEASE: u64 = 3
+const F4_AT_FRAME: u64 = 4
+const F4_AT_PROVIDER_END: u64 = 5
+const F4_AT_PROVIDER_OPEN: u64 = 6
+const F4_AT_PROVIDER_INPUTS: u64 = 7
+const F4_AT_PROVIDER_ALL: u64 = 8
+const F4_AT_PROVIDER_SLOT: u64 = 9
+const F4_AT_PROVIDER_CHANGE: u64 = 10
+const F4_AT_NATIVE_END: u64 = 11
+const F4_AT_NATIVE_CHANGE: u64 = 12
+const F4_AT_DRIVER_END: u64 = 13
+const F4_AT_DRIVER_INPUTS: u64 = 14
+const F4_AT_DRIVER_CHANGE: u64 = 15
+const F4_AT_DRIVER_SLOT: u64 = 16
+fn fsr4_place(at: u64) -> u64 needs { std.Unsafe } { FSR4_PLACES + at * PLACE_BYTES }
+priv fn fsr4_places() needs { guest.Sys } {
+    let files = ["vk_fsr4.cpp", "vk_fsr4vk.cpp", "vk_fsr411_native.cpp", "vk_fsr412_driver.cpp"]
+    let of: [u64; 17] = [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 3, 3, 3, 3]
+    let lines: [u32; 17] = [136, 138, 337, 389, 478, 366, 385, 612, 706, 715, 741, 101, 152, 36, 156, 232, 235]
+    let columns: [u32; 17] = [23, 23, 23, 19, 23, 23, 23, 23, 27, 31, 23, 31, 23, 35, 23, 35, 46]
+    let names = ["void Vulkan::Fsr4Upscaler::Impl::Destroy(bool)", "void Vulkan::Fsr4Upscaler::Impl::Destroy(bool)", "bool Vulkan::Fsr4Upscaler::Impl::Record411(Frame &, int)",
+        "void Vulkan::Fsr4Upscaler::Impl::ReleaseMethod(Frame &)", "bool Vulkan::Fsr4Upscaler::Impl::Record(Frame &)",
+        "Vulkan::Fsr4Vk::Impl::~Impl()", "void Vulkan::Fsr4Vk::Impl::DestroyContextNow(bool)", "Fsr4Upscaler::Frame Vulkan::Fsr4Vk::Impl::Prepare(const Fsr4Upscaler::Frame &)",
+        "bool Vulkan::Fsr4Vk::Impl::Record(Fsr4Upscaler::Frame &)", "bool Vulkan::Fsr4Vk::Impl::Record(Fsr4Upscaler::Frame &)", "bool Vulkan::Fsr4Vk::Impl::Record(Fsr4Upscaler::Frame &)",
+        "Vulkan::Fsr411Native::Impl::~Impl()", "void Vulkan::Fsr411Native::Impl::Ensure(Fsr4Upscaler::Frame &)",
+        "Vulkan::Fsr412Driver::Impl::~Impl()", "Fsr4Upscaler::Frame Vulkan::Fsr412Driver::Impl::Prepare(const Fsr4Upscaler::Frame &)",
+        "bool Vulkan::Fsr412Driver::Impl::Record(Fsr4Upscaler::Frame &)", "bool Vulkan::Fsr412Driver::Impl::Record(Fsr4Upscaler::Frame &)"]
+    for i in 0u64..17 { wait_place(fsr4_place(i), "gpu/shadps4/video_core/renderer_vulkan/${files[of[i]]}", names[i], lines[i], columns[i]) }
+}
+
+// ---- the PC's files
+
+/// A whole file in memory; `at` 0: it cannot be read.
+@derive(Copy) struct Fsr4File { at: u64, size: u64 }
+fn fsr4_read(path: str) -> Fsr4File needs { Fsr4Sys } {
+    let none = Fsr4File { at: 0, size: 0 }
+    let file = FilesWin.create(guest.wide(path), 0x8000_0000, 3, 0, 3, 0x80, 0)
+    if file == 0xffff_ffff_ffff_ffff { return none }
+    let size: u64 = 0
+    let at: u64 = 0
+    if FilesWin.length(file, mut size) != 0 {
+        at = guest.Kernel.malloc(size + 1)
+        if at != 0 && (files_read(file, at, size) ?? 0xffff_ffff_ffff_ffff) != size { guest.Kernel.free(at); at = 0 }
+    }
+    let _ = guest.Kernel.close(file)
+    if at == 0 { none } else { Fsr4File { at, size } }
+}
+fn fsr4_is_file(path: [u16]) -> bool needs { Fsr4Sys } { let a = FilesWin.attributes(files_z(path)); a != 0xffff_ffff && a & 0x10 == 0 }
+/// The path of a module, 0 for the program; nothing when it is longer than Windows allows.
+fn fsr4_module_path(module: u64) -> Vec<u16> needs { Fsr4Sys } {
+    let path: Vec<u16> = [0u16 for _ in 0..32768]
+    let n = Fsr4Os.module_path(module, mut path, 32768)
+    path.truncate(if n < 32768 { n.to_u64() } else { 0 })
+    path
+}
+/// The folder of the program.
+fn fsr4_beside() -> Vec<u16> needs { Fsr4Sys } {
+    let path = fsr4_module_path(0)
+    let n = path.len()
+    while n != 0 && !fsr4_slash(path[n - 1]) { n -= 1 }
+    // `C:\` keeps its end.
+    path.truncate(if n > 3 { n - 1 } else { n })
+    path
+}
+
+/// The original's printf.
+fn fsr4_say(line: str) needs { Fsr4Sys } { let text = "$line\n"; DeviceCpp.print(std.bytes.of_str(text), text.len(), 0) }
+fn fsr4_env(name: str, first: u8) -> bool needs { guest.Sys } { let v = guest.env(name) ?? ""; !v.is_empty() && std.bytes.of_str(v)[0] == first }
+
+// ---- FidelityFX's API, as every DLL here has it
+
+/// Five functions, in this order.
+const FFX_CREATE: u64 = 0
+const FFX_DESTROY: u64 = 8
+const FFX_CONFIGURE: u64 = 16
+const FFX_QUERY: u64 = 24
+const FFX_DISPATCH: u64 = 32
+const FFX_FUNCTIONS: u64 = 40
+const FFX_NAMES: [str; 5] = ["ffxCreateContext", "ffxDestroyContext", "ffxConfigure", "ffxQuery", "ffxDispatch"]
+fn fsr4_library(path: [u16]) -> u64 needs { Fsr4Sys } { Fsr4Os.load(files_z(path), 0, 0x1100) } // beside it, and the usual folders
+fn fsr4_export(module: u64, name: str) -> u64 needs { Fsr4Sys } { let b = std.bytes.of_str(name); b.push(0); Fsr4Os.proc(module, b) }
+fn ffx_load(at: u64, module: u64) needs { Fsr4Sys } { for i in 0u64..5 { guest.w64(at + i * 8, fsr4_export(module, FFX_NAMES[i])) } }
+/// 0 is well.
+fn ffx(at: u64, which: u64, context: u64, what: u64, callbacks: u64 = 0) -> u32 needs { Fsr4Sys } {
+    (Fsr4Os.call(guest.r64(at + which), context, what, callbacks, 0, 0, 0, 0, 0, 0) & 0xffff_ffff).to_u32()
+}
+
+const FFX_BACKEND_DX12: u64 = 2
+const FFX_BACKEND_VK: u64 = 0x100_0003
+const FFX_VERSIONS: u64 = 4
+const FFX_OVERRIDE: u64 = 5
+const FFX_PROVIDER: u64 = 6
+const FFX_UPSCALE: u64 = 0x1_0000
+const FFX_UPSCALE_DISPATCH: u64 = 0x1_0001
+const FFX_UPSCALE_MEMORY: u64 = 0x1_0008
+const FFX_UPSCALE_VERSION: u64 = 0x1_000b
+const FFX_HDR: u32 = 1
+const FFX_DEPTH_INVERTED: u32 = 8
+const FFX_AUTO_EXPOSURE: u32 = 0x20
+const FFX_DEBUG: u32 = 0x80
+const FFX_NON_LINEAR: u32 = 0x100
+const FFX_RGBA16F: u32 = 4
+const FFX_RG16F: u32 = 0x12
+const FFX_R32F: u32 = 0x1c
+
+/// A backend: Vulkan's three words, DirectX's one.
+@repr(C) @derive(Copy) struct FfxBackend { kind: u64, next: u64, device: u64, physical: u64 = 0, get: u64 = 0 }
+/// Any with one 64 bit word (a version's number), or one of 32 in its low half.
+@repr(C) @derive(Copy) struct FfxWord { kind: u64, next: u64 = 0, value: u64 = 0 }
+@repr(C) @derive(Copy) struct FfxUpscale { kind: u64 = FFX_UPSCALE, next: u64, flags: u32, render: [u32; 2], output: [u32; 2], message: u64 = 0 }
+@repr(C) @derive(Copy) struct FfxVersions { kind: u64 = FFX_VERSIONS, next: u64 = 0, of: u64 = FFX_UPSCALE, device: u64, count: u64, ids: u64 = 0, names: u64 = 0 }
+@repr(C) @derive(Copy) struct FfxProvider { kind: u64 = FFX_PROVIDER, next: u64 = 0, id: u64 = 0, name: u64 = 0 }
+@repr(C) @derive(Copy)
+struct FfxImage { image: u64 = 0, kind: u32 = 0, format: u32 = 0, width: u32 = 0, height: u32 = 0, depth: u32 = 0, mips: u32 = 0, flags: u32 = 0, usage: u32 = 0, state: u32 = 0 }
+@repr(C) @derive(Copy)
+struct FfxDispatch {
+    kind: u64 = FFX_UPSCALE_DISPATCH
+    next: u64 = 0
+    commands: u64
+    color: FfxImage
+    depth: FfxImage
+    motion: FfxImage
+    exposure: FfxImage = FfxImage {}
+    reactive: FfxImage = FfxImage {}
+    composition: FfxImage = FfxImage {}
+    output: FfxImage
+    jitter: [f32; 2]
+    motion_scale: [f32; 2] = [1.0f32; 2] // the vectors are in render pixels
+    render: [u32; 2]
+    upscale: [u32; 2]
+    sharpen: u8 = 0
+    auto_exposure: u8 = 0 // of v07 only
+    sharpness: f32 = 0.0
+    frame_ms: f32
+    pre_exposure: f32 = 1.0
+    reset: u8
+    near: f32
+    far: f32
+    vertical_fov: f32
+    to_meters: f32 = 1.0
+    flags: u32 = 0
+}
+const FFX_READ: u32 = 4
+const FFX_WRITE: u32 = 2
+const FFX_USAGE_WRITE: u32 = 2
+fn ffx_image(image: u64, format: u32, width: u32, height: u32, state: u32, usage: u32 = 0) -> FfxImage {
+    FfxImage { image, kind: 2, format, width, height, depth: 1, mips: 1, usage, state }
+}
+/// All but the pictures, for sharpening done elsewhere.
+fn ffx_frame(f: UpFsr4Frame, commands: u64, color: FfxImage, depth: FfxImage, motion: FfxImage, output: FfxImage) -> FfxDispatch {
+    FfxDispatch {
+        commands, color, depth, motion, output, jitter: f.jitter, render: [f.render_width, f.render_height], upscale: [output.width, output.height],
+        frame_ms: f.frame_ms, reset: f.reset, near: f.near, far: f.far, vertical_fov: f.vertical_fov, flags: if f.hdr != 0 { 0 } else { 2 },
+    }
+}
