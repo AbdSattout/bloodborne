@@ -1,0 +1,648 @@
+/// What a draw draws into: finds its color and depth targets, and makes from them the state of a render pass
+/// (`PrepareRenderState`, `FindTargetMemoized`, `BeginRendering` and `BeginRenderingFull` of vk_rasterizer.cpp). Most
+/// draws go on with the targets of the draw before; both halves have a memo for that.
+namespace gpu
+
+// `cb_descs[i]` and `db_desc`: an image's number and its description.
+const RAS_TARGET_BYTES: u64 = 448
+const RAS_TARGET_DESC: u64 = 8
+@inline fn ras_color_id(x: Ras, i: u64) -> u32 needs { std.Unsafe } { guest.r32(x.r + RAS_CB_DESCS + i * RAS_TARGET_BYTES) }
+@inline fn ras_depth_id(x: Ras) -> u32 needs { std.Unsafe } { guest.r32(x.r + RAS_DB_DESC) }
+@inline fn ras_mask_width(mask: u32) -> u64 { (32 - std.u32.leading_zeros(mask)).to_u64() }
+
+/// Puts an image into the list of those this draw uses.
+@inline fn ras_use_image(x: Ras, id: u32) needs { guest.Sys } { guest.w32(ras_push(x.r + RAS_BOUND_IMAGES, 64, 4), id) }
+/// `TextureCache::MarkFound`
+@inline fn ras_mark_found(x: Ras, image: u64) needs { RasSys } { guest.w64(image + IMAGE_TICK_ACCESSED_LAST, sched_tick(ras_scheduler(x))) }
+@inline fn ras_generation(x: Ras) -> u64 needs { std.Unsafe } { guest.r64(ras_textures(x) + TEXTURES_REGISTRY_GENERATION) }
+
+// ---- Finding the targets
+
+/// The key of a target memo: the registers it depends on, in the room at RAS_KEY, filled with zeros to whole words.
+const RAS_KEY_COLOR: u32 = 68
+const RAS_KEY_DEPTH: u32 = 56
+
+@inline priv fn ras_same_key(entry: u64, key: u64, size: u32, generation: u64) -> bool needs { std.Unsafe } {
+    // Both kinds of memo begin with the key, its size, the generation and the image.
+    if guest.r64(entry + LAST_TARGET_GENERATION) != generation || guest.r32(entry + LAST_TARGET_KEY_SIZE) != size { return false }
+    let other: u64 = 0
+    let i: u64 = 0
+    while i < size.to_u64() {
+        other |= guest.r64(entry + i) ^ guest.r64(key + i)
+        i += 8
+    }
+    other == 0
+}
+@inline priv fn ras_keep_key(entry: u64, key: u64, size: u32, generation: u64, id: u32) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < size.to_u64() {
+        guest.w64(entry + i, guest.r64(key + i))
+        i += 8
+    }
+    guest.w32(entry + LAST_TARGET_KEY_SIZE, size)
+    guest.w64(entry + LAST_TARGET_GENERATION, generation)
+    guest.w32(entry + LAST_TARGET_IMAGE_ID, id)
+}
+
+/// The image of target `slot` (8: depth), which the key describes: mostly that of the draw before, else one of 64 more.
+/// `target` keeps its description.
+@inline priv fn ras_find_target(x: Ras, target: u64, slot: u64, size: u32) -> u32 needs { RasSys } {
+    let key = x.room + RAS_KEY
+    let generation = ras_generation(x)
+    let last = x.r + RAS_LAST_TARGETS + slot * LAST_TARGET_BYTES
+    if ras_same_key(last, key, size, generation) && !ras_off(RAS_OFF_BINDING_MEMO) {
+        let id = guest.r32(last + LAST_TARGET_IMAGE_ID)
+        ras_mark_found(x, tex_image(ras_textures(x), id))
+        return id
+    }
+    ras_find_other_target(x, target, last, size, generation)
+}
+@overflow(wrap) priv fn ras_find_other_target(x: Ras, target: u64, last: u64, size: u32, generation: u64) -> u32 needs { RasSys } {
+    let c = ras_textures(x)
+    let key = x.room + RAS_KEY
+    let desc = target + RAS_TARGET_DESC
+    let hash = 0xcbf2_9ce4_8422_2325u64
+    let i: u64 = 0
+    while i < size.to_u64() {
+        hash = (hash ^ guest.r64(key + i)) * 0x100_0000_01b3
+        hash ^= hash >> 29
+        i += 8
+    }
+    let memo = x.r + RAS_TARGET_MEMO + hash % 64 * TARGET_MEMO_BYTES
+    if ras_same_key(memo, key, size, generation) && !ras_off(RAS_OFF_BINDING_MEMO) {
+        let id = guest.r32(memo + TARGET_MEMO_IMAGE_ID)
+        let _ = guest.Kernel.copy(desc, memo + TARGET_MEMO_DESC, DESC_BYTES)
+        ras_mark_found(x, tex_image(c, id))
+        ras_keep_key(last, key, size, generation, id)
+        return id
+    }
+    if size == RAS_KEY_COLOR { ras_describe_color(desc, key + 4, guest.r32(key + 64)) } else { ras_describe_depth(desc, key) }
+    let id = textures_find(c, desc, false)
+    if generation == ras_generation(x) {
+        ras_keep_key(memo, key, size, generation, id)
+        let _ = guest.Kernel.copy(memo + TARGET_MEMO_DESC, desc, DESC_BYTES)
+        ras_keep_key(last, key, size, generation, id)
+    } else {
+        guest.w64(last + LAST_TARGET_GENERATION, 0xffff_ffff_ffff_ffff)
+    }
+    id
+}
+
+/// `ImageDesc{}`.
+@inline fn ras_describe_nothing(desc: u64) needs { std.Unsafe, RasCpp, guest.Kernel } { let _ = guest.Kernel.copy(desc, ras_door(RASD_NO_DESC), DESC_BYTES) }
+priv fn ras_describe_color(desc: u64, registers: u64, hint: u32) needs { RasSys } {
+    ras_describe_nothing(desc)
+    image_info_color(desc + DESC_INFO, registers, hint, ras_door(RASD_NEO) != 0)
+    image_view_color(desc + DESC_VIEW_INFO, registers)
+    guest.w32(desc + DESC_TYPE, TEX_BIND_COLOR)
+}
+@overflow(wrap) priv fn ras_describe_depth(desc: u64, key: u64) needs { RasSys } {
+    let registers = key + 4
+    let slices = guest.r32(key + 36)
+    ras_describe_nothing(desc)
+    image_info_depth(desc + DESC_INFO, registers, ((slices >> 13) & 0x7ff) + 1, guest.r32(key + 44).to_u64() | guest.r32(key + 48).to_u64() << 32, guest.r32(key + 52), false)
+    image_view_depth(desc + DESC_VIEW_INFO, registers, slices, guest.r32(key + 40) & 4 != 0)
+    guest.w32(desc + DESC_TYPE, TEX_BIND_DEPTH)
+}
+
+@inline priv fn ras_color_key(x: Ras, i: u64) needs { std.Unsafe } {
+    let key = x.room + RAS_KEY
+    let from = x.regs + RR_COLOR_BUFFERS + i * RAS_COLOR_BUFFER_BYTES
+    guest.w32(key, 1)
+    guest.w32(key + 4, guest.r32(from))
+    guest.w64(key + 8, guest.r64(from + 4))
+    guest.w64(key + 16, guest.r64(from + 12))
+    guest.w64(key + 24, guest.r64(from + 20))
+    guest.w64(key + 32, guest.r64(from + 28))
+    guest.w64(key + 40, guest.r64(from + 36))
+    guest.w64(key + 48, guest.r64(from + 44))
+    guest.w64(key + 56, guest.r64(from + 52))
+    guest.w64(key + 64, guest.r32(x.color_extents + i * 4).to_u64())
+}
+@inline priv fn ras_depth_key(x: Ras) needs { std.Unsafe } {
+    let key = x.room + RAS_KEY
+    let from = x.regs + RR_DEPTH_BUFFER
+    guest.w32(key, 2)
+    guest.w32(key + 4, guest.r32(from))
+    guest.w64(key + 8, guest.r64(from + 4))
+    guest.w64(key + 16, guest.r64(from + 12))
+    guest.w64(key + 24, guest.r64(from + 20))
+    guest.w32(key + 32, guest.r32(from + 28))
+    guest.w32(key + 36, ras_reg(x, RR_DEPTH_VIEW))
+    guest.w32(key + 40, ras_reg(x, RR_DEPTH_CONTROL))
+    let htile = ras_reg(x, RR_HTILE).to_u64() << 8
+    guest.w32(key + 44, (htile & 0xffff_ffff).to_u32())
+    guest.w32(key + 48, (htile >> 32).to_u32())
+    guest.w32(key + 52, guest.r32(x.depth_extent))
+}
+
+/// `PrepareRenderState`: the targets, before the textures, so that a texture that is one of them is noticed (mipmaps
+/// being made). And what the upscaler and the motion vectors learn from them.
+fn ras_prepare_targets(x: Ras, pipeline: u64) needs { RasSys } {
+    if ras_reg(x, RR_COLOR_CONTROL) & 8 != 0 { ras_says_degamma() }
+    let c = ras_textures(x)
+    let mask = guest.r32(pipeline + GRAPHICS_KEY + KEY_MRT_MASK)
+    let off = ras_color_mode(x) == 0
+    let written = ras_reg(x, RR_TARGET_MASK)
+    let n = ras_mask_width(mask)
+    let i: u64 = 0
+    while i < n {
+        let target = x.r + RAS_CB_DESCS + i * RAS_TARGET_BYTES
+        let bit = i.to_u32()
+        if off || (mask >> bit) & 1 == 0 || (written >> bit * 4) & 15 == 0 || !ras_color_buffer(x.regs + RR_COLOR_BUFFERS + i * RAS_COLOR_BUFFER_BYTES) {
+            guest.w32(target, TEX_NONE)
+        } else {
+            ras_color_key(x, i)
+            let id = ras_find_target(x, target, i, RAS_KEY_COLOR)
+            guest.w32(target, id)
+            ras_use_image(x, id)
+            let image = tex_image(c, id)
+            guest.w32(image + IMAGE_BINDING, guest.r32(image + IMAGE_BINDING) | TEX_TARGET)
+        }
+        i += 1
+    }
+    let control = ras_reg(x, RR_DEPTH_CONTROL)
+    if (control & 2 != 0 && ras_depth_valid(x)) || (control & 1 != 0 && ras_stencil_valid(x)) {
+        let target = x.r + RAS_DB_DESC
+        ras_depth_key(x)
+        let id = ras_find_target(x, target, RAS_COLOR_BUFFERS, RAS_KEY_DEPTH)
+        guest.w32(target, id)
+        ras_use_image(x, id)
+        let image = tex_image(c, id)
+        guest.w32(image + IMAGE_BINDING, guest.r32(image + IMAGE_BINDING) | TEX_TARGET)
+    } else {
+        guest.w32(x.r + RAS_DB_DESC, TEX_NONE)
+    }
+    ras_watch_targets(x, mask)
+}
+
+/// `CameraMotion::Enabled`
+@inline fn ras_camera_on(camera: u64) -> bool needs { std.Unsafe } { guest.r8(camera + CAM_DEBUG_OVERLAY) != 0 || guest.r8(camera + CAM_FOR_UPSCALER) != 0 }
+@inline fn ras_upscaling(u: u64) -> bool needs { std.Unsafe } { guest.r8(u + TU_ENABLED) != 0 }
+
+/// The pass with five or more color targets is the G-buffer's: it has the scene's depth, and its constants the main
+/// camera (shadow passes bind the same layout with the light's).
+priv fn ras_watch_targets(x: Ras, mask: u32) needs { RasSys } {
+    let camera = ras_camera(x)
+    let u = ras_upscaler(x)
+    let depth = ras_depth_id(x)
+    let color = ras_color_id(x, 0)
+    let targets = std.u32.popcount(mask)
+    let gbuffer = targets >= 5 && depth != TEX_NONE && ras_camera_on(camera)
+    ras_set(x, RAS_GBUFFER_DRAW, gbuffer)
+    if gbuffer { guest.w32(camera + CAM_DEPTH_ID, depth) }
+    if color == TEX_NONE || !ras_upscaling(u) { return }
+    upscaler_color_target(u, color)
+    // The scene's color: a target of 16-bit floats and full size, drawn with the scene's depth.
+    if depth == TEX_NONE || targets > 2 || depth != guest.r32(camera + CAM_DEPTH_ID) { return }
+    let c = ras_textures(x)
+    let info = tex_image(c, color) + IMAGE_INFO
+    let depth_info = tex_image(c, depth) + IMAGE_INFO
+    if guest.r32(info + INFO_PIXEL_FORMAT) != vk.FORMAT_R16G16B16A16_SFLOAT || guest.r64(info + INFO_SIZE) != guest.r64(depth_info + INFO_SIZE) { return }
+    guest.w32(u + TU_SCENE_COLOR, color)
+    // Blended geometry that writes no depth, and is no pass over the whole screen: transparent things and effects start.
+    // Blended layers that write depth (decals, wet or bloody ground) are surfaces and stay in the history.
+    let whole = ras_reg(x, RR_NUM_INDICES) <= 6 && ras_instances(x) <= 1
+    if !whole && ras_reg(x, RR_BLEND) & 0x4000_0000 != 0 && ras_reg(x, RR_COLOR_BUFFERS + 16) & 0x1_0000 == 0 && ras_reg(x, RR_DEPTH_CONTROL) & 4 == 0 {
+        upscaler_blended_draw(u)
+    } else if whole {
+        // Over the whole screen (the fog): the transparent things are in.
+        upscaler_composite(u)
+    }
+}
+
+// ---- The render pass
+
+/// `RedirectState`: what of the upscaler a pass depends on.
+@inline priv fn ras_redirect_state(u: u64) -> u64 needs { std.Unsafe } {
+    guest.r8(u + TU_UI_PHASE).to_u64() | guest.r8(u + TU_DISPLAY_REDIRECT).to_u64() << 1 | guest.r8(u + TU_DONE_THIS_FRAME).to_u64() << 2 |
+        guest.r32(u + TU_UI_COLOR).to_u64() << 8 | guest.r32(u + TU_UI_DEPTH).to_u64() << 36
+}
+@inline priv fn ras_bit(on: bool, bit: u32) -> u32 { if on { 1u32 << bit } else { 0 } }
+
+/// Whether the draw has the targets, and all else its pass depends on, that `sign` (a BeginSignature) has.
+priv fn ras_same_pass(x: Ras, pipeline: u64, sign: u64) -> bool needs { RasSys } {
+    let key = pipeline + GRAPHICS_KEY
+    let u = ras_upscaler(x)
+    let mask = guest.r32(key + KEY_MRT_MASK)
+    if mask != guest.r32(sign + SIGN_MRT_MASK) || guest.r8(key + KEY_NUM_SAMPLES).to_u32() != guest.r32(sign + SIGN_NUM_SAMPLES) { return false }
+    if ras_generation(x) != guest.r64(sign + SIGN_GENERATION) || ras_redirect_state(u) != guest.r64(sign + SIGN_UPSCALER_STATE) { return false }
+    if ras_reg(x, RR_DEPTH_CONTROL) != guest.r32(sign + SIGN_DEPTH_CONTROL) || ras_pass_flags(x, key, u) != ras_sign_flags(sign) { return false }
+    let n = ras_mask_width(mask)
+    let i: u64 = 0
+    while i < n {
+        if guest.r8(key + KEY_COLOR_SAMPLES + i) != guest.r8(sign + SIGN_COLOR_SAMPLES + i) { return false }
+        if !ras_same_target(x.r + RAS_CB_DESCS + i * RAS_TARGET_BYTES, sign, i) { return false }
+        i += 1
+    }
+    ras_same_target(x.r + RAS_DB_DESC, sign, RAS_COLOR_BUFFERS)
+}
+@inline priv fn ras_same_target(target: u64, sign: u64, i: u64) -> bool needs { std.Unsafe } {
+    let id = guest.r32(target)
+    id == guest.r32(sign + SIGN_IDS + i * 4) && (id == TEX_NONE || tex_same_view(target + RAS_TARGET_DESC + DESC_VIEW_INFO, sign + SIGN_VIEWS + i * VIEW_BYTES))
+}
+/// The signature's yes-or-nos in one word.
+@inline priv fn ras_pass_flags(x: Ras, key: u64, u: u64) -> u32 needs { std.Unsafe } {
+    ras_bit(guest.r32(key + KEY_MOTION_VECTORS) != 0, 0) | ras_bit(ras_flag(x, RAS_SCENE_STARTED), 1) | ras_bit(upscaler_raster_scaling(u), 2) |
+        ras_bit(ras_depth_valid(x), 3) | ras_bit(ras_stencil_valid(x), 4)
+}
+@inline priv fn ras_sign_flags(sign: u64) -> u32 needs { std.Unsafe } {
+    ras_bit(guest.r8(sign + SIGN_MOTION) != 0, 0) | ras_bit(guest.r8(sign + SIGN_SCENE_STARTED) != 0, 1) | ras_bit(guest.r8(sign + SIGN_RASTER_SCALING) != 0, 2) |
+        ras_bit(guest.r8(sign + SIGN_DEPTH_VALID) != 0, 3) | ras_bit(guest.r8(sign + SIGN_STENCIL_VALID) != 0, 4)
+}
+@inline priv fn ras_put_bit(at: u64, flags: u32, bit: u32) needs { std.Unsafe } { guest.w8(at, ((flags >> bit) & 1).to_u8()) }
+
+/// `MakeBeginSignature`
+priv fn ras_sign_pass(x: Ras, pipeline: u64, sign: u64) needs { RasSys } {
+    let key = pipeline + GRAPHICS_KEY
+    let u = ras_upscaler(x)
+    let mask = guest.r32(key + KEY_MRT_MASK)
+    let n = ras_mask_width(mask)
+    let i: u64 = 0
+    while i <= RAS_COLOR_BUFFERS {
+        let target = if i == RAS_COLOR_BUFFERS { x.r + RAS_DB_DESC } else { x.r + RAS_CB_DESCS + i * RAS_TARGET_BYTES }
+        let id = if i < n || i == RAS_COLOR_BUFFERS { guest.r32(target) } else { TEX_NONE }
+        guest.w32(sign + SIGN_IDS + i * 4, id)
+        if id != TEX_NONE { let _ = guest.Kernel.copy(sign + SIGN_VIEWS + i * VIEW_BYTES, target + RAS_TARGET_DESC + DESC_VIEW_INFO, VIEW_BYTES) }
+        if i < n { guest.w8(sign + SIGN_COLOR_SAMPLES + i, guest.r8(key + KEY_COLOR_SAMPLES + i)) }
+        i += 1
+    }
+    let flags = ras_pass_flags(x, key, u)
+    guest.w32(sign + SIGN_MRT_MASK, mask)
+    guest.w32(sign + SIGN_NUM_SAMPLES, guest.r8(key + KEY_NUM_SAMPLES).to_u32())
+    ras_put_bit(sign + SIGN_MOTION, flags, 0)
+    ras_put_bit(sign + SIGN_SCENE_STARTED, flags, 1)
+    ras_put_bit(sign + SIGN_RASTER_SCALING, flags, 2)
+    ras_put_bit(sign + SIGN_DEPTH_VALID, flags, 3)
+    ras_put_bit(sign + SIGN_STENCIL_VALID, flags, 4)
+    guest.w64(sign + SIGN_UPSCALER_STATE, ras_redirect_state(u))
+    guest.w64(sign + SIGN_GENERATION, ras_generation(x))
+    guest.w32(sign + SIGN_DEPTH_CONTROL, ras_reg(x, RR_DEPTH_CONTROL))
+}
+
+/// Whether the draw binds one of its targets as a texture too, or one was replaced: then its pass is made anew.
+priv fn ras_targets_in_use(x: Ras, sign: u64) -> bool needs { std.Unsafe } {
+    let c = ras_textures(x)
+    let used: u32 = 0
+    let i: u64 = 0
+    while i <= RAS_COLOR_BUFFERS {
+        let id = guest.r32(sign + SIGN_IDS + i * 4)
+        if id != TEX_NONE { used |= guest.r32(tex_image(c, id) + IMAGE_BINDING) }
+        i += 1
+    }
+    used & (TEX_BOUND | TEX_NEEDS_REBIND) != 0
+}
+
+/// `BeginRendering`: the state (a RenderState) of the pass this draw belongs to; its address holds until the next call.
+fn ras_begin_rendering(x: Ras, pipeline: u64) -> u64 needs { RasSys } {
+    let memo = x.r + RAS_BEGIN_MEMO
+    let remember = !ras_off(RAS_OFF_STATE_MEMO) && !ras_capturing()
+    if ras_door(RASD_STATS) != 0 { ras_report_memos(x) }
+    if remember {
+        let sign = memo + BEGIN_MEMO_SIGNATURE
+        if guest.r8(memo + BEGIN_MEMO_VALID) != 0 && ras_reg(x, RR_DEPTH_RENDER_CONTROL) & 3 == 0 && sched_is_rendering(ras_scheduler(x), memo + BEGIN_MEMO_STATE) &&
+            ras_same_pass(x, pipeline, sign) && !ras_targets_in_use(x, sign) {
+            guest.w64(x.r + RAS_BEGIN_MEMO_HITS, guest.r64(x.r + RAS_BEGIN_MEMO_HITS) + 1)
+            ras_set(x, RAS_ATTACHMENT_FEEDBACK_LOOP, false)
+            guest.w32(x.r + RAS_PUSH_DATA + PUSHDATA_SCENE_SIZE, guest.r32(memo + BEGIN_MEMO_SCENE_SIZE))
+            guest.w64(x.r + RAS_TARGET_SCALE, guest.r64(memo + BEGIN_MEMO_TARGET_SCALE))
+            if ras_flag(x, RAS_UI_PASS + UI_PASS_ACTIVE) && ui_sharp() { ras_scale_ui(x) }
+            return memo + BEGIN_MEMO_STATE
+        }
+        guest.w64(x.r + RAS_BEGIN_MEMO_MISSES, guest.r64(x.r + RAS_BEGIN_MEMO_MISSES) + 1)
+    }
+    ras_begin_anew(x, pipeline, remember)
+}
+priv fn ras_begin_anew(x: Ras, pipeline: u64, remember: bool) -> u64 needs { RasSys } {
+    let memo = x.r + RAS_BEGIN_MEMO
+    guest.w8(memo + BEGIN_MEMO_VALID, 0)
+    let state = x.room + RAS_STATE_ROOM
+    ras_make_pass(x, pipeline, state)
+    if !remember || ras_flag(x, RAS_ATTACHMENT_FEEDBACK_LOOP) { return state }
+    let depth = state + RS_DEPTH_STENCIL_ATTACHMENT
+    if guest.r8(depth + ATT_DEPTH_CLEAR) != 0 || guest.r8(depth + ATT_STENCIL_CLEAR) != 0 { return state }
+    for i in 0..guest.r16(state + RS_NUM_COLOR_ATTACHMENTS).to_u64() { if guest.r32(state + i * ATT_BYTES + ATT_IS_CLEAR) != 0 { return state } }
+    // Only now: making the pass may have started the scene.
+    ras_sign_pass(x, pipeline, memo + BEGIN_MEMO_SIGNATURE)
+    let _ = guest.Kernel.copy(memo + BEGIN_MEMO_STATE, state, RS_BYTES)
+    guest.w32(memo + BEGIN_MEMO_SCENE_SIZE, guest.r32(x.r + RAS_PUSH_DATA + PUSHDATA_SCENE_SIZE))
+    guest.w64(memo + BEGIN_MEMO_TARGET_SCALE, guest.r64(x.r + RAS_TARGET_SCALE))
+    guest.w8(memo + BEGIN_MEMO_VALID, 1)
+    state
+}
+/// BB_FRAME_STATS: every quarter million draws, how often the memos helped.
+@inline priv fn ras_report_memos(x: Ras) needs { RasSys } {
+    if (guest.r64(x.r + RAS_BEGIN_MEMO_HITS) + guest.r64(x.r + RAS_BEGIN_MEMO_MISSES)) & 0x3_ffff == 0x3_ffff { ras_says_memos(x.r) }
+}
+
+/// `UpdateUiTransform`. A movie's viewport is 1920x1080 even for a scene of 960x540: one that is native already, or native
+/// vertices in window space, is not to be doubled again. With the sharp UI, the draws of one pass use several viewports.
+priv fn ras_scale_ui(x: Ras) needs { RasSys } {
+    let window_space = ras_no_clip(x) && ras_reg(x, RR_VIEWPORT_CONTROL) & 5 == 0
+    let ui = x.r + RAS_UI_PASS
+    let (a, b) = ui_draw_scale(guest.rf32(x.regs + RR_VIEWPORTS) * 2.0, guest.rf32(x.regs + RR_VIEWPORTS + 8) * 2.0, window_space, guest.r8(ui + UI_PASS_NATIVE_UI) != 0,
+        guest.r32(ui + UI_PASS_GUEST), guest.r32(ui + UI_PASS_GUEST + 4), guest.r32(ui + UI_PASS_OUTPUT), guest.r32(ui + UI_PASS_OUTPUT + 4))
+    guest.wf32(x.r + RAS_TARGET_SCALE, a)
+    guest.wf32(x.r + RAS_TARGET_SCALE + 4, b)
+}
+
+/// A pass being made.
+struct RasPass {
+    state: u64
+    /// Drawn at the scene's reduced size, into proxies of this size.
+    reduced: bool = false
+    proxy: SceneSize = SceneSize {}
+    /// Drawn into the upscaler's pictures of the output's size.
+    color_redirected: bool = false
+    depth_redirected: bool = false
+    guest_width: u32 = 1
+    guest_height: u32 = 1
+    original_view: u64 = 0
+    original_layout: u32 = 0
+    width: u32 = 0
+    height: u32 = 0
+    layers: u32 = 0xffff
+}
+// `TemporalUpscaler::Target`.
+const RAS_REDIRECT_VIEW: u64 = 0
+const RAS_REDIRECT_LAYOUT: u64 = 8
+const RAS_REDIRECT_WIDTH: u64 = 12
+const RAS_REDIRECT_HEIGHT: u64 = 16
+const RAS_REDIRECT_NATIVE_UI: u64 = 20
+
+/// `BeginRenderingFull`
+priv fn ras_make_pass(x: Ras, pipeline: u64, state: u64) needs { RasSys } {
+    let key = pipeline + GRAPHICS_KEY
+    let mask = guest.r32(key + KEY_MRT_MASK)
+    let c = ras_textures(x)
+    let scene = ras_scene(x)
+    let depth = ras_depth_id(x)
+    ras_set(x, RAS_ATTACHMENT_FEEDBACK_LOOP, false)
+    let _ = guest.Kernel.fill(state, 0, RS_BYTES)
+    if depth != TEX_NONE && !ras_flag(x, RAS_SCENE_STARTED) && std.u32.popcount(mask & 0x7f) >= 5 && ras_is_scene(scene, tex_image(c, depth)) {
+        ras_set(x, RAS_SCENE_STARTED, true)
+    }
+    let started = ras_flag(x, RAS_SCENE_STARTED)
+    let p = RasPass { state: state, width: ras_door(RASD_MAX_WIDTH).to_u32(), height: ras_door(RASD_MAX_HEIGHT).to_u32() }
+    // What a pass is drawn with at the reduced size cannot have samples, nor read by the game's own descriptor what it draws.
+    p.reduced = started && guest.r8(key + KEY_NUM_SAMPLES) == 1 && upscaler_raster_scaling(ras_upscaler(x))
+    if p.reduced { ras_check_reduced(x, mask, mut p) }
+    if started && ras_flag(x, RAS_SCENE_DEBUG_FRAME) { ras_says_scene_pass(x, pipeline, p.reduced) }
+    guest.w32(x.r + RAS_PUSH_DATA + PUSHDATA_SCENE_SIZE, if p.reduced { guest.r32(scene + SCENE_SIZE_WIDTH) | guest.r32(scene + SCENE_SIZE_HEIGHT) << 16 } else { 0 })
+    if ras_door(RASD_STATS) != 0 {
+        if p.reduced { ras_count(RASD_S_REDUCED) }
+        if started { ras_count(RASD_S_SCENE) }
+    }
+    let colors = ras_mask_width(mask)
+    let i: u64 = 0
+    while i < colors {
+        if ras_color_id(x, i) != TEX_NONE { ras_attach_color(x, i, guest.r8(key + KEY_COLOR_SAMPLES + i).to_u32(), mut p) }
+        i += 1
+    }
+    guest.w16(state + RS_NUM_COLOR_ATTACHMENTS, colors.to_u16())
+    if depth != TEX_NONE { ras_attach_depth(x, depth, mut p) }
+    guest.wf32(x.r + RAS_TARGET_SCALE, 1.0)
+    guest.wf32(x.r + RAS_TARGET_SCALE + 4, 1.0)
+    ras_set(x, RAS_UI_PASS + UI_PASS_ACTIVE, false)
+    if p.color_redirected || p.depth_redirected { ras_redirect_pass(x, colors, depth, mut p) }
+    if p.layers == 0xffff { p.layers = 1 }
+    if p.reduced {
+        // Passes of half the scene's size keep the scene's factor.
+        p.width = p.proxy.width
+        p.height = p.proxy.height
+        guest.wf32(x.r + RAS_TARGET_SCALE, guest.r32(scene + SCENE_SIZE_WIDTH).to_f32() / 1920.0)
+        guest.wf32(x.r + RAS_TARGET_SCALE + 4, guest.r32(scene + SCENE_SIZE_HEIGHT).to_f32() / 1080.0)
+        ras_set(x, RAS_UI_PASS + UI_PASS_ACTIVE, false)
+    }
+    guest.w16(state + RS_WIDTH, (p.width & 0xffff).to_u16())
+    guest.w16(state + RS_HEIGHT, (p.height & 0xffff).to_u16())
+    guest.w16(state + RS_NUM_LAYERS, (p.layers & 0xffff).to_u16())
+    if ras_capturing() { let _ = ras_call(RASD_CAPTURED, RASN_PASS, x.r, colors) }
+    if guest.r32(key + KEY_MOTION_VECTORS) != 0 { ras_attach_motion(x, state) }
+}
+
+/// The attachment for the motion vectors of the G-buffer's pipelines.
+const RAS_MOTION_OUTPUT: u64 = 7
+priv fn ras_attach_motion(x: Ras, state: u64) needs { RasSys } {
+    let objects = ras_objects(x)
+    let at = state + RAS_MOTION_OUTPUT * ATT_BYTES
+    let width = guest.r16(state + RS_WIDTH).to_u32()
+    let height = guest.r16(state + RS_HEIGHT).to_u32()
+    if !object_attached(objects, at, width, height) { object_attach(objects, at, width, height) }
+    if guest.r16(state + RS_NUM_COLOR_ATTACHMENTS) < 8 { guest.w16(state + RS_NUM_COLOR_ATTACHMENTS, 8) }
+}
+
+/// `EligibleScene`
+@inline fn ras_is_scene(scene: u64, image: u64) -> bool needs { RasSys } { guest.r64(image + IMAGE_INFO + INFO_SIZE) == 0x438_0000_0780 && scene_eligible(scene, image) }
+
+/// Whether all targets of the pass can be proxies, and of one size (the scene's, or half of it). Only this pass's
+/// targets count: the slots behind them have those of passes before, often of the G-buffer, which the lighting reads.
+priv fn ras_check_reduced(x: Ras, mask: u32, mut p: RasPass) needs { RasSys } {
+    let c = ras_textures(x)
+    let scene = ras_scene(x)
+    let n = if ras_off(RAS_OFF_ATTACHMENTS_ONLY) { RAS_COLOR_BUFFERS } else { ras_mask_width(mask) }
+    let known = false
+    let i: u64 = 0
+    while i < n {
+        let target = x.r + RAS_CB_DESCS + i * RAS_TARGET_BYTES
+        if guest.r32(target) != TEX_NONE {
+            let image = tex_image(c, guest.r32(target))
+            let range = target + RAS_TARGET_DESC + DESC_VIEW_INFO_RANGE
+            if !scene_eligible(scene, image) || guest.r32(image + IMAGE_BINDING) & (TEX_BOUND | TEX_NEEDS_REBIND) != 0 || guest.r32(range + 4) != 0 {
+                p.reduced = false
+                return
+            }
+            // Each level of a chain has a proxy of its own.
+            let size = scene_proxy_size(scene, image, guest.r32(range))
+            if known && (size.width != p.proxy.width || size.height != p.proxy.height) { p.reduced = false; return }
+            p.proxy = size
+            known = true
+        }
+        i += 1
+    }
+    let depth = ras_depth_id(x)
+    if depth != TEX_NONE {
+        let image = tex_image(c, depth)
+        if !scene_eligible(scene, image) { p.reduced = false; return }
+        let size = scene_proxy_size(scene, image, 0)
+        if known && (size.width != p.proxy.width || size.height != p.proxy.height) { p.reduced = false; return }
+        p.proxy = size
+        known = true
+    }
+    if !known { p.proxy = SceneSize { width: guest.r32(scene + SCENE_SIZE_WIDTH), height: guest.r32(scene + SCENE_SIZE_HEIGHT) } }
+}
+
+@inline priv fn ras_level_size(size: u32, level: u32) -> u32 { if level > 31 || size >> level == 0 { 1 } else { size >> level } }
+
+/// Whether the metadata say the slice was cleared. It is not any more once it is drawn into.
+@inline priv fn ras_take_clear(x: Ras, address: u64, slice: u32) -> bool needs { RasSys } {
+    if address == 0 || RestCpp.meta(ras_textures(x), RAS_META_CLEARED, address, slice) == 0 { return false }
+    let _ = RestCpp.meta(ras_textures(x), RAS_META_TOUCH, address, slice)
+    true
+}
+const RAS_META_IS: u32 = 0
+const RAS_META_CLEARED: u32 = 1
+const RAS_META_TOUCH: u32 = 3
+
+@inline priv fn ras_attachment(at: u64, view: u64, layout: u32) needs { std.Unsafe } {
+    guest.w64(at + ATT_IMAGE_VIEW, view)
+    guest.w32(at + ATT_IMAGE_LAYOUT, layout)
+}
+@inline fn ras_layout(image: u64) -> u32 needs { std.Unsafe } { guest.r32(guest.r64(image + IMAGE_BACKING) + BACKING_STATE + IMAGE_STATE_LAYOUT) }
+@inline fn ras_view_handle(view: u64) -> u64 needs { std.Unsafe } { guest.r64(view + IMAGE_VIEW_IMAGE_VIEW + GROUND_UNIQUE_HANDLE) }
+
+priv fn ras_attach_color(x: Ras, i: u64, samples: u32, mut p: RasPass) needs { RasSys } {
+    let c = ras_textures(x)
+    let r = ras_runtime(x)
+    let target = x.r + RAS_CB_DESCS + i * RAS_TARGET_BYTES
+    let desc = target + RAS_TARGET_DESC
+    let id = guest.r32(target)
+    if guest.r32(tex_image(c, id) + IMAGE_BINDING) & TEX_NEEDS_REBIND != 0 {
+        // The search may change the description.
+        guest.w64(x.r + RAS_LAST_TARGETS + i * LAST_TARGET_BYTES + LAST_TARGET_GENERATION, 0xffff_ffff_ffff_ffff)
+        id = textures_find(c, desc, false)
+        guest.w32(target, id)
+        ras_use_image(x, id)
+    }
+    let image = tex_image(c, id)
+    tex_update(c, id)
+    runtime_set_samples(r, image, samples, true)
+    let view = textures_color_target(c, id, desc)
+    let slice = guest.r32(view + IMAGE_VIEW_INFO_RANGE_BASE_LAYER)
+    let level = guest.r32(view + IMAGE_VIEW_INFO_RANGE_BASE_LEVEL)
+    let registers = x.regs + RR_COLOR_BUFFERS + i * RAS_COLOR_BUFFER_BYTES
+    let clear = ras_take_clear(x, guest.r32(registers + 28).to_u64() << 8, slice)
+    // Reduced, the native image is brought up to date when something reads it.
+    if !p.reduced { ras_color_layout(x, r, image, desc) }
+    p.width = std.num.min(p.width, ras_level_size(guest.r32(image + IMAGE_INFO + INFO_SIZE_WIDTH), level))
+    p.height = std.num.min(p.height, ras_level_size(guest.r32(image + IMAGE_INFO + INFO_SIZE_HEIGHT), level))
+    p.layers = std.num.min(p.layers, guest.r32(view + IMAGE_VIEW_INFO_RANGE_EXTENT_LAYERS))
+    let at = p.state + i * ATT_BYTES
+    if clear {
+        color_clear_value(registers, at + ATT_CLEAR_VALUE)
+        guest.w32(at + ATT_IS_CLEAR, 1)
+    }
+    if p.reduced { ras_attach_proxy(x, id, image, desc + DESC_VIEW_INFO, at) } else { ras_attachment(at, ras_view_handle(view), ras_layout(image)) }
+    guest.w32(image + IMAGE_USAGE, guest.r32(image + IMAGE_USAGE) | TEX_USED_COLOR)
+    if i == 0 && ras_upscaling(ras_upscaler(x)) {
+        let to = x.room + RAS_TARGET
+        if upscaler_redirect_color(ras_upscaler(x), id, guest.r32(desc + DESC_VIEW_INFO_FORMAT), to) {
+            p.color_redirected = true
+            p.original_view = guest.r64(at + ATT_IMAGE_VIEW)
+            p.original_layout = guest.r32(at + ATT_IMAGE_LAYOUT)
+            ras_redirected(image, at, to, mut p)
+        }
+    }
+}
+/// The attachment is a picture of the upscaler's instead.
+@inline priv fn ras_redirected(image: u64, at: u64, to: u64, mut p: RasPass) needs { std.Unsafe } {
+    p.guest_width = guest.r32(image + IMAGE_INFO + INFO_SIZE_WIDTH)
+    p.guest_height = guest.r32(image + IMAGE_INFO + INFO_SIZE_HEIGHT)
+    ras_attachment(at, guest.r64(to + RAS_REDIRECT_VIEW), guest.r32(to + RAS_REDIRECT_LAYOUT))
+}
+@inline priv fn ras_attach_proxy(x: Ras, id: u32, image: u64, view_info: u64, at: u64) needs { RasSys } {
+    let scene = ras_scene(x)
+    let out = x.room + RAS_PROXY
+    if !scene_attached(scene, image, view_info, out) { scene_attachment(scene, id, image, view_info, out) }
+    ras_attachment(at, guest.r64(out + 8), guest.r32(out + 16))
+}
+
+const RAS_FORCE_GENERAL: u32 = 8
+priv fn ras_color_layout(x: Ras, r: u64, image: u64, desc: u64) needs { RasSys } {
+    let stage = vk.PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+    let access = vk.ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | vk.ACCESS_2_COLOR_ATTACHMENT_READ_BIT
+    let binding = guest.r32(image + IMAGE_BINDING)
+    if binding & TEX_BOUND == 0 {
+        ras_need_barrier(x, runtime_transit(r, image, vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, stage, access, desc + DESC_VIEW_INFO_RANGE))
+        return
+    }
+    // The draw reads what it draws into.
+    if binding & RAS_FORCE_GENERAL != 0 { ras_stops_storage() }
+    runtime_flush_barriers(r)
+    let layout = if guest.r8(ras_instance(x) + INST_ATTACHMENT_FEEDBACK_LOOP) != 0 { vk.IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT } else { vk.IMAGE_LAYOUT_GENERAL }
+    ras_need_barrier(x, runtime_transit(r, image, layout, stage, access, 0))
+    ras_set(x, RAS_ATTACHMENT_FEEDBACK_LOOP, true)
+}
+
+priv fn ras_attach_depth(x: Ras, id: u32, mut p: RasPass) needs { RasSys } {
+    let c = ras_textures(x)
+    let desc = x.r + RAS_DB_DESC + RAS_TARGET_DESC
+    let view = textures_depth_target(c, id, desc)
+    let image = tex_image(c, id)
+    let slice = guest.r32(view + IMAGE_VIEW_INFO_RANGE_BASE_LAYER)
+    let control = ras_reg(x, RR_DEPTH_CONTROL)
+    let render = ras_reg(x, RR_DEPTH_RENDER_CONTROL)
+    let cleared = ras_take_clear(x, ras_reg(x, RR_HTILE).to_u64() << 8, slice)
+    let clear = cleared || (render & 1 != 0 && control & 6 == 6)
+    if guest.r32(desc + DESC_VIEW_INFO_RANGE_EXTENT_LEVELS) != 1 || guest.r32(image + IMAGE_BINDING) & TEX_NEEDS_REBIND != 0 { ras_stops_depth() }
+    if !p.reduced { ras_depth_layout(x, image, desc, control) }
+    p.width = std.num.min(p.width, guest.r32(image + IMAGE_INFO + INFO_SIZE_WIDTH))
+    p.height = std.num.min(p.height, guest.r32(image + IMAGE_INFO + INFO_SIZE_HEIGHT))
+    p.layers = std.num.min(p.layers, guest.r32(view + IMAGE_VIEW_INFO_RANGE_EXTENT_LAYERS))
+    let at = p.state + RS_DEPTH_STENCIL_ATTACHMENT
+    if ras_depth_valid(x) {
+        guest.w8(at + ATT_HAS_DEPTH, 1)
+        if clear {
+            guest.w32(at + ATT_CLEAR_VALUE, ras_reg(x, RR_DEPTH_CLEAR))
+            guest.w8(at + ATT_DEPTH_CLEAR, 1)
+        }
+    }
+    if ras_stencil_valid(x) {
+        guest.w8(at + ATT_HAS_STENCIL, 1)
+        if render & 2 != 0 {
+            guest.w32(at + ATT_CLEAR_VALUE + 4, ras_reg(x, RR_STENCIL_CLEAR))
+            guest.w8(at + ATT_STENCIL_CLEAR, 1)
+        }
+    }
+    if p.reduced { ras_attach_proxy(x, id, image, desc + DESC_VIEW_INFO, at) } else { ras_attachment(at, ras_view_handle(view), ras_layout(image)) }
+    guest.w32(image + IMAGE_USAGE, guest.r32(image + IMAGE_USAGE) | TEX_USED_DEPTH)
+    if !ras_upscaling(ras_upscaler(x)) { return }
+    let to = x.room + RAS_TARGET_DEPTH
+    if upscaler_redirect_depth(ras_upscaler(x), id, to) {
+        p.depth_redirected = true
+        ras_redirected(image, at, to, mut p)
+    }
+}
+
+/// The stencil can be written while the depth is not.
+priv fn ras_depth_layout(x: Ras, image: u64, desc: u64, control: u32) needs { RasSys } {
+    let stencil = guest.r32(image + IMAGE_INFO + INFO_PROPS) & PROP_STENCIL != 0
+    let layout = if guest.r8(desc + DESC_VIEW_INFO_IS_STORAGE) != 0 {
+        if stencil { vk.IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL } else { vk.IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL }
+    } else if !stencil { vk.IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL }
+    else if control & 1 != 0 { vk.IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL } else { vk.IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL }
+    ras_need_barrier(x, runtime_transit(ras_runtime(x), image, layout, vk.PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | vk.PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+        vk.ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | vk.ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT, desc + DESC_VIEW_INFO_RANGE))
+}
+
+/// A pass drawn into the upscaler's pictures (the UI, the copy to the display): all its attachments must be, viewports
+/// and scissors are scaled.
+priv fn ras_redirect_pass(x: Ras, colors: u64, depth: u32, mut p: RasPass) needs { RasSys } {
+    let targets: u32 = 0
+    for i in 0..colors { if guest.r64(p.state + i * ATT_BYTES + ATT_IMAGE_VIEW) != 0 { targets += 1 } }
+    if (targets > 0 && !p.color_redirected) || (depth != TEX_NONE && !p.depth_redirected) || targets > 1 {
+        let warned = guest.r32(RASV_WARNED)
+        if warned < 8 {
+            guest.w32(RASV_WARNED, warned + 1)
+            ras_says_not_redirected(x, p.color_redirected, p.depth_redirected, colors)
+        }
+        if p.color_redirected { ras_attachment(p.state, p.original_view, p.original_layout) }
+        if p.depth_redirected {
+            let c = ras_textures(x)
+            let view = textures_depth_target(c, depth, x.r + RAS_DB_DESC + RAS_TARGET_DESC)
+            ras_attachment(p.state + RS_DEPTH_STENCIL_ATTACHMENT, ras_view_handle(view), ras_layout(tex_image(c, depth)))
+        }
+        return
+    }
+    let to = x.room + (if p.depth_redirected { RAS_TARGET_DEPTH } else { RAS_TARGET })
+    p.width = guest.r32(to + RAS_REDIRECT_WIDTH)
+    p.height = guest.r32(to + RAS_REDIRECT_HEIGHT)
+    let ui = x.r + RAS_UI_PASS
+    guest.w8(ui + UI_PASS_ACTIVE, 1)
+    guest.w8(ui + UI_PASS_NATIVE_UI, guest.r8(to + RAS_REDIRECT_NATIVE_UI))
+    guest.w32(ui + UI_PASS_GUEST, p.guest_width)
+    guest.w32(ui + UI_PASS_GUEST + 4, p.guest_height)
+    guest.w32(ui + UI_PASS_OUTPUT, p.width)
+    guest.w32(ui + UI_PASS_OUTPUT + 4, p.height)
+    ras_scale_ui(x)
+}

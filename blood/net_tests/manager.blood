@@ -1,0 +1,309 @@
+/// The player's account as the game asks for it: the same calls in the same order on both sides, signed out, then signed
+/// in to the server of shadnet.blood, each side with its own connection.
+namespace net_tests
+
+@target(os: "windows")
+pub shareable extern service ManagerTestOwn {
+    /// The start of the online side as the loader has it, in bbhost.dll.
+    fn configure(app0: u64, serial: u64, title: u64, version: u64) = "bbnet_configure";
+    fn start() = "bbnet_initialize";
+    @c_symbol("bb_net_test_thread_name") fn thread_name() -> std.ffi.CFn<u64>;
+}
+/// NpHandler's threads give themselves names. That is Blood of the graphics, which is not here.
+@target(os: "windows")
+@c_fn("bb_net_test_thread_name")
+pub fn np_thread_name(name: u64) {}
+
+/// What the game imports of this piece.
+const NP_IMPORTS: [str; 33] = [
+    "sceNpCreateAsyncRequest", "sceNpCheckNpAvailability", "sceNpCheckPlus", "sceNpGetParentalControlInfo", "sceNpAbortRequest", "sceNpPollAsync", "sceNpDeleteRequest",
+    "sceNpGetGamePresenceStatus", "sceNpRegisterGamePresenceCallback", "sceNpNotifyPlusFeature", "sceNpRegisterPlusEventCallback", "sceNpUnregisterPlusEventCallback",
+    "sceNpGetNpId", "sceNpGetOnlineId", "sceNpGetState", "sceNpSetContentRestriction", "sceNpSetNpTitleId", "sceNpCheckCallback", "sceNpRegisterStateCallback",
+    "sceNpUnregisterStateCallback", "sceNpCmpNpId", "sceNpCmpOnlineId", "sceNpAuthCreateAsyncRequest", "sceNpAuthGetAuthorizationCode", "sceNpAuthPollAsync",
+    "sceNpAuthDeleteRequest", "sceNpLookupCreateTitleCtx", "sceNpLookupDeleteTitleCtx", "sceNpLookupCreateAsyncRequest", "sceNpLookupDeleteRequest",
+    "sceNpLookupAbortRequest", "sceNpLookupNpId", "sceNpLookupPollAsync",
+]
+
+// The memory of a call: two structures, two names, results, a text, what the callback heard, the arguments.
+const NT_A: u64 = 0
+const NT_B: u64 = 0x100
+const NT_NAME: u64 = 0x200
+const NT_NAME2: u64 = 0x240
+const NT_TO: u64 = 0x280
+const NT_TO2: u64 = 0x380
+const NT_TEXT: u64 = 0x400
+const NT_HEARD: u64 = 0x480
+const NT_BYTES: u64 = 0x600
+const NT_ARGS: u64 = 0x600
+
+priv struct Np { m: u64, before: Vec<u8>, callback: u64, ours: Vec<u64>, theirs: Vec<u64>, call: u64, r: Random }
+
+/// The lines of these files; other threads of both sides write to the log too.
+priv fn np_lines(log: str) -> str {
+    let s = ""
+    for l in log.split("\n") { if l.contains("Lib.Np") { s.push(l); s.push("\n") } }
+    s
+}
+
+/// One call on both sides, with the memory as it is. A lookup is waited for, unless it is a late one.
+priv fn Np.both(mut n: Np, mut t: Test, which: u64, a: [u64; 4]) -> u32 needs { Os, std.Unsafe } {
+    let what = NP_IMPORTS[which]
+    n.before = guest.bytes(n.m, NT_BYTES)
+    let l = log_catch()
+    let ours = Ref.call(n.ours[which], a[0], a[1], a[2], a[3], 0) & 0xffff_ffff
+    if which == 31 && ours == 0 { n.wait(true, a[0]) }
+    let said = np_lines(log_caught(l))
+    let after = guest.bytes(n.m, NT_BYTES)
+    guest.put_bytes(n.m, n.before)
+    let l2 = log_catch()
+    let theirs = n.original(which, a)
+    if which == 31 && theirs == 0 { n.wait(false, a[0]) }
+    let said2 = np_lines(log_caught(l2))
+    // This one has no result.
+    if which != 8 { t.same("$what: result", ours, theirs) }
+    t.same_text("$what: log", said, said2)
+    t.same_bytes("$what: memory", after, guest.bytes(n.m, NT_BYTES))
+    ours.to_u32()
+}
+priv fn Np.original(n: Np, which: u64, a: [u64; 4]) -> u64 needs { Os, std.Unsafe } {
+    for i in 0u64..4 { guest.w64(n.m + NT_ARGS + i * 8, a[i]) }
+    Ref.call(n.call, n.theirs[which], n.m + NT_ARGS, 0, 0, 0) & 0xffff_ffff
+}
+/// Until the request has an answer. One that was never asked has none.
+priv fn Np.wait(n: Np, ours: bool, id: u64) needs { Os, std.Unsafe } {
+    for _ in 0..300 {
+        let r = if ours { Ref.call(n.ours[32], id, 0, 0, 0, 0) & 0xffff_ffff } else { n.original(32, [id, 0, 0, 0]) }
+        if r != 1 { return }
+        guest.Kernel.sleep(1)
+    }
+}
+
+/// A name of 16 letters at most, as an OrbisNpId with something in its other fields.
+priv fn Np.name(n: Np, at: u64, name: str, rest: u32) needs { Os, std.Unsafe } {
+    let _ = guest.Kernel.fill(at, 0, net.NP_ID_BYTES)
+    guest.put_bytes(at, std.bytes.of_str(name))
+    if rest & 1 != 0 { guest.w8(at + net.NP_ONLINE_ID_TERM, 'A') }
+    if rest & 2 != 0 { guest.w8(at + net.NP_ID_OPT + 7, 1) }
+    if rest & 4 != 0 { guest.w8(at + net.NP_ID_RESERVED + 7, 1) }
+    // Behind the end of a short name.
+    if rest & 8 != 0 && name.len() < 15 { guest.w8(at + 15, 'z') }
+}
+const NT_NAMES: [str; 14] = ["Hunter_A", "Hunter_A", "Hunter_A", "hunter_a", "Hunter_", "Nobody", "", "ABCDEFGHIJKLMNOP", "Gone", "Wrong", "Old-Hunter", "Broken", "Short", "ab"]
+priv fn Np.any_name(mut n: Np, at: u64) needs { Os, std.Unsafe } {
+    let i = if n.r.below(2) == 0 { 0 } else { n.r.below(14) }
+    let rest = if n.r.below(4) == 0 { n.r.below(16) } else { 0 }
+    n.name(at, NT_NAMES[i.to_u64()], rest)
+}
+/// Now and then nothing.
+priv fn Np.maybe(mut n: Np, at: u64) -> u64 { if n.r.below(12) == 0 { 0 } else { n.m + at } }
+priv fn Np.id(mut n: Np, first: u64) -> u64 {
+    match n.r.below(20) {
+        0 => 0,
+        1 => 0xffff_ffff,
+        2 => 0x8000_0000,
+        3 => 0x7fff_ffff,
+        4 => first + 28 + n.r.below(8).to_u64(),
+        _ => first + n.r.below(6).to_u64(),
+    }
+}
+priv fn Np.user(mut n: Np) -> u64 { match n.r.below(6) { 0 => 0xffff_ffff, 1 => 0, 2 => 7, _ => 1 } }
+
+/// Makes a call up: its memory and its arguments. `last` is the newest lookup's context or request.
+priv fn Np.step(mut n: Np, mut t: Test, which: u64, mut context: u64, mut request: u64) needs { Os, std.Unsafe } {
+    let _ = guest.Kernel.fill(n.m, 0xa5, NT_HEARD)
+    let _ = guest.Kernel.fill(n.m + NT_HEARD, 0, NT_BYTES - NT_HEARD)
+    n.any_name(n.m + NT_NAME)
+    n.any_name(n.m + NT_NAME2)
+    guest.put_bytes(n.m + NT_TEXT, b"psn:s2s openid\0")
+    let a = n.m + NT_A
+    let odd = n.r.below(10) == 0
+    let args: [u64; 4] = match which {
+        0 | 22 => { guest.w64(a, if odd { 23 } else { 24 }); [n.maybe(NT_A), 0, 0, 0] },
+        1 => [n.id(0x2000_0001), n.maybe(NT_NAME), 0, 0],
+        2 => {
+            let _ = guest.Kernel.fill(a, 0, net.NP_CHECK_PLUS_PARAMETER_BYTES)
+            guest.w64(a, if odd { 55 } else { 56 })
+            guest.w32(a + net.NP_CHECK_PLUS_PARAMETER_USER_ID, n.user().to_u32())
+            guest.w64(a + net.NP_CHECK_PLUS_PARAMETER_FEATURES, n.r.below(5).to_u64())
+            if n.r.below(8) == 0 { guest.w8(a + net.NP_CHECK_PLUS_PARAMETER_RESERVED + n.r.below(32).to_u64(), 1) }
+            [n.id(0x2000_0001), n.maybe(NT_A), n.maybe(NT_TO), 0]
+        },
+        3 => [n.id(0x2000_0001), n.maybe(NT_NAME), n.maybe(NT_TO), n.maybe(NT_TO2)],
+        4 | 6 => [n.id(0x2000_0001), 0, 0, 0],
+        5 => [n.id(0x2000_0001), n.maybe(NT_TO), 0, 0],
+        7 => [n.maybe(NT_NAME), n.maybe(NT_TO), 0, 0],
+        8 => [n.maybe(NT_TO), 5, 0, 0],
+        9 => [n.maybe(NT_A), 0, 0, 0],
+        10 => [n.maybe(NT_TO), 5, 0, 0],
+        12 | 13 | 14 => [n.user(), n.maybe(NT_TO), 0, 0],
+        15 => {
+            guest.w64(a, if odd { 25 } else { 24 })
+            guest.w8(a + 8, (n.r.below(3) * 100).to_u8())
+            guest.w32(a + 12, match n.r.below(5) { 0 => 0, 1 => 0x101, 2 => 0xffff_ffff, 3 => 0x100, _ => 1 })
+            guest.w64(a + 16, n.maybe(NT_B))
+            [n.maybe(NT_A), 0, 0, 0]
+        },
+        16 => { guest.put_bytes(a, b"CUSA00900_00\0"); [n.maybe(NT_A), n.maybe(NT_B), 0, 0] },
+        18 => [if odd { 0 } else { n.callback }, n.m + NT_HEARD, 0, 0],
+        20 | 21 => { if n.r.below(2) == 0 { let _ = guest.Kernel.copy(n.m + NT_NAME2, n.m + NT_NAME, 36) }; [n.maybe(NT_NAME), n.maybe(NT_NAME2), 0, 0] },
+        23 => {
+            guest.w64(a, if odd { 31 } else { 32 })
+            guest.w64(a + 8, n.maybe(NT_NAME))
+            guest.w64(a + 16, n.maybe(NT_B))
+            guest.w64(a + 24, n.maybe(NT_TEXT))
+            [n.id(0x1000_0001), n.maybe(NT_A), n.maybe(NT_TO), n.maybe(NT_TO2)]
+        },
+        24 => [n.id(0x1000_0001), n.maybe(NT_TO), 0, 0],
+        25 => [n.id(0x1000_0001), 0, 0, 0],
+        26 => [n.maybe(NT_NAME), 0, 0, 0],
+        27 => [if n.r.below(4) == 0 { n.newest(context) } else { 0xffff_ffff }, 0, 0, 0],
+        28 => [n.newest(context), n.maybe(NT_A), 0, 0],
+        29 | 30 => [n.newest(request), 0, 0, 0],
+        31 => [n.newest(request), n.maybe(NT_NAME), n.maybe(NT_TO), if odd { n.m } else { 0 }],
+        32 => [n.newest(request), n.maybe(NT_TO), 0, 0],
+        _ => [0, 0, 0, 0],
+    }
+    let r = n.both(mut t, which, args)
+    if r < 0x8000_0000 {
+        if which == 26 { context = r.to_u64() }
+        if which == 28 { request = r.to_u64() }
+    }
+    if r == 0x8055_0706 { n.contexts_end(mut t, context) }
+}
+/// All contexts away, and their requests with them.
+priv fn Np.contexts_end(mut n: Np, mut t: Test, last: u64) needs { Os, std.Unsafe } { for i in 0..last { let _ = n.both(mut t, 27, [i + 1, 0, 0, 0]) } }
+/// One of the last few, or none.
+priv fn Np.newest(mut n: Np, last: u64) -> u64 {
+    let back = n.r.below(5).to_u64()
+    if n.r.below(16) == 0 { 0xffff_fff0 } else if back >= last { last } else { last - back }
+}
+
+priv fn Np.steps(mut n: Np, mut t: Test, count: u32, mut context: u64, mut request: u64) needs { Os, std.Unsafe } {
+    for _ in 0..count {
+        // Half of them lookups, which need three in a row to ask the server.
+        let which = if n.r.below(2) == 0 { 26 + n.r.below(7).to_u64() } else { n.r.below(26).to_u64() }
+        n.step(mut t, which, mut context, mut request)
+    }
+}
+
+/// More requests than there is room for, then all away.
+priv fn Np.full(mut n: Np, mut t: Test, create: u64, delete: u64, first: u64, most: u64, size: u64) needs { Os, std.Unsafe } {
+    guest.w64(n.m + NT_A, size)
+    for _ in 0..most + 2 { let _ = n.both(mut t, create, [n.m + NT_A, 0, 0, 0]) }
+    for i in 0..most + 2 { let _ = n.both(mut t, delete, [first + i, 0, 0, 0]) }
+}
+
+/// Answers of the server that come when the request is aborted, deleted, or its context gone. Blood leaves the game's
+/// memory alone then; the original writes to it.
+priv fn Np.late(mut n: Np, mut t: Test, s: Shadnet) needs { Os, std.Unsafe } {
+    let _ = guest.Kernel.fill(n.m, 0xa5, NT_HEARD)
+    n.name(n.m + NT_NAME, "Hunter_A", 0)
+    n.name(n.m + NT_NAME2, "Late_One", 0)
+    let far = guest.Kernel.calloc(8, 64)
+    let far2 = guest.Kernel.calloc(8, 64)
+    for how in 0u64..4 {
+        s.answer_late(false)
+        let c = n.both(mut t, 26, [n.m + NT_NAME, 0, 0, 0]).to_u64()
+        let q = n.both(mut t, 28, [c, 0, 0, 0]).to_u64()
+        // The two sides write to different places here.
+        let ours = Ref.call(n.ours[31], q, n.m + NT_NAME2, far + how * 64, 0, 0) & 0xffff_ffff
+        t.same("late $how: asked", ours, n.original(31, [q, n.m + NT_NAME2, far2 + how * 64, 0]))
+        t.same("late $how: not answered yet", n.both(mut t, 32, [q, n.m + NT_TO, 0, 0]).to_u64(), 1)
+        match how {
+            0 => { let _ = n.both(mut t, 30, [q, 0, 0, 0]) },
+            1 => { let _ = n.both(mut t, 29, [q, 0, 0, 0]) },
+            2 => { let _ = n.both(mut t, 27, [c, 0, 0, 0]) },
+            _ => {},
+        }
+        let _ = n.both(mut t, 32, [q, n.m + NT_TO, 0, 0])
+        s.answer_late(true)
+        // The next question's answer comes behind the late one.
+        let c2 = n.both(mut t, 26, [n.m + NT_NAME, 0, 0, 0]).to_u64()
+        let q2 = n.both(mut t, 28, [c2, 0, 0, 0]).to_u64()
+        let _ = n.both(mut t, 31, [q2, n.m + NT_NAME, n.m + NT_TO, 0])
+        let _ = n.both(mut t, 32, [q, n.m + NT_TO2, 0, 0])
+        let _ = n.both(mut t, 27, [c, 0, 0, 0])
+        let _ = n.both(mut t, 27, [c2, 0, 0, 0])
+    }
+    t.same_bytes("aborted, deleted or ended: untouched", guest.bytes(far, 192), Vec.zeroed_u8(192))
+    t.same_bytes("late, but wanted", guest.bytes(far + 192, 36), guest.bytes(far2 + 192, 36))
+    t.same_text("late, but wanted: the name", guest.text(far + 192), "Late_Onex")
+}
+
+pub fn manager(mut t: Test) needs { Os, std.Unsafe } {
+    let n = Np { m: guest.Kernel.calloc(1, NT_BYTES + 64), before: [], callback: Ref.call(t.original("ref_np_callback"), 0, 0, 0, 0, 0), ours: [], theirs: [], call: t.original("ref_np_call"), r: Random.new(12) }
+    let find = t.original("ref_np_import")
+    let imports = net.imports()
+    for name in NP_IMPORTS {
+        let at: u64 = 0
+        for i in imports { if i.name == name { at = i.at } }
+        let theirs = Ref.call(find, guest.cstr(name), 0, 0, 0, 0)
+        if at == 0 || theirs == 0 { guest.halt("$name is missing") }
+        n.ours.push(at)
+        n.theirs.push(theirs)
+    }
+    let valid = t.original("ref_np_name_valid")
+    for name in ["Hunter_A", "ab", "abc", "_bc", "a-_", "-bc", "9ab", "a b", "ABCDEFGHIJKLMNOP", "", "a@c", "a[c", "a`c", "a{c", "a/c", "a:c"] {
+        for rest in 0u32..2 {
+            n.name(n.m, name, rest)
+            t.same("`$name` can be a name, $rest", if net.np_name_valid(n.m) { 1 } else { 0 }, Ref.call(valid, n.m, 0, 0, 0, 0) & 0xffff_ffff)
+        }
+    }
+    t.same("no name", if net.np_name_valid(0) { 1 } else { 0 }, Ref.call(valid, 0, 0, 0, 0, 0) & 0xffff_ffff)
+
+    // Before the start nobody knows the game's SDK, and online play is off.
+    let context: u64 = 0
+    let request: u64 = 0
+    net.np_start(false, -1)
+    n.steps(mut t, 4000, mut context, mut request)
+    guest.say("  signed out: ${t.checks} comparisons, ${t.bad} differ")
+
+    let s = shadnet()
+    for v in [("BB_ONLINE", "1"), ("BB_UPNP", "0"), ("BB_SHADNET_SERVER", "127.0.0.1:${s.port}"), ("BB_SHADNET_NPID", "Hunter_A"), ("BB_SHADNET_PASSWORD", "test")] { pc_setting(t, v.0, v.1) }
+    net.auth_start(true)
+    guest.give([guest.Port { name: "gpu_thread_name", at: ManagerTestOwn.thread_name().raw() }])
+    ManagerTestOwn.configure(guest.cstr("no such folder"), guest.cstr("TEST00000"), guest.cstr("Test"), guest.cstr("01.00"))
+    ManagerTestOwn.start()
+    let _ = Ref.call(t.original("ref_np_start"), 0, 0, 0, 0, 0)
+    let _ = guest.Kernel.fill(n.m, 0, NT_BYTES)
+    t.same("signed in", n.both(mut t, 14, [1, n.m + NT_TO, 0, 0]).to_u64(), 0)
+    t.same("signed in: state", guest.r32(n.m + NT_TO).to_u64(), 2)
+    // The game hears of it.
+    let _ = n.both(mut t, 19, [0, 0, 0, 0])
+    let _ = n.both(mut t, 18, [n.callback, n.m + NT_HEARD, 0, 0])
+    let _ = n.both(mut t, 17, [0, 0, 0, 0])
+    t.same("the callback was called", guest.r32(n.m + NT_HEARD).to_u64(), 1)
+    t.same_text("the callback has the name", guest.text(n.m + NT_HEARD + 16), "Hunter_A")
+    let _ = n.both(mut t, 17, [0, 0, 0, 0])
+
+    for user in [1u64, 0, 7, 0xffff_ffff] {
+        guest.w64(n.m, 9)
+        guest.w64(n.m + 8, 9)
+        let r = net.np_account(if user == 0xffff_ffff { -1 } else { user.to_i32() }, n.m)
+        t.same("account of $user: result", r.to_u64(), Ref.call(t.original("ref_np_account"), user, n.m + 8, 0, 0, 0) & 0xffff_ffff)
+        t.same("account of $user", guest.r64(n.m), guest.r64(n.m + 8))
+    }
+    let _ = net.np_account(1, n.m)
+    t.same("the server's account", guest.r64(n.m), SHADNET_ACCOUNT)
+
+    n.contexts_end(mut t, context)
+    n.steps(mut t, 6000, mut context, mut request)
+    guest.say("  signed in: ${t.checks} comparisons, ${t.bad} differ")
+    n.full(mut t, 0, 6, 0x2000_0001, 32, 24)
+    n.full(mut t, 22, 25, 0x1000_0001, 16, 24)
+    for _ in 0..34 { let r = n.both(mut t, 26, [n.m + NT_NAME, 0, 0, 0]).to_u64(); if r < 0x8000_0000 { context = r } }
+    for _ in 0..34 { let r = n.both(mut t, 28, [context, 0, 0, 0]).to_u64(); if r < 0x8000_0000 { request = r } }
+    n.contexts_end(mut t, context)
+    n.late(mut t, s)
+
+    // Signed out, and heard of. Blood's side is told of it as NpHandler would.
+    let _ = guest.Kernel.fill(n.m, 0, NT_BYTES)
+    net.np_event(1, 1)
+    let _ = Ref.call(t.original("ref_np_sign_out"), 0, 0, 0, 0, 0)
+    let _ = n.both(mut t, 19, [0, 0, 0, 0])
+    let _ = n.both(mut t, 18, [n.callback, n.m + NT_HEARD, 0, 0])
+    let _ = n.both(mut t, 17, [0, 0, 0, 0])
+    t.same("the callback was called again", guest.r32(n.m + NT_HEARD).to_u64(), 1)
+    t.same("the callback: signed out", guest.r32(n.m + NT_HEARD + 8).to_u64(), 1)
+    pc_setting(t, "BB_ONLINE", "0")
+}

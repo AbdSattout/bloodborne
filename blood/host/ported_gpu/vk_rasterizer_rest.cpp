@@ -1,51 +1,3 @@
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::EliminateFastClear() {
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: bool Rasterizer::DrawPipeWanted() {
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: bool Rasterizer::UseDrawPipe() const {
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: bool Rasterizer::OnStageA() const {
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::DrainDrawPipe(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: bool Rasterizer::IsGpuSideThread() const {
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: bool Rasterizer::IsGpuSideThreadId(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::NotePendingGpuWrite(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: bool Rasterizer::PendingWriteOverlaps(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::RetireSubmission() {
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: bool Rasterizer::RunInOrder(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::RunDrawPacket(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::PrintPipeStats() {
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: bool Rasterizer::FilterDrawPasses() const {
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::MaybeSubmitEarly() {
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: u64 Rasterizer::Flush() {
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::Finish() {
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::OnSubmit() {
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: bool Rasterizer::IsComputeMetaClear(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: bool Rasterizer::IsComputeImageCopy(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: bool Rasterizer::IsComputeImageClear(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::Resolve() {
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::DepthStencilCopy(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::FillBuffer(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::CopyBuffer(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: u32 Rasterizer::ReadDataFromGds(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: bool Rasterizer::InvalidateMemory(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: bool Rasterizer::OnWriteFault(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: bool Rasterizer::ReadMemory(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::ProcessDownloadImages() {
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: bool Rasterizer::IsMapped(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::MapMemory(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::RegisterMemory(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::UnmapMemory(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::UpdateViewportScissorState() const {
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::UpdateDepthStencilState() const {
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::UpdatePrimitiveState(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::UpdateRasterizationState() const {
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::UpdateColorBlendingState(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::ScopeMarkerBegin(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::ScopeMarkerEnd(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::ScopedMarkerInsert(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::ScopedMarkerInsertColor(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: std::thread::id Rasterizer::GetGpuCommandProcessorThread() {
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: u32 Rasterizer::GetGpuCommandProcessorThreadId() {
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: bool Rasterizer::SkipOutputlessDraw(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::MarkPass(
-// CUT video_core/renderer_vulkan/vk_rasterizer.cpp: void Rasterizer::NoteFrameStart() {
 // The part of the rasterizer that is gpu/rast_state, rast_pipe, rast_memory and rast_clears.blood: its functions for the
 // C++ that calls them, and what Blood asks of C++ (RestCpp). The rest of the class is vk_rasterizer.cpp here.
 #include "port_gpu.h"
@@ -167,22 +119,6 @@ u32 bb_gpu_rest_stats(const void **out) noexcept {
     return BbStats::enabled;
 }
 
-// The draw path.
-void bb_gpu_rest_special(Rasterizer *self) noexcept {
-    FrameCapture::Poll();
-    self->scheduler.PopPendingOperations();
-    self->FilterDraw();
-}
-void bb_gpu_rest_draw(Rasterizer *self, const GraphicsPipeline *pipeline, const PreparedDraw *prepared, u32 indexed, u32 first) noexcept {
-    self->DrawRecord(pipeline, prepared, indexed != 0, first);
-}
-void bb_gpu_rest_draw_indirect(Rasterizer *self, const GraphicsPipeline *pipeline, u32 indexed, const Rasterizer::IndirectDraw *indirect) noexcept {
-    self->DrawIndirectRecord(pipeline, indexed != 0, *indirect);
-}
-void bb_gpu_rest_dispatch(Rasterizer *self, const ComputePipeline *pipeline) noexcept { self->DispatchRecord(pipeline); }
-void bb_gpu_rest_dispatch_indirect(Rasterizer *self, const ComputePipeline *pipeline, u64 args, u32 size) noexcept {
-    self->DispatchIndirectRecord(pipeline, args, size);
-}
 // Reads a shader's tables again; 0 after a fault, which comes back here (BB_PIPE_VERIFY).
 u32 bb_gpu_rest_walk(Shader::PFN_SrtWalker walker, const u32 *user, u32 *flat) noexcept {
     sigjmp_buf recover;
