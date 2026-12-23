@@ -1,0 +1,290 @@
+/// libSceRtc: calendar time. A tick is one microsecond since 0001-01-01 00:00 (proleptic Gregorian), the
+/// PS4's convention. Windows' clock gives "now" and its time zone gives local time.
+/// Replaces src/runtime_rtc.c.
+namespace runtime
+
+const RTC_INVALID_POINTER: u32 = 0x80B5_0002
+const RTC_INVALID_VALUE: u32 = 0x80B5_0003
+const RTC_INVALID_YEAR: u32 = 0x80B5_0008
+const RTC_INVALID_MONTH: u32 = 0x80B5_0009
+const RTC_INVALID_DAY: u32 = 0x80B5_000A
+const RTC_INVALID_HOUR: u32 = 0x80B5_000B
+const RTC_INVALID_MINUTE: u32 = 0x80B5_000C
+const RTC_INVALID_SECOND: u32 = 0x80B5_000D
+const RTC_INVALID_MICROSECOND: u32 = 0x80B5_000E
+const UNIX_EPOCH_TICKS: u64 = 0xdc_bffe_ff2b_c000
+const TICKS_PER_DAY: u64 = 86_400_000_000
+
+// OrbisRtcDateTime: 16-bit fields, then the microseconds.
+const DT_YEAR: u64 = 0
+const DT_MONTH: u64 = 2
+const DT_DAY: u64 = 4
+const DT_HOUR: u64 = 6
+const DT_MINUTE: u64 = 8
+const DT_SECOND: u64 = 10
+const DT_MICROSECOND: u64 = 12
+
+@target(os: "windows")
+pub shareable extern service CTime {
+    fn local(@ptr mut tm: [i32], @ptr t: [i64]) -> i32 = "_localtime64_s";
+    fn utc(@ptr mut tm: [i32], @ptr t: [i64]) -> i32 = "_gmtime64_s";
+    fn make(@ptr mut tm: [i32]) -> i64 = "_mktime64";
+}
+
+@derive(Copy) priv struct Civil { year: i64, month: i64, day: i64 }
+
+priv fn days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2 { return if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 { 29 } else { 28 } }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+/// Days since 0001-01-01, for years from 1 on (H. Hinnant's days_from_civil with a shifted epoch).
+priv fn days_from_civil(d: Civil) -> i64 {
+    let y = if d.month <= 2 { d.year - 1 } else { d.year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let doy = (153 * (if d.month > 2 { d.month - 3 } else { d.month + 9 }) + 2) / 5 + d.day - 1
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 306
+}
+
+priv fn civil_from_days(days: u64) -> Civil {
+    let z = days.to_i64() + 306
+    let era = z / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    Civil { year: yoe + era * 400 + (if month <= 2 { 1 } else { 0 }), month, day: doy - (153 * mp + 2) / 5 + 1 }
+}
+
+priv fn check_date(d: Civil) -> u32 {
+    if d.year < 1 || d.year > 9999 { return RTC_INVALID_YEAR }
+    if d.month < 1 || d.month > 12 { return RTC_INVALID_MONTH }
+    if d.day < 1 || d.day > days_in_month(d.year, d.month) { return RTC_INVALID_DAY }
+    0
+}
+
+priv fn read_date(at: u64) -> Civil needs { std.Unsafe } {
+    Civil { year: guest.r16(at + DT_YEAR).to_i64(), month: guest.r16(at + DT_MONTH).to_i64(), day: guest.r16(at + DT_DAY).to_i64() }
+}
+
+priv fn check_time(at: u64) -> u32 needs { std.Unsafe } {
+    let e = check_date(read_date(at))
+    if e != 0 { return e }
+    if guest.r16(at + DT_HOUR) > 23 { return RTC_INVALID_HOUR }
+    if guest.r16(at + DT_MINUTE) > 59 { return RTC_INVALID_MINUTE }
+    if guest.r16(at + DT_SECOND) > 59 { return RTC_INVALID_SECOND }
+    if guest.r32(at + DT_MICROSECOND) > 999_999 { return RTC_INVALID_MICROSECOND }
+    0
+}
+
+/// The tick of a time that `check_time` has passed.
+priv fn to_tick(at: u64) -> u64 needs { std.Unsafe } {
+    let seconds = guest.r16(at + DT_HOUR).to_u64() * 3600 + guest.r16(at + DT_MINUTE).to_u64() * 60 + guest.r16(at + DT_SECOND).to_u64()
+    days_from_civil(read_date(at)).to_u64() * TICKS_PER_DAY + seconds * 1_000_000 + guest.r32(at + DT_MICROSECOND).to_u64()
+}
+
+/// Years past 65535 keep their low 16 bits.
+priv fn from_tick(tick: u64, at: u64) needs { std.Unsafe } {
+    let d = civil_from_days(tick / TICKS_PER_DAY)
+    let us = tick % TICKS_PER_DAY
+    guest.w16(at + DT_YEAR, d.year.to_u16())
+    guest.w16(at + DT_MONTH, d.month.to_u16())
+    guest.w16(at + DT_DAY, d.day.to_u16())
+    guest.w16(at + DT_HOUR, (us / 3_600_000_000).to_u16())
+    guest.w16(at + DT_MINUTE, (us / 60_000_000 % 60).to_u16())
+    guest.w16(at + DT_SECOND, (us / 1_000_000 % 60).to_u16())
+    guest.w32(at + DT_MICROSECOND, (us % 1_000_000).to_u32())
+}
+
+priv fn now_tick() -> u64 needs { guest.Kernel } { UNIX_EPOCH_TICKS + unix_us() }
+
+/// Local time minus UTC at a UTC tick, in microseconds. 0 outside the years the C library knows.
+priv fn local_offset(utc: u64) -> i64 needs { CTime } {
+    let t: [i64; 1] = [utc.wrapping_sub(UNIX_EPOCH_TICKS).to_i64() / 1_000_000]
+    let here: [i32; 9] = [0i32; 9]
+    let there: [i32; 9] = [0i32; 9]
+    if CTime.local(mut here[0..9], t[0..1]) != 0 || CTime.utc(mut there[0..9], t[0..1]) != 0 { return 0 }
+    // Reading UTC's fields as local time, with the same daylight saving, gives the difference.
+    there[8] = here[8]
+    let as_local = CTime.make(mut there[0..9])
+    if as_local == -1 { 0 } else { (t[0] - as_local) * 1_000_000 }
+}
+
+@target(os: "windows")
+@c_fn("bb_rtc_current_local")
+pub fn rtc_current_local(time: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, CTime } {
+        if time == 0 { return RTC_INVALID_POINTER }
+        let utc = now_tick()
+        from_tick(utc.wrapping_add(local_offset(utc).to_u64()), time)
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_rtc_current_clock")
+pub fn rtc_current_clock(time: u64, minutes: i32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if time == 0 { return RTC_INVALID_POINTER }
+        from_tick(now_tick().wrapping_add((minutes.to_i64() * 60_000_000).to_u64()), time)
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_rtc_current_tick")
+pub fn rtc_current_tick(tick: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if tick == 0 { return RTC_INVALID_POINTER }
+        guest.w64(tick, now_tick())
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_rtc_utc_to_local")
+pub fn rtc_utc_to_local(utc: u64, local: u64) -> u32 {
+    provide { std.Unsafe } { provide { CTime } {
+        if utc == 0 || local == 0 { return RTC_INVALID_POINTER }
+        let t = guest.r64(utc)
+        guest.w64(local, t.wrapping_add(local_offset(t).to_u64()))
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_rtc_local_to_utc")
+pub fn rtc_local_to_utc(local: u64, utc: u64) -> u32 {
+    provide { std.Unsafe } { provide { CTime } {
+        if local == 0 || utc == 0 { return RTC_INVALID_POINTER }
+        let t = guest.r64(local)
+        guest.w64(utc, t.wrapping_sub(local_offset(t).to_u64()))
+        0
+    } }
+}
+
+/// 0 is Sunday. 0001-01-01 was a Monday.
+priv fn weekday(days: u64) -> u64 { (days + 1) % 7 }
+
+@target(os: "windows")
+@c_fn("bb_rtc_day_of_week")
+pub fn rtc_day_of_week(year: i32, month: i32, day: i32) -> u32 {
+    let d = Civil { year: year.to_i64(), month: month.to_i64(), day: day.to_i64() }
+    let e = check_date(d)
+    if e != 0 { return e }
+    weekday(days_from_civil(d).to_u64()).to_u32()
+}
+
+@target(os: "windows")
+@c_fn("bb_rtc_get_tick")
+pub fn rtc_get_tick(time: u64, tick: u64) -> u32 {
+    provide { std.Unsafe } {
+        if time == 0 || tick == 0 { return RTC_INVALID_POINTER }
+        let e = check_time(time)
+        if e != 0 { return e }
+        guest.w64(tick, to_tick(time))
+        0
+    }
+}
+
+@target(os: "windows")
+@c_fn("bb_rtc_set_tick")
+pub fn rtc_set_tick(time: u64, tick: u64) -> u32 {
+    provide { std.Unsafe } {
+        if time == 0 || tick == 0 { return RTC_INVALID_POINTER }
+        from_tick(guest.r64(tick), time)
+        0
+    }
+}
+
+@target(os: "windows")
+@c_fn("bb_rtc_tick_resolution")
+pub fn rtc_tick_resolution() -> u32 { 1_000_000 }
+
+@target(os: "windows")
+@c_fn("bb_rtc_set_time_t")
+pub fn rtc_set_time_t(time: u64, seconds: i64) -> u32 {
+    provide { std.Unsafe } {
+        if time == 0 { return RTC_INVALID_POINTER }
+        if seconds < 0 { return RTC_INVALID_VALUE }
+        from_tick(seconds.to_u64().wrapping_mul(1_000_000).wrapping_add(UNIX_EPOCH_TICKS), time)
+        0
+    }
+}
+
+@target(os: "windows")
+@c_fn("bb_rtc_get_time_t")
+pub fn rtc_get_time_t(time: u64, seconds: u64) -> u32 {
+    provide { std.Unsafe } {
+        if time == 0 || seconds == 0 { return RTC_INVALID_POINTER }
+        let e = check_time(time)
+        if e != 0 { return e }
+        let tick = to_tick(time)
+        guest.w64(seconds, if tick < UNIX_EPOCH_TICKS { 0 } else { (tick - UNIX_EPOCH_TICKS) / 1_000_000 })
+        0
+    }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// "Wed, 25 Sep 2026 12:00:00 +0300" and its 0: a UTC tick, or now for null, in local time. For years
+/// past 9999 the original read outside its table of days.
+@target(os: "windows")
+@c_fn("bb_rtc_rfc2822_local")
+pub fn rtc_rfc2822_local(out: u64, tick: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, CTime } {
+        if out == 0 { return RTC_INVALID_POINTER }
+        let utc = if tick != 0 { guest.r64(tick) } else { now_tick() }
+        let offset = local_offset(utc)
+        let local = utc.wrapping_add(offset.to_u64())
+        let d = civil_from_days(local / TICKS_PER_DAY)
+        let s = local % TICKS_PER_DAY / 1_000_000
+        let year = d.year.to_u16()
+        let day = weekday(days_from_civil(Civil { year: year.to_i64(), ..d }).to_u64()) * 3
+        let month = (d.month.to_u64() - 1) * 3
+        let y = "$year"
+        while y.len() < 4 { y = "0$y" }
+        let zone = (if offset < 0 { -offset } else { offset }).to_u64() / 60_000_000
+        let text = "${"SunMonTueWedThuFriSat"[day..day + 3]}, ${two(d.day.to_u64())} ${"JanFebMarAprMayJunJulAugSepOctNovDec"[month..month + 3]} $y ${two(s / 3600)}:${two(s / 60 % 60)}:${two(s % 60)} ${if offset <= -60_000_000 { "-" } else { "+" }}${two(zone / 60)}${two(zone % 60)}"
+        let bytes = std.bytes.of_str(text)
+        bytes.push(0)
+        guest.put_bytes(out, bytes)
+        0
+    } }
+}
+
+@target(os: "windows")
+pub shareable extern service RtcOwn {
+    @c_symbol("bb_rtc_current_local") fn current_local() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rtc_current_clock") fn current_clock() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rtc_current_tick") fn current_tick() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rtc_utc_to_local") fn utc_to_local() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rtc_local_to_utc") fn local_to_utc() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rtc_day_of_week") fn day_of_week() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rtc_get_tick") fn get_tick() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rtc_set_tick") fn set_tick() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rtc_tick_resolution") fn tick_resolution() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rtc_set_time_t") fn set_time_t() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rtc_get_time_t") fn get_time_t() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rtc_rfc2822_local") fn rfc2822_local() -> std.ffi.CFn<u64>;
+}
+
+pub fn rtc_imports() -> Vec<guest.Import> needs { RtcOwn } {
+    [
+        guest.Import { name: "sceRtcGetCurrentClockLocalTime", sig: "i", at: RtcOwn.current_local().raw() }
+        guest.Import { name: "sceRtcGetCurrentClock", sig: "ii", at: RtcOwn.current_clock().raw() }
+        guest.Import { name: "sceRtcGetCurrentTick", sig: "i", at: RtcOwn.current_tick().raw() }
+        guest.Import { name: "sceRtcGetCurrentNetworkTick", sig: "i", at: RtcOwn.current_tick().raw() }
+        guest.Import { name: "sceRtcConvertUtcToLocalTime", sig: "ii", at: RtcOwn.utc_to_local().raw() }
+        guest.Import { name: "sceRtcConvertLocalTimeToUtc", sig: "ii", at: RtcOwn.local_to_utc().raw() }
+        guest.Import { name: "sceRtcGetDayOfWeek", sig: "iii", at: RtcOwn.day_of_week().raw() }
+        guest.Import { name: "sceRtcGetTick", sig: "ii", at: RtcOwn.get_tick().raw() }
+        guest.Import { name: "sceRtcSetTick", sig: "ii", at: RtcOwn.set_tick().raw() }
+        guest.Import { name: "sceRtcGetTickResolution", sig: "", at: RtcOwn.tick_resolution().raw() }
+        guest.Import { name: "sceRtcSetTime_t", sig: "ii", at: RtcOwn.set_time_t().raw() }
+        guest.Import { name: "sceRtcGetTime_t", sig: "ii", at: RtcOwn.get_time_t().raw() }
+        guest.Import { name: "sceRtcFormatRFC2822LocalTime", sig: "ii", at: RtcOwn.rfc2822_local().raw() }
+    ]
+}
