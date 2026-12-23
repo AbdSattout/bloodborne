@@ -1,10 +1,15 @@
-/// The Vulkan device for the pieces that are Blood. C++ makes it (vk_instance.cpp) and both sides use it.
+/// The Vulkan device for everyone: handles, memory and format queries, what to say when it is lost (the C++
+/// original: vk_instance.cpp; opening it is in device_open.blood). The object keeps C++'s layout and members, so
+/// that the getters in vk_instance.h go on working.
 namespace gpu
 
 const INSTANCE: u64 = V_DEVICE + 0
 const PHYSICAL: u64 = V_DEVICE + 8
 const DEVICE: u64 = V_DEVICE + 16
 const ALLOCATOR: u64 = V_DEVICE + 24
+const DEVICE_TABLE_OPEN: u64 = V_DEVICE + 32
+const DEVICE_NOTED: u64 = V_DEVICE + 40 // two words: buffer, image
+const DEVICE_LOST: u64 = V_DEVICE + 56
 
 @inline pub fn instance() -> u64 needs { std.Unsafe } { guest.r64(INSTANCE) }
 @inline pub fn physical_device() -> u64 needs { std.Unsafe } { guest.r64(PHYSICAL) }
@@ -12,15 +17,20 @@ const ALLOCATOR: u64 = V_DEVICE + 24
 /// For `vk.Vma`.
 @inline pub fn allocator() -> u64 needs { std.Unsafe } { guest.r64(ALLOCATOR) }
 
-@target(os: "windows")
-@c_fn("bb_gpu_device_ready")
-pub fn device_ready_c(get: u64, instance: u64, physical: u64, device: u64, allocator: u64) {
-    provide { std.Unsafe } { provide { vk.Os } { device_ready(get, instance, physical, device, allocator) } }
+/// Vulkan's functions from this `vkGetInstanceProcAddr`; the table is placed once.
+priv fn device_table(get: u64) needs { vk.Sys } {
+    if guest.r32(DEVICE_TABLE_OPEN) == 0 {
+        if !vk.open(get) { guest.halt("cannot place the table of Vulkan's functions") }
+        guest.w32(DEVICE_TABLE_OPEN, 1)
+    } else {
+        guest.w64(vk.TABLE + vk.AT_GET_INSTANCE_PROC_ADDR * 8, get)
+        vk.with_instance(0)
+    }
 }
 
-/// The same for Blood: gpu_tests' pieces that need a device.
+/// Opens Vulkan's functions on somebody else's device: for gpu_tests' pieces that need one.
 pub fn device_ready(get: u64, instance: u64, physical: u64, device: u64, allocator: u64) needs { vk.Sys } {
-    if !vk.open(get) { guest.halt("cannot place the table of Vulkan's functions") }
+    device_table(get)
     vk.with_instance(instance)
     vk.with_device(device)
     guest.w64(INSTANCE, instance)
@@ -33,7 +43,299 @@ pub fn device_ready(get: u64, instance: u64, physical: u64, device: u64, allocat
     guest.Kernel.free(p)
 }
 
+/// What the device asks of C++ libraries (host/ported_gpu/vk_instance.cpp).
 @target(os: "windows")
-pub shareable extern service DeviceOwn { @c_symbol("bb_gpu_device_ready") fn ready() -> std.ffi.CFn<u64>; }
+pub shareable extern service DeviceCpp {
+    fn set_text(at: u64, @ptr text: [u8], n: u64) = "bb_device_set_text";
+    fn add_text(at: u64, @ptr text: [u8], n: u64) = "bb_device_add_text";
+    fn set_list(at: u64, all: u64, n: u64) = "bb_device_set_list";
+    fn print(@ptr text: [u8], n: u64, flush: u32) = "bb_device_print";
+    fn env(@ptr name: [u8]) -> u64 = "bb_device_env";
+    fn name(kind: u32, value: u64, @ptr mut out: [u8], size: u32) -> u32 = "bb_device_name";
+    fn loader() -> u64 = "bb_device_loader";
+    fn cpp_instance(instance: u64) = "bb_device_cpp_instance";
+    fn cpp_device(object: u64, owner: u64, instance: u64, physical: u64, device: u64) = "bb_device_cpp_device";
+    fn dlss(instance: u64, physical: u64, names: u64, n: u32, room: u32) -> u32 = "bb_device_dlss";
+    fn dlss_off(result: i32) = "bb_device_dlss_off";
+    fn wanted(bit: u32) -> u8 = "bb_device_wanted";
+    fn low_latency(vendor: u32) -> u8 = "bb_device_low_latency";
+    fn path(which: u32, @ptr mut out: [u8], size: u32) -> u32 = "bb_device_path";
+    fn probe_dx12(physical: u64, luid: u64, @ptr mut detail: [u8], size: u32, mut length: u32) -> u32 = "bb_device_probe_dx12";
+    fn formats(depth: u32, out: u64, room: u32) -> u32 = "bb_device_formats";
+}
+pub bundle DeviceOs = { vk.Os, DeviceCpp }
+pub bundle DeviceSys = { DeviceOs, std.Unsafe }
 
-pub fn device_ports() -> Vec<guest.Port> needs { DeviceOwn } { [guest.Port { name: "gpu_device_ready", at: DeviceOwn.ready().raw() }] }
+const NAME_RESULT: u32 = 0
+const NAME_FORMAT: u32 = 1
+const NAME_FEATURES: u32 = 2
+const NAME_FAULT: u32 = 3
+const NAME_STAGE: u32 = 4
+
+/// vulkan.hpp's to_string, as the log lines of the original have it.
+priv fn device_name(kind: u32, value: u64) -> str needs { DeviceSys } {
+    let b: [u8; 4096] = [0u8; 4096]
+    let n = DeviceCpp.name(kind, value, mut b[0..4096], 4096)
+    std.text.from_utf8_lossy(b[0..n.to_u64()])
+}
+@overflow(wrap)
+priv fn device_result(result: i32) -> str needs { DeviceSys } {
+    device_name(NAME_RESULT, if result < 0 { 0 - (0 - result.to_i64()).to_u64() } else { result.to_u64() })
+}
+
+/// The original's printf.
+priv fn device_print(line: str) needs { DeviceSys } { DeviceCpp.print(std.bytes.of_str(line), line.len(), 0) }
+/// Writes out what waits in the C runtime.
+pub fn device_flush() needs { DeviceSys } { DeviceCpp.print(b"", 0, 1) }
+
+/// Memory for the structures of a few calls. End it with `device_done`.
+priv fn device_scratch(bytes: u64) -> vk.Scratch needs { guest.Sys } { vk.Scratch.new(bytes) }
+priv fn device_done(mut s: vk.Scratch) needs { guest.Sys } {
+    s.reset()
+    guest.Kernel.free(s.room(0))
+}
+
+@inline priv fn device_flag(on: bool) -> u32 { if on { 1 } else { 0 } }
+/// C++'s `%#llx`.
+priv fn device_hex(v: u64) -> str { if v == 0 { "0" } else { "0x${std.text.fmt_hex_u64(v, 1)}" } }
+
+pub fn device_over_budget(image: bool) needs { DeviceSys } {
+    if guest.swap32(DEVICE_NOTED + if image { 8 } else { 0 }, 1) != 0 { return }
+    device_print("GPU: video memory full: ${if image { "image" } else { "buffer" }} memory allocated past the driver's budget (the driver may keep it in system memory: slower, but the game goes on). A lower output resolution or upscaler preset needs less.\n")
+    device_flush()
+}
+
+/// What the device's heaps hold and may hold now. The collector asks every pass.
+pub fn device_memory(object: u64) -> (u64, u64) needs { DeviceSys } {
+    let s = device_scratch(1024)
+    let budget = s.put(vk.PhysicalDeviceMemoryBudgetPropertiesEXT {})
+    let props = s.put(vk.PhysicalDeviceMemoryProperties2 { p_next: budget })
+    vk.get_physical_device_memory_properties2(guest.r64(object + INST_PHYSICAL_DEVICE), props)
+    let used: u64 = 0
+    let may: u64 = 0
+    let at = guest.r64(object + INST_VALID_HEAPS)
+    let end = guest.r64(object + INST_VALID_HEAPS + 8)
+    while at < end {
+        let heap = guest.r64(at)
+        may += guest.r64(budget + 16 + heap * 8)
+        used += guest.r64(budget + 16 + 128 + heap * 8)
+        at += 8
+    }
+    device_done(mut s)
+    (used, may)
+}
+
+// The features of each format the game can use, read once: Vulkan's first formats by number, then a list of the
+// others. The top bit marks a known one. The object's field for the profiler (which is never built in) points to it.
+const FORMATS_FIRST: u64 = 256
+const FORMATS_MORE: u64 = 64
+const FORMATS_BYTES: u64 = (FORMATS_FIRST + 2 * FORMATS_MORE) * 8
+const FORMAT_KNOWN: u64 = 1 << 63
+
+/// Where the features of `format` are, or a free place for them; 0 when there is none.
+@inline priv fn format_place(object: u64, format: u32) -> u64 needs { std.Unsafe } {
+    let all = guest.r64(object + INST_PROFILER_CONTEXT)
+    if format.to_u64() < FORMATS_FIRST { all + format.to_u64() * 8 } else { format_place_more(all + FORMATS_FIRST * 8, format) }
+}
+priv fn format_place_more(list: u64, format: u32) -> u64 needs { std.Unsafe } {
+    for i in 0..FORMATS_MORE {
+        let at = list + i * 16
+        if guest.r64(at + 8) == 0 { guest.w64(at, format.to_u64()) }
+        if guest.r64(at) == format.to_u64() { return at + 8 }
+    }
+    0
+}
+
+pub fn device_format_features(object: u64, format: u32) -> u64 needs { DeviceSys } {
+    let at = format_place(object, format)
+    let v = if at == 0 { 0 } else { guest.r64(at) }
+    if v == 0 { assert_failed("vk_instance.cpp:1196 GetFormatFeatureFlags", "Properties of format ${device_name(NAME_FORMAT, format.to_u64())} have not been queried.") }
+    v & 0x7fff_ffff_ffff_ffff
+}
+
+pub fn device_supports(object: u64, format: u32, flags: u64) -> bool needs { DeviceSys } {
+    format == vk.FORMAT_UNDEFINED || device_format_features(object, format) & flags == flags
+}
+
+/// `format`, or one close to it that has these features.
+pub fn device_format(object: u64, format: u32, flags: u64) -> u32 needs { DeviceSys } {
+    if device_supports(object, format, flags) { return format }
+    match format {
+        vk.FORMAT_D16_UNORM_S8_UINT => {
+            if device_supports(object, vk.FORMAT_D24_UNORM_S8_UINT, flags) { vk.FORMAT_D24_UNORM_S8_UINT }
+            else if device_supports(object, vk.FORMAT_D32_SFLOAT_S8_UINT, flags) { vk.FORMAT_D32_SFLOAT_S8_UINT }
+            else { format }
+        }
+        vk.FORMAT_R8_SRGB => if device_supports(object, vk.FORMAT_R8_UNORM, flags) { vk.FORMAT_R8_UNORM } else { format },
+        vk.FORMAT_R8G8_SRGB => if device_supports(object, vk.FORMAT_R8G8_UNORM, flags) { vk.FORMAT_R8G8_UNORM } else { format },
+        _ => format,
+    }
+}
+
+/// The driver's version as its maker writes it.
+priv fn device_driver_version(object: u64) -> str needs { std.Unsafe } {
+    let v = guest.r32(object + INST_PROPERTIES + 4)
+    match guest.r32(object + INST_DRIVER_ID) {
+        vk.DRIVER_ID_NVIDIA_PROPRIETARY => "${(v >> 22) & 0x3ff}.${(v >> 14) & 0xff}.${(v >> 6) & 0xff}.${v & 0x3f}",
+        vk.DRIVER_ID_INTEL_PROPRIETARY_WINDOWS => "${v >> 14}.${v & 0x3fff}",
+        _ => device_version(v),
+    }
+}
+priv fn device_version(v: u32) -> str { "${v >> 22}.${(v >> 12) & 0x3ff}.${v & 0xfff}" }
+
+/// Once: what the driver knows of the fault, and the work the GPU was at.
+pub fn device_lost(object: u64, wher: str) needs { DeviceSys } {
+    if guest.swap32(DEVICE_LOST, 1) != 0 { return }
+    let queue = guest.r64(object + INST_GRAPHICS_QUEUE)
+    device_print("GPU: device lost ($wher)\n")
+    if guest.r8(object + INST_DEVICE_FAULT) == 0 {
+        device_print("GPU: the driver gives no fault details (VK_EXT_device_fault unavailable)\n")
+        device_flush()
+        checks_dump(queue)
+        return
+    }
+    let dev = guest.r64(object + INST_DEVICE + 16)
+    let s = device_scratch(1024)
+    let counts = s.put(vk.DeviceFaultCountsEXT {})
+    let result = vk.get_device_fault_info_ext(dev, counts, 0)
+    let most_addresses = guest.r32(counts + 16).to_u64()
+    let most_vendors = guest.r32(counts + 20).to_u64()
+    if result != vk.SUCCESS && most_addresses == 0 && most_vendors == 0 {
+        device_print("GPU: no fault details from the driver\n")
+        device_flush()
+        checks_dump(queue)
+        return
+    }
+    let addresses = guest.Kernel.calloc(most_addresses + 1, 24)
+    let vendors = guest.Kernel.calloc(most_vendors + 1, 272)
+    let info = s.put(vk.DeviceFaultInfoEXT { p_address_infos: addresses, p_vendor_infos: vendors })
+    guest.w64(counts + 24, 0) // the driver's dump is not written
+    let _ = vk.get_device_fault_info_ext(dev, counts, info)
+    device_print("GPU: fault: ${guest.text(info + 16)}\n")
+    for i in 0..most_addresses {
+        let a = vk.get<vk.DeviceFaultAddressInfoKHR>(addresses + i * 24)
+        device_print("GPU: fault address ${device_name(NAME_FAULT, a.address_type.to_u64())} ${device_hex(a.reported_address)} (+/- ${device_hex(a.address_precision)})\n")
+    }
+    for i in 0..most_vendors {
+        let v = vendors + i * 272
+        device_print("GPU: fault vendor info: ${guest.text(v)} (code ${device_hex(guest.r64(v + 256))}, data ${device_hex(guest.r64(v + 264))})\n")
+    }
+    guest.Kernel.free(addresses)
+    guest.Kernel.free(vendors)
+    device_done(mut s)
+    device_flush()
+    checks_dump(queue)
+}
+
+/// A shader module from SPIR-V.
+pub fn device_shader(dev: u64, code: u64, words: u64) -> u64 needs { DeviceSys } {
+    let s = device_scratch(128)
+    let info = s.put(vk.ShaderModuleCreateInfo { code_size: words * 4, p_code: code })
+    let made = s.room(8)
+    let result = vk.create_shader_module(dev, info, 0, made)
+    let module = guest.r64(made)
+    device_done(mut s)
+    if result != vk.SUCCESS { assert_failed("vk_shader_util.cpp:17 CompileSPV", "Failed to compile SPIR-V shader: ${device_result(result)}") }
+    module
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_device_over_budget")
+pub fn device_over_budget_c(image: u32) { provide { std.Unsafe } { provide { DeviceOs } { device_over_budget(image != 0) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_device_memory")
+pub fn device_memory_c(object: u64, usage: u64, budget: u64) {
+    provide { std.Unsafe } { provide { DeviceOs } {
+        let all = device_memory(object)
+        guest.w64(usage, all.0)
+        guest.w64(budget, all.1)
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_device_supports")
+pub fn device_supports_c(object: u64, format: u32, flags: u64) -> u32 {
+    provide { std.Unsafe } { provide { DeviceOs } { device_flag(device_supports(object, format, flags)) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_device_format")
+pub fn device_format_c(object: u64, format: u32, flags: u64) -> u32 {
+    provide { std.Unsafe } { provide { DeviceOs } { device_format(object, format, flags) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_device_driver_version")
+pub fn device_driver_version_c(object: u64, out: u64, size: u32) -> u32 {
+    provide { std.Unsafe } { provide { DeviceOs } {
+        let text = std.bytes.of_str(device_driver_version(object))
+        let n = std.num.min(text.len(), size.to_u64())
+        let _ = guest.Kernel.copy_in(out, text, n)
+        n.to_u32()
+    } }
+}
+
+/// For tests that open devices in C++.
+@target(os: "windows")
+@c_fn("bb_gpu_device_ready")
+pub fn device_ready_c(get: u64, instance: u64, physical: u64, device: u64, allocator: u64) {
+    provide { std.Unsafe } { provide { vk.Os } { device_ready(get, instance, physical, device, allocator) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_device_lost")
+pub fn device_lost_c(object: u64, wher: u64) { provide { std.Unsafe } { provide { DeviceOs } { device_lost(object, guest.text(wher)) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_device_shader")
+pub fn device_shader_c(dev: u64, code: u64, words: u64) -> u64 { provide { std.Unsafe } { provide { DeviceOs } { device_shader(dev, code, words) } } }
+
+@target(os: "windows")
+pub shareable extern service DeviceOwn {
+    @c_symbol("bb_gpu_device_ready") fn ready() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_device_list") fn list() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_device_open") fn open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_device_close") fn close() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_device_lost") fn lost() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_device_memory") fn memory() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_device_supports") fn supports() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_device_format") fn format() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_device_over_budget") fn over_budget() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_device_driver_version") fn driver_version() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_device_shader") fn shader() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_platform_instance") fn platform_instance() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_platform_surface") fn platform_surface() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_platform_messenger") fn platform_messenger() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_platform_message") fn platform_message() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_checks_wanted") fn checks_wanted() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_checks_open") fn checks_open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_checks_note") fn checks_note() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_checks_mark") fn checks_mark() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_checks_frame") fn checks_frame() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_checks_dump") fn checks_dump() -> std.ffi.CFn<u64>;
+}
+
+pub fn device_ports() -> Vec<guest.Port> needs { DeviceOwn } {
+    [
+        guest.Port { name: "gpu_device_list", at: DeviceOwn.list().raw() }
+        guest.Port { name: "gpu_device_open", at: DeviceOwn.open().raw() }
+        guest.Port { name: "gpu_device_close", at: DeviceOwn.close().raw() }
+        guest.Port { name: "gpu_device_lost", at: DeviceOwn.lost().raw() }
+        guest.Port { name: "gpu_device_memory", at: DeviceOwn.memory().raw() }
+        guest.Port { name: "gpu_device_supports", at: DeviceOwn.supports().raw() }
+        guest.Port { name: "gpu_device_format", at: DeviceOwn.format().raw() }
+        guest.Port { name: "gpu_device_over_budget", at: DeviceOwn.over_budget().raw() }
+        guest.Port { name: "gpu_device_driver_version", at: DeviceOwn.driver_version().raw() }
+        guest.Port { name: "gpu_device_shader", at: DeviceOwn.shader().raw() }
+        guest.Port { name: "gpu_platform_instance", at: DeviceOwn.platform_instance().raw() }
+        guest.Port { name: "gpu_platform_surface", at: DeviceOwn.platform_surface().raw() }
+        guest.Port { name: "gpu_platform_messenger", at: DeviceOwn.platform_messenger().raw() }
+        guest.Port { name: "gpu_checks_wanted", at: DeviceOwn.checks_wanted().raw() }
+        guest.Port { name: "gpu_checks_open", at: DeviceOwn.checks_open().raw() }
+        guest.Port { name: "gpu_checks_note", at: DeviceOwn.checks_note().raw() }
+        guest.Port { name: "gpu_checks_mark", at: DeviceOwn.checks_mark().raw() }
+        guest.Port { name: "gpu_checks_frame", at: DeviceOwn.checks_frame().raw() }
+        guest.Port { name: "gpu_checks_dump", at: DeviceOwn.checks_dump().raw() }
+    ]
+}

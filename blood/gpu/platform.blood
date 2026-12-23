@@ -1,0 +1,265 @@
+/// The Vulkan instance and the window's surface. The C++ original: vk_platform.cpp.
+namespace gpu
+
+const PLATFORM_API: u32 = 0x40_3000 // Vulkan 1.3, the least this needs
+const PLATFORM_VALIDATION: str = "VK_LAYER_KHRONOS_validation"
+const PLATFORM_CRASHES: str = "VK_LAYER_LUNARG_crash_diagnostic"
+
+/// A C string in scratch memory.
+priv fn device_text(mut s: vk.Scratch, text: str) -> u64 needs { guest.Sys } {
+    let at = s.room(text.len() + 1)
+    guest.put_bytes(at, std.bytes.of_str(text))
+    guest.w8(at + text.len(), 0)
+    at
+}
+
+/// What Vulkan answers with a count and then an array.
+struct DeviceAnswer { result: i32, n: u64, at: u64 }
+const ASK_INSTANCE_EXTENSIONS: u32 = 0 // `owner`: a layer's name or 0
+const ASK_LAYERS: u32 = 1
+const ASK_GPUS: u32 = 2 // `owner`: the instance; for the rest the physical device
+const ASK_EXTENSIONS: u32 = 3
+const ASK_QUEUES: u32 = 4
+const ASK_TOOLS: u32 = 5
+
+priv fn device_ask(mut s: vk.Scratch, what: u32, owner: u64) -> DeviceAnswer needs { vk.Sys } {
+    let count = s.room(4)
+    let each: u64 = match what {
+        ASK_INSTANCE_EXTENSIONS | ASK_EXTENSIONS => 260, ASK_LAYERS => 520, ASK_GPUS => 8, ASK_QUEUES => 24,
+        _ => std.mem.size_of<vk.PhysicalDeviceToolProperties>(),
+    }
+    loop {
+        guest.w32(count, 0)
+        let result = device_ask_once(what, owner, count, 0)
+        let n = guest.r32(count).to_u64()
+        if result != vk.SUCCESS || n == 0 { break DeviceAnswer { result, n: 0, at: 0 } }
+        let at = s.room(n * each)
+        if what == ASK_TOOLS { for i in 0..n { std.ffi.MutPtr.from_raw<vk.PhysicalDeviceToolProperties>(at + i * each).write(vk.PhysicalDeviceToolProperties {}) } }
+        let second = device_ask_once(what, owner, count, at)
+        if second != vk.INCOMPLETE { break DeviceAnswer { result: second, n: if second == vk.SUCCESS { guest.r32(count).to_u64() } else { 0 }, at } }
+    }
+}
+priv fn device_ask_once(what: u32, owner: u64, count: u64, at: u64) -> i32 needs { vk.Sys } {
+    match what {
+        ASK_INSTANCE_EXTENSIONS => vk.enumerate_instance_extension_properties(owner, count, at),
+        ASK_LAYERS => vk.enumerate_instance_layer_properties(count, at),
+        ASK_GPUS => vk.enumerate_physical_devices(owner, count, at),
+        ASK_EXTENSIONS => vk.enumerate_device_extension_properties(owner, 0, count, at),
+        ASK_QUEUES => { vk.get_physical_device_queue_family_properties(owner, count, at); vk.SUCCESS }
+        _ => vk.get_physical_device_tool_properties(owner, count, at),
+    }
+}
+
+/// Whether an array of names (each at the start of its element) has this one.
+priv fn device_has_name(a: DeviceAnswer, each: u64, name: u64) -> bool needs { guest.Sys } {
+    for i in 0..a.n { if guest.Kernel.strcmp(a.at + i * each, name) == 0 { return true } }
+    false
+}
+
+priv fn platform_extensions(mut s: vk.Scratch, window: u32) -> Vec<u64> needs { DeviceSys } {
+    let names: Vec<u64> = []
+    let known = device_ask(mut s, ASK_INSTANCE_EXTENSIONS, 0)
+    if known.result != vk.SUCCESS || known.n == 0 {
+        log_error("Render.Vulkan", "vk_platform.cpp:164 GetInstanceExtensions", "Failed to query extension properties: ${device_result(known.result)}")
+        return names
+    }
+    match window {
+        0 => {},
+        1 => names.push(device_text(mut s, "VK_KHR_win32_surface")),
+        _ => log_error("Render.Vulkan", "vk_platform.cpp:192 GetInstanceExtensions", "Presentation not supported on this platform"),
+    }
+    if window != 0 { names.push(device_text(mut s, "VK_KHR_surface")) }
+    if DeviceCpp.wanted(0) != 0 { names.push(device_text(mut s, "VK_EXT_swapchain_colorspace")) }
+    names.push(device_text(mut s, "VK_EXT_debug_utils"))
+    let found: Vec<u64> = []
+    for n in names {
+        if device_has_name(known, 260, n) { found.push(n) }
+        else { log(LOG_INFO, "Render.Vulkan", "vk_platform.cpp:216 operator()", "Candidate instance extension ${guest.text(n)} is not available") }
+    }
+    found
+}
+
+priv fn platform_layers(mut s: vk.Scratch, validation: bool, crash_diagnostic: bool) -> Vec<u64> needs { DeviceSys } {
+    let found: Vec<u64> = []
+    let known = device_ask(mut s, ASK_LAYERS, 0)
+    if known.result != vk.SUCCESS || known.n == 0 {
+        log_error("Render.Vulkan", "vk_platform.cpp:229 GetInstanceLayers", "Failed to query layer properties: ${device_result(known.result)}")
+        return found
+    }
+    let names: Vec<u64> = []
+    if validation { names.push(device_text(mut s, PLATFORM_VALIDATION)) }
+    if crash_diagnostic { names.push(device_text(mut s, PLATFORM_CRASHES)) }
+    for n in names {
+        if device_has_name(known, 520, n) { found.push(n) }
+        else { log_error("Render.Vulkan", "vk_platform.cpp:249 operator()", "Requested layer ${guest.text(n)} is not available") }
+    }
+    found
+}
+
+/// The layers' settings need an extension that one of the layers must have.
+priv fn platform_layer_settings(mut s: vk.Scratch, mut extensions: Vec<u64>, layers: [u64]) needs { DeviceSys } {
+    let name = device_text(mut s, "VK_EXT_layer_settings")
+    let any = false
+    for layer in layers {
+        let known = device_ask(mut s, ASK_INSTANCE_EXTENSIONS, layer)
+        if known.result != vk.SUCCESS {
+            log_error("Render.Vulkan", "vk_platform.cpp:137 GetLayerExtensions", "Failed to query extension properties of ${guest.text(layer)}: ${device_result(known.result)}")
+        }
+        if device_has_name(known, 260, name) { any = true }
+        else { log_error("Render.Vulkan", "vk_platform.cpp:148 GetLayerExtensions", "Settings for layer ${guest.text(layer)} not available.") }
+    }
+    if any { extensions.push(name) }
+}
+
+priv fn device_names(names: [u64]) -> str needs { guest.Sys } {
+    let all: Vec<str> = []
+    for n in names { all.push(guest.text(n)) }
+    std.text.join(all, ", ")
+}
+
+priv fn platform_setting(mut s: vk.Scratch, layer: u64, name: str, value: u64) -> vk.LayerSettingEXT needs { guest.Sys } {
+    vk.LayerSettingEXT { p_layer_name: layer, p_setting_name: device_text(mut s, name), r#type: vk.LAYER_SETTING_TYPE_BOOL32_EXT, value_count: 1, p_values: value }
+}
+
+/// Finds Vulkan and makes the instance, for Blood and for C++. `window`: 0 none, 1 Windows.
+pub fn platform_instance(window: u32, validation: bool, crash_diagnostic: bool) -> u64 needs { DeviceSys } {
+    log(LOG_INFO, "Render.Vulkan", "vk_platform.cpp:260 CreateInstance", "Creating vulkan instance")
+    device_table(DeviceCpp.loader())
+    let s = device_scratch(0x40_0000)
+    let version = s.put(0x40_0000u32)
+    if vk.has(vk.AT_ENUMERATE_INSTANCE_VERSION) {
+        let result = vk.enumerate_instance_version(version)
+        if result != vk.SUCCESS { assert_failed("vk_platform.cpp:283 CreateInstance", "Failed to query Vulkan API version: ${device_result(result)}") }
+    }
+    let api = guest.r32(version)
+    if api < PLATFORM_API {
+        assert_failed("vk_platform.cpp:287 CreateInstance", "Vulkan 1.3 is required, but only ${api >> 22}.${(api >> 12) & 0x3ff} is supported by instance!")
+    }
+    let layers = platform_layers(mut s, validation, crash_diagnostic)
+    let extensions = platform_extensions(mut s, window)
+    platform_layer_settings(mut s, mut extensions, layers)
+    // DLSS needs its own.
+    let names = s.room(256 * 8)
+    let count = extensions.len().to_u32()
+    for i in 0..extensions.len() { guest.w64(names + i * 8, extensions[i]) }
+    count = DeviceCpp.dlss(0, 0, names, count, 256)
+    extensions.clear()
+    for i in 0u64..count.to_u64() { extensions.push(guest.r64(names + i * 8)) }
+
+    let title = device_text(mut s, "shadPS4")
+    let engine = device_text(mut s, "shadPS4 Vulkan")
+    let application = s.put(vk.ApplicationInfo {
+        p_application_name: title, application_version: 0x40_0000, p_engine_name: engine, engine_version: 0x40_0000, api_version: api,
+    })
+    log(LOG_INFO, "Render.Vulkan", "vk_platform.cpp:306 CreateInstance", "Enabled instance extensions: ${device_names(extensions)}")
+    log(LOG_INFO, "Render.Vulkan", "vk_platform.cpp:307 CreateInstance", "Enabled instance layers: ${device_names(layers)}")
+
+    let core = s.put(device_flag(DeviceCpp.wanted(1) != 0))
+    let sync = s.put(device_flag(DeviceCpp.wanted(2) != 0))
+    let gpuav = s.put(device_flag(DeviceCpp.wanted(3) != 0))
+    let barriers = s.put(1u32)
+    let v = device_text(mut s, PLATFORM_VALIDATION)
+    let c = device_text(mut s, "lunarg_crash_diagnostic")
+    let folder: [u8; 1024] = [0u8; 1024]
+    let length = DeviceCpp.path(0, mut folder[0..1024], 1024).to_u64()
+    let path = s.put(device_text(mut s, std.text.from_utf8_lossy(folder[0..length])))
+    let settings = [
+        platform_setting(mut s, v, "validate_core", core)
+        platform_setting(mut s, v, "validate_sync", sync)
+        platform_setting(mut s, v, "syncval_submit_time_validation", sync)
+        platform_setting(mut s, v, "gpuav_enable", gpuav)
+        platform_setting(mut s, v, "gpuav_descriptor_checks", gpuav)
+        platform_setting(mut s, v, "gpuav_buffers_validation", gpuav)
+        platform_setting(mut s, v, "gpuav_indirect_draws_buffers", gpuav)
+        platform_setting(mut s, v, "gpuav_indirect_dispatches_buffers", gpuav)
+        platform_setting(mut s, v, "gpuav_indirect_trace_rays_buffers", gpuav)
+        platform_setting(mut s, v, "gpuav_buffer_copies", gpuav)
+        vk.LayerSettingEXT { r#type: vk.LAYER_SETTING_TYPE_STRING_EXT, ..platform_setting(mut s, c, "output_path", path) }
+        platform_setting(mut s, c, "sync_after_commands", barriers)
+    ]
+    let settings_at = s.put_all(settings)
+    let next = s.put(vk.LayerSettingsCreateInfoEXT { setting_count: 12, p_settings: settings_at })
+    let layers_at = s.put_all(layers)
+    let extensions_at = s.put_all(extensions)
+    let info = s.put(vk.InstanceCreateInfo {
+        p_next: next, p_application_info: application, enabled_layer_count: layers.len().to_u32(), pp_enabled_layer_names: layers_at,
+        enabled_extension_count: count, pp_enabled_extension_names: extensions_at,
+    })
+    let made = s.room(8)
+    let result = vk.create_instance(info, 0, made)
+    if result != vk.SUCCESS { assert_failed("vk_platform.cpp:423 CreateInstance", "Failed to create instance: ${device_result(result)}") }
+    let instance = guest.r64(made)
+    device_done(mut s)
+    DeviceCpp.cpp_instance(instance)
+    vk.with_instance(instance)
+    instance
+}
+
+pub fn platform_surface(instance: u64, window: u32, hwnd: u64) -> u64 needs { DeviceSys } {
+    let surface: u64 = 0
+    if window == 1 {
+        let s = device_scratch(128)
+        let info = s.put(vk.Win32SurfaceCreateInfoKHR { hwnd: hwnd })
+        let made = s.room(8)
+        let result = vk.create_win32_surface_khr(instance, info, 0, made)
+        surface = guest.r64(made)
+        device_done(mut s)
+        if result != vk.SUCCESS {
+            log(LOG_CRITICAL, "Render.Vulkan", "vk_platform.cpp:75 CreateSurface", "Failed to initialize Win32 surface")
+            unreachable("vk_platform.cpp:76 CreateSurface", "")
+        }
+    }
+    if surface == 0 {
+        log(LOG_CRITICAL, "Render.Vulkan", "vk_platform.cpp:121 CreateSurface", "Presentation not supported on this platform")
+        unreachable("vk_platform.cpp:122 CreateSurface", "")
+    }
+    surface
+}
+
+/// The validation layers' messages go to the log.
+pub fn platform_messenger(instance: u64) -> u64 needs { DeviceSys, DeviceOwn } {
+    let s = device_scratch(128)
+    let info = s.put(vk.DebugUtilsMessengerCreateInfoEXT {
+        message_severity: vk.DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT | vk.DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT |
+            vk.DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | vk.DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+        message_type: vk.DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | vk.DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | vk.DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT,
+        pfn_user_callback: DeviceOwn.platform_message().raw(),
+    })
+    let made = s.room(8)
+    let result = vk.create_debug_utils_messenger_ext(instance, info, 0, made)
+    if result != vk.SUCCESS { assert_failed("vk_platform.cpp:443 CreateDebugCallback", "Failed to create debug callback: ${device_result(result)}") }
+    let messenger = guest.r64(made)
+    device_done(mut s)
+    messenger
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_platform_message")
+pub fn platform_message_c(severity: u32, kind: u32, data: u64, user: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let level = match severity {
+            vk.DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT => LOG_ERROR,
+            vk.DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT | vk.DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT => LOG_DEBUG,
+            _ => LOG_INFO,
+        }
+        if log_on(level) {
+            let name = guest.r64(data + 24)
+            let text = guest.r64(data + 40)
+            log(level, "Render.Vulkan", "vk_platform.cpp:58 DebugUtilsCallback",
+                "${if name == 0 { "<null>" } else { guest.text(name) }}: ${if text == 0 { "<null>" } else { guest.text(text) }}")
+        }
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_platform_instance")
+pub fn platform_instance_c(window: u32, validation: u32, crash_diagnostic: u32) -> u64 {
+    provide { std.Unsafe } { provide { DeviceOs } { platform_instance(window, validation != 0, crash_diagnostic != 0) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_platform_surface")
+pub fn platform_surface_c(instance: u64, window: u32, hwnd: u64) -> u64 { provide { std.Unsafe } { provide { DeviceOs } { platform_surface(instance, window, hwnd) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_platform_messenger")
+pub fn platform_messenger_c(instance: u64) -> u64 { provide { std.Unsafe } { provide { DeviceOs, DeviceOwn } { platform_messenger(instance) } } }

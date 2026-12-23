@@ -1,0 +1,291 @@
+/// Submissions and waiting for the GPU (see scheduler.blood). Every submission has a number, a tick, that the
+/// scheduler's semaphore reaches when the GPU is done with it.
+namespace gpu
+
+/// libc++'s std::deque: the list of its blocks, the first element's place, how many.
+const SCHED_DEQUE_BLOCKS: u64 = 8
+const SCHED_DEQUE_START: u64 = 32
+const SCHED_DEQUE_SIZE: u64 = 40
+/// A pending operation: its callback, its tick. A block of the deque has 256 of them.
+const SCHED_PENDING_BYTES: u64 = 16
+const SCHED_PENDING_IN_BLOCK: u64 = 256
+
+const SCHED_TICK: u64 = SCHED_WORK_SEMAPHORE_CURRENT_TICK
+const SCHED_GPU_TICK: u64 = SCHED_WORK_SEMAPHORE_GPU_TICK
+/// The handle in the semaphore's vk::UniqueHandle, after its deleter.
+const SCHED_TIMELINE: u64 = SCHED_WORK_SEMAPHORE_SEMAPHORE + 24
+const BARRIER_BYTES: u64 = 96
+
+/// The tick of what is being recorded now.
+@inline pub fn sched_tick(s: u64) -> u64 needs { SchedSys } { guest.load64(s + SCHED_TICK) }
+/// Whether the GPU is known to have reached a tick.
+@inline priv fn sched_known(s: u64, tick: u64) -> bool needs { SchedSys } { guest.load64(s + SCHED_GPU_TICK) >= tick }
+/// Whether the GPU has reached a tick; asks the driver if need be.
+pub fn sched_is_free(s: u64, tick: u64) -> bool needs { SchedSys } {
+    if sched_known(s, tick) { return true }
+    SchedCpp.tick_refresh(s + SCHED_WORK_SEMAPHORE)
+    sched_known(s, tick)
+}
+
+priv fn sched_check(result: i32) needs { SchedSys } {
+    if result != vk.SUCCESS { assert_failed("vk_common.h:56 Check", "vk::Result=${device_result(result)}") }
+}
+@inline priv fn sched_put<T: std.Copy>(at: u64, move v: T) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(at).write(move v) }
+
+/// Opens a new command buffer, in which no dynamic state is set.
+priv fn sched_next_buffer(s: u64) needs { SchedSys } {
+    let cmdbuf = SchedCpp.commit(s + SCHED_COMMAND_POOL)
+    guest.w64(s + SCHED_CURRENT_CMDBUF, cmdbuf)
+    sched_begin(s, cmdbuf)
+    dyn_invalidate(s + SCHED_DYNAMIC_STATE)
+}
+priv fn sched_begin(s: u64, cmdbuf: u64) needs { SchedSys } {
+    let info = sched_own(s) + SCHED_OWN_SUBMIT
+    sched_put(info, vk.CommandBufferBeginInfo { flags: vk.COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT })
+    sched_check(vk.begin_command_buffer(cmdbuf, info))
+}
+
+/// The queue for the next submissions. Ticks and command pools count on one queue: the old one ends its work first.
+pub fn sched_set_queue(s: u64, queue: u64) needs { SchedSys } {
+    if guest.r64(s + SCHED_EXECUTION_QUEUE) == queue { return }
+    let tick = sched_tick(s)
+    sched_flush(s)
+    sched_wait(s, tick, 0)
+    guest.w64(s + SCHED_EXECUTION_QUEUE, queue)
+}
+
+/// Submits what is recorded.
+pub fn sched_flush(s: u64) needs { SchedSys } {
+    let info = sched_own(s) + SCHED_OWN_SUBMIT + 0x100
+    let _ = guest.Kernel.fill(info, 0, SUBMIT_BYTES)
+    sched_submit(s, info)
+}
+
+/// Waits for a tick; submits first if it is that of the commands being recorded. `wher`: C++'s std::source_location
+/// of the caller, for the list of waits of BB_FRAME_STATS, or 0.
+pub fn sched_wait(s: u64, tick: u64, wher: u64) needs { SchedSys } {
+    if tick >= sched_tick(s) { sched_flush(s) }
+    let start = sched_now()
+    SchedCpp.tick_wait(s + SCHED_WORK_SEMAPHORE, tick)
+    let ns = sched_now() - start
+    let _ = guest.add64(guest.r64(SCHED_STAT_TICK_WAIT), ns)
+    if wher != 0 && guest.r64(SCHED_SITES) != 0 { SchedCpp.note_wait(wher, ns) }
+}
+/// Submits and waits for it.
+pub fn sched_finish(s: u64, wher: u64) needs { SchedSys } {
+    let tick = sched_tick(s)
+    sched_flush(s)
+    sched_wait(s, tick, wher)
+}
+/// Waits for all submissions so far and leaves the command buffer open.
+pub fn sched_wait_submitted(s: u64, wher: u64) needs { SchedSys } {
+    let tick = sched_tick(s)
+    if tick > 1 { sched_wait(s, tick - 1, wher) }
+}
+
+/// Runs the callbacks (C++: DeferOperation) whose tick the GPU has reached. Every draw comes here.
+@inline @overflow(wrap) pub fn sched_pop(s: u64) needs { SchedSys } {
+    if guest.load32(s + SCHED_NUM_PENDING_OPS) != 0 { sched_pop_some(s) }
+}
+@overflow(wrap) priv fn sched_pop_some(s: u64) needs { SchedSys } {
+    let ops = s + SCHED_PENDING_OPS
+    SchedCpp.enter(s + SCHED_PENDING_OPS_MUTEX)
+    if guest.r64(ops + SCHED_DEQUE_SIZE) != 0 {
+        // Asking the driver is a system call: once in 32 calls.
+        let ask = true
+        if !sched_known(s, sched_first_tick(ops)) {
+            let polls = guest.r32(s + SCHED_PENDING_POLLS) + 1
+            guest.w32(s + SCHED_PENDING_POLLS, polls)
+            if polls & 31 != 0 && !sched_disabled(SCHED_TOGGLE_POLL_LIMIT) { ask = false }
+            else { SchedCpp.tick_refresh(s + SCHED_WORK_SEMAPHORE) }
+        }
+        while ask && guest.r64(ops + SCHED_DEQUE_SIZE) != 0 && sched_known(s, sched_first_tick(ops)) {
+            SchedCpp.pending_run(ops)
+            let _ = guest.add32(s + SCHED_NUM_PENDING_OPS, 0xffff_ffff)
+        }
+    }
+    SchedCpp.leave(s + SCHED_PENDING_OPS_MUTEX)
+}
+@inline priv fn sched_first_tick(ops: u64) -> u64 needs { std.Unsafe } {
+    let first = guest.r64(ops + SCHED_DEQUE_START)
+    guest.r64(guest.r64(guest.r64(ops + SCHED_DEQUE_BLOCKS) + first / SCHED_PENDING_IN_BLOCK * 8) + first % SCHED_PENDING_IN_BLOCK * SCHED_PENDING_BYTES + 8)
+}
+
+/// The next submission waits for this semaphore's value, set by another user of the GPU.
+pub fn sched_wait_external(s: u64, semaphore: u64, value: u64) needs { SchedSys } {
+    if guest.r64(s + SCHED_PENDING_EXTERNAL_WAIT) != 0 { assert_failed("vk_scheduler.h:693 WaitExternal", "") }
+    guest.w64(s + SCHED_PENDING_EXTERNAL_WAIT, semaphore)
+    guest.w64(s + SCHED_PENDING_EXTERNAL_VALUE, value)
+}
+
+/// More semaphores for a `SubmitInfo`.
+pub fn submit_add_wait(info: u64, semaphore: u64, tick: u64) needs { SchedSys } { sched_add(info + SUBMIT_WAIT_SEMAS, info + SUBMIT_NUM_WAIT_SEMAS, semaphore, tick) }
+pub fn submit_add_signal(info: u64, semaphore: u64, tick: u64) needs { SchedSys } { sched_add(info + SUBMIT_SIGNAL_SEMAS, info + SUBMIT_NUM_SIGNAL_SEMAS, semaphore, tick) }
+priv fn sched_add(all: u64, count: u64, semaphore: u64, tick: u64) needs { SchedSys } {
+    let n = guest.r32(count).to_u64()
+    if n >= 4 { guest.halt("a submission with too many semaphores") }
+    guest.w64(all + n * 8, semaphore)
+    guest.w64(all + 32 + n * 8, tick)
+    guest.w32(count, n.to_u32() + 1)
+}
+
+/// First uploads of new textures go into a command buffer ahead of the current one, unless the GPU is small.
+pub fn sched_front_uploads(s: u64) -> bool needs { SchedSys } {
+    let forced = guest.r64(SCHED_FRONT)
+    if forced != 2 { return forced == 1 }
+    !device_small(guest.r64(s + SCHED_INSTANCE))
+}
+/// An integrated GPU, or one with less memory than the original asks for (Instance::IsSmallGpu).
+priv fn device_small(object: u64) -> bool needs { std.Unsafe } {
+    if guest.r32(object + INST_PROPERTIES + 16) != vk.PHYSICAL_DEVICE_TYPE_DISCRETE_GPU { return true }
+    let memory = object + INST_MEMORY_PROPERTIES
+    let most: u64 = 0
+    for i in 0..std.num.min(guest.r32(memory + 260), 16).to_u64() {
+        let heap = memory + 264 + i * 16
+        if guest.r32(heap + 8) & vk.MEMORY_HEAP_DEVICE_LOCAL_BIT != 0 { most = std.num.max(most, guest.r64(heap)) }
+    }
+    most < 7 << 30
+}
+
+/// Makes the command buffer that goes ahead of the current one: 0 when nothing waits for it.
+priv fn sched_front(s: u64) -> u64 needs { SchedSys } {
+    guest.Kernel.lock(s + SCHED_FRONT_MUTEX)
+    let compute = guest.r64(s + SCHED_FRONT_COMPUTE) != guest.r64(s + SCHED_FRONT_COMPUTE + 8)
+    let cmdbuf: u64 = 0
+    if compute || guest.r64(s + SCHED_FRONT_COPIES) != guest.r64(s + SCHED_FRONT_COPIES + 8) {
+        let at = sched_own(s) + SCHED_OWN_SUBMIT
+        cmdbuf = SchedCpp.commit(s + SCHED_COMMAND_POOL)
+        sched_begin(s, cmdbuf)
+        if guest.r64(s + SCHED_FRONT_STAGING) != guest.r64(s + SCHED_FRONT_STAGING + 8) {
+            // Tiled data goes to video memory in one copy each; the detile shaders then read it there.
+            SchedCpp.front_run(s + SCHED_FRONT_STAGING, cmdbuf)
+            sched_put(at, vk.DependencyInfo { memory_barrier_count: 1, p_memory_barriers: at + 64 })
+            sched_put(at + 64, vk.MemoryBarrier2 {
+                src_stage_mask: vk.PIPELINE_STAGE_2_COPY_BIT, src_access_mask: vk.ACCESS_2_TRANSFER_WRITE_BIT,
+                dst_stage_mask: vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, dst_access_mask: vk.ACCESS_2_SHADER_READ_BIT,
+            })
+            vk.cmd_pipeline_barrier2(cmdbuf, at)
+        }
+        SchedCpp.front_run(s + SCHED_FRONT_COMPUTE, cmdbuf)
+        let barriers = guest.r64(s + SCHED_FRONT_BARRIERS)
+        sched_put(at, vk.DependencyInfo {
+            memory_barrier_count: if compute { 1 } else { 0 }, p_memory_barriers: at + 64,
+            image_memory_barrier_count: ((guest.r64(s + SCHED_FRONT_BARRIERS + 8) - barriers) / BARRIER_BYTES).to_u32(), p_image_memory_barriers: barriers,
+        })
+        sched_put(at + 64, vk.MemoryBarrier2 {
+            src_stage_mask: vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, src_access_mask: vk.ACCESS_2_SHADER_WRITE_BIT,
+            dst_stage_mask: vk.PIPELINE_STAGE_2_COPY_BIT, dst_access_mask: vk.ACCESS_2_TRANSFER_READ_BIT,
+        })
+        vk.cmd_pipeline_barrier2(cmdbuf, at)
+        SchedCpp.front_run(s + SCHED_FRONT_COPIES, cmdbuf)
+        sched_check(vk.end_command_buffer(cmdbuf))
+        SchedCpp.front_clear(s + SCHED_FRONT_STAGING)
+    }
+    guest.Kernel.unlock(s + SCHED_FRONT_MUTEX)
+    cmdbuf
+}
+
+/// Submits what is recorded with the waits and signals of `info`, a `SubmitInfo`, and opens a new command buffer.
+pub fn sched_submit(s: u64, info: u64) needs { SchedSys } {
+    let lock = guest.r64(SCHED_SUBMIT_MUTEX)
+    guest.Kernel.lock(lock)
+    let tick = guest.add64(s + SCHED_TICK, 1)
+    if guest.r64(s + SCHED_ON_SUBMIT) != 0 { SchedCpp.on_submit(s + SCHED_ON_SUBMIT, info) }
+    sched_end_rendering(s)
+    prof_submission(s)
+    sched_sync(s)
+    // Copies of guest memory into what this submission reads.
+    sched_wait_host_copies(s)
+    let cmdbuf = guest.r64(s + SCHED_CURRENT_CMDBUF)
+    sched_check(vk.end_command_buffer(cmdbuf))
+    let front = sched_front(s)
+
+    submit_add_signal(info, guest.r64(s + SCHED_TIMELINE), tick)
+    let at = sched_own(s) + SCHED_OWN_SUBMIT
+    let buffers = at + 0x80
+    let stages = at + 0xa0
+    guest.w64(buffers, front)
+    guest.w64(buffers + 8, cmdbuf)
+    // The second wait is the presenter's image.
+    for i in 0u64..4 { guest.w32(stages + i * 4, if i == 1 { vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT } else { vk.PIPELINE_STAGE_ALL_COMMANDS_BIT }) }
+    let external = guest.r64(s + SCHED_PENDING_EXTERNAL_WAIT)
+    if external != 0 {
+        let n = guest.r32(info + SUBMIT_NUM_WAIT_SEMAS)
+        if n >= 4 { assert_failed("vk_scheduler.cpp:593 SubmitExecution", "") }
+        guest.w32(stages + n.to_u64() * 4, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT)
+        submit_add_wait(info, external, guest.r64(s + SCHED_PENDING_EXTERNAL_VALUE))
+        guest.w64(s + SCHED_PENDING_EXTERNAL_WAIT, 0)
+    }
+    let waits = guest.r32(info + SUBMIT_NUM_WAIT_SEMAS)
+    let signals = guest.r32(info + SUBMIT_NUM_SIGNAL_SEMAS)
+    sched_put(at + 72, vk.TimelineSemaphoreSubmitInfo {
+        wait_semaphore_value_count: waits, p_wait_semaphore_values: info + SUBMIT_WAIT_TICKS,
+        signal_semaphore_value_count: signals, p_signal_semaphore_values: info + SUBMIT_SIGNAL_TICKS,
+    })
+    sched_put(at, vk.SubmitInfo {
+        p_next: at + 72, wait_semaphore_count: waits, p_wait_semaphores: info + SUBMIT_WAIT_SEMAS, p_wait_dst_stage_mask: stages,
+        command_buffer_count: if front != 0 { 2 } else { 1 }, p_command_buffers: if front != 0 { buffers } else { buffers + 8 },
+        signal_semaphore_count: signals, p_signal_semaphores: info + SUBMIT_SIGNAL_SEMAS,
+    })
+    SchedCpp.textures()
+    let result = vk.queue_submit(guest.r64(s + SCHED_EXECUTION_QUEUE), 1, at, guest.r64(info + SUBMIT_FENCE))
+    if result == vk.ERROR_DEVICE_LOST {
+        device_lost(guest.r64(s + SCHED_INSTANCE), "submit")
+        assert_failed("vk_scheduler.cpp:622 SubmitExecution", "Device lost during submit")
+    }
+    SchedCpp.tick_refresh(s + SCHED_WORK_SEMAPHORE)
+    sched_next_buffer(s)
+    sched_pop(s)
+    guest.Kernel.unlock(lock)
+}
+
+// Render passes.
+
+/// Whether a pass with exactly this state (a `RenderState`) is open.
+@inline @overflow(wrap) pub fn sched_is_rendering(s: u64, state: u64) -> bool needs { SchedSys } {
+    guest.r8(s + SCHED_IS_RENDERING) != 0 && guest.Kernel.compare(s + SCHED_RENDER_STATE, state, RS_BYTES) == 0
+}
+
+/// Opens a render pass unless the same one is open.
+@overflow(wrap) pub fn sched_begin_rendering(s: u64, state: u64) needs { SchedSys } {
+    if sched_is_rendering(s, state) { return }
+    sched_end_rendering(s)
+    guest.w8(s + SCHED_IS_RENDERING, 1)
+    let r = s + SCHED_RENDER_STATE
+    let _ = guest.Kernel.copy(r, state, RS_BYTES)
+    let n = guest.r16(r + RS_NUM_COLOR_ATTACHMENTS).to_u64()
+    if n > 8 { guest.halt("a render pass with $n colors") }
+    let db = r + RS_DEPTH_STENCIL_ATTACHMENT
+    let depth = guest.r8(db + ATT_HAS_DEPTH) != 0
+    let stencil = guest.r8(db + ATT_HAS_STENCIL) != 0
+    let c = sched_command(s, SCHED_CMD_BEGIN, 16 + 72 * (n + 3))
+    let colors = c + 16 + 72
+    let more = colors + n * 72
+    for i in 0..n {
+        let a = r + i * ATT_BYTES
+        let clear = a + ATT_CLEAR_VALUE
+        sched_attachment(colors + i * 72, a, guest.r32(a + ATT_IS_CLEAR) != 0, [guest.r32(clear), guest.r32(clear + 4), guest.r32(clear + 8), guest.r32(clear + 12)])
+    }
+    if depth { sched_attachment(more, db, guest.r8(db + ATT_DEPTH_CLEAR) != 0, [guest.r32(db + ATT_CLEAR_VALUE), 0, 0, 0]) }
+    if stencil { sched_attachment(more + 72, db, guest.r8(db + ATT_STENCIL_CLEAR) != 0, [0, guest.r32(db + ATT_CLEAR_VALUE + 4), 0, 0]) }
+    sched_put(c + 16, vk.RenderingInfo {
+        render_area: vk.Rect2D { extent: vk.Extent2D { width: guest.r16(r + RS_WIDTH).to_u32(), height: guest.r16(r + RS_HEIGHT).to_u32() } },
+        layer_count: guest.r16(r + RS_NUM_LAYERS).to_u32(),
+        color_attachment_count: n.to_u32(), p_color_attachments: colors,
+        p_depth_attachment: if depth { more } else { 0 }, p_stencil_attachment: if stencil { more + 72 } else { 0 },
+    })
+    sched_made(s, c)
+}
+@inline priv fn sched_attachment(at: u64, a: u64, clear: bool, value: [u32; 4]) needs { SchedSys } {
+    sched_put(at, vk.RenderingAttachmentInfo {
+        image_view: guest.r64(a + ATT_IMAGE_VIEW), image_layout: guest.r32(a + ATT_IMAGE_LAYOUT),
+        load_op: if clear { vk.ATTACHMENT_LOAD_OP_CLEAR } else { vk.ATTACHMENT_LOAD_OP_LOAD }, store_op: vk.ATTACHMENT_STORE_OP_STORE,
+        clear_value: value,
+    })
+}
+
+@inline @overflow(wrap) pub fn sched_end_rendering(s: u64) needs { SchedSys } {
+    if guest.r8(s + SCHED_IS_RENDERING) == 0 { return }
+    guest.w8(s + SCHED_IS_RENDERING, 0)
+    sched_made(s, sched_command(s, SCHED_CMD_END, 16))
+}

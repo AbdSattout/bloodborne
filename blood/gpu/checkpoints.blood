@@ -1,0 +1,191 @@
+/// GPU checkpoints (BB_GPU_CHECKPOINTS=1; 2 also prints them every 600 frames): every draw and dispatch leaves a
+/// numbered marker before and after it, NVIDIA's diagnostic checkpoints or AMD's buffer markers. After a device
+/// loss they name the work the GPU was at. The C++ original: vk_checkpoints.cpp.
+namespace gpu
+
+const CHECKS_MODE: u64 = V_DEVICE + 0x100 // 0 off, 1 NVIDIA's, 2 AMD's
+const CHECKS_OFTEN: u64 = V_DEVICE + 0x108
+const CHECKS_QUEUE: u64 = V_DEVICE + 0x110
+const CHECKS_NEXT: u64 = V_DEVICE + 0x118
+const CHECKS_FRAME: u64 = V_DEVICE + 0x120
+const CHECKS_BUFFER: u64 = V_DEVICE + 0x128
+const CHECKS_ALLOCATION: u64 = V_DEVICE + 0x130
+/// Two words the GPU writes: the last marker something started past, the last work that ended.
+const CHECKS_MARKERS: u64 = V_DEVICE + 0x138
+/// The descriptions of the last markers: the number, then text with a zero at its end, 128 bytes each.
+const CHECKS_RING: u64 = V_DEVICE + 0x140
+const CHECKS_ENTRIES: u64 = 8192
+const CHECKS_TEXT: u64 = 120
+
+const CHECKS_AFTER: u32 = 0x8000_0000
+
+priv fn checks_setting() -> u8 needs { DeviceSys } {
+    let v = DeviceCpp.env(b"BB_GPU_CHECKPOINTS\0")
+    if v == 0 { 0 } else { guest.r8(v) }
+}
+pub fn checks_wanted() -> bool needs { DeviceSys } { let c = checks_setting(); c == '1' || c == '2' }
+
+/// After the device and its allocator were made.
+pub fn checks_open(object: u64) needs { DeviceSys } {
+    if !checks_wanted() { return }
+    guest.w32(CHECKS_OFTEN, device_flag(checks_setting() == '2'))
+    guest.w64(CHECKS_QUEUE, guest.r64(object + INST_GRAPHICS_QUEUE))
+    if guest.r64(CHECKS_RING) == 0 { guest.w64(CHECKS_RING, guest.Kernel.alloc(0, CHECKS_ENTRIES * 128, 0x3000, 4)) }
+    if guest.r8(object + INST_NV_CHECKPOINTS) != 0 {
+        guest.w32(CHECKS_MODE, 1)
+        device_print("GPU checkpoints: on (NVIDIA diagnostic checkpoints)\n")
+        return
+    }
+    if guest.r8(object + INST_AMD_BUFFER_MARKER) != 0 {
+        let s = device_scratch(512)
+        let buffer = s.put(vk.BufferCreateInfo { size: 64, usage: vk.BUFFER_USAGE_TRANSFER_DST_BIT })
+        let how = s.put(vk.VmaAllocationCreateInfo {
+            flags: vk.VMA_MAPPED | vk.VMA_HOST_RANDOM, usage: vk.VMA_AUTO_PREFER_HOST,
+            required_flags: vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        })
+        let info = s.put(vk.VmaAllocationInfo {})
+        let made: [u64; 1] = [0]
+        let memory: [u64; 1] = [0]
+        let result = vk.Vma.create_buffer(guest.r64(object + INST_ALLOCATOR), buffer, how, mut made[0..1], mut memory[0..1], info)
+        guest.w64(CHECKS_BUFFER, made[0])
+        guest.w64(CHECKS_ALLOCATION, memory[0])
+        let mapped = vk.get<vk.VmaAllocationInfo>(info).p_mapped_data
+        device_done(mut s)
+        if result == vk.SUCCESS && mapped != 0 {
+            guest.w64(CHECKS_MARKERS, mapped)
+            guest.store64(mapped, 0)
+            guest.w32(CHECKS_MODE, 2)
+            device_print("GPU checkpoints: on (AMD buffer markers)\n")
+            return
+        }
+    }
+    device_print("GPU checkpoints: unavailable (the driver has neither VK_NV_device_diagnostic_checkpoints nor VK_AMD_buffer_marker)\n")
+}
+
+/// Text that is written in place and cut at `end`.
+struct CheckText { at: u64, end: u64 }
+@inline priv fn CheckText.byte(mut t: CheckText, c: u8) needs { std.Unsafe } { if t.at < t.end { guest.w8(t.at, c); t.at += 1 } }
+priv fn CheckText.bytes(mut t: CheckText, b: [u8]) needs { std.Unsafe } { for c in b { t.byte(c) } }
+priv fn CheckText.number(mut t: CheckText, v: u64) needs { std.Unsafe } {
+    let digits: [u8; 20] = [0u8; 20]
+    let n: u64 = 0
+    let left = v
+    loop {
+        digits[n] = '0' + (left % 10).to_u8()
+        n += 1
+        left /= 10
+        if left == 0 { break }
+    }
+    while n > 0 { n -= 1; t.byte(digits[n]) }
+}
+priv fn CheckText.hex16(mut t: CheckText, v: u64) needs { std.Unsafe } {
+    for i in 0u32..16 {
+        let d = ((v >> (60 - 4 * i)) & 15).to_u8()
+        t.byte(if d < 10 { '0' + d } else { 'a' + (d - 10) })
+    }
+}
+
+/// A new marker for work about to be recorded; 0 when they are off.
+@overflow(wrap)
+pub fn checks_note(what: u64, a: u64, b: u64, c: u64) -> u32 needs { DeviceSys } {
+    if guest.r32(CHECKS_MODE) == 0 { return 0 }
+    let id = (guest.add32(CHECKS_NEXT, 1) + 1) & 0x7fff_ffff
+    let entry = guest.r64(CHECKS_RING) + id.to_u64() % CHECKS_ENTRIES * 128
+    let t = CheckText { at: entry + 4, end: entry + 4 + CHECKS_TEXT - 1 }
+    t.bytes(b"frame ")
+    t.number(guest.load32(CHECKS_FRAME).to_u64())
+    t.byte(' ')
+    let from = what
+    while guest.r8(from) != 0 && t.at < t.end { t.byte(guest.r8(from)); from += 1 }
+    t.byte(' ')
+    t.hex16(a)
+    t.byte(' ')
+    t.hex16(b)
+    t.byte(' ')
+    t.number(c)
+    guest.w8(t.at, 0)
+    guest.store32(entry, id)
+    id
+}
+
+/// In the command buffer, before or after the work that `checks_note` gave `id` for.
+pub fn checks_mark(cmdbuf: u64, id: u32, after: bool) needs { vk.Sys } {
+    if id == 0 { return }
+    match guest.r32(CHECKS_MODE) {
+        1 => vk.cmd_set_checkpoint_nv(cmdbuf, (if after { id | CHECKS_AFTER } else { id }).to_u64()),
+        2 => vk.cmd_write_buffer_marker_amd(cmdbuf, if after { vk.PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT } else { vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT },
+            guest.r64(CHECKS_BUFFER), if after { 4 } else { 0 }, id),
+        _ => {},
+    }
+}
+
+/// A frame went to the display.
+@overflow(wrap)
+pub fn checks_frame() needs { DeviceSys } {
+    let now = guest.add32(CHECKS_FRAME, 1) + 1
+    if guest.r32(CHECKS_OFTEN) != 0 && guest.r32(CHECKS_MODE) != 0 && now % 600 == 0 { checks_dump(guest.r64(CHECKS_QUEUE)) }
+}
+
+/// The last markers the GPU started and finished, and the work around them.
+@overflow(wrap)
+pub fn checks_dump(queue: u64) needs { DeviceSys } {
+    let mode = guest.r32(CHECKS_MODE)
+    if mode == 0 { return }
+    let started: u32 = 0
+    let finished: u32 = 0
+    if mode == 1 {
+        let s = device_scratch(16)
+        let count = s.room(4)
+        vk.get_queue_checkpoint_data_nv(queue, count, 0)
+        let data = guest.Kernel.calloc(guest.r32(count).to_u64() + 1, 32)
+        for i in 0u64..guest.r32(count).to_u64() { std.ffi.MutPtr.from_raw<vk.CheckpointDataNV>(data + i * 32).write(vk.CheckpointDataNV {}) }
+        vk.get_queue_checkpoint_data_nv(queue, count, data)
+        for i in 0u64..guest.r32(count).to_u64() {
+            let one = vk.get<vk.CheckpointDataNV>(data + i * 32)
+            let marker = (one.p_checkpoint_marker & 0xffff_ffff).to_u32()
+            let id = marker & 0x7fff_ffff
+            let after = marker & CHECKS_AFTER != 0
+            device_print("GPU checkpoints: stage ${device_name(NAME_STAGE, one.stage.to_u64())} reached ${if after { "the end of" } else { "the start of" }} #$id\n")
+            if one.stage & vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT != 0 { started = std.num.max(started, id) }
+            if one.stage & vk.PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT != 0 { finished = std.num.max(finished, if after { id } else { id - 1 }) }
+        }
+        device_done(mut s)
+        guest.Kernel.free(data)
+    } else {
+        started = guest.load32(guest.r64(CHECKS_MARKERS))
+        finished = guest.load32(guest.r64(CHECKS_MARKERS) + 4)
+    }
+    let last = guest.load32(CHECKS_NEXT)
+    device_print("GPU checkpoints: started #$started, finished #$finished, $last marked in all (frame ${guest.load32(CHECKS_FRAME)})\n")
+    let from: u32 = if finished > 4 { finished - 4 } else { 1 }
+    let to = std.num.min(last, std.num.max(started, finished) + 4)
+    let id = from
+    while id <= to && id - from < 24 {
+        let entry = guest.r64(CHECKS_RING) + id.to_u64() % CHECKS_ENTRIES * 128
+        if guest.load32(entry) == id {
+            let state = if id <= finished { "done   " } else if id <= started + 1 { "RUNNING" } else { "queued " }
+            device_print("GPU checkpoints: $state #$id ${guest.text(entry + 4)}\n")
+        }
+        id += 1
+    }
+    device_flush()
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_checks_wanted")
+pub fn checks_wanted_c() -> u32 { provide { std.Unsafe } { provide { DeviceOs } { device_flag(checks_wanted()) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_checks_open")
+pub fn checks_open_c(object: u64) { provide { std.Unsafe } { provide { DeviceOs } { checks_open(object) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_checks_note")
+pub fn checks_note_c(what: u64, a: u64, b: u64, c: u64) -> u32 { provide { std.Unsafe } { provide { DeviceOs } { checks_note(what, a, b, c) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_checks_mark")
+pub fn checks_mark_c(cmdbuf: u64, id: u32, after: u32) { provide { std.Unsafe } { provide { vk.Os } { checks_mark(cmdbuf, id, after != 0) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_checks_frame")
+pub fn checks_frame_c() { provide { std.Unsafe } { provide { DeviceOs } { checks_frame() } } }
+@target(os: "windows")
+@c_fn("bb_gpu_checks_dump")
+pub fn checks_dump_c(queue: u64) { provide { std.Unsafe } { provide { DeviceOs } { checks_dump(queue) } } }

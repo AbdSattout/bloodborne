@@ -1,0 +1,123 @@
+/// The draw pipe, the bind helper and the constants' ring: each side of each in C++ and in Blood, in all mixtures,
+/// since either may be on the other end. Packets with a checksum, pauses around the time a thread falls asleep.
+namespace gpu_tests
+
+/// Stage A, as ref_pipe_feed. Returns ns.
+@overflow(wrap) priv fn pipe_feed(p: u64, seed: u64, n: u32, most: u32, pauses: u32, pause: u64) -> u64 needs { Os, std.Unsafe } {
+    let r = Random.new(seed)
+    let start = std.perf.now_ns()
+    for i in 0u32..n {
+        let words = (r.next() % most).to_u64()
+        let spare = (r.next() % 5).to_u64()
+        let at = gpu.pipe_begin(p, (words + spare) * 8)
+        for k in 0..words { guest.w64(at + k * 8, k * seed + i.to_u64()) }
+        gpu.pipe_commit(p, words.to_u32() * 8)
+        let what = r.next() % 64
+        if what < pauses { let _ = Ref.call(pause, (r.next() % 40).to_u64(), 0, 0, 0, 0) }
+        if what == 63 { gpu.pipe_drain(p, (r.next() % 300).to_u64()) }
+    }
+    gpu.pipe_drain(p, gpu.PIPE_REASON_RASTERIZER)
+    std.perf.now_ns() - start
+}
+
+priv fn pipe_side(blood: u64) -> str { if blood != 0 { "Blood" } else { "C++" } }
+
+pub fn draw_pipe(mut t: Test) needs { Os, std.Unsafe, std.sys.Fs } {
+    sched_give(t)
+    let d = device_doors(t)
+    d.set("BB_PIPE_SPIN_US=+15 us") // asleep between nearly all packets with a pause; read as C++'s atoi does
+    let pause = t.original("ref_pause")
+    let feed = t.original("ref_pipe_feed")
+    let room = room(1 << 20)
+    let n: u32 = 60_000
+    for round in 0u64..8 {
+        let sums: Vec<u64> = []
+        let counts: Vec<u64> = []
+        // Small packets with pauses; large ones, which fill the ring, to a slow stage B.
+        let most: u32 = if round % 2 == 0 { 30 } else { 9000 }
+        let slow: u64 = if round % 2 == 0 { 0 } else { 60_000 }
+        let packets: u32 = if round % 2 == 0 { n } else { 1500 }
+        for mix in 0u64..4 {
+            let seen = Ref.call(t.original("ref_seen"), slow, 0, 0, 0, 0)
+            let p = Ref.call(t.original("ref_pipe_new"), seen, mix & 1, 0, 0, 0)
+            if mix & 2 != 0 { let _ = pipe_feed(p, round * 2 + 1001, packets, most, 5, pause) }
+            else { let _ = Ref.call(feed, p, round * 2 + 1001, packets.to_u64(), most.to_u64(), 5) }
+            t.same("stage B is done", if gpu.pipe_idle(p) && gpu.pipe_reached(p, gpu.pipe_head(p)) { 1 } else { 0 }, 1)
+            counts.push(Ref.call(t.original("ref_pipe_counts"), p, 0, 0, 0, 0))
+            sums.push(Ref.call(t.original("ref_seen_sum"), seen, 0, 0, 0, 0))
+            // The destructor wakes a thread that sleeps, or stops one that does not.
+            if round % 3 == 0 { let _ = Ref.call(pause, 300, 0, 0, 0, 0) }
+            let _ = Ref.call(t.original("ref_pipe_delete"), p, 0, 0, 0, 0)
+        }
+        for mix in 1u64..4 {
+            t.same("packets of stage A in ${pipe_side(mix & 2)}, B in ${pipe_side(mix & 1)}", sums[mix], sums[0])
+            t.same("counts of stage A in ${pipe_side(mix & 2)}, B in ${pipe_side(mix & 1)}", counts[mix], counts[0])
+        }
+    }
+    for mix in 0u64..4 {
+        let best = std.u64.MAX
+        for _ in 0u32..5 {
+            let seen = Ref.call(t.original("ref_seen"), 0, 0, 0, 0, 0)
+            let p = Ref.call(t.original("ref_pipe_new"), seen, mix & 1, 0, 0, 0)
+            let took = if mix & 2 != 0 { pipe_feed(p, 77, 1_000_000, 20, 0, pause) } else { Ref.call(feed, p, 77, 1_000_000, 20, 0) }
+            best = std.num.min(best, took)
+            let _ = Ref.call(t.original("ref_pipe_delete"), p, 0, 0, 0, 0)
+        }
+        guest.say("  a packet, stage A in ${pipe_side(mix & 2)}, B in ${pipe_side(mix & 1)}: ${tenths(best, 1_000_000)} ns")
+    }
+
+    let task = Ref.call(t.original("ref_helper_task"), 0, 0, 0, 0, 0)
+    for mix in 0u64..4 {
+        let h = Ref.call(t.original("ref_helper_new"), mix & 1, 0, 0, 0, 0)
+        let bad: u64 = 0
+        if mix & 2 == 0 { bad = Ref.call(t.original("ref_helper_run"), h, 31, 30_000, 20, 0) }
+        else {
+            let r = Random.new(31)
+            guest.w64(room, 0)
+            for i in 0u64..30_000 {
+                gpu.helper_fork(h, task, room)
+                if r.next() % 64 < 20 { let _ = Ref.call(pause, (r.next() % 160).to_u64(), 0, 0, 0, 0) }
+                gpu.helper_join(h)
+                if guest.r64(room) != i + 1 { bad += 1 }
+                if r.next() % 64 < 20 { let _ = Ref.call(pause, (r.next() % 160).to_u64(), 0, 0, 0, 0) }
+            }
+        }
+        t.same("tasks from ${pipe_side(mix & 2)} on a helper in ${pipe_side(mix & 1)}", bad, 0)
+        let start = std.perf.now_ns()
+        if mix & 2 == 0 { let _ = Ref.call(t.original("ref_helper_run"), h, 31, 1_000_000, 0, 0) }
+        else { for _ in 0u32..1_000_000 { gpu.helper_fork(h, task, room); gpu.helper_join(h) } }
+        guest.say("  a task and back, from ${pipe_side(mix & 2)} to ${pipe_side(mix & 1)}: ${tenths(std.perf.now_ns() - start, 1_000_000)} ns")
+        if mix % 2 == 0 { let _ = Ref.call(pause, 400, 0, 0, 0, 0) }
+        let _ = Ref.call(t.original("ref_helper_delete"), h, 0, 0, 0, 0)
+    }
+
+    // The constants' ring, with submissions between its parts.
+    let _ = Ref.call(d.mock, 1, 0, 0, 0, 0)
+    let _ = device_made(d, room) // what the test before has left
+    let both = device_pair(mut t, d, 1, 1, 0xffff_ffff, false, false, room)
+    let answers: [Vec<u64>; 2] = [[], []]
+    for side in 0u64..2 {
+        let blood = side == 0
+        let _ = Ref.call(t.original("ref_mock_reset"), 3, 1, 0, 0, 0)
+        let s = Ref.call(sched_door(t, blood, "new"), if blood { both.0 } else { both.1 }, 0, 0, 0, 0)
+        let ring = Ref.call(t.original("ref_ring_new"), s, 0, 0, 0, 0)
+        let r = Random.new(99)
+        for _ in 0u32..60_000 {
+            let size = (1 + r.below(60_000)).to_u64()
+            let align = 1u64 << r.below(9)
+            answers[side].push(if blood { gpu.ring_allocate(ring, size, align) } else { Ref.call(t.original("ref_ring_allocate"), ring, size, align, 0, 0) })
+            let end = if blood { gpu.ring_position(ring) } else { Ref.call(t.original("ref_ring_position"), ring, 0, 0, 0, 0) }
+            answers[side].push(end)
+            if r.below(3) != 0 { if blood { gpu.ring_stamp(ring, end) } else { let _ = Ref.call(t.original("ref_ring_stamp"), ring, end, 0, 0, 0) } }
+            if r.below(40) == 0 { let _ = Ref.call(sched_door(t, blood, "flush"), s, 0, 0, 0, 0) }
+        }
+        let _ = Ref.call(sched_door(t, blood, "delete"), s, 0, 0, 0, 0)
+    }
+    let full: u64 = 0
+    for i in 0..answers[0].len() {
+        t.same("constants' ring, answer $i", answers[0][i], answers[1][i])
+        if answers[1][i] == gpu.RING_FULL { full += 1 }
+    }
+    guest.say("  the constants' ring was full $full times of 60000")
+    let _ = Ref.call(d.mock, 0, 0, 0, 0, 0)
+}

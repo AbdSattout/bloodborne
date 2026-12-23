@@ -50,7 +50,6 @@ struct TestInstance : Instance {
         VULKAN_HPP_DEFAULT_DISPATCHER.init(GetInstance());
         VULKAN_HPP_DEFAULT_DISPATCHER.init(GetDevice());
         if (!tell_blood) return;
-        VirtualFree(table, 0, MEM_RELEASE);
         tell_blood(VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr, GetInstance(), GetPhysicalDevice(), GetDevice(), GetAllocator());
     }
 };

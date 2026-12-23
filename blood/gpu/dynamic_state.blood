@@ -1,0 +1,264 @@
+/// The state a draw sets with commands rather than in its pipeline: what changed since the last draw goes into the
+/// command buffer (the C++ original: DynamicState in vk_scheduler.h). `d` is the address of a
+/// `Vulkan::DynamicState`; a scheduler has one at `s + gpu.SCHED_DYNAMIC_STATE`.
+///
+/// The setters are for the draw's code once it is Blood; C++'s in the header do the same to the same members.
+namespace gpu
+
+// The bits of what has changed, in the order of C++'s fields.
+const D_VIEWPORTS: u32 = 1 << 0
+const D_SCISSORS: u32 = 1 << 1
+const D_DEPTH_TEST: u32 = 1 << 2
+const D_DEPTH_WRITE: u32 = 1 << 3
+const D_DEPTH_COMPARE: u32 = 1 << 4
+const D_BOUNDS_TEST: u32 = 1 << 5
+const D_BOUNDS: u32 = 1 << 6
+const D_BIAS_ENABLED: u32 = 1 << 7
+const D_BIAS: u32 = 1 << 8
+const D_STENCIL_TEST: u32 = 1 << 9
+/// The four of the front: operations, reference, write mask, compare mask. The same for the back four bits on.
+const D_FRONT: u32 = 1 << 10
+const D_BACK: u32 = 1 << 14
+const D_STENCIL: u32 = 0xff << 10
+const D_RESTART: u32 = 1 << 18
+const D_DISCARD: u32 = 1 << 19
+const D_CULL: u32 = 1 << 20
+const D_FACE: u32 = 1 << 21
+const D_BLEND: u32 = 1 << 22
+const D_WRITE_MASKS: u32 = 1 << 23
+const D_WIDTH: u32 = 1 << 24
+const D_FEEDBACK: u32 = 1 << 25
+const D_ALL: u32 = (1 << 26) - 1
+
+/// What the device can, for `dyn_commit`.
+pub const DYN_CAN_BOUNDS: u32 = 1
+pub const DYN_CAN_WRITE_MASKS: u32 = 2
+pub const DYN_CAN_FEEDBACK: u32 = 4
+
+/// boost's static_vector: its elements, then how many.
+const DYN_VIEWPORT_COUNT: u64 = DYN_VIEWPORTS + 384
+const DYN_SCISSOR_COUNT: u64 = DYN_SCISSORS + 256
+/// From a front field to the back's.
+const DYN_BACK: u64 = DYN_STENCIL_BACK_OPS - DYN_STENCIL_FRONT_OPS
+
+@inline @overflow(wrap) priv fn dyn_mark(d: u64, bit: u32) needs { std.Unsafe } { guest.w32(d, guest.r32(d) | bit) }
+
+/// Nothing is set in a new command buffer. C++ compares the padding after the last bit: it stays.
+@inline pub fn dyn_invalidate(d: u64) needs { std.Unsafe } { dyn_mark(d, D_ALL) }
+
+/// Whether `dyn_commit` would record anything.
+@overflow(wrap) pub fn dyn_any(d: u64) -> bool needs { std.Unsafe } { dyn_due(d, guest.r32(d)) != 0 }
+
+/// What of `dirty` counts now: a value whose test is off waits until it is on.
+@inline @overflow(wrap) priv fn dyn_due(d: u64, dirty: u32) -> u32 needs { std.Unsafe } {
+    let due = dirty
+    if guest.r8(d + DYN_DEPTH_TEST_ENABLED) == 0 { due &= 0xffff_ffff ^ D_DEPTH_COMPARE }
+    if guest.r8(d + DYN_DEPTH_BOUNDS_TEST_ENABLED) == 0 { due &= 0xffff_ffff ^ D_BOUNDS }
+    if guest.r8(d + DYN_DEPTH_BIAS_ENABLED) == 0 { due &= 0xffff_ffff ^ D_BIAS }
+    if guest.r8(d + DYN_STENCIL_TEST_ENABLED) == 0 { due &= 0xffff_ffff ^ D_STENCIL }
+    due
+}
+
+@inline @overflow(wrap) priv fn dyn_set(s: u64, slot: u64, value: u32) needs { SchedSys } {
+    let c = sched_command(s, SCHED_CMD_SET, 32)
+    guest.w64(c + 16, guest.r64(vk.TABLE + slot * 8))
+    guest.w32(c + 24, value)
+    sched_made(s, c)
+}
+@inline @overflow(wrap) priv fn dyn_list(s: u64, slot: u64, n: u32, from: u64, words: u64) needs { SchedSys } {
+    let c = sched_command(s, SCHED_CMD_LIST, 32 + words * 8)
+    guest.w64(c + 16, guest.r64(vk.TABLE + slot * 8))
+    guest.w32(c + 24, n)
+    for i in 0..words { guest.w64(c + 32 + i * 8, guest.r64(from + i * 8)) }
+    sched_made(s, c)
+}
+
+/// Records what has changed in a scheduler's state, for the next draw. `can`: DYN_CAN_...
+@overflow(wrap) pub fn dyn_commit(s: u64, can: u32) needs { SchedSys } {
+    let d = s + SCHED_DYNAMIC_STATE
+    let dirty = guest.r32(d)
+    let due = dyn_due(d, dirty) & D_ALL
+    if can & DYN_CAN_FEEDBACK == 0 { due &= 0xffff_ffff ^ D_FEEDBACK }
+    if due == 0 { return }
+    guest.w32(d, dirty ^ due)
+    if due & D_VIEWPORTS != 0 {
+        let n = guest.r64(d + DYN_VIEWPORT_COUNT) & 31
+        dyn_list(s, vk.AT_CMD_SET_VIEWPORT_WITH_COUNT, n.to_u32(), d + DYN_VIEWPORTS, n * 3)
+    }
+    if due & D_SCISSORS != 0 {
+        let n = guest.r64(d + DYN_SCISSOR_COUNT) & 31
+        dyn_list(s, vk.AT_CMD_SET_SCISSOR_WITH_COUNT, n.to_u32(), d + DYN_SCISSORS, n * 2)
+    }
+    if due & (D_DEPTH_TEST | D_DEPTH_WRITE | D_DEPTH_COMPARE | D_BOUNDS_TEST | D_BOUNDS | D_BIAS_ENABLED | D_BIAS | D_STENCIL_TEST) != 0 {
+        if due & D_DEPTH_TEST != 0 { dyn_set(s, vk.AT_CMD_SET_DEPTH_TEST_ENABLE, guest.r8(d + DYN_DEPTH_TEST_ENABLED).to_u32()) }
+        // Has to be set even with the depth test off.
+        if due & D_DEPTH_WRITE != 0 { dyn_set(s, vk.AT_CMD_SET_DEPTH_WRITE_ENABLE, guest.r8(d + DYN_DEPTH_WRITE_ENABLED).to_u32()) }
+        if due & D_DEPTH_COMPARE != 0 { dyn_set(s, vk.AT_CMD_SET_DEPTH_COMPARE_OP, guest.r32(d + DYN_DEPTH_COMPARE_OP)) }
+        if can & DYN_CAN_BOUNDS != 0 {
+            if due & D_BOUNDS_TEST != 0 { dyn_set(s, vk.AT_CMD_SET_DEPTH_BOUNDS_TEST_ENABLE, guest.r8(d + DYN_DEPTH_BOUNDS_TEST_ENABLED).to_u32()) }
+            if due & D_BOUNDS != 0 {
+                let c = sched_command(s, SCHED_CMD_BOUNDS, 24)
+                guest.w32(c + 16, guest.r32(d + DYN_DEPTH_BOUNDS_MIN))
+                guest.w32(c + 20, guest.r32(d + DYN_DEPTH_BOUNDS_MAX))
+                sched_made(s, c)
+            }
+        }
+        if due & D_BIAS_ENABLED != 0 { dyn_set(s, vk.AT_CMD_SET_DEPTH_BIAS_ENABLE, guest.r8(d + DYN_DEPTH_BIAS_ENABLED).to_u32()) }
+        if due & D_BIAS != 0 {
+            let c = sched_command(s, SCHED_CMD_BIAS, 32)
+            guest.w32(c + 16, guest.r32(d + DYN_DEPTH_BIAS_CONSTANT))
+            guest.w32(c + 20, guest.r32(d + DYN_DEPTH_BIAS_CLAMP))
+            guest.w32(c + 24, guest.r32(d + DYN_DEPTH_BIAS_SLOPE))
+            sched_made(s, c)
+        }
+        if due & D_STENCIL_TEST != 0 { dyn_set(s, vk.AT_CMD_SET_STENCIL_TEST_ENABLE, guest.r8(d + DYN_STENCIL_TEST_ENABLED).to_u32()) }
+    }
+    if due & D_STENCIL != 0 { dyn_stencil(s, d, due) }
+    if due & (D_RESTART | D_DISCARD | D_CULL | D_FACE | D_BLEND | D_WRITE_MASKS | D_WIDTH | D_FEEDBACK) == 0 { return }
+    if due & D_RESTART != 0 { dyn_set(s, vk.AT_CMD_SET_PRIMITIVE_RESTART_ENABLE, guest.r8(d + DYN_PRIMITIVE_RESTART_ENABLE).to_u32()) }
+    if due & D_DISCARD != 0 { dyn_set(s, vk.AT_CMD_SET_RASTERIZER_DISCARD_ENABLE, guest.r8(d + DYN_RASTERIZER_DISCARD_ENABLE).to_u32()) }
+    if due & D_CULL != 0 { dyn_set(s, vk.AT_CMD_SET_CULL_MODE, guest.r32(d + DYN_CULL_MODE)) }
+    if due & D_FACE != 0 { dyn_set(s, vk.AT_CMD_SET_FRONT_FACE, guest.r32(d + DYN_FRONT_FACE)) }
+    if due & D_BLEND != 0 {
+        let c = sched_command(s, SCHED_CMD_BLEND, 32)
+        for i in 0u64..4 { guest.w32(c + 16 + i * 4, guest.r32(d + DYN_BLEND_CONSTANTS + i * 4)) }
+        sched_made(s, c)
+    }
+    if due & D_WRITE_MASKS != 0 && can & DYN_CAN_WRITE_MASKS != 0 {
+        let c = sched_command(s, SCHED_CMD_WRITE_MASKS, 48)
+        for i in 0u64..8 { guest.w32(c + 16 + i * 4, guest.r32(d + DYN_COLOR_WRITE_MASKS + i * 4)) }
+        sched_made(s, c)
+    }
+    if due & D_WIDTH != 0 {
+        let c = sched_command(s, SCHED_CMD_WIDTH, 24)
+        guest.w32(c + 16, guest.r32(d + DYN_LINE_WIDTH))
+        sched_made(s, c)
+    }
+    if due & D_FEEDBACK != 0 {
+        dyn_set(s, vk.AT_CMD_SET_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT, if guest.r8(d + DYN_FEEDBACK_LOOP_ENABLED) != 0 { vk.IMAGE_ASPECT_COLOR_BIT } else { 0 })
+    }
+}
+
+/// The stencil's: one command for both faces when both have changed and are equal.
+@overflow(wrap) priv fn dyn_stencil(s: u64, d: u64, due: u32) needs { SchedSys } {
+    let front = due & D_FRONT != 0
+    let back = due & D_BACK != 0
+    let f = d + DYN_STENCIL_FRONT_OPS
+    let b = d + DYN_STENCIL_BACK_OPS
+    if front && back && guest.r64(f) == guest.r64(b) && guest.r64(f + 8) == guest.r64(b + 8) { dyn_ops(s, vk.STENCIL_FACE_FRONT_AND_BACK, f) }
+    else {
+        if front { dyn_ops(s, vk.STENCIL_FACE_FRONT_BIT, f) }
+        if back { dyn_ops(s, vk.STENCIL_FACE_BACK_BIT, b) }
+    }
+    dyn_faces(s, vk.AT_CMD_SET_STENCIL_REFERENCE, d + DYN_STENCIL_FRONT_REFERENCE, due >> 1)
+    dyn_faces(s, vk.AT_CMD_SET_STENCIL_WRITE_MASK, d + DYN_STENCIL_FRONT_WRITE_MASK, due >> 2)
+    dyn_faces(s, vk.AT_CMD_SET_STENCIL_COMPARE_MASK, d + DYN_STENCIL_FRONT_COMPARE_MASK, due >> 3)
+}
+@overflow(wrap) priv fn dyn_ops(s: u64, faces: u32, at: u64) needs { SchedSys } {
+    let c = sched_command(s, SCHED_CMD_STENCIL, 40)
+    guest.w32(c + 16, faces)
+    for i in 0u64..4 { guest.w32(c + 20 + i * 4, guest.r32(at + i * 4)) }
+    sched_made(s, c)
+}
+@overflow(wrap) priv fn dyn_faces(s: u64, slot: u64, at: u64, due: u32) needs { SchedSys } {
+    let front = guest.r32(at)
+    let back = guest.r32(at + DYN_BACK)
+    if due & (D_FRONT | D_BACK) == D_FRONT | D_BACK && front == back {
+        dyn_face(s, slot, vk.STENCIL_FACE_FRONT_AND_BACK, front)
+        return
+    }
+    if due & D_FRONT != 0 { dyn_face(s, slot, vk.STENCIL_FACE_FRONT_BIT, front) }
+    if due & D_BACK != 0 { dyn_face(s, slot, vk.STENCIL_FACE_BACK_BIT, back) }
+}
+@inline @overflow(wrap) priv fn dyn_face(s: u64, slot: u64, faces: u32, value: u32) needs { SchedSys } {
+    let c = sched_command(s, SCHED_CMD_FACE, 32)
+    guest.w64(c + 16, guest.r64(vk.TABLE + slot * 8))
+    guest.w32(c + 24, faces)
+    guest.w32(c + 28, value)
+    sched_made(s, c)
+}
+
+// The setters. Each marks its value when it changes.
+
+@inline @overflow(wrap) priv fn dyn_flag(d: u64, at: u64, bit: u32, on: bool) needs { std.Unsafe } {
+    let v: u8 = if on { 1 } else { 0 }
+    if guest.r8(d + at) != v { guest.w8(d + at, v); dyn_mark(d, bit) }
+}
+@inline @overflow(wrap) priv fn dyn_word(d: u64, at: u64, bit: u32, v: u32) needs { std.Unsafe } {
+    if guest.r32(d + at) != v { guest.w32(d + at, v); dyn_mark(d, bit) }
+}
+/// `n` elements of `words` u32 for a static_vector. Floats compare as C++ does it: a NaN always differs.
+@overflow(wrap) priv fn dyn_vector(d: u64, at: u64, count: u64, bit: u32, from: u64, n: u64, words: u64, floats: bool) needs { std.Unsafe } {
+    if n > 16 { let none: [u8; 1] = [0]; let _ = none[n.black_box()] }
+    let same = guest.r64(d + count) == n
+    let i: u64 = 0
+    while same && i < n * words {
+        same = if floats { guest.rf32(d + at + i * 4) == guest.rf32(from + i * 4) } else { guest.r32(d + at + i * 4) == guest.r32(from + i * 4) }
+        i += 1
+    }
+    if same { return }
+    for k in 0..n * words { guest.w32(d + at + k * 4, guest.r32(from + k * 4)) }
+    guest.w64(d + count, n)
+    dyn_mark(d, bit)
+}
+/// `n` VkViewport or VkRect2D at `from`.
+pub fn dyn_viewports(d: u64, from: u64, n: u64) needs { std.Unsafe } { dyn_vector(d, DYN_VIEWPORTS, DYN_VIEWPORT_COUNT, D_VIEWPORTS, from, n, 6, true) }
+pub fn dyn_scissors(d: u64, from: u64, n: u64) needs { std.Unsafe } { dyn_vector(d, DYN_SCISSORS, DYN_SCISSOR_COUNT, D_SCISSORS, from, n, 4, false) }
+@inline pub fn dyn_depth_test(d: u64, on: bool) needs { std.Unsafe } { dyn_flag(d, DYN_DEPTH_TEST_ENABLED, D_DEPTH_TEST, on) }
+@inline pub fn dyn_depth_write(d: u64, on: bool) needs { std.Unsafe } { dyn_flag(d, DYN_DEPTH_WRITE_ENABLED, D_DEPTH_WRITE, on) }
+@inline pub fn dyn_depth_compare(d: u64, op: u32) needs { std.Unsafe } { dyn_word(d, DYN_DEPTH_COMPARE_OP, D_DEPTH_COMPARE, op) }
+@inline pub fn dyn_bounds_test(d: u64, on: bool) needs { std.Unsafe } { dyn_flag(d, DYN_DEPTH_BOUNDS_TEST_ENABLED, D_BOUNDS_TEST, on) }
+pub fn dyn_bounds(d: u64, least: f32, most: f32) needs { std.Unsafe } {
+    if guest.rf32(d + DYN_DEPTH_BOUNDS_MIN) == least && guest.rf32(d + DYN_DEPTH_BOUNDS_MAX) == most { return }
+    guest.wf32(d + DYN_DEPTH_BOUNDS_MIN, least)
+    guest.wf32(d + DYN_DEPTH_BOUNDS_MAX, most)
+    dyn_mark(d, D_BOUNDS)
+}
+@inline pub fn dyn_bias_enabled(d: u64, on: bool) needs { std.Unsafe } { dyn_flag(d, DYN_DEPTH_BIAS_ENABLED, D_BIAS_ENABLED, on) }
+pub fn dyn_bias(d: u64, constant: f32, clamp: f32, slope: f32) needs { std.Unsafe } {
+    if guest.rf32(d + DYN_DEPTH_BIAS_CONSTANT) == constant && guest.rf32(d + DYN_DEPTH_BIAS_CLAMP) == clamp && guest.rf32(d + DYN_DEPTH_BIAS_SLOPE) == slope { return }
+    guest.wf32(d + DYN_DEPTH_BIAS_CONSTANT, constant)
+    guest.wf32(d + DYN_DEPTH_BIAS_CLAMP, clamp)
+    guest.wf32(d + DYN_DEPTH_BIAS_SLOPE, slope)
+    dyn_mark(d, D_BIAS)
+}
+@inline pub fn dyn_stencil_test(d: u64, on: bool) needs { std.Unsafe } { dyn_flag(d, DYN_STENCIL_TEST_ENABLED, D_STENCIL_TEST, on) }
+/// `ops`: fail, pass, depth fail, compare.
+pub fn dyn_stencil_ops(d: u64, front: [u32; 4], back: [u32; 4]) needs { std.Unsafe } {
+    for i in 0u64..4 {
+        dyn_word(d, DYN_STENCIL_FRONT_OPS + i * 4, D_FRONT, front[i])
+        dyn_word(d, DYN_STENCIL_BACK_OPS + i * 4, D_BACK, back[i])
+    }
+}
+pub fn dyn_stencil_references(d: u64, front: u32, back: u32) needs { std.Unsafe } {
+    dyn_word(d, DYN_STENCIL_FRONT_REFERENCE, D_FRONT << 1, front)
+    dyn_word(d, DYN_STENCIL_BACK_REFERENCE, D_BACK << 1, back)
+}
+pub fn dyn_stencil_write_masks(d: u64, front: u32, back: u32) needs { std.Unsafe } {
+    dyn_word(d, DYN_STENCIL_FRONT_WRITE_MASK, D_FRONT << 2, front)
+    dyn_word(d, DYN_STENCIL_BACK_WRITE_MASK, D_BACK << 2, back)
+}
+pub fn dyn_stencil_compare_masks(d: u64, front: u32, back: u32) needs { std.Unsafe } {
+    dyn_word(d, DYN_STENCIL_FRONT_COMPARE_MASK, D_FRONT << 3, front)
+    dyn_word(d, DYN_STENCIL_BACK_COMPARE_MASK, D_BACK << 3, back)
+}
+@inline pub fn dyn_restart(d: u64, on: bool) needs { std.Unsafe } { dyn_flag(d, DYN_PRIMITIVE_RESTART_ENABLE, D_RESTART, on) }
+@inline pub fn dyn_discard(d: u64, on: bool) needs { std.Unsafe } { dyn_flag(d, DYN_RASTERIZER_DISCARD_ENABLE, D_DISCARD, on) }
+@inline pub fn dyn_cull(d: u64, mode: u32) needs { std.Unsafe } { dyn_word(d, DYN_CULL_MODE, D_CULL, mode) }
+@inline pub fn dyn_front_face(d: u64, face: u32) needs { std.Unsafe } { dyn_word(d, DYN_FRONT_FACE, D_FACE, face) }
+pub fn dyn_blend_constants(d: u64, c: [f32; 4]) needs { std.Unsafe } {
+    let same = true
+    for i in 0u64..4 { if guest.rf32(d + DYN_BLEND_CONSTANTS + i * 4) != c[i] { same = false } }
+    if same { return }
+    for i in 0u64..4 { guest.wf32(d + DYN_BLEND_CONSTANTS + i * 4, c[i]) }
+    dyn_mark(d, D_BLEND)
+}
+pub fn dyn_write_masks(d: u64, masks: [u32; 8]) needs { std.Unsafe } {
+    for i in 0u64..8 { dyn_word(d, DYN_COLOR_WRITE_MASKS + i * 4, D_WRITE_MASKS, masks[i]) }
+}
+pub fn dyn_line_width(d: u64, width: f32) needs { std.Unsafe } {
+    if guest.rf32(d + DYN_LINE_WIDTH) == width { return }
+    guest.wf32(d + DYN_LINE_WIDTH, width)
+    dyn_mark(d, D_WIDTH)
+}
+@inline pub fn dyn_feedback(d: u64, on: bool) needs { std.Unsafe } { dyn_flag(d, DYN_FEEDBACK_LOOP_ENABLED, D_FEEDBACK, on) }

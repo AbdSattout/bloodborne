@@ -1,0 +1,762 @@
+/// Choosing the GPU and opening the device: the extensions, features and queues the port uses, and what each
+/// upscaler needs on top. Fills the C++ object. The C++ original: vk_instance.cpp.
+namespace gpu
+
+const DEVICE_AMD: u32 = 0x1002
+const DEVICE_MOST_NAMES: u64 = 64
+
+/// What opening keeps: scratch memory, the driver's extensions, and those to enable.
+struct DeviceOpen { s: vk.Scratch, object: u64, physical: u64, known: Vec<str>, names: Vec<u64> }
+
+priv fn device_info(at: str, message: str) needs { guest.Sys } { log(LOG_INFO, "Render.Vulkan", at, message) }
+
+priv fn DeviceOpen.has(d: DeviceOpen, name: str) -> bool {
+    for k in d.known { if k == name { return true } }
+    false
+}
+
+/// Enables an extension if the driver has it.
+priv fn DeviceOpen.add(mut d: DeviceOpen, name: str) -> bool needs { DeviceSys } {
+    if d.has(name) {
+        device_info("vk_instance.cpp:325 operator()", "Enabling extension: $name")
+        let at = device_text(mut d.s, name)
+        d.names.push(at)
+        return true
+    }
+    log_warning("Render.Vulkan", "vk_instance.cpp:330 operator()", "Extension $name unavailable.")
+    false
+}
+/// The same, noted in the object's flag at `field`.
+priv fn DeviceOpen.note(mut d: DeviceOpen, field: u64, name: str) -> bool needs { DeviceSys } {
+    let on = d.add(name)
+    d.flag(field, on)
+    on
+}
+priv fn DeviceOpen.need(mut d: DeviceOpen, name: str, line: u32) needs { DeviceSys } {
+    if !d.add(name) { assert_failed("vk_instance.cpp:$line CreateDevice", "Required Vulkan extension unavailable: $name") }
+}
+@inline priv fn DeviceOpen.flag(d: DeviceOpen, field: u64, on: bool) needs { std.Unsafe } { guest.w8(d.object + field, if on { 1 } else { 0 }) }
+@inline priv fn DeviceOpen.is(d: DeviceOpen, field: u64) -> bool needs { std.Unsafe } { guest.r8(d.object + field) != 0 }
+@inline priv fn DeviceOpen.int(d: DeviceOpen, field: u64, v: u32) needs { std.Unsafe } { guest.w32(d.object + field, v) }
+/// Copies one of the driver's answers into the object.
+priv fn DeviceOpen.keep(d: DeviceOpen, field: u64, from: u64, bytes: u64) needs { guest.Sys } {
+    let _ = guest.Kernel.copy(d.object + field, from, bytes)
+}
+
+/// Points each structure's `p_next` to the one after it.
+priv fn device_chain(all: [u64]) -> u64 needs { std.Unsafe } {
+    for i in 1..all.len() { guest.w64(all[i - 1] + 8, all[i]) }
+    all[0]
+}
+
+priv fn device_set_text(at: u64, text: str) needs { DeviceSys } { DeviceCpp.set_text(at, std.bytes.of_str(text), text.len()) }
+
+/// The object's list of GPUs, once its instance is there.
+pub fn device_list(object: u64) needs { DeviceSys } {
+    let s = device_scratch(0x1_0000)
+    let all = device_ask(mut s, ASK_GPUS, guest.r64(object + INST_INSTANCE + 16))
+    if all.result != vk.SUCCESS { assert_failed("vk_instance.cpp:54 EnumeratePhysicalDevices", "Failed to enumerate physical devices: ${device_result(all.result)}") }
+    DeviceCpp.set_list(object + INST_PHYSICAL_DEVICES, all.at, all.n)
+    device_done(mut s)
+}
+
+/// Whether the GPU with these properties and this much memory goes before the other: a recent enough Vulkan, then a
+/// card of its own, then no software renderer (they call the system's memory their own), then the most memory.
+priv fn device_better(a: vk.PhysicalDeviceProperties, a_memory: u64, b: vk.PhysicalDeviceProperties, b_memory: u64) -> bool {
+    let new = a.api_version >= PLATFORM_API
+    if new != (b.api_version >= PLATFORM_API) { return new }
+    let card = a.device_type == vk.PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+    if card != (b.device_type == vk.PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { return card }
+    let hardware = a.device_type != vk.PHYSICAL_DEVICE_TYPE_CPU
+    if hardware != (b.device_type != vk.PHYSICAL_DEVICE_TYPE_CPU) { return hardware }
+    a_memory > b_memory
+}
+
+/// The largest of the GPU's own heaps.
+priv fn device_largest_heap(at: u64) -> u64 needs { std.Unsafe } {
+    let m = vk.get<vk.PhysicalDeviceMemoryProperties>(at)
+    let most: u64 = 0
+    for i in 0u64..m.memory_heap_count.to_u64() {
+        let h = m.memory_heaps[i]
+        if h.flags & vk.MEMORY_HEAP_DEVICE_LOCAL_BIT != 0 && h.size > most { most = h.size }
+    }
+    most
+}
+
+priv fn device_choose(mut s: vk.Scratch, all: u64, n: u64) -> u64 needs { vk.Sys } {
+    let memory = s.put(vk.PhysicalDeviceMemoryProperties {})
+    let properties = s.put(vk.PhysicalDeviceProperties2 {})
+    let best: u64 = 0
+    let best_properties = vk.PhysicalDeviceProperties {}
+    let best_memory: u64 = 0
+    for i in 0..n {
+        let one = guest.r64(all + i * 8)
+        vk.get_physical_device_properties2(one, properties)
+        vk.get_physical_device_memory_properties(one, memory)
+        let p = vk.get<vk.PhysicalDeviceProperties2>(properties).properties
+        let m = device_largest_heap(memory)
+        if i == 0 || device_better(p, m, best_properties, best_memory) {
+            best = one
+            best_properties = p
+            best_memory = m
+        }
+    }
+    best
+}
+
+/// Reads what the driver can do with each format the game can use, and some more for our own images.
+priv fn device_read_formats(mut s: vk.Scratch, object: u64, physical: u64) needs { DeviceSys } {
+    if guest.r64(object + INST_PROFILER_CONTEXT) == 0 { guest.w64(object + INST_PROFILER_CONTEXT, guest.Kernel.calloc(1, FORMATS_BYTES)) }
+    let formats: Vec<u32> = []
+    for depth in 0u32..2 {
+        let list = s.room(256 * 24)
+        for i in 0u64..DeviceCpp.formats(depth, list, 256).to_u64() { formats.push(guest.r32(list + i * 24 + 8)) }
+    }
+    for f in [vk.FORMAT_A2R10G10B10_UNORM_PACK32, vk.FORMAT_B8G8R8A8_UNORM, vk.FORMAT_B8G8R8A8_SRGB, vk.FORMAT_D24_UNORM_S8_UINT] { formats.push(f) }
+    let three = s.put(vk.FormatProperties3 {})
+    let two = s.put(vk.FormatProperties2 { p_next: three })
+    for f in formats {
+        let at = format_place(object, f)
+        if at == 0 || guest.r64(at) != 0 { continue }
+        guest.w64(three + 24, 0)
+        guest.w64(three + 32, 0)
+        vk.get_physical_device_format_properties2(physical, f, two)
+        guest.w64(at, FORMAT_KNOWN | guest.r64(three + 24) | guest.r64(three + 32))
+    }
+}
+
+/// What the GPU is, in the object and in the log.
+priv fn device_describe(mut s: vk.Scratch, object: u64, physical: u64, known: [str]) needs { DeviceSys } {
+    let driver_at = s.put(vk.PhysicalDeviceDriverProperties {})
+    let properties = s.put(vk.PhysicalDeviceProperties2 { p_next: driver_at })
+    vk.get_physical_device_properties2(physical, properties)
+    guest.w32(object + INST_DRIVER_ID, guest.r32(driver_at + 16))
+    let vendor = guest.text(driver_at + 20)
+    device_set_text(object + INST_VENDOR_NAME, vendor)
+    let model = guest.text(object + INST_PROPERTIES + 20)
+    let driver = "$vendor ${device_driver_version(object)}"
+    let api = device_version(guest.r32(object + INST_PROPERTIES))
+    let integrated = device_integrated(object)
+    let memory = s.put(vk.PhysicalDeviceMemoryProperties {})
+    vk.get_physical_device_memory_properties(physical, memory)
+    device_print("GPU: $model${if integrated { " (integrated)" } else { "" }}, ${device_largest_heap(memory) >> 20} MiB VRAM, driver $driver (${guest.text(driver_at + 20 + 256)}), Vulkan $api\n")
+    device_flush()
+    device_info("vk_instance.cpp:1058 CollectDeviceParameters", "GPU_Vendor: $vendor")
+    device_info("vk_instance.cpp:1059 CollectDeviceParameters", "GPU_Model: $model")
+    device_info("vk_instance.cpp:1060 CollectDeviceParameters", "GPU_Integrated: ${if integrated { "Yes" } else { "No" }}")
+    device_info("vk_instance.cpp:1061 CollectDeviceParameters", "GPU_Vulkan_Driver: $driver")
+    device_info("vk_instance.cpp:1062 CollectDeviceParameters", "GPU_Vulkan_Version: $api")
+    let all: Vec<str> = []
+    for k in known { all.push(k.clone()) }
+    device_info("vk_instance.cpp:1063 CollectDeviceParameters", "GPU_Vulkan_Extensions: ${std.text.join(all, ", ")}")
+}
+
+@inline priv fn device_integrated(object: u64) -> bool needs { std.Unsafe } { guest.r32(object + INST_PROPERTIES + 16) == vk.PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU }
+
+/// All of it: chooses the GPU (`index` below 0: the best), opens the device, fills the object.
+pub fn device_open(object: u64, window: u32, index: i32) needs { DeviceSys } {
+    let s = device_scratch(0x40_0000)
+    let all = guest.r64(object + INST_PHYSICAL_DEVICES)
+    let n = ((guest.r64(object + INST_PHYSICAL_DEVICES + 8) - all) / 8) & 0xffff
+    if n == 0 { assert_failed("vk_instance.cpp:139 Instance", "No physical devices found") }
+    device_info("vk_instance.cpp:140 Instance", "Found $n physical devices")
+    let physical = if index < 0 { device_choose(mut s, all, n) } else {
+        if index.to_u64() >= n { assert_failed("vk_instance.cpp:193 Instance", "Invalid physical device index $index provided when only $n devices exist") }
+        guest.r64(all + index.to_u64() * 8)
+    }
+    guest.w64(object + INST_PHYSICAL_DEVICE, physical)
+
+    let known: Vec<str> = []
+    let extensions = device_ask(mut s, ASK_EXTENSIONS, physical)
+    if extensions.result != vk.SUCCESS { log_error("Render.Vulkan", "vk_instance.cpp:62 GetSupportedExtensions", "Could not query supported extensions: ${device_result(extensions.result)}") }
+    for i in 0..extensions.n {
+        let name = guest.text(extensions.at + i * 260)
+        DeviceCpp.add_text(object + INST_AVAILABLE_EXTENSIONS, std.bytes.of_str(name), name.len())
+        known.push(name)
+    }
+    device_read_formats(mut s, object, physical)
+    vk.get_physical_device_properties(physical, object + INST_PROPERTIES)
+    vk.get_physical_device_memory_properties(physical, object + INST_MEMORY_PROPERTIES)
+    device_describe(mut s, object, physical, known)
+    let api = guest.r32(object + INST_PROPERTIES)
+    if api < PLATFORM_API {
+        assert_failed("vk_instance.cpp:206 Instance", "Vulkan 1.3 is required, but only ${api >> 22}.${(api >> 12) & 0x3ff} is supported by device!")
+    }
+    let d = DeviceOpen { s: move s, object, physical, known: move known, names: [] }
+    d.create(window != 0)
+    device_memory_info(mut d.s, object, physical)
+    device_format_info(mut d.s, object, physical)
+    device_tools(mut d.s, object, physical)
+    device_done(mut d.s)
+    guest.w64(INSTANCE, guest.r64(object + INST_INSTANCE + 16))
+    guest.w64(PHYSICAL, physical)
+    guest.w64(DEVICE, guest.r64(object + INST_DEVICE + 16))
+    guest.w64(ALLOCATOR, guest.r64(object + INST_ALLOCATOR))
+}
+
+/// The missing part of what fsr4vk's provider DLL needs (the original's shim/fsr411_vulkan_support.h), or nothing.
+priv fn DeviceOpen.fsr4vk_missing(mut d: DeviceOpen) -> str needs { DeviceSys } {
+    if guest.r32(d.object + INST_PROPERTIES) < PLATFORM_API { return "Vulkan 1.3" }
+    let all = device_ask(mut d.s, ASK_EXTENSIONS, d.physical)
+    if all.result != vk.SUCCESS { return "Vulkan extension query" }
+    for name in ["VK_KHR_compute_shader_derivatives", "VK_EXT_mutable_descriptor_type", "VK_EXT_descriptor_buffer"] {
+        let at = device_text(mut d.s, name)
+        if !device_has_name(all, 260, at) { return name.clone() }
+    }
+    let buffer_at = d.s.put(vk.PhysicalDeviceDescriptorBufferFeaturesEXT {})
+    let type_at = d.s.put(vk.PhysicalDeviceMutableDescriptorTypeFeaturesEXT { p_next: buffer_at })
+    let derivatives_at = d.s.put(vk.PhysicalDeviceComputeShaderDerivativesFeaturesKHR { p_next: type_at })
+    let v13_at = d.s.put(vk.PhysicalDeviceVulkan13Features { p_next: derivatives_at })
+    let v12_at = d.s.put(vk.PhysicalDeviceVulkan12Features { p_next: v13_at })
+    let f_at = d.s.put(vk.PhysicalDeviceFeatures2 { p_next: v12_at })
+    vk.get_physical_device_features2(d.physical, f_at)
+    let f = vk.get<vk.PhysicalDeviceFeatures2>(f_at).features
+    let v12 = vk.get<vk.PhysicalDeviceVulkan12Features>(v12_at)
+    let v13 = vk.get<vk.PhysicalDeviceVulkan13Features>(v13_at)
+    if f.shader_int16 == 0 { return "f.features.shaderInt16" }
+    if f.shader_storage_image_read_without_format == 0 { return "f.features.shaderStorageImageReadWithoutFormat" }
+    if f.shader_storage_image_write_without_format == 0 { return "f.features.shaderStorageImageWriteWithoutFormat" }
+    if v12.shader_float16 == 0 { return "v12.shaderFloat16" }
+    if v12.shader_int8 == 0 { return "v12.shaderInt8" }
+    if v12.storage_buffer8_bit_access == 0 { return "v12.storageBuffer8BitAccess" }
+    if v12.runtime_descriptor_array == 0 { return "v12.runtimeDescriptorArray" }
+    if v12.descriptor_binding_variable_descriptor_count == 0 { return "v12.descriptorBindingVariableDescriptorCount" }
+    if v12.buffer_device_address == 0 { return "v12.bufferDeviceAddress" }
+    if v13.synchronization2 == 0 { return "v13.synchronization2" }
+    if v13.shader_integer_dot_product == 0 { return "v13.shaderIntegerDotProduct" }
+    if vk.get<vk.PhysicalDeviceComputeShaderDerivativesFeaturesKHR>(derivatives_at).compute_derivative_group_linear == 0 { return "derivatives.computeDerivativeGroupLinear" }
+    if vk.get<vk.PhysicalDeviceMutableDescriptorTypeFeaturesEXT>(type_at).mutable_descriptor_type == 0 { return "mutable_type.mutableDescriptorType" }
+    if vk.get<vk.PhysicalDeviceDescriptorBufferFeaturesEXT>(buffer_at).descriptor_buffer == 0 { return "descriptors.descriptorBuffer" }
+    ""
+}
+
+/// A Radeon RX 9000: "RX 9" and three more digits, then nothing or a space.
+priv fn device_rx9000(vendor: u32, name: str) -> bool {
+    if vendor != DEVICE_AMD { return false }
+    let b = std.bytes.of_str(name)
+    let i: u64 = 0
+    while i + 4 <= b.len() {
+        if b[i] == 'R' && b[i + 1] == 'X' && b[i + 2] == ' ' && b[i + 3] == '9' {
+            if i + 7 > b.len() { return false }
+            for k in 3u64..7 { if b[i + k] < '0' || b[i + k] > '9' { return false } }
+            return i + 7 == b.len() || b[i + 7] == ' '
+        }
+        i += 1
+    }
+    false
+}
+
+/// AMD's FSR 4 through DX12, beside Vulkan: whether it can share memory and fences, and its state for the menu.
+/// Returns whether the settings ask for it.
+priv fn DeviceOpen.fsr_dx12(mut d: DeviceOpen, vendor: u32) -> bool needs { DeviceSys } {
+    let native = DeviceCpp.env(b"BB_FSR411_NATIVE\0")
+    let backend = DeviceCpp.env(b"BB_FSR411_BACKEND\0")
+    let requested = (native != 0 && guest.r8(native) == '1') || (backend != 0 && guest.text(backend) == "dx12")
+    let detail: [u8; 4096] = [0u8; 4096]
+    let length: u32 = 0
+    let interop = DeviceCpp.probe_dx12(d.physical, 0, mut detail[0..4096], 4096, mut length)
+    let shares = interop & 1 != 0 && d.add("VK_KHR_external_memory_win32") && d.add("VK_KHR_external_semaphore_win32")
+    d.flag(INST_NATIVE_FSR411_ASYNC, shares)
+    let interop_status: u32 = if shares { 0 } else if interop & 1 != 0 { 7 } else { (interop >> 8) & 0xff }
+    d.int(INST_FSR_DX12_INTEROP_STATUS, interop_status)
+    d.int(INST_NATIVE_FSR411_STATUS, if vendor == DEVICE_AMD { 5 } else { 1 })
+    let problem = ""
+    let runs = false
+    if vendor == DEVICE_AMD || requested {
+        let id = d.s.put(vk.PhysicalDeviceIDProperties {})
+        let properties = d.s.put(vk.PhysicalDeviceProperties2 { p_next: id })
+        vk.get_physical_device_properties2(d.physical, properties)
+        let support = interop
+        let why = ""
+        if vendor != DEVICE_AMD {
+            support = 1 << 8
+            why = "AMD GPU required"
+        } else {
+            if interop & 1 != 0 { support = DeviceCpp.probe_dx12(d.physical, id + 48, mut detail[0..4096], 4096, mut length) }
+            why = std.text.from_utf8_lossy(detail[0..length.to_u64()])
+        }
+        let supported = support & 1 != 0
+        runs = supported && shares
+        d.int(INST_NATIVE_FSR411_STATUS, if supported { interop_status } else { (support >> 8) & 0xff })
+        if !supported {
+            let kind = match (support >> 16) & 0xff { 1 => "missing provider file", 2 => "runtime load failure", _ => "GPU/driver/provider requirement" }
+            problem = "AMD DX12: $kind - $why"
+        } else if !runs { problem = "AMD DX12: GPU/driver lacks Vulkan/DX12 shared-memory support" }
+    }
+    d.flag(INST_NATIVE_FSR411, runs)
+    d.flag(INST_FG401_INTEROP, device_rx9000(vendor, guest.text(d.object + INST_PROPERTIES + 20)) && DeviceCpp.wanted(7) != 0 && shares)
+    if !problem.is_empty() { device_set_text(d.object + INST_NATIVE_FSR411_PROBLEM, problem) }
+    if requested { device_set_text(d.object + INST_FSR411_PROBLEM, problem) }
+    device_print("FSR411 GPU fence interop: ${if shares { "available" } else { "unavailable" }}\n")
+    if runs { device_print("FSR 4.1.1: native Windows DX12 backend available\n") }
+    requested
+}
+
+/// The device itself. Without one (a driver that has no extensions or queues, or refuses) the object stays empty, as
+/// in the original.
+priv fn DeviceOpen.create(mut d: DeviceOpen, window: bool) needs { DeviceSys } {
+    let object = d.object
+    let vendor = guest.r32(object + INST_PROPERTIES + 8)
+    // What the GPU has.
+    let f_at = d.s.put(vk.PhysicalDeviceFeatures2 {})
+    let v11_at = d.s.put(vk.PhysicalDeviceVulkan11Features {})
+    let v12_at = d.s.put(vk.PhysicalDeviceVulkan12Features {})
+    let v13_at = d.s.put(vk.PhysicalDeviceVulkan13Features {})
+    let robust_at = d.s.put(vk.PhysicalDeviceRobustness2FeaturesKHR {})
+    let dynamic3_at = d.s.put(vk.PhysicalDeviceExtendedDynamicState3FeaturesEXT {})
+    let restart_at = d.s.put(vk.PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT {})
+    let atomic2_at = d.s.put(vk.PhysicalDeviceShaderAtomicFloat2FeaturesEXT {})
+    let workgroup_at = d.s.put(vk.PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR {})
+    let view3d_at = d.s.put(vk.PhysicalDeviceImage2DViewOf3DFeaturesEXT {})
+    let clock_at = d.s.put(vk.PhysicalDeviceShaderClockFeaturesKHR {})
+    let derivatives_at = d.s.put(vk.PhysicalDeviceComputeShaderDerivativesFeaturesKHR {})
+    let dot_at = d.s.put(vk.PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE {})
+    let mutable_at = d.s.put(vk.PhysicalDeviceMutableDescriptorTypeFeaturesEXT {})
+    let buffer_at = d.s.put(vk.PhysicalDeviceDescriptorBufferFeaturesEXT {})
+    let matrix_at = d.s.put(vk.PhysicalDeviceCooperativeMatrixFeaturesKHR {})
+    let float8_at = d.s.put(vk.PhysicalDeviceShaderFloat8FeaturesEXT {})
+    let fault_at = d.s.put(vk.PhysicalDeviceFaultFeaturesEXT {})
+    let present_at = d.s.put(vk.PhysicalDevicePresentIdFeaturesKHR {})
+    let lag_at = d.s.put(vk.PhysicalDeviceAntiLagFeaturesAMD {})
+    let rate_at = d.s.put(vk.PhysicalDeviceFragmentShadingRateFeaturesKHR {})
+    vk.get_physical_device_features2(d.physical, device_chain([f_at, v11_at, v12_at, v13_at, robust_at, dynamic3_at, restart_at, atomic2_at,
+        workgroup_at, view3d_at, clock_at, derivatives_at, dot_at, mutable_at, buffer_at, matrix_at, float8_at, fault_at, present_at, lag_at, rate_at]))
+    d.keep(INST_FEATURES, f_at + 16, std.mem.size_of<vk.PhysicalDeviceFeatures>())
+
+    let p_at = d.s.put(vk.PhysicalDeviceProperties2 {})
+    let p11_at = d.s.put(vk.PhysicalDeviceVulkan11Properties {})
+    let p12_at = d.s.put(vk.PhysicalDeviceVulkan12Properties {})
+    let p13_at = d.s.put(vk.PhysicalDeviceVulkan13Properties {})
+    let push_at = d.s.put(vk.PhysicalDevicePushDescriptorProperties {})
+    vk.get_physical_device_properties2(d.physical, device_chain([p_at, p11_at, p12_at, p13_at, push_at]))
+    d.keep(INST_VK11_PROPS, p11_at, std.mem.size_of<vk.PhysicalDeviceVulkan11Properties>())
+    d.keep(INST_VK12_PROPS, p12_at, std.mem.size_of<vk.PhysicalDeviceVulkan12Properties>())
+    d.keep(INST_VK13_PROPS, p13_at, std.mem.size_of<vk.PhysicalDeviceVulkan13Properties>())
+    d.keep(INST_PUSH_DESCRIPTOR_PROPS, push_at, std.mem.size_of<vk.PhysicalDevicePushDescriptorProperties>())
+    device_info("vk_instance.cpp:311 CreateDevice", "Physical device subgroup size ${vk.get<vk.PhysicalDeviceVulkan11Properties>(p11_at).subgroup_size}")
+
+    if d.known.is_empty() {
+        log(LOG_CRITICAL, "Render.Vulkan", "vk_instance.cpp:314 CreateDevice", "No extensions supported by device.")
+        return
+    }
+
+    // Required. Without a window there is no surface extension, which the swapchain's depends on.
+    if window { d.need("VK_KHR_swapchain", 339) }
+    d.need("VK_KHR_push_descriptor", 342)
+    d.need("VK_EXT_vertex_attribute_divisor", 345)
+    d.need("VK_EXT_robustness2", 347)
+    let robust = vk.get<vk.PhysicalDeviceRobustness2FeaturesKHR>(robust_at)
+    if robust.robust_buffer_access2 == 0 { assert_failed("vk_instance.cpp:351 CreateDevice", "Required Vulkan feature unavailable: robustBufferAccess2") }
+    if robust.robust_image_access2 == 0 { assert_failed("vk_instance.cpp:353 CreateDevice", "Required Vulkan feature unavailable: robustImageAccess2") }
+    if robust.null_descriptor == 0 { assert_failed("vk_instance.cpp:355 CreateDevice", "Required Vulkan feature unavailable: nullDescriptor") }
+
+    // Optional.
+    let maintenance5 = d.note(INST_MAINTENANCE_5, "VK_KHR_maintenance5")
+    let maintenance6 = d.note(INST_MAINTENANCE_6, "VK_KHR_maintenance6")
+    let fault = vk.get<vk.PhysicalDeviceFaultFeaturesEXT>(fault_at).device_fault != 0 && d.add("VK_EXT_device_fault")
+    d.flag(INST_DEVICE_FAULT, fault)
+    let maintenance8 = d.note(INST_MAINTENANCE_8, "VK_KHR_maintenance8")
+    let feedback = d.add("VK_EXT_attachment_feedback_loop_layout")
+    if feedback {
+        feedback = d.add("VK_EXT_attachment_feedback_loop_dynamic_state")
+        if !feedback { let _ = d.names.pop() ?? 0 } // one is no use without the other
+    }
+    d.flag(INST_ATTACHMENT_FEEDBACK_LOOP, feedback)
+    let _ = d.note(INST_DEPTH_RANGE_UNRESTRICTED, "VK_EXT_depth_range_unrestricted")
+    let dynamic3 = d.note(INST_DYNAMIC_STATE_3, "VK_EXT_extended_dynamic_state3")
+    let dynamic3_mask = vk.get<vk.PhysicalDeviceExtendedDynamicState3FeaturesEXT>(dynamic3_at).extended_dynamic_state3_color_write_mask
+    if dynamic3 {
+        d.keep(INST_DYNAMIC_STATE_3_FEATURES, dynamic3_at, std.mem.size_of<vk.PhysicalDeviceExtendedDynamicState3FeaturesEXT>())
+        device_info("vk_instance.cpp:380 CreateDevice", "- extendedDynamicState3ColorWriteMask: $dynamic3_mask")
+    }
+    let border = d.note(INST_CUSTOM_BORDER_COLOR, "VK_EXT_custom_border_color")
+    let clip_control = d.note(INST_DEPTH_CLIP_CONTROL, "VK_EXT_depth_clip_control")
+    let clip_enable = d.note(INST_DEPTH_CLIP_ENABLE, "VK_EXT_depth_clip_enable")
+    let vertex_input = d.note(INST_VERTEX_INPUT_DYNAMIC_STATE, "VK_EXT_vertex_input_dynamic_state")
+    let list_restart = d.note(INST_LIST_RESTART, "VK_EXT_primitive_topology_list_restart")
+    let restart = vk.get<vk.PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT>(restart_at)
+    if list_restart {
+        d.keep(INST_LIST_RESTART_FEATURES, restart_at, std.mem.size_of<vk.PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT>())
+        device_info("vk_instance.cpp:391 CreateDevice", "- primitiveTopologyListRestart: ${restart.primitive_topology_list_restart}")
+        device_info("vk_instance.cpp:393 CreateDevice", "- primitiveTopologyPatchListRestart: ${restart.primitive_topology_patch_list_restart}")
+    }
+    let barycentric = !d.note(INST_AMD_SHADER_EXPLICIT_VERTEX_PARAMETER, "VK_AMD_shader_explicit_vertex_parameter") &&
+        d.note(INST_FRAGMENT_SHADER_BARYCENTRIC, "VK_KHR_fragment_shader_barycentric")
+    let provoking = d.note(INST_PROVOKING_VERTEX, "VK_EXT_provoking_vertex")
+    let _ = d.note(INST_SHADER_STENCIL_EXPORT, "VK_EXT_shader_stencil_export")
+    let _ = d.note(INST_IMAGE_LOAD_STORE_LOD, "VK_AMD_shader_image_load_store_lod")
+    let _ = d.note(INST_AMD_GCN_SHADER, "VK_AMD_gcn_shader")
+    let _ = d.note(INST_AMD_SHADER_TRINARY_MINMAX, "VK_AMD_shader_trinary_minmax")
+    let _ = d.note(INST_NV_FRAMEBUFFER_MIXED_SAMPLES, "VK_NV_framebuffer_mixed_samples")
+    let _ = d.note(INST_AMD_MIXED_ATTACHMENT_SAMPLES, "VK_AMD_mixed_attachment_samples")
+    let _ = d.note(INST_SHADER_ATOMIC_FLOAT, "VK_EXT_shader_atomic_float")
+    let atomic_float2 = d.note(INST_SHADER_ATOMIC_FLOAT2, "VK_EXT_shader_atomic_float2")
+    let atomic2 = vk.get<vk.PhysicalDeviceShaderAtomicFloat2FeaturesEXT>(atomic2_at)
+    if atomic_float2 {
+        d.keep(INST_SHADER_ATOMIC_FLOAT2_FEATURES, atomic2_at, std.mem.size_of<vk.PhysicalDeviceShaderAtomicFloat2FeaturesEXT>())
+        device_info("vk_instance.cpp:414 CreateDevice", "- shaderBufferFloat32AtomicMinMax: ${atomic2.shader_buffer_float32_atomic_min_max}")
+        device_info("vk_instance.cpp:416 CreateDevice", "- shaderImageFloat32AtomicMinMax: ${atomic2.shader_image_float32_atomic_min_max}")
+    }
+    let workgroup_layout = d.note(INST_WORKGROUP_MEMORY_EXPLICIT_LAYOUT, "VK_KHR_workgroup_memory_explicit_layout")
+    let workgroup = vk.get<vk.PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>(workgroup_at)
+    if workgroup_layout {
+        d.keep(INST_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES, workgroup_at, std.mem.size_of<vk.PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>())
+        device_info("vk_instance.cpp:424 CreateDevice", "- workgroupMemoryExplicitLayout: ${workgroup.workgroup_memory_explicit_layout}")
+        device_info("vk_instance.cpp:427 CreateDevice", "- workgroupMemoryExplicitLayoutScalarBlockLayout: ${workgroup.workgroup_memory_explicit_layout_scalar_block_layout}")
+        device_info("vk_instance.cpp:430 CreateDevice", "- workgroupMemoryExplicitLayout16BitAccess: ${workgroup.workgroup_memory_explicit_layout16_bit_access}")
+    }
+    let view_of_3d = d.note(INST_IMAGE_2D_VIEW_OF_3D, "VK_EXT_image_2d_view_of_3d")
+    let view3d = vk.get<vk.PhysicalDeviceImage2DViewOf3DFeaturesEXT>(view3d_at)
+    if view_of_3d {
+        d.keep(INST_IMAGE_2D_VIEW_OF_3D_FEATURES, view3d_at, std.mem.size_of<vk.PhysicalDeviceImage2DViewOf3DFeaturesEXT>())
+        device_info("vk_instance.cpp:437 CreateDevice", "- image2DViewOf3D: ${view3d.image2_d_view_of3_d}")
+        device_info("vk_instance.cpp:439 CreateDevice", "- sampler2DViewOf3D: ${view3d.sampler2_d_view_of3_d}")
+    }
+    let min_lod = d.note(INST_IMAGE_VIEW_MIN_LOD, "VK_EXT_image_view_min_lod")
+    let _ = d.note(INST_SUPPORTS_MEMORY_BUDGET, "VK_EXT_memory_budget")
+    // FSR 4: quad derivatives in compute shaders, and dot products of halves summed as floats.
+    let derivatives = d.note(INST_COMPUTE_SHADER_DERIVATIVES, "VK_KHR_compute_shader_derivatives")
+    let mixed_dot = vk.get<vk.PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE>(dot_at).shader_mixed_float_dot_product_float16_acc_float32 != 0 &&
+        d.add("VK_VALVE_shader_mixed_float_dot_product")
+    d.flag(INST_MIXED_FLOAT_DOT_PRODUCT, mixed_dot)
+    let native_requested = d.fsr_dx12(vendor)
+    if derivatives { d.keep(INST_COMPUTE_SHADER_DERIVATIVES_FEATURES, derivatives_at, std.mem.size_of<vk.PhysicalDeviceComputeShaderDerivativesFeaturesKHR>()) }
+    // Shading rates of pipelines, only when the reflections ask for one.
+    let shading_rate = false
+    if DeviceCpp.wanted(4) != 0 {
+        shading_rate = vk.get<vk.PhysicalDeviceFragmentShadingRateFeaturesKHR>(rate_at).pipeline_fragment_shading_rate != 0 && d.add("VK_KHR_fragment_shading_rate")
+        d.flag(INST_PIPELINE_SHADING_RATE, shading_rate)
+        device_info("vk_instance.cpp:499 CreateDevice", "Reflection shading rate: ${if shading_rate { "available" } else { "not supported by this GPU" }}")
+    }
+    let clock = d.note(INST_SHADER_CLOCK, "VK_KHR_shader_clock")
+    let subgroup_clock = vk.get<vk.PhysicalDeviceShaderClockFeaturesKHR>(clock_at).shader_subgroup_clock
+    if clock {
+        d.keep(INST_SHADER_CLOCK_FEATURES, clock_at, std.mem.size_of<vk.PhysicalDeviceShaderClockFeaturesKHR>())
+        device_info("vk_instance.cpp:505 CreateDevice", "- shaderSubgroupClock: $subgroup_clock")
+    }
+    let v12 = vk.get<vk.PhysicalDeviceVulkan12Features>(v12_at)
+    // Low latency when it is chosen: NVIDIA's Reflex, else AMD's Anti-Lag 2.
+    if window && DeviceCpp.low_latency(vendor) != 0 {
+        let present = vk.get<vk.PhysicalDevicePresentIdFeaturesKHR>(present_at).present_id != 0 && d.add("VK_KHR_present_id")
+        d.flag(INST_PRESENT_ID, present)
+        let reflex = present && v12.timeline_semaphore != 0 && d.add("VK_NV_low_latency2")
+        d.flag(INST_NV_LOW_LATENCY, reflex)
+        let anti_lag = !reflex && vk.get<vk.PhysicalDeviceAntiLagFeaturesAMD>(lag_at).anti_lag != 0 && d.add("VK_AMD_anti_lag")
+        d.flag(INST_AMD_ANTI_LAG, anti_lag)
+    }
+    if checks_wanted() {
+        let nv = d.note(INST_NV_CHECKPOINTS, "VK_NV_device_diagnostic_checkpoints")
+        let amd = !nv && d.add("VK_AMD_buffer_marker")
+        d.flag(INST_AMD_BUFFER_MARKER, amd)
+    }
+
+    // The queues: the last family with graphics, one more queue of it for frame generation's presents and one for
+    // reading buffers back (a write to memory the GPU wrote waits for that alone, not for all of the GPU's work).
+    let families = device_ask(mut d.s, ASK_QUEUES, d.physical)
+    if families.n == 0 {
+        log(LOG_CRITICAL, "Render.Vulkan", "vk_instance.cpp:530 CreateDevice", "Physical device reported no queues.")
+        return
+    }
+    let found: Option<u32> = .None
+    for i in 0..families.n { if guest.r32(families.at + i * 24) & vk.QUEUE_GRAPHICS_BIT != 0 { found = .Some(i.to_u32()) } }
+    let .Some(family) = found else {
+        log(LOG_CRITICAL, "Render.Vulkan", "vk_instance.cpp:544 CreateDevice", "Unable to find graphics and/or present queues.")
+        return
+    }
+    d.int(INST_QUEUE_FAMILY_INDEX, family)
+    let most = guest.r32(families.at + family.to_u64() * 24 + 4)
+    let detached = d.is(INST_FG401_INTEROP) && most >= 2
+    d.flag(INST_FG401_INTEROP, detached)
+    let queues: u32 = if detached { 2 } else { 1 }
+    let readback_setting = DeviceCpp.env(b"BB_READBACK_QUEUE\0")
+    let readback: u32 = 0
+    if !(readback_setting != 0 && guest.r8(readback_setting) == '0') && most > queues {
+        readback = queues
+        queues += 1
+        d.int(INST_READBACK_QUEUE_INDEX, readback)
+    }
+    let priorities = d.s.put([1.0f32, 1.0f32, 1.0f32])
+    let queue_info = d.s.put(vk.DeviceQueueCreateInfo { queue_family_index: family, queue_count: queues, p_queue_priorities: priorities })
+
+    // AMD's SDK 2.4 records its shaders on this device, so what they use must be enabled here. Files that are
+    // installed later cannot add features to a device that is open: the menu then says to restart.
+    let v11 = vk.get<vk.PhysicalDeviceVulkan11Features>(v11_at)
+    let v13 = vk.get<vk.PhysicalDeviceVulkan13Features>(v13_at)
+    d.keep(INST_VK12_FEATURES, v12_at, std.mem.size_of<vk.PhysicalDeviceVulkan12Features>())
+    d.keep(INST_VK13_FEATURES, v13_at, std.mem.size_of<vk.PhysicalDeviceVulkan13Features>())
+    let sdk = vendor == DEVICE_AMD && DeviceCpp.wanted(5) != 0
+    let float8 = vk.get<vk.PhysicalDeviceShaderFloat8FeaturesEXT>(float8_at)
+    let has_matrix = d.has("VK_KHR_cooperative_matrix") && vk.get<vk.PhysicalDeviceCooperativeMatrixFeaturesKHR>(matrix_at).cooperative_matrix != 0
+    let has_float8 = has_matrix && d.has("VK_EXT_shader_float8") && float8.shader_float8 != 0 && float8.shader_float8_cooperative_matrix != 0
+    let has = [has_matrix, has_float8, v13.compute_full_subgroups != 0, v11.variable_pointers_storage_buffer != 0,
+        v11.variable_pointers_storage_buffer != 0 && v11.variable_pointers != 0, v12.vulkan_memory_model != 0,
+        v12.vulkan_memory_model != 0 && v12.vulkan_memory_model_device_scope != 0, v12.descriptor_binding_partially_bound != 0]
+    let on: [u32; 8] = [0u32; 8]
+    let ready = true
+    for i in 0u64..8 {
+        on[i] = device_flag(sdk && has[i])
+        if has[i] != (sdk && has[i]) { ready = false }
+    }
+    d.flag(INST_FSR412_VULKAN_DEVICE_READY, ready)
+    if on[0] != 0 { let _ = d.add("VK_KHR_cooperative_matrix") }
+    if on[1] != 0 { let _ = d.add("VK_EXT_shader_float8") }
+    if sdk {
+        device_print("FSR SDK 2.4 Vulkan device features: cooperativeMatrix=${on[0]}, shaderFloat8=${on[1]}, shaderFloat8CooperativeMatrix=${on[1]}, computeFullSubgroups=${on[2]}\n")
+        device_print("FSR SDK 2.4 Vulkan core features: variablePointersStorageBuffer=${on[3]}, variablePointers=${on[4]}, vulkanMemoryModel=${on[5]}, vulkanMemoryModelDeviceScope=${on[6]}, descriptorBindingPartiallyBound=${on[7]}\n")
+    }
+
+    // FSR 4.1.1 through fsr4vk's DLL: only when it is installed and the device has all it needs.
+    let missing = d.fsr4vk_missing()
+    let files = DeviceCpp.wanted(6) != 0
+    let fsr4vk = files && missing.is_empty()
+    d.flag(INST_FSR4VK, fsr4vk)
+    let setting = DeviceCpp.env(b"BB_FSR4VK\0")
+    let disabled = setting != 0 && guest.r8(setting) == '0'
+    let query_failed = missing == "Vulkan extension query"
+    d.int(INST_FSR4VK_STATUS, if fsr4vk { 0 } else if disabled { 6 } else if !missing.is_empty() && !query_failed { 2 } else if !files { 4 } else { 5 })
+    if !native_requested && !fsr4vk {
+        device_set_text(object + INST_FSR411_PROBLEM, if disabled { "Vulkan (fsr4vk): disabled by BB_FSR4VK=0" }
+            else if !files { "Vulkan (fsr4vk): missing amd_fidelityfx_upscaler_vk.dll; download fsr4vk in Graphics" }
+            else if query_failed { "Vulkan (fsr4vk): device capability query failed" }
+            else { "Vulkan (fsr4vk): GPU/driver lacks $missing" })
+    }
+    if fsr4vk {
+        let _ = d.add("VK_EXT_mutable_descriptor_type")
+        let _ = d.add("VK_EXT_descriptor_buffer")
+        let path: [u8; 4096] = [0u8; 4096]
+        let n = DeviceCpp.path(1, mut path[0..4096], 4096).to_u64()
+        device_info("vk_instance.cpp:649 CreateDevice", "fsr4vk: ${std.text.from_utf8_lossy(path[0..n])} found, its device features are enabled")
+    }
+
+    // DLSS brings its own extensions on NVIDIA's GPUs.
+    let ours = d.names.len()
+    let more = d.s.room(256 * 8)
+    for i in 0u64..DeviceCpp.dlss(guest.r64(object + INST_INSTANCE + 16), d.physical, more, 0, 256).to_u64() {
+        let name = guest.r64(more + i * 8)
+        let skip = d.names.len() >= DEVICE_MOST_NAMES
+        for e in d.names { if guest.Kernel.strcmp(e, name) == 0 { skip = true } }
+        if !skip { d.names.push(name) }
+    }
+
+    let f = vk.get<vk.PhysicalDeviceFeatures2>(f_at).features
+    let fsr = device_flag(fsr4vk)
+    let names_at = d.s.put_all(d.names)
+    let info = d.s.put(vk.DeviceCreateInfo {
+        queue_create_info_count: 1, p_queue_create_infos: queue_info, enabled_extension_count: d.names.len().to_u32(), pp_enabled_extension_names: names_at,
+    })
+    let all: Vec<u64> = [info]
+    all.push(d.s.put(vk.PhysicalDeviceFeatures2 { features: vk.PhysicalDeviceFeatures {
+        robust_buffer_access: f.robust_buffer_access, image_cube_array: f.image_cube_array, independent_blend: f.independent_blend,
+        geometry_shader: f.geometry_shader, tessellation_shader: f.tessellation_shader, sample_rate_shading: f.sample_rate_shading,
+        dual_src_blend: f.dual_src_blend, logic_op: f.logic_op, multi_draw_indirect: f.multi_draw_indirect, depth_clamp: f.depth_clamp,
+        depth_bias_clamp: f.depth_bias_clamp, fill_mode_non_solid: f.fill_mode_non_solid, depth_bounds: f.depth_bounds, wide_lines: f.wide_lines,
+        multi_viewport: f.multi_viewport, sampler_anisotropy: f.sampler_anisotropy, vertex_pipeline_stores_and_atomics: f.vertex_pipeline_stores_and_atomics,
+        fragment_stores_and_atomics: f.fragment_stores_and_atomics, shader_image_gather_extended: f.shader_image_gather_extended,
+        shader_storage_image_extended_formats: f.shader_storage_image_extended_formats, shader_storage_image_multisample: f.shader_storage_image_multisample,
+        shader_storage_image_read_without_format: fsr, // FSR 3's accumulate shaders
+        shader_storage_image_write_without_format: f.shader_storage_image_write_without_format, shader_clip_distance: f.shader_clip_distance,
+        shader_float64: f.shader_float64, shader_int64: f.shader_int64, shader_int16: f.shader_int16, sparse_binding: f.sparse_binding,
+        sparse_residency_buffer: f.sparse_residency_buffer,
+    } }))
+    all.push(d.s.put(vk.PhysicalDeviceVulkan11Features {
+        storage_buffer16_bit_access: v11.storage_buffer16_bit_access, variable_pointers_storage_buffer: on[3], variable_pointers: on[4],
+        shader_draw_parameters: v11.shader_draw_parameters,
+    }))
+    all.push(d.s.put(vk.PhysicalDeviceVulkan12Features {
+        sampler_mirror_clamp_to_edge: v12.sampler_mirror_clamp_to_edge, draw_indirect_count: v12.draw_indirect_count,
+        storage_buffer8_bit_access: v12.storage_buffer8_bit_access, shader_buffer_int64_atomics: v12.shader_buffer_int64_atomics,
+        shader_shared_int64_atomics: v12.shader_shared_int64_atomics, shader_float16: v12.shader_float16, shader_int8: v12.shader_int8,
+        descriptor_binding_partially_bound: on[7], descriptor_binding_variable_descriptor_count: fsr, runtime_descriptor_array: fsr,
+        scalar_block_layout: v12.scalar_block_layout, uniform_buffer_standard_layout: v12.uniform_buffer_standard_layout,
+        separate_depth_stencil_layouts: v12.separate_depth_stencil_layouts, host_query_reset: v12.host_query_reset,
+        timeline_semaphore: v12.timeline_semaphore, buffer_device_address: v12.buffer_device_address, vulkan_memory_model: on[5],
+        vulkan_memory_model_device_scope: on[6], shader_output_layer: v12.shader_output_layer,
+    }))
+    all.push(d.s.put(vk.PhysicalDeviceVulkan13Features {
+        robust_image_access: v13.robust_image_access, shader_demote_to_helper_invocation: v13.shader_demote_to_helper_invocation,
+        subgroup_size_control: v13.subgroup_size_control, compute_full_subgroups: on[2], synchronization2: v13.synchronization2,
+        dynamic_rendering: v13.dynamic_rendering, shader_integer_dot_product: v13.shader_integer_dot_product, maintenance4: v13.maintenance4,
+    }))
+    all.push(d.s.put(vk.PhysicalDeviceRobustness2FeaturesKHR { robust_buffer_access2: 1, robust_image_access2: 1, null_descriptor: 1 }))
+    all.push(d.s.put(vk.PhysicalDeviceVertexAttributeDivisorFeatures { vertex_attribute_instance_rate_divisor: 1 }))
+    if fsr4vk {
+        all.push(d.s.put(vk.PhysicalDeviceMutableDescriptorTypeFeaturesEXT { mutable_descriptor_type: 1 }))
+        all.push(d.s.put(vk.PhysicalDeviceDescriptorBufferFeaturesEXT { descriptor_buffer: 1 }))
+    }
+    if on[0] != 0 { all.push(d.s.put(vk.PhysicalDeviceCooperativeMatrixFeaturesKHR { cooperative_matrix: 1 })) }
+    if on[1] != 0 { all.push(d.s.put(vk.PhysicalDeviceShaderFloat8FeaturesEXT { shader_float8: 1, shader_float8_cooperative_matrix: 1 })) }
+    if border { all.push(d.s.put(vk.PhysicalDeviceCustomBorderColorFeaturesEXT { custom_border_colors: 1, custom_border_color_without_format: 1 })) }
+    if dynamic3 { all.push(d.s.put(vk.PhysicalDeviceExtendedDynamicState3FeaturesEXT { extended_dynamic_state3_color_write_mask: dynamic3_mask })) }
+    if clip_control { all.push(d.s.put(vk.PhysicalDeviceDepthClipControlFeaturesEXT { depth_clip_control: 1 })) }
+    if clip_enable { all.push(d.s.put(vk.PhysicalDeviceDepthClipEnableFeaturesEXT { depth_clip_enable: 1 })) }
+    if vertex_input { all.push(d.s.put(vk.PhysicalDeviceVertexInputDynamicStateFeaturesEXT { vertex_input_dynamic_state: 1 })) }
+    if list_restart {
+        all.push(d.s.put(vk.PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT {
+            primitive_topology_list_restart: restart.primitive_topology_list_restart, primitive_topology_patch_list_restart: restart.primitive_topology_patch_list_restart,
+        }))
+    }
+    if barycentric { all.push(d.s.put(vk.PhysicalDeviceFragmentShaderBarycentricFeaturesKHR { fragment_shader_barycentric: 1 })) }
+    if provoking { all.push(d.s.put(vk.PhysicalDeviceProvokingVertexFeaturesEXT { provoking_vertex_last: 1 })) }
+    if maintenance5 { all.push(d.s.put(vk.PhysicalDeviceMaintenance5Features { maintenance5: 1 })) }
+    if maintenance6 { all.push(d.s.put(vk.PhysicalDeviceMaintenance6Features { maintenance6: 1 })) }
+    if fault { all.push(d.s.put(vk.PhysicalDeviceFaultFeaturesEXT { device_fault: 1 })) }
+    if maintenance8 { all.push(d.s.put(vk.PhysicalDeviceMaintenance8FeaturesKHR { maintenance8: 1 })) }
+    if feedback {
+        all.push(d.s.put(vk.PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT { attachment_feedback_loop_layout: 1 }))
+        all.push(d.s.put(vk.PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT { attachment_feedback_loop_dynamic_state: 1 }))
+    }
+    if atomic_float2 {
+        all.push(d.s.put(vk.PhysicalDeviceShaderAtomicFloat2FeaturesEXT {
+            shader_buffer_float32_atomic_min_max: atomic2.shader_buffer_float32_atomic_min_max, shader_image_float32_atomic_min_max: atomic2.shader_image_float32_atomic_min_max,
+        }))
+    }
+    if workgroup_layout {
+        all.push(d.s.put(vk.PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR {
+            workgroup_memory_explicit_layout: workgroup.workgroup_memory_explicit_layout,
+            workgroup_memory_explicit_layout_scalar_block_layout: workgroup.workgroup_memory_explicit_layout_scalar_block_layout,
+            workgroup_memory_explicit_layout16_bit_access: workgroup.workgroup_memory_explicit_layout16_bit_access,
+        }))
+    }
+    if view_of_3d {
+        all.push(d.s.put(vk.PhysicalDeviceImage2DViewOf3DFeaturesEXT { image2_d_view_of3_d: view3d.image2_d_view_of3_d, sampler2_d_view_of3_d: view3d.sampler2_d_view_of3_d }))
+    }
+    if min_lod { all.push(d.s.put(vk.PhysicalDeviceImageViewMinLodFeaturesEXT { min_lod: 1 })) }
+    if clock { all.push(d.s.put(vk.PhysicalDeviceShaderClockFeaturesKHR { shader_subgroup_clock: subgroup_clock })) }
+    if derivatives {
+        let have = vk.get<vk.PhysicalDeviceComputeShaderDerivativesFeaturesKHR>(derivatives_at)
+        all.push(d.s.put(vk.PhysicalDeviceComputeShaderDerivativesFeaturesKHR {
+            compute_derivative_group_quads: have.compute_derivative_group_quads, compute_derivative_group_linear: have.compute_derivative_group_linear,
+        }))
+    }
+    if mixed_dot { all.push(d.s.put(vk.PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE { shader_mixed_float_dot_product_float16_acc_float32: 1 })) }
+    if d.is(INST_PRESENT_ID) { all.push(d.s.put(vk.PhysicalDevicePresentIdFeaturesKHR { present_id: 1 })) }
+    if d.is(INST_AMD_ANTI_LAG) { all.push(d.s.put(vk.PhysicalDeviceAntiLagFeaturesAMD { anti_lag: 1 })) }
+    if shading_rate { all.push(d.s.put(vk.PhysicalDeviceFragmentShadingRateFeaturesKHR { pipeline_fragment_shading_rate: 1 })) }
+
+    let made = d.s.room(8)
+    let result = vk.create_device(d.physical, device_chain(all), 0, made)
+    if result != vk.SUCCESS && d.names.len() > ours {
+        // NGX lists its extensions even when a part of the driver they need is missing: once more, without DLSS.
+        log_warning("Render.Vulkan", "vk_instance.cpp:937 CreateDevice", "Device creation with the DLSS extensions failed: ${device_result(result)}; retrying without DLSS")
+        DeviceCpp.dlss_off(result)
+        let first = vk.get<vk.DeviceCreateInfo>(info)
+        std.ffi.MutPtr.from_raw<vk.DeviceCreateInfo>(info).write(vk.DeviceCreateInfo { enabled_extension_count: ours.to_u32(), ..first })
+        result = vk.create_device(d.physical, info, 0, made)
+    }
+    if result != vk.SUCCESS {
+        log(LOG_CRITICAL, "Render.Vulkan", "vk_instance.cpp:950 CreateDevice", "Failed to create device: ${device_result(result)}")
+        return
+    }
+    let dev = guest.r64(made)
+    let instance = guest.r64(object + INST_INSTANCE + 16)
+    DeviceCpp.cpp_device(object, object + INST_DEVICE, instance, d.physical, dev)
+    vk.with_device(dev)
+
+    vk.get_device_queue(dev, family, 0, object + INST_GRAPHICS_QUEUE)
+    vk.get_device_queue(dev, family, if detached { 1 } else { 0 }, object + INST_PRESENT_QUEUE)
+    if readback != 0 {
+        vk.get_device_queue(dev, family, readback, object + INST_READBACK_QUEUE)
+        device_print("GPU: readback queue $readback of family $family\n")
+    }
+    if detached { device_print("ML-FG: Vulkan graphics queue 0, completion/present queue 1, family $family\n") }
+
+    let functions = d.s.put(vk.VmaVulkanFunctions {
+        get_instance_proc_addr: guest.r64(vk.TABLE + vk.AT_GET_INSTANCE_PROC_ADDR * 8), get_device_proc_addr: guest.r64(vk.TABLE + vk.AT_GET_DEVICE_PROC_ADDR * 8),
+    })
+    let vma = d.s.put(vk.VmaAllocatorCreateInfo {
+        flags: vk.VMA_BUFFER_DEVICE_ADDRESS, physical_device: d.physical, device: dev, p_vulkan_functions: functions, instance: instance, vulkan_api_version: PLATFORM_API,
+    })
+    let allocator: [u64; 1] = [0]
+    let vma_result = vk.Vma.create_allocator(vma, mut allocator[0..1])
+    guest.w64(object + INST_ALLOCATOR, allocator[0])
+    if vma_result != vk.SUCCESS { unreachable("vk_instance.cpp:1024 CreateAllocator", "Failed to initialize VMA with error ${device_result(vma_result)}") }
+    checks_open(object)
+}
+
+/// How much memory the port may use, and which heaps count.
+@overflow(wrap)
+priv fn device_memory_info(mut s: vk.Scratch, object: u64, physical: u64) needs { DeviceSys } {
+    let has_budget = guest.r8(object + INST_SUPPORTS_MEMORY_BUDGET) != 0
+    let budget_at = s.put(vk.PhysicalDeviceMemoryBudgetPropertiesEXT {})
+    let props_at = s.put(vk.PhysicalDeviceMemoryProperties2 { p_next: if has_budget { budget_at } else { 0 } })
+    vk.get_physical_device_memory_properties2(physical, props_at)
+    let budget = vk.get<vk.PhysicalDeviceMemoryBudgetPropertiesEXT>(budget_at)
+    let props = vk.get<vk.PhysicalDeviceMemoryProperties2>(props_at).memory_properties
+    let integrated = device_integrated(object)
+    let total: u64 = 0
+    let used: u64 = 0
+    let own: u64 = 0
+    let heaps: Vec<u64> = []
+    for i in 0u64..props.memory_heap_count.to_u64() {
+        let h = props.memory_heaps[i]
+        let local = h.flags & vk.MEMORY_HEAP_DEVICE_LOCAL_BIT != 0
+        if !integrated && !local { continue }
+        heaps.push(i)
+        if local { own += h.size }
+        if has_budget {
+            used += budget.heap_usage[i]
+            total += budget.heap_budget[i]
+        } else { total += h.size }
+    }
+    let heaps_at = s.put_all(heaps)
+    DeviceCpp.set_list(object + INST_VALID_HEAPS, heaps_at, heaps.len())
+    guest.w64(object + INST_TOTAL_MEMORY_BUDGET, if !integrated { total - std.num.min(total / 8, 1 << 30) } else {
+        // The system keeps at least 8 GB where it shares its memory with the GPU.
+        let left = total - used - (8 << 30) // below zero, as signed numbers, when there is less
+        if left ^ (1 << 63) > own ^ (1 << 63) { left } else { own }
+    })
+}
+
+priv fn device_format_info(mut s: vk.Scratch, object: u64, physical: u64) needs { DeviceSys } {
+    let info = s.put(vk.PhysicalDeviceImageFormatInfo2 {
+        format: vk.FORMAT_BC1_RGBA_UNORM_BLOCK, r#type: vk.IMAGE_TYPE_2D, tiling: vk.IMAGE_TILING_OPTIMAL,
+        usage: vk.IMAGE_USAGE_SAMPLED_BIT, flags: vk.IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT,
+    })
+    let out = s.put(vk.ImageFormatProperties2 {})
+    let views = vk.get_physical_device_image_format_properties2(physical, info, out) == vk.SUCCESS
+    guest.w8(object + INST_SUPPORTS_BLOCK_TEXEL_VIEW, if views { 1 } else { 0 })
+    device_info("vk_instance.cpp:1122 CollectImageFormatInfo", "Block Texel View support: ${if views { "Yes" } else { "No" }}")
+    for depth in 0u32..2 {
+        let list = s.room(256 * 24)
+        for i in 0u64..DeviceCpp.formats(depth, list, 256).to_u64() {
+            let at = list + i * 24
+            let format = guest.r32(at + 8)
+            let flags = guest.r64(at + 16)
+            if device_supports(object, format, flags) { continue }
+            let missing = device_name(NAME_FEATURES, flags & (device_format_features(object, format) ^ 0xffff_ffff_ffff_ffff))
+            let end = "is not fully supported (vk_format=${device_name(NAME_FORMAT, format.to_u64())}, missing features=$missing)"
+            if depth == 0 { log_warning("Render.Vulkan", "vk_instance.cpp:1132 CollectImageFormatInfo", "Surface format data_format=${guest.r32(at)}, number_format=${guest.r32(at + 4)} $end") }
+            else { log_warning("Render.Vulkan", "vk_instance.cpp:1142 CollectImageFormatInfo", "Depth format z_format=${guest.r32(at)}, stencil_format=${guest.r32(at + 4)} $end") }
+        }
+    }
+}
+
+/// The debugging tools that are attached. AMD's driver has trouble with it beside Reshade, Intel's crashes.
+priv fn device_tools(mut s: vk.Scratch, object: u64, physical: u64) needs { DeviceSys } {
+    let driver = guest.r32(object + INST_DRIVER_ID)
+    if driver == vk.DRIVER_ID_AMD_PROPRIETARY || driver == vk.DRIVER_ID_INTEL_PROPRIETARY_WINDOWS { return }
+    let all = device_ask(mut s, ASK_TOOLS, physical)
+    if all.result != vk.SUCCESS {
+        log_error("Render.Vulkan", "vk_instance.cpp:1157 CollectToolingInfo", "Could not get Vulkan tool properties: ${device_result(all.result)}")
+        return
+    }
+    for i in 0..all.n {
+        device_info("vk_instance.cpp:1162 CollectToolingInfo", "Attached debugging tool: ${guest.text(all.at + i * std.mem.size_of<vk.PhysicalDeviceToolProperties>() + 16)}")
+    }
+}
+
+/// Before C++ ends the device and the instance.
+pub fn device_close(object: u64) needs { vk.Sys } {
+    vk.Vma.destroy_allocator(guest.r64(object + INST_ALLOCATOR))
+    guest.Kernel.free(guest.r64(object + INST_PROFILER_CONTEXT))
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_device_list")
+pub fn device_list_c(object: u64) { provide { std.Unsafe } { provide { DeviceOs } { device_list(object) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_device_open")
+pub fn device_open_c(object: u64, window: u32, index: i32) { provide { std.Unsafe } { provide { DeviceOs } { device_open(object, window, index) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_device_close")
+pub fn device_close_c(object: u64) { provide { std.Unsafe } { provide { vk.Os } { device_close(object) } } }

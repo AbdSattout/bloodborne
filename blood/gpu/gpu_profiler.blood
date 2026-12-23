@@ -1,0 +1,181 @@
+/// BB_GPU_PROFILE=1: GPU time by render pass, dispatch and upscaler run (the C++ original: vk_gpu_profiler.cpp).
+/// A timestamp stands where each starts; the time to the next one goes to its label. Read four frames later, printed
+/// every 5 s. The labels' names stay with C++, whose callers make them.
+namespace gpu
+
+const PROF_OBJECT: u64 = V_SCHEDULER + 0x300
+const PROF_OWN: u64 = V_SCHEDULER + 0x308 // the labels of each timestamp, then the totals
+const PROF_LABELS: u64 = V_SCHEDULER + 0x310 // how many totals there are
+
+const PROF_SLICES: u64 = 4
+const PROF_QUERIES: u64 = 4096
+/// A total: its label, nanoseconds (f64), segments.
+const PROF_TOTAL_BYTES: u64 = 24
+const PROF_TOTALS_AT: u64 = PROF_SLICES * PROF_QUERIES * 8
+const PROF_STAMPS_AT: u64 = PROF_TOTALS_AT + PROF_QUERIES * PROF_SLICES * PROF_TOTAL_BYTES
+/// The handle in the pool's vk::UniqueHandle, after its deleter.
+const PROF_POOL_HANDLE: u64 = PROF_POOL + 24
+
+@target(os: "windows")
+pub shareable extern service ProfCpp {
+    fn new(instance: u64, s: u64) -> u64 = "bb_prof_new";
+    fn head(period: f64) = "bb_prof_head";
+    fn sum(ms: f64, frames: u64, labels: u64) = "bb_prof_sum";
+    fn line(p: u64, key: u64, ms: f64, each: f64) = "bb_prof_line";
+}
+pub bundle ProfOs = { SchedOs, ProfCpp }
+pub bundle ProfSys = { ProfOs, std.Unsafe }
+
+/// The profiler if BB_GPU_PROFILE=1 asks for it, once; else 0.
+pub fn prof_init(instance: u64, s: u64) -> u64 needs { ProfSys } {
+    if sched_setting(b"BB_GPU_PROFILE\0") != 0x131 || guest.r64(PROF_OBJECT) != 0 { return guest.r64(PROF_OBJECT) }
+    let p = ProfCpp.new(instance, s) // its members, no query pool yet
+    let dev = guest.r64(p + PROF_DEVICE)
+    let q = vk.Scratch.new(2048)
+    let info = q.put(vk.QueryPoolCreateInfo { query_type: vk.QUERY_TYPE_TIMESTAMP, query_count: (PROF_SLICES * PROF_QUERIES).to_u32() })
+    let result = vk.create_query_pool(dev, info, 0, p + PROF_POOL_HANDLE)
+    if result != vk.SUCCESS { assert_failed("vk_common.h:68 Check", "Failed to create timestamp query pool: vk::Result=${device_result(result)}") }
+    vk.reset_query_pool(dev, guest.r64(p + PROF_POOL_HANDLE), 0, (PROF_SLICES * PROF_QUERIES).to_u32())
+    let props = q.room(824)
+    vk.get_physical_device_properties(guest.r64(instance + INST_PHYSICAL_DEVICE), props)
+    let period = vk.get<vk.PhysicalDeviceProperties>(props).limits.timestamp_period.to_f64()
+    std.ffi.MutPtr.from_raw<f64>(p + PROF_PERIOD_NS).write(period)
+    device_done(mut q)
+    let own = guest.Kernel.calloc(1, PROF_STAMPS_AT + PROF_QUERIES * 8)
+    if own == 0 { guest.halt("cannot allocate the GPU profile") }
+    guest.w64(PROF_OWN, own)
+    ProfCpp.head(period)
+    guest.w64(PROF_OBJECT, p)
+    p
+}
+
+/// At a submission of the scheduler it records into: until the next one's first timestamp the GPU mostly waits.
+@inline priv fn prof_submission(s: u64) needs { SchedSys } {
+    let p = guest.r64(PROF_OBJECT)
+    if p != 0 && guest.r64(p + PROF_SCHEDULER) == s { SchedCpp.between(p) }
+}
+
+priv fn prof_stamp(p: u64, query: u64) needs { SchedSys } {
+    // Outside of render passes: AMD's driver on Linux crashed inside some.
+    let s = guest.r64(p + PROF_SCHEDULER)
+    sched_end_rendering(s)
+    let c = sched_command(s, SCHED_CMD_TIMESTAMP, 32)
+    guest.w64(c + 16, guest.r64(p + PROF_POOL_HANDLE))
+    guest.w32(c + 24, query.to_u32())
+    sched_made(s, c)
+}
+
+/// Starts a segment of `key`.
+pub fn prof_write(p: u64, key: u64) needs { SchedSys } {
+    let slice = guest.r32(p + PROF_SLICE).to_u64()
+    let used = guest.r32(p + PROF_USED + slice * 4).to_u64()
+    if used + 1 >= PROF_QUERIES { return } // full: the rest of the frame goes to the last label
+    let query = slice * PROF_QUERIES + used
+    guest.w32(p + PROF_USED + slice * 4, used.to_u32() + 1)
+    guest.w64(guest.r64(PROF_OWN) + query * 8, key)
+    guest.w64(p + PROF_CURRENT, key)
+    prof_stamp(p, query)
+}
+
+/// At the display pass: closes this frame, reads the one of four frames ago.
+pub fn prof_frame(p: u64) needs { ProfSys } {
+    let slice = guest.r32(p + PROF_SLICE).to_u64()
+    let used = guest.r32(p + PROF_USED + slice * 4).to_u64()
+    if used > 0 && used < PROF_QUERIES {
+        guest.w32(p + PROF_USED + slice * 4, used.to_u32() + 1)
+        prof_stamp(p, slice * PROF_QUERIES + used)
+        guest.w8(p + PROF_PENDING + slice, 1)
+    }
+    slice = (slice + 1) % PROF_SLICES
+    guest.w32(p + PROF_SLICE, slice.to_u32())
+    let old = guest.r32(p + PROF_USED + slice * 4)
+    if guest.r8(p + PROF_PENDING + slice) != 0 { prof_collect(p, slice, old.to_u64()) }
+    if old != 0 { vk.reset_query_pool(guest.r64(p + PROF_DEVICE), guest.r64(p + PROF_POOL_HANDLE), (slice * PROF_QUERIES).to_u32(), old) }
+    guest.w32(p + PROF_USED + slice * 4, 0)
+    guest.w8(p + PROF_PENDING + slice, 0)
+    prof_print(p)
+}
+
+@overflow(wrap) priv fn prof_collect(p: u64, slice: u64, count: u64) needs { ProfSys } {
+    let own = guest.r64(PROF_OWN)
+    let stamps = own + PROF_STAMPS_AT
+    // Complete by now, unless the GPU is four frames behind: then this waits.
+    let result = vk.get_query_pool_results(guest.r64(p + PROF_DEVICE), guest.r64(p + PROF_POOL_HANDLE), (slice * PROF_QUERIES).to_u32(), count.to_u32(), count * 8, stamps, 8, vk.QUERY_RESULT_64_BIT | vk.QUERY_RESULT_WAIT_BIT)
+    if result != vk.SUCCESS { return }
+    let period = std.ffi.Ptr.from_raw<f64>(p + PROF_PERIOD_NS).read()
+    let i: u64 = 0
+    while i + 1 < count {
+        let ms = (guest.r64(stamps + i * 8 + 8) - guest.r64(stamps + i * 8)).to_f64() * period / 1e6
+        let key = guest.r64(own + (slice * PROF_QUERIES + i) * 8)
+        let total = prof_total(own, key)
+        prof_put(total + 8, prof_get(total + 8) + ms)
+        guest.w64(total + 16, guest.r64(total + 16) + 1)
+        i += 1
+    }
+    guest.w64(p + PROF_FRAMES, guest.r64(p + PROF_FRAMES) + 1)
+}
+@inline priv fn prof_get(at: u64) -> f64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<f64>(at).read() }
+@inline priv fn prof_put(at: u64, v: f64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<f64>(at).write(v) }
+
+/// A label's total; a few dozen labels, looked for in turn. The last place takes what has none of its own.
+priv fn prof_total(own: u64, key: u64) -> u64 needs { std.Unsafe } {
+    let n = guest.r64(PROF_LABELS)
+    let i: u64 = 0
+    while i < n && guest.r64(own + PROF_TOTALS_AT + i * PROF_TOTAL_BYTES) != key { i += 1 }
+    let at = own + PROF_TOTALS_AT + std.num.min(i, PROF_SLICES * PROF_QUERIES - 1) * PROF_TOTAL_BYTES
+    if i == n && n < PROF_SLICES * PROF_QUERIES {
+        guest.w64(at, key)
+        prof_put(at + 8, 0.0)
+        guest.w64(at + 16, 0)
+        guest.w64(PROF_LABELS, n + 1)
+    }
+    at
+}
+
+priv fn prof_print(p: u64) needs { ProfSys } {
+    let now = sched_now()
+    let frames = guest.r64(p + PROF_FRAMES)
+    if now - guest.r64(p + PROF_WINDOW) < 5_000_000_000 || frames == 0 { return }
+    guest.w64(p + PROF_WINDOW, now)
+    let own = guest.r64(PROF_OWN)
+    let n = guest.r64(PROF_LABELS)
+    let sum: f64 = 0.0
+    for i in 0..n { sum += prof_get(own + PROF_TOTALS_AT + i * PROF_TOTAL_BYTES + 8) }
+    ProfCpp.sum(sum / frames.to_f64(), frames, n)
+    for _ in 0..std.num.min(n, 30) {
+        // The largest that is left.
+        let best: u64 = 0
+        for i in 0..n {
+            let at = own + PROF_TOTALS_AT + i * PROF_TOTAL_BYTES
+            if guest.r64(at + 16) != 0 && (best == 0 || prof_get(at + 8) > prof_get(best + 8)) { best = at }
+        }
+        ProfCpp.line(p, guest.r64(best), prof_get(best + 8) / frames.to_f64(), guest.r64(best + 16).to_f64() / frames.to_f64())
+        guest.w64(best + 16, 0)
+    }
+    guest.w64(PROF_LABELS, 0)
+    guest.w64(p + PROF_FRAMES, 0)
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_prof_init")
+pub fn prof_init_c(instance: u64, s: u64) -> u64 { provide { std.Unsafe } { provide { ProfOs } { prof_init(instance, s) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_prof_write")
+pub fn prof_write_c(p: u64, key: u64) { provide { std.Unsafe } { provide { ProfOs } { prof_write(p, key) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_prof_frame")
+pub fn prof_frame_c(p: u64) { provide { std.Unsafe } { provide { ProfOs } { prof_frame(p) } } }
+
+@target(os: "windows")
+pub shareable extern service ProfOwn {
+    @c_symbol("bb_gpu_prof_init") fn prof_init() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_prof_write") fn prof_write() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_prof_frame") fn prof_frame() -> std.ffi.CFn<u64>;
+}
+pub fn prof_ports() -> Vec<guest.Port> needs { ProfOwn } {
+    [
+        guest.Port { name: "gpu_prof_init", at: ProfOwn.prof_init().raw() }
+        guest.Port { name: "gpu_prof_write", at: ProfOwn.prof_write().raw() }
+        guest.Port { name: "gpu_prof_frame", at: ProfOwn.prof_frame().raw() }
+    ]
+}
