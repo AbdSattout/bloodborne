@@ -171,8 +171,8 @@ password goes in clear text: do not log requests.
 | Boost, fmt, nlohmann, magic_enum | everywhere | not needed |
 
 Blood's own `tls` speaks TLS 1.3 only and `http` stands on it; what the community server speaks is not known here, and
-WinHTTP takes both. What WinHTTP cannot do is `BB_HOST_ROUTES` (connect to another address, keep the name): a small
-`CONNECT` proxy on 127.0.0.1 inside the game, only when this is set, gives the same.
+WinHTTP takes both. `BB_HOST_ROUTES` (connect to another address, keep the name) is an option of its requests
+(`WINHTTP_OPTION_RESOLUTION_HOSTNAME`, from Windows 10 21H1).
 
 `std.sys.Net` needs effects that callbacks and game threads do not have; use `net/sock.blood`.
 

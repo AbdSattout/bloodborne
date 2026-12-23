@@ -1,0 +1,557 @@
+/// The game's HTTP library: the same calls to both sides, against web servers of this program. Equal must be every
+/// result and answer, what goes over the wire, and the log.
+namespace net_tests
+
+const HTTP_CALLS: [str; 27] = [
+    "http_init", "http_term", "http_create_template", "http_delete_template", "http_create_connection", "http_delete_connection",
+    "http_create_request", "http_delete_request", "http_send", "http_read", "http_status", "http_length", "http_all_headers",
+    "http_add_header", "http_set_length", "http_set_nonblock", "http_set_connect_timeout", "https_enable", "https_disable",
+    "http_create_epoll", "http_destroy_epoll", "http_set_epoll", "http_unset_epoll", "http_wait", "http_abort_wait", "ssl_init", "ssl_term",
+]
+
+/// One of the two libraries, and what it did in this case.
+priv struct HttpSide { at: Vec<u64>, said: str, room: u64, ours: bool }
+/// In a side's room: outputs, then what is sent, then what is read.
+const HTTP_ROOM: u64 = 0x100_0000
+const HTTP_ROOM_BODY: u64 = 0x1000
+const HTTP_ROOM_READ: u64 = 0x80_0000
+
+priv fn http_side(t: Test, ours: bool, room: u64) -> HttpSide needs { Os, std.Unsafe } {
+    let o = net.http_calls()
+    let at: Vec<u64> = []
+    for i in 0..HTTP_CALLS.len() { at.push(if ours { o[i] } else { t.original("ref_${HTTP_CALLS[i]}") }) }
+    HttpSide { at: move at, said: "", room: room, ours: ours }
+}
+priv fn HttpSide.call(mut s: HttpSide, name: str, a: u64, b: u64, c: u64, d: u64) -> u64 needs { Os, std.Unsafe } {
+    let i: u64 = 0
+    while HTTP_CALLS[i] != name { i += 1 }
+    let r = Ref.call(s.at[i], a, b, c, d, 0) & 0xffff_ffff
+    s.said.push("$name = ${net.http_hex(r)}\n")
+    r
+}
+priv fn HttpSide.note(mut s: HttpSide, what: str) { s.said.push("$what\n") }
+priv fn HttpSide.out(s: HttpSide, i: u64) -> u64 { s.room + i * 8 }
+
+pub struct HttpAsk { pub method: u64 = 0, pub path: str, pub headers: str = "", pub body: Vec<u8> = [], pub piece: u64 = 0x1000 }
+
+/// A request from start to end. `headers` are lines.
+priv fn HttpSide.ask(mut s: HttpSide, connection: u64, q: HttpAsk) needs { Os, std.Unsafe } {
+    let id = s.call("http_create_request", connection, q.method, guest.cstr(q.path), q.body.len())
+    for line in q.headers.split("\n") { if line != "" {
+        let at = line.find(": ") ?? 0
+        let _ = s.call("http_add_header", id, guest.cstr(line[0..at]), guest.cstr(line[at + 2..line.len()]), 1)
+    } }
+    guest.put_bytes(s.room + HTTP_ROOM_BODY, q.body)
+    let _ = s.call("http_send", id, if q.body.is_empty() { 0 } else { s.room + HTTP_ROOM_BODY }, q.body.len(), 0)
+    s.answer(id, q.piece)
+    let _ = s.call("http_delete_request", id, 0, 0, 0)
+}
+priv fn HttpSide.answer(mut s: HttpSide, id: u64, piece: u64) needs { Os, std.Unsafe } {
+    for i in 0u64..8 { guest.w64(s.out(i), 0x5555_5555_5555_5555) }
+    let _ = s.call("http_status", id, s.out(0), 0, 0)
+    let _ = s.call("http_length", id, s.out(1), s.out(2), 0)
+    let _ = s.call("http_all_headers", id, s.out(3), s.out(4), 0)
+    s.note("status ${guest.r32(s.out(0))}, result ${net.http_hex(guest.r32(s.out(1)).to_u64())}, length ${guest.r64(s.out(2))}, head ${guest.r64(s.out(4))}")
+    if guest.r64(s.out(4)) != 0 && guest.r64(s.out(3)) != 0x5555_5555_5555_5555 { s.note(sorted(guest.text(guest.r64(s.out(3))))) }
+    let all: Vec<u8> = []
+    loop {
+        let n = s.call("http_read", id, s.room + HTTP_ROOM_READ, piece, 0)
+        if n == 0 || n > piece { break }
+        all.push_bytes(guest.bytes(s.room + HTTP_ROOM_READ, n))
+    }
+    s.note("${all.len()} bytes, ${std.hash.crc32(all)}: ${std.text.from_utf8_lossy(all[0..std.num.min(all.len(), 100)])}")
+}
+
+/// The lines in order of the alphabet.
+priv fn sorted(text: str) -> str {
+    let lines = text.split("\n")
+    lines.sort()
+    std.text.join(lines, "\n")
+}
+
+/// A request over the wire. The order of its headers does not matter; two are only from one of the clients, and the
+/// original said the type of a body twice.
+priv fn wire(b: [u8]) -> str {
+    let end = std.bytes.find(b, 0, b.len(), b"\r\n\r\n")
+    let lines = std.text.from_utf8_lossy(b[0..end]).split("\r\n")
+    let first = lines[0].clone()
+    let rest: Vec<str> = []
+    for l in lines[1..lines.len()] { if !l.starts_with("Connection: ") && !l.starts_with("Expect: ") { rest.push(l.clone()) } }
+    rest.sort()
+    let i: u64 = 1
+    while i < rest.len() { if rest[i] == rest[i - 1] && rest[i].starts_with("Content-Type: ") { let _ = rest.remove(i) catch { _ => break } } else { i += 1 } }
+    let body = b[std.num.min(end + 4, b.len())..b.len()]
+    "$first | ${std.text.join(rest, " | ")} | ${body.len()} bytes, ${std.hash.crc32(body)}"
+}
+
+/// What both sides did, for `http_both`.
+priv struct HttpDone { said: str, log: str, asked: Vec<Vec<u8>> }
+
+priv fn http_compare(mut t: Test, what: str, a: HttpDone, b: HttpDone) needs { Os, std.Unsafe } {
+    lines_same(mut t, "$what", a.said, b.said)
+    t.same("$what: requests", a.asked.len(), b.asked.len())
+    for i in 0..std.num.min(a.asked.len(), b.asked.len()) { t.same_text("$what: request $i", wire(a.asked[i]), wire(b.asked[i])) }
+    // WinHTTP does not say whether TLS or the connection itself was refused.
+    if what != "no TLS there" { lines_same(mut t, "$what: log", sorted(a.log), sorted(b.log)) }
+}
+/// Line by line, so that one that differs can be found.
+priv fn lines_same(mut t: Test, what: str, a: str, b: str) needs { Os, std.Unsafe } {
+    let x = a.split("\n")
+    let y = b.split("\n")
+    for i in 0..std.num.max(x.len(), y.len()) {
+        let ours = if i < x.len() { x[i].clone() } else { "(no line)" }
+        let theirs = if i < y.len() { y[i].clone() } else { "(no line)" }
+        t.same_text(what, ours, theirs)
+        if ours != theirs { return }
+    }
+}
+
+/// Requests on one connection with a server that gives these answers. `scheme_host` is before the port.
+priv fn http_case(mut t: Test, what: str, replies: [Reply], asks: [HttpAsk]) needs { Os, std.Unsafe } { http_case_at(mut t, what, "http://127.0.0.1", replies, asks) }
+priv fn http_case_at(mut t: Test, what: str, scheme_host: str, replies: [Reply], asks: [HttpAsk]) needs { Os, std.Unsafe } { http_both(mut t, what, scheme_host, replies, asks, false) }
+/// One of the cases of `http_do`.
+priv fn http_run(mut t: Test, what: str, replies: [Reply], asks: [HttpAsk]) needs { Os, std.Unsafe } { http_both(mut t, what, "http://127.0.0.1", replies, asks, true) }
+
+priv fn http_both(mut t: Test, what: str, scheme_host: str, replies: [Reply], asks: [HttpAsk], own: bool) needs { Os, std.Unsafe } {
+    let room = guest.Kernel.calloc(1, HTTP_ROOM)
+    let done: Vec<HttpDone> = []
+    if guest.env("NET_TESTS_SAY") is .Some(_) { guest.say(what) }
+    for ours in [true, false] {
+        let server = web(replies)
+        let s = http_side(t, ours, room)
+        let l = log_catch()
+        let url = "$scheme_host:${server.port}/base?of=it"
+        if own { http_do(mut s, what, url, asks) } else {
+            let (context, template, connection) = s.start(url)
+            for q in asks { s.ask(connection, q) }
+            let _ = s.call("http_delete_connection", connection, 0, 0, 0)
+            let _ = s.call("http_delete_template", template, 0, 0, 0)
+            let _ = s.call("http_term", context, 0, 0, 0)
+        }
+        let log = log_caught(l)
+        let port = std.bytes.of_str("${server.port}")
+        let asked = server.end()
+        let clean: Vec<Vec<u8>> = []
+        for a in asked { clean.push(replaced(a, port, b"PORT")) }
+        done.push(HttpDone { said: http_no_port(s.said, port), log: http_no_port(log, port), asked: move clean })
+    }
+    http_compare(mut t, what, done[0], done[1])
+    guest.Kernel.free(room)
+}
+priv fn HttpSide.start(mut s: HttpSide, url: str) -> (u64, u64, u64) needs { Os, std.Unsafe } {
+    let context = s.call("http_init", 1, 2, 0x1_0000, 0)
+    let template = s.call("http_create_template", context, guest.cstr("app/1.0"), 2, 1)
+    (context, template, s.call("http_create_connection", template, guest.cstr(url), 1, 0))
+}
+priv fn http_no_port(text: str, port: [u8]) -> str { std.text.from_utf8_lossy(replaced(std.bytes.of_str(text), port, b"PORT")) }
+
+priv fn reply(text: str) -> Reply { Reply { bytes: std.bytes.of_str(text) } }
+priv fn ok(body: str) -> Reply { reply("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\n\r\n$body") }
+priv fn get(path: str) -> HttpAsk { HttpAsk { path: path.clone() } }
+
+const HTTP_OVERRIDES_FILE: str = "\u{feff}{\"_note\": \"no entry\", \"one.test\": \"http://127.0.0.1\", \"https://one.test:8443\": \"https://exact.test:1\", \"two.test\": \"https://two.other\", \"two.test:81\": \"by.port\", \"three.test\": \"http://three.other\", \"three.test\": \"ftp://last.other: 8080/x\", \"*.many.test\": \"HTTP://127.0.0.1\", \"number.test\": 5, \"empty.test\": \"\", \"port.test\": \"http://h:99999\"}"
+
+pub fn http(mut t: Test) needs { Os, std.Unsafe } {
+    let set = t.original("ref_set_env")
+    for pair in [("BB_ONLINE", "1"), ("SHADPS4_HTTP_HOST_OVERRIDES_JSON", "http-overrides.json"), ("BB_SERVER_INFO_URL", "http://127.0.0.1:1/ss.info"), ("BB_HOST_ROUTES", "routed.test=127.0.0.1,routed.test=1.1.1.1,=x,y=,b.test=127.0.0.1")] {
+        let _ = Ref.call(set, guest.cstr(pair.0), guest.cstr(pair.1), 0, 0, 0)
+    }
+    let file = guest.wide("http-overrides.json")
+    let h = net.HttpWin.open_file(file, 0x4000_0000, 0, 0, 2, 0x80, 0)
+    let text = std.bytes.of_str(HTTP_OVERRIDES_FILE)
+    let n: u32 = 0
+    let _ = guest.Kernel.write_file(h, text, text.len().to_u32(), mut n, 0)
+    let _ = guest.Kernel.close(h)
+    http_objects(mut t)
+    http_addresses(mut t)
+    http_answers(mut t)
+    http_zipped(mut t)
+    http_redirects(mut t)
+    http_paths(mut t)
+    http_places(mut t)
+    http_online(t, false)
+    http_case(mut t, "offline", [], [get("/x")])
+}
+priv fn http_online(t: Test, on: bool) needs { Os, std.Unsafe } { let _ = Ref.call(t.original("ref_set_env"), guest.cstr("BB_ONLINE"), guest.cstr(if on { "1" } else { "0" }), 0, 0, 0) }
+
+/// An answer that ends its connection.
+priv fn last(text: str) -> Reply { Reply { bytes: std.bytes.of_str(text), end: true } }
+priv fn with_body(head: str, body: [u8]) -> Reply {
+    let b = std.bytes.of_str("HTTP/1.1 200 OK\r\n$head\r\nContent-Length: ${body.len()}\r\n\r\n")
+    b.push_bytes(body)
+    Reply { bytes: move b }
+}
+priv fn moved(status: u32, to: str) -> Reply { reply("HTTP/1.1 $status There\r\nLocation: $to\r\nContent-Length: 4\r\n\r\ngone") }
+priv fn repeated(text: str, n: u64) -> str {
+    let s = ""
+    for _ in 0..n { s.push(text) }
+    s
+}
+priv fn gzipped(text: str) -> Vec<u8> {
+    let b: Vec<u8> = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]
+    let d = std.bytes.of_str(text)
+    b.push_bytes(std.compress.deflate.deflate(d))
+    b.push_u32_le(std.hash.crc32(d))
+    b.push_u32_le(d.len().to_u32())
+    b
+}
+
+priv fn http_answers(mut t: Test) needs { Os, std.Unsafe } {
+    http_case(mut t, "plain", [ok("hello"), ok(""), ok("three")], [get("/a"), get(""), HttpAsk { path: "http://elsewhere.test/b?c=d e&f", piece: 2 }])
+    http_case(mut t, "body", [ok("1"), ok("2"), ok("3"), ok("4"), ok("5"), ok("6")], [
+        HttpAsk { method: 1, path: "/post", body: std.bytes.of_str("some text") }
+        HttpAsk { method: 1, path: "/post", headers: "Content-Type: application/json\nX-One: 1\nX-One: 2", body: std.bytes.of_str("{}") }
+        HttpAsk { method: 4, path: "/put", headers: "Content-Type: a/b", body: std.bytes.of_str("{}") }
+        HttpAsk { method: 5, path: "/delete", body: std.bytes.of_str("{}") }
+        HttpAsk { method: 8, path: "/patch", headers: "Content-Type: a/b", body: std.bytes.of_str("{}") }
+        HttpAsk { method: 1, path: "/large", body: std.bytes.of_str(repeated("0123456789", 50_000)) }
+    ])
+    http_case(mut t, "no body", [ok("1"), ok("2"), ok("3"), ok("4"), ok("5")], [
+        HttpAsk { method: 1, path: "/post" }
+        HttpAsk { method: 1, path: "/post", headers: "Content-Type: application/json" }
+        HttpAsk { method: 4, path: "/put" }
+        HttpAsk { method: 5, path: "/delete" }
+        HttpAsk { method: 8, path: "/patch" }
+    ])
+    http_case(mut t, "other methods", [ok("1"), reply("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"), ok("3"), ok("4")], [
+        HttpAsk { path: "/get", body: std.bytes.of_str("ignored") }
+        HttpAsk { method: 2, path: "/head" }
+        HttpAsk { method: 6, path: "/trace" }
+        HttpAsk { method: 0xffff_ffe0, path: "/negative" }
+    ])
+    http_case(mut t, "headers", [ok("1"), ok("2"), ok("3"), ok("4"), ok("5"), ok("6")], [
+        HttpAsk { path: "/1", headers: "User-Agent: me\nAccept: text/html\nAccept-Encoding: identity\nHost: other.test" }
+        HttpAsk { path: "/2", headers: "X-Name: caf\u{e9} \u{4e2d}\nx-name: b\nX-NAME: c\nEmpty: " }
+        HttpAsk { path: "/3", headers: "Authorization: Bearer secret\nCookie: a=b\nProxy-Authorization: x" }
+        HttpAsk { path: "/4", headers: "Range: bytes=0-1\nIf-None-Match: \"x\"" }
+    ])
+    http_bad_headers(mut t)
+    http_case(mut t, "statuses", [
+        reply("HTTP/1.1 204 No Content\r\nX: 1\r\n\r\n"), reply("HTTP/1.1 304 Not Modified\r\nContent-Length: 10\r\n\r\n"), reply("HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nno")
+        reply("HTTP/1.1 500 Oops\r\nContent-Length: 2\r\n\r\nno"), reply("HTTP/1.1 418\r\nContent-Length: 2\r\n\r\nno"), reply("HTTP/1.1 401 U\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\n\r\n")
+        reply("HTTP/1.1 407 P\r\nProxy-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\n\r\n"), last("HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n10"), reply("HTTP/1.1 999 Z\r\nContent-Length: 0\r\n\r\n")
+    ], [get("/1"), get("/2"), get("/3"), get("/4"), get("/5"), get("/6"), get("/7"), get("/8"), get("/9")])
+    http_case(mut t, "lengths", [
+        last("HTTP/1.1 200 OK\r\n\r\nuntil the end"), reply("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;x=y\r\n world\r\n0\r\n\r\n")
+        Reply { bytes: std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 20\r\nSet-Cookie: a=b\r\nSet-Cookie: c=d\r\n\r\n01234567890123456789"), part: 7 }
+        reply("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx"), ok(repeated("abcdefghij", 60_000))
+    ], [get("/1"), get("/2"), get("/3"), get("/4"), HttpAsk { path: "/5", piece: 0x1_0000 }])
+    http_case(mut t, "strange headers", [
+        reply("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nX-Empty:\r\nX-Space:   a  b  \r\nX-Text: caf\u{e9} \u{4e2d}\r\nX-Percent: a%20b\r\nX-Colon: a:b\r\n\r\nx")
+        reply("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nSet-Cookie: a=b\r\nSet-Cookie: a=b\r\nx-lower: 1\r\nX-Text: \u{0416}\r\n\r\nx")
+        reply("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nX-Long: ${repeated("x", 7000)}\r\n\r\nx")
+    ], [get("/1"), get("/2"), get("/3")])
+    // A new connection each time: what is after these is of no use.
+    for x in [
+        ("short", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"), ("half a chunk", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel"),
+        ("no last chunk", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"), ("bad chunk", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n"),
+        ("garbage", "what?\r\n\r\n"), ("nothing", ""), ("half a head", "HTTP/1.1 200 OK\r\nContent-Le"),
+        ("bad length", "HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\nabc"), ("two lengths", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nabc"),
+        ("negative length", "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\nabc"), ("huge length", "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999\r\n\r\nabc"),
+        ("HTTP/2", "HTTP/2 200 OK\r\nContent-Length: 1\r\n\r\na"), ("bad status", "HTTP/1.1 20 OK\r\nContent-Length: 1\r\n\r\na"), ("many headers", "HTTP/1.1 200 OK\r\n${repeated("A: b\r\n", 120)}\r\n"),
+        ("long header", "HTTP/1.1 200 OK\r\nX: ${repeated("x", 9000)}\r\n\r\n"), ("no colon", "HTTP/1.1 200 OK\r\nabc\r\nX: 1\r\n\r\nb"),
+    ] { http_case(mut t, x.0, [last(x.1), last(x.1), last(x.1)], [get("/1")]) }
+}
+
+/// The original finds them too, but only after it has waited two minutes for an answer to what it did not send.
+priv fn http_bad_headers(mut t: Test) needs { Os, std.Unsafe } {
+    let room = guest.Kernel.calloc(1, HTTP_ROOM)
+    for h in ["Bad Name: x", "Bad(: x", "X: line\r\nbreak", "X:  space", "X: end ", "X: \u{7f}"] {
+        let server = web([])
+        let s = http_side(t, true, room)
+        let l = log_catch()
+        let (context, _, connection) = s.start("http://127.0.0.1:${server.port}/")
+        s.ask(connection, HttpAsk { path: "/", headers: h.clone() })
+        let _ = s.call("http_term", context, 0, 0, 0)
+        t.same("bad header '$h'", if log_caught(l).contains("error=26 (Invalid headers)") { 1 } else { 0 }, 1)
+        t.same("bad header '$h': requests", server.end().len(), 0)
+        // So that the ids of both sides stay the same.
+        let theirs = http_side(t, false, room)
+        http_online(t, false)
+        let l2 = log_catch()
+        let (c, _, connection) = theirs.start("http://127.0.0.1:1/")
+        theirs.ask(connection, HttpAsk { path: "/", headers: h.clone() })
+        let _ = theirs.call("http_term", c, 0, 0, 0)
+        let _ = log_caught(l2)
+        http_online(t, true)
+    }
+    guest.Kernel.free(room)
+}
+
+priv fn http_zipped(mut t: Test) needs { Os, std.Unsafe } {
+    let zip = "Content-Encoding: gzip"
+    let good = gzipped(repeated("Bloodborne ", 1000))
+    let after = good.clone()
+    after.push_str("more")
+    let named: Vec<u8> = [0x1f, 0x8b, 8, 8 + 16 + 4, 0, 0, 0, 0, 0, 255, 2, 0, 9, 9, 'n', 0, 'r', 0]
+    named.push_bytes(good[10..good.len()])
+    let sum = good.clone()
+    sum[good.len() - 6] = sum[good.len() - 6] ^ 1
+    let size = good.clone()
+    size[good.len() - 1] = 1
+    let inside = good.clone()
+    inside[14] = inside[14] ^ 0x55
+    http_case(mut t, "gzip", [
+        with_body(zip, good), with_body("Content-Encoding: GZIP", good), with_body(zip, after), with_body(zip, named), with_body(zip, sum), with_body(zip, size), with_body(zip, inside)
+        with_body(zip, good[0..good.len() - 9]), with_body(zip, good[0..5]), with_body(zip, []), with_body(zip, b"not at all, this is text"), with_body(zip, gzipped(""))
+        with_body("Content-Encoding: deflate", good), with_body("Content-Encoding: br", b"abc"), with_body("X: y", good)
+    ], [get("/0"), get("/1"), get("/2"), get("/3"), get("/4"), get("/5"), get("/6"), get("/7"), get("/8"), get("/9"), get("/10"), get("/11"), get("/12"), get("/13"), get("/14")])
+}
+
+priv fn http_redirects(mut t: Test) needs { Os, std.Unsafe } {
+    http_case(mut t, "301 is kept", [moved(301, "/new"), ok("1"), ok("2"), ok("3")], [get("/old"), get("/old"), get("/other")])
+    for status in [300u32, 301, 302, 303, 304, 305, 307, 308] {
+        http_case(mut t, "$status", [moved(status, "/new?a=b c"), ok("1"), ok("2"), ok("3"), ok("4"), ok("5"), ok("6")], [
+            get("/old"), HttpAsk { method: 1, path: "/post", headers: "Content-Type: a/b", body: std.bytes.of_str("text") }
+        ])
+        let sent = HttpAsk { method: 4, path: "/put", headers: "Content-Type: a/b\nX: 1", body: std.bytes.of_str("text") }
+        http_case(mut t, "$status after PUT", [moved(status, "http://127.0.0.1:@PORT@/new"), ok("1"), ok("2")], [sent])
+        http_case(mut t, "$status after POST", [moved(status, "/new"), ok("1"), ok("2")], [HttpAsk { method: 1, path: "/post", headers: "Content-Type: a/b", body: std.bytes.of_str("text") }])
+    }
+    http_case(mut t, "303 after HEAD", [reply("HTTP/1.1 303 X\r\nLocation: /new\r\n\r\n"), reply("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")], [HttpAsk { method: 2, path: "/head" }])
+    http_case(mut t, "round and round", [moved(302, "/1"), moved(302, "/2"), moved(302, "/3"), moved(302, "/4"), moved(302, "/5"), moved(302, "/6"), ok("7")], [get("/0")])
+    http_case(mut t, "round and round for ever", [moved(301, "/1"), moved(301, "/0")], [get("/0")])
+    http_case(mut t, "another host", [moved(302, "http://localhost:@PORT@/new"), ok("1")], [HttpAsk { path: "/old", headers: "Host: 127.0.0.1" }])
+    for to in ["", "relative", "//host/x", "ftp://127.0.0.1/", "http://", "http:///x", "http://127.0.0.1:0/", "http://127.0.0.1:x/", "http://127.0.0.1:65536/", "/%41?b=%41+c", "HTTP://127.0.0.1:@PORT@"] {
+        http_case(mut t, "redirect to '$to'", [moved(302, to), ok("1")], [get("/old")])
+    }
+    http_case(mut t, "no Location", [reply("HTTP/1.1 302 X\r\nContent-Length: 0\r\n\r\n")], [get("/old")])
+}
+
+/// WinHTTP takes `/../` and `/./` out, makes a slash of a backslash, and drops a tab. The game has no such paths.
+priv fn http_paths(mut t: Test) needs { Os, std.Unsafe } {
+    for p in ["/a b", "/a%20b", "/a+b", "/a//b/c..d/.e", "/x#frag", "/x?a=1&b=2", "/x?", "/x?&&", "/x?a", "/x?=b", "/x?a=", "/x?a=b=c", "/x?a=%2f%zz%4", "/x?a+b=c+d", "/x? a = b & c ", "/x?a=1#f", "/?q=caf\u{e9}",
+        "/caf\u{e9}", "/a'b,c;d", "/a\"b<c>d|e^f`g{h}", "/x?a=\"<>\\|^`{}[]", "/x??a", "x", "x/y", "http://h", "http://h/p?q", "http://h?q=/z", "/a\r\nX: y"] {
+        http_case(mut t, "path '$p'", [ok("1")], [get(p)])
+    }
+    let r = Random.new(9)
+    let few = std.bytes.of_str("ab/?&=%+ 2fF.#;,'~")
+    for i in 0..40 {
+        let p = "/"
+        for _ in 0..r.below(24) { p.push(std.text.from_utf8_lossy([few[r.below(few.len().to_u32()).to_u64()]])) }
+        http_case(mut t, "path '$p'", [ok("1")], [get(p)])
+    }
+}
+
+priv fn http_places(mut t: Test) needs { Os, std.Unsafe } {
+    http_case_at(mut t, "a host's other address", "http://routed.test", [ok("1"), ok("2")], [get("/1"), get("/2")])
+    http_case_at(mut t, "localhost", "http://localhost", [ok("1")], [get("/1")])
+    http_case_at(mut t, "a server of the player's", "http://one.test", [ok("1")], [get("/1")])
+    http_case_at(mut t, "below a server of the player's", "HTTP://USER:pass@a.b.many.test", [ok("1")], [get("/1")])
+    http_case_at(mut t, "nobody", "http://nobody.invalid", [], [get("/1")])
+    http_case_at(mut t, "no TLS there", "https://127.0.0.1", [], [get("/1")])
+    // Nobody listens.
+    let (s, port) = loopback(net.SOCK_STREAM)
+    http_run(mut t, "refused", [], [get("$port")])
+    let _ = net.Sock.close(s)
+    // NET_TESTS_TLS: ports of TLS servers that somebody started by hand, whose certificates nobody vouches for.
+    for port in (guest.env("NET_TESTS_TLS") ?? "").split(",") { if port != "" { http_run(mut t, "TLS", [], [get("https://127.0.0.1:$port/"), get("https://localhost:$port/"), get("https://routed.test:$port/")]) } }
+}
+
+
+/// Cases that are no plain requests.
+priv fn http_do(mut s: HttpSide, what: str, url: str, asks: [HttpAsk]) needs { Os, std.Unsafe } {
+    match what {
+        "refused" => {
+            let (context, _, connection) = s.start("http://127.0.0.1:${asks[0].path}/")
+            s.ask(connection, get("/x"))
+            let _ = s.call("http_term", context, 0, 0, 0)
+        },
+        "TLS" => {
+            for q in asks { for flags in [0u64, 1, 0x20, 0x80, 0xa5] {
+                let (context, _, connection) = s.start(q.path)
+                let _ = s.call("https_disable", connection, flags, 0, 0)
+                s.ask(connection, get("/x"))
+                let _ = s.call("http_term", context, 0, 0, 0)
+            } }
+        },
+        "before init" => http_do_wrong(mut s, 1, 2, 3, 4),
+        "wrong arguments" => {
+            let (context, template, connection) = s.start(url)
+            let request = s.call("http_create_request", connection, 0, guest.cstr("/x"), 7)
+            http_do_wrong(mut s, context, template, connection, request)
+            let _ = s.call("http_term", context, 0, 0, 0)
+        },
+        "settings" => {
+            let (context, template, connection) = s.start(url)
+            let request = s.call("http_create_request", connection, 0, guest.cstr("/x"), 7)
+            for id in [template, connection, request] { for f in [0u64, 1, 0x20ff, 0x2000, 0x100, 0x1_0000, 0xffff_ffff, 0xa5] {
+                let _ = s.call("https_enable", id, f, 0, 0)
+                let _ = s.call("https_disable", id, f, 0, 0)
+            } }
+            for id in [template, connection, request] { for v in [0u64, 1, 5, 0xffff_ffff] {
+                let _ = s.call("http_set_nonblock", id, v, 0, 0)
+                let _ = s.call("http_set_connect_timeout", id, v, 0, 0)
+                let _ = s.call("http_add_header", id, guest.cstr("X-$v"), guest.cstr("$v"), v)
+                let _ = s.call("http_add_header", id, guest.cstr("x-0"), guest.cstr("b$v"), 0)
+            } }
+            for id in [template, connection] { let _ = s.call("http_set_nonblock", id, 0, 0, 0) }
+            let _ = s.call("http_set_connect_timeout", template, 5, 0, 0)
+            let _ = s.call("http_set_length", request, 99, 0, 0)
+            // It has what its connection has, and that what the template had when it was made.
+            let later = s.call("http_create_connection", template, guest.cstr(url), 0x100, 0)
+            s.ask(connection, get("/connection"))
+            s.ask(later, get("/later"))
+            let _ = s.call("http_term", context, 0, 0, 0)
+        },
+        "epoll" => {
+            let (context, template, connection) = s.start(url)
+            let _ = s.call("http_create_epoll", context, s.out(10), 0, 0)
+            let e = guest.r64(s.out(10))
+            let _ = s.call("http_wait", e, s.out(20), 4, 0)
+            let _ = s.call("http_wait", e, s.out(20), 4, 30_000)
+            let _ = s.call("http_set_epoll", connection, e, 0x1234_5678_9abc, 0)
+            for i in 0u64..3 {
+                let id = s.call("http_create_request", connection, 0, guest.cstr("/$i"), 0)
+                if i == 1 { let _ = s.call("http_set_epoll", id, e, 0, 0) }
+                let _ = s.call("http_send", id, 0, 0, 0)
+                s.answer(id, 100)
+                for k in 0..12 { guest.w64(s.out(20 + k), 0) }
+                let _ = s.call("http_wait", e, s.out(20), 4, 0xffff_ffff)
+                for k in 0..6 { s.note(net.http_hex(guest.r64(s.out(20 + k)))) }
+            }
+            let id = s.call("http_create_request", connection, 0, guest.cstr("/unset"), 0)
+            let _ = s.call("http_unset_epoll", id, 0, 0, 0)
+            let _ = s.call("http_send", id, 0, 0, 0)
+            s.answer(id, 100)
+            let _ = s.call("http_wait", e, s.out(20), 4, 1000)
+            let _ = s.call("http_unset_epoll", template, 0, 0, 0)
+            let _ = s.call("http_abort_wait", e, 0, 0, 0)
+            let _ = s.call("http_wait", e, s.out(20), 4, 0xffff_ffff)
+            let other = s.call("http_init", 0, 0, 1, 0)
+            let _ = s.call("http_destroy_epoll", other, e, 0, 0)
+            let _ = s.call("http_destroy_epoll", context, e, 0, 0)
+            let _ = s.call("http_wait", e, s.out(20), 4, 0)
+            let _ = s.call("http_term", other, 0, 0, 0)
+            let _ = s.call("http_term", context, 0, 0, 0)
+            let _ = s.call("http_term", context, 0, 0, 0)
+        },
+        "no wait" => {
+            // The answer takes a while.
+            let (context, _, connection) = s.start(url)
+            let id = s.call("http_create_request", connection, 0, guest.cstr("/slow"), 0)
+            let _ = s.call("http_set_nonblock", id, 1, 0, 0)
+            let _ = s.call("http_status", id, s.out(0), 0, 0)
+            let _ = s.call("http_send", id, 0, 0, 0)
+            let _ = s.call("http_send", id, 0, 0, 0)
+            let _ = s.call("http_set_length", id, 1, 0, 0)
+            let _ = s.call("http_status", id, s.out(0), 0, 0)
+            let _ = s.call("http_length", id, s.out(1), s.out(2), 0)
+            let _ = s.call("http_read", id, s.out(0), 1, 0)
+            let _ = s.call("http_all_headers", id, s.out(3), s.out(4), 0)
+            let _ = s.call("http_set_nonblock", id, 0, 0, 0)
+            s.answer(id, 100)
+            let _ = s.call("http_term", context, 0, 0, 0)
+        },
+        "deleted on the way" => {
+            let (context, _, connection) = s.start(url)
+            let id = s.call("http_create_request", connection, 0, guest.cstr("/slow"), 0)
+            let _ = s.call("http_send", id, 0, 0, 0)
+            guest.Kernel.sleep(100)
+            let _ = s.call("http_delete_request", id, 0, 0, 0)
+            let _ = s.call("http_status", id, s.out(0), 0, 0)
+            guest.Kernel.sleep(700)
+            let _ = s.call("http_term", context, 0, 0, 0)
+        },
+        "the end on the way" => {
+            let (context, _, connection) = s.start(url)
+            let id = s.call("http_create_request", connection, 0, guest.cstr("/slow"), 0)
+            let _ = s.call("http_send", id, 0, 0, 0)
+            guest.Kernel.sleep(100)
+            let _ = s.call("http_term", context, 0, 0, 0)
+            guest.Kernel.sleep(700)
+        },
+        "all gone before" => {
+            // Its connection and template are gone when it is sent.
+            let (context, template, connection) = s.start(url)
+            let one = s.call("http_create_request", connection, 0, guest.cstr("/1"), 0)
+            let two = s.call("http_create_request", connection, 0, guest.cstr("/2"), 0)
+            let _ = s.call("http_delete_template", template, 0, 0, 0)
+            let _ = s.call("http_send", one, 0, 0, 0)
+            s.answer(one, 100)
+            let _ = s.call("http_term", context, 0, 0, 0)
+            let _ = two
+        },
+        "addresses" => {
+            let (context, template, _) = s.start(url)
+            for q in asks { let _ = s.call("http_create_connection", template, guest.cstr(q.path), 0, 0) }
+            let _ = s.call("http_term", context, 0, 0, 0)
+        },
+        _ => guest.halt("no steps for $what"),
+    }
+}
+
+/// Every call with ids and pointers that are wrong, or that are right after an end.
+priv fn http_do_wrong(mut s: HttpSide, context: u64, template: u64, connection: u64, request: u64) needs { Os, std.Unsafe } {
+    let _ = s.call("http_init", 0, 0, 0, 0)
+    let text = guest.cstr("text")
+    let x = s.out(30)
+    for id in [0u64, 0xffff_ffff, 1000, context, template, connection, request] {
+        for name in ["http_create_template", "http_create_connection", "http_create_request", "http_delete_template", "http_delete_connection", "http_delete_request", "http_send", "http_status"] {
+            // What is right would end what the next ones need.
+            if id == template && name == "http_delete_template" || id == connection && name == "http_delete_connection" || id == request && (name == "http_delete_request" || name == "http_send") { continue }
+            let _ = s.call(name, id, 0, 0, 0)
+        }
+        for name in ["http_read", "http_length", "http_all_headers", "http_create_epoll", "http_destroy_epoll", "http_abort_wait", "http_unset_epoll"] {
+            let _ = s.call(name, id, 0, 0, 0)
+            if name != "http_create_epoll" { let _ = s.call(name, id, x, 0, 0) }
+        }
+        let _ = s.call("http_read", id, x, 8, 0)
+        let _ = s.call("http_length", id, x, x, 0)
+        let _ = s.call("http_all_headers", id, x, x, 0)
+        let _ = s.call("http_status", id, x, 0, 0)
+        for mode in [0u64, 1, 2, 0xffff_ffff] {
+            let _ = s.call("http_add_header", id, text, text, mode)
+            let _ = s.call("http_add_header", id, 0, text, mode)
+            let _ = s.call("http_add_header", id, text, 0, mode)
+        }
+        let _ = s.call("http_set_length", id, 5, 0, 0)
+        let _ = s.call("http_set_nonblock", id, 1, 0, 0)
+        let _ = s.call("http_set_connect_timeout", id, 1, 0, 0)
+        let _ = s.call("https_enable", id, 1, 0, 0)
+        let _ = s.call("https_disable", id, 0x4000, 0, 0)
+        let _ = s.call("http_set_epoll", id, 77, 0, 0)
+        let _ = s.call("http_wait", id, x, 1, 0)
+        let _ = s.call("http_wait", id, x, 0, 0)
+        let _ = s.call("http_wait", id, 0, 1, 0)
+        for method in 0u64..12 { if id == connection || method == 1 { let _ = s.call("http_create_request", id, method, text, 0) } }
+    }
+    let _ = s.call("http_term", 0, 0, 0, 0)
+    let _ = s.call("ssl_init", 0x1000, 0, 0, 0)
+    let _ = s.call("ssl_term", 0, 0, 0, 0)
+}
+
+priv fn http_objects(mut t: Test) needs { Os, std.Unsafe } {
+    http_run(mut t, "before init", [], [])
+    http_run(mut t, "wrong arguments", [], [])
+    http_run(mut t, "settings", [ok("1"), ok("2")], [])
+    http_run(mut t, "epoll", [ok("1"), ok("2"), last(""), ok("4")], [])
+    let slow = Reply { bytes: std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"), wait: 400 }
+    let slowly = [slow]
+    for x in ["no wait", "deleted on the way", "the end on the way"] { http_run(mut t, x, slowly, []) }
+    http_run(mut t, "all gone before", [ok("1")], [])
+}
+
+priv fn http_addresses(mut t: Test) needs { Os, std.Unsafe } {
+    let all: Vec<HttpAsk> = []
+    for u in ["", "/bb-eu/ss.info", "http://", "http://h", "HTTPS://h", "https://h:1", "http://h:65535", "http://h:65536", "http://h:65537", "http://h:99999", "http://h:123456", "http://h:", "http://h:/", "http://h:x", "http://h:1x",
+        "http://h:1?x", "http://.h", "http://h.", "http://[::1]", "http://[::1]:80/", "http://[::1", "http://[]", "http://[g]", "http://u@h", "http://u:p@h:1/", "http://u:p:q@h", "http://@h", "http://:@h", "http:///x", "ftp://h/", "http:/h://",
+        "x://y", "1http://h", "://h", "httpsx://h", "httpx://h", "ttp://h", "ttpx://h", "http://h_h-h.h/", "http://h h/", "http://h#f", "http://h?q", "a.b://c", "a+b-c.1://h", "http://one.test", "https://one.test", "https://one.test:8443/",
+        "http://two.test/", "https://two.test/", "http://two.test:81/", "http://three.test:80/", "http://three.test:99/", "https://three.test/", "http://x.many.test/", "http://many.test/", "http://_note/", "http://number.test/", "http://empty.test/", "http://port.test/"] { all.push(get(u)) }
+    for n in [31u64, 32, 33] { all.push(get("${repeated("a", n)}://h/")) }
+    for n in [254u64, 255, 256] { all.push(get("http://${repeated("a", n)}/")); all.push(get("http://[${repeated("a", n - 1)}]/")) }
+    http_run(mut t, "addresses", [], all)
+    // One at a time: the log of those is long.
+    for part in ["/", "/?", "/#"] { for n in [0x3ffdu64, 0x3ffe, 0x3fff, 0x4000] { http_run(mut t, "addresses", [], [get("http://h$part${repeated("a", n)}")]) } }
+    let r = Random.new(3)
+    let few = std.bytes.of_str("httpshttp://:/@[].?#ab10 _-%")
+    for _ in 0..40 {
+        let some: Vec<HttpAsk> = []
+        for _ in 0..25 {
+            let u = if r.below(3) == 0 { "" } else { "http://" }
+            for _ in 0..r.below(16) { u.push(std.text.from_utf8_lossy([few[r.below(few.len().to_u32()).to_u64()]])) }
+            some.push(get(u))
+        }
+        http_run(mut t, "addresses", [], some)
+    }
+}
