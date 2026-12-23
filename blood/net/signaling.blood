@@ -1,0 +1,1529 @@
+/// Signaling: how two players find and keep the way to each other's PC. From np/signaling_handler.cpp,
+/// np_signaling_state.cpp and np_signaling_transport.cpp; signaling_calls.blood has the game's functions for it.
+///
+/// For each peer there is one *transport*: the address and how far the handshake is. The game sees *connections*, each
+/// of one of its *contexts* to one peer; several may use a transport, and matching's rooms use transports without any
+/// connection. A thread steps everything each 5 ms, and a second one asks the server for peers' addresses, which waits
+/// for the reply.
+///
+///     us -> peer: activation request   (the server tells the peer too, so that both routers open)
+///     us -> peer: offer    peer: accept    us: check    peer: check answered    -> established
+///
+/// One lock (SG_LOCK) for all of this. It is taken before matching's and before the events' own, and never held while
+/// the game's code runs or the server is asked. What arrives here comes from anybody who knows our port.
+///
+/// The rest of the online side is behind a table of functions (host/ported_net/signaling_world.h).
+namespace net
+
+const SG_LOCK: u64 = V_SIGNALING
+/// Wakes the thread that asks for addresses.
+const SG_ASK: u64 = V_SIGNALING + 8
+/// Lists, the newest first; what waits for an address, the oldest first.
+pub const SG_CONTEXTS: u64 = V_SIGNALING + 16
+pub const SG_CONNECTIONS: u64 = V_SIGNALING + 24
+pub const SG_TRANSPORTS: u64 = V_SIGNALING + 32
+pub const SG_WAITING: u64 = V_SIGNALING + 40
+/// Whether the game has initialized the library.
+const SG_READY: u64 = V_SIGNALING + 48
+const SG_CONTEXT_LAST: u64 = V_SIGNALING + 52
+pub const SG_CONNECTION_NEXT: u64 = V_SIGNALING + 56
+pub const SG_TRANSPORT_NEXT: u64 = V_SIGNALING + 60
+/// For tests: the time in microseconds, in place of the PC's.
+pub const SG_CLOCK: u64 = V_SIGNALING + 64
+pub const SG_WORLD: u64 = V_SIGNALING + 72
+/// The two threads: how many contexts want them, whether they shall end, their handles.
+const SG_RUN_LOCK: u64 = V_SIGNALING + 80
+const SG_USERS: u64 = V_SIGNALING + 88
+const SG_STOP: u64 = V_SIGNALING + 92
+const SG_STEPPER: u64 = V_SIGNALING + 96
+const SG_ASKER: u64 = V_SIGNALING + 104
+/// Events for the game's callbacks.
+const SG_EVENT_LOCK: u64 = V_SIGNALING + 112
+const SG_EVENT_CAME: u64 = V_SIGNALING + 120
+pub const SG_EVENTS: u64 = V_SIGNALING + 128
+const SG_EVENT_STOP: u64 = V_SIGNALING + 136
+const SG_EVENT_THREAD: u64 = V_SIGNALING + 144
+/// `TransportHooks`: the P2P socket's functions, 0 while there is no server.
+const SG_HOOKS: u64 = V_SIGNALING + 152
+const HOOK_SEND: u64 = SG_HOOKS
+const HOOK_RECEIVE: u64 = SG_HOOKS + 8
+const HOOK_CONTROL_SEND: u64 = SG_HOOKS + 16
+const HOOK_CONTROL_RECEIVE: u64 = SG_HOOKS + 24
+const HOOK_READY: u64 = SG_HOOKS + 32
+const HOOK_PORT: u64 = SG_HOOKS + 40
+const HOOK_ADVERTISED: u64 = SG_HOOKS + 48
+const HOOK_ENSURE: u64 = SG_HOOKS + 56
+const HOOK_LOCAL: u64 = SG_HOOKS + 64
+const HOOK_BYTES: u64 = 72
+const SG_RESOLVER: u64 = V_SIGNALING + 224
+const SG_MATCHING: u64 = V_SIGNALING + 232
+const SG_SERVER: u64 = V_SIGNALING + 236
+const SG_SERVER_PORT: u64 = V_SIGNALING + 240
+/// Ids in use, a bit each.
+const SG_TRANSPORT_IDS: u64 = V_SIGNALING + 0x1000
+const SG_CONNECTION_IDS: u64 = V_SIGNALING + 0x2000
+const ID_MOST: u32 = 0x7fff
+
+// Addresses and ports are in network order everywhere. Times are in microseconds, 0 for never.
+
+/// Every node begins with the next one.
+const NEXT: u64 = 0
+
+/// `OrbisNpId`: an online ID (16 bytes, then a zero and 3 more), and 16 bytes.
+pub const NPID_BYTES: u64 = 36
+
+pub const X_ID: u64 = 8
+const X_SDK: u64 = 12
+const X_CALLBACK: u64 = 16
+const X_ARG: u64 = 24
+/// What is left of the time activations may take, and when that was.
+pub const X_BUDGET: u64 = 32
+pub const X_BUDGET_AT: u64 = 40
+pub const X_NPID: u64 = 48
+const X_BYTES: u64 = 88
+
+pub const C_ID: u64 = 8
+pub const C_CONTEXT: u64 = 12
+pub const C_TRANSPORT: u64 = 16
+/// 0 inactive, 1 pending, 2 active, as the game sees it.
+pub const C_STATUS: u64 = 20
+/// Who activated it.
+pub const C_BY_US: u64 = 24
+pub const C_BY_PEER: u64 = 25
+/// Events that were sent.
+pub const C_TOLD_PEER: u64 = 26
+pub const C_TOLD_UP: u64 = 27
+pub const C_TOLD_MUTUAL: u64 = 28
+/// The one that is found by its context and NP ID; an older one may be left.
+const C_FOUND: u64 = 29
+pub const C_NPID: u64 = 32
+const C_BYTES: u64 = 72
+
+pub const T_ID: u64 = 8
+pub const T_STATE: u64 = 12
+pub const T_ADDRESS: u64 = 16
+pub const T_PORT: u64 = 20
+/// Whether it was established since it was made or restarted, and whether it goes through the server.
+pub const T_UP: u64 = 22
+pub const T_RELAYED: u64 = 23
+/// The last 6 round trips.
+pub const T_TRIPS: u64 = 24
+const TRIPS: u32 = 6
+const T_TRIP: u64 = 48
+/// What the step has found to do.
+const T_DUE: u64 = 52
+pub const T_PINGED: u64 = 56
+pub const T_HEARD: u64 = 64
+pub const T_SHOOK: u64 = 72
+/// The first handshake of this attempt.
+pub const T_BEGAN: u64 = 80
+pub const T_PEER: u64 = 88
+pub const T_LOCAL: u64 = 104
+const T_BYTES: u64 = 120
+
+// `ConnState`. The original's two others, waiting for an offer and for an accept, never come about.
+const INACTIVE: u32 = 0
+const OFFERING: u32 = 5
+const CHECKING: u32 = 7
+const ACCEPTING: u32 = 8
+const ESTABLISHED: u32 = 10
+
+// A connection that waits for its peer's address.
+pub const W_CONNECTION: u64 = 8
+pub const W_SHAKE: u64 = 12
+pub const W_NAME: u64 = 16
+const W_BYTES: u64 = 32
+
+pub const E_CONTEXT: u64 = 8
+pub const E_CONNECTION: u64 = 12
+pub const E_EVENT: u64 = 16
+pub const E_ERROR: u64 = 20
+const E_CALLBACK: u64 = 24
+const E_ARG: u64 = 32
+const E_BYTES: u64 = 40
+
+pub const SIGNALING_DEAD: u32 = 0
+pub const SIGNALING_ESTABLISHED: u32 = 1
+pub const SIGNALING_PEER_ACTIVATED: u32 = 10
+pub const SIGNALING_PEER_DEACTIVATED: u32 = 11
+pub const SIGNALING_MUTUAL_ACTIVATED: u32 = 12
+
+const SG_NOT_INITIALIZED: u32 = 0x8055_2701
+const SG_OUT_OF_MEMORY: u32 = 0x8055_2703
+const SG_CONTEXT_NOT_FOUND: u32 = 0x8055_2705
+const SG_BY_PEER: u32 = 0x8055_2710
+const SG_TIMEOUT: u32 = 0x8055_2711
+const SG_INVALID_ARGUMENT: u32 = 0x8055_2715
+const SG_OWN_NPID: u32 = 0x8055_2716
+const SG_BY_MYSELF: u32 = 0x8055_2718
+const SG_RATE_LIMIT: u32 = 0x8055_271a
+const M2_BY_PEER: u32 = 0x8055_0e10
+const M2_TIMEOUT: u32 = 0x8055_0e11
+const M2_BY_MYSELF: u32 = 0x8055_0e18
+
+const RETRY_US: u64 = 500_000
+const GIVE_UP_US: u64 = 30_000_000
+/// No answer by then: through the server.
+const RELAY_US: u64 = 4_000_000
+/// An established peer that is silent for so long is connected to again.
+const STALE_US: u64 = 5_000_000
+const PING_US: u64 = 1_000_000
+const PUBLISH_US: u64 = 5_000_000
+const ACTIVATION_US: u64 = 6_000_000
+pub const BUDGET_US: u64 = 600_000_000
+
+// Packets. All start with "SHAD" and their kind.
+const MAGIC: [u8; 4] = [0x53, 0x48, 0x41, 0x44]
+const PING: u8 = 5
+const PONG: u8 = 6
+const PING_BYTES: u64 = 17
+const SHAKE: u8 = 7
+const SHAKE_BYTES: u64 = 62
+const CONTROL: u8 = 0x10
+const CONTROL_BYTES: u64 = 50
+/// The server's answer to our address: what it sees.
+const ECHO_BYTES: u64 = 6
+
+const OFFER: u8 = 1
+const ACCEPT: u8 = 2
+const CHECK: u8 = 3
+const CHECKED: u8 = 4
+
+const ACTIVATE: u8 = 1
+const ACTIVATED: u8 = 2
+const CLOSE: u8 = 3
+const IS_UP: u8 = 4
+const DEACTIVATE: u16 = 1
+
+// `SignalingWorld`.
+const WORLD_CONTEXTS: u64 = 0
+const WORLD_PEERS: u64 = 8
+const WORLD_PEER_IS: u64 = 16
+const WORLD_DEAD: u64 = 24
+const WORLD_TARGETS: u64 = 32
+const WORLD_PEER_NEW: u64 = 40
+const WORLD_MEMBERS: u64 = 48
+const WORLD_EXTERNAL: u64 = 56
+const WORLD_SET_EXTERNAL: u64 = 64
+const WORLD_RELAY: u64 = 72
+
+@target(os: "windows")
+pub shareable extern service SignalingOut {
+    fn sg_world() -> u64 = "host_net_signaling_world";
+    fn sg_thread(security: u64, stack: u64, entry: std.ffi.CFn<u64>, argument: u64, flags: u32, id: u64) -> u64 = "CreateThread";
+    fn sg_random(algorithm: u64, @ptr mut to: [u32], n: u32, flags: u32) -> u32 = "BCryptGenRandom";
+    @indirect fn sg_send(fp: u64, @ptr from: [u8], n: u32, address: u32, port: u32) -> i32;
+    @indirect fn sg_receive(fp: u64, @ptr mut to: [u8], n: u32, mut address: u32, mut port: u16) -> i32;
+    @indirect fn sg_get(fp: u64) -> u32;
+    @indirect fn sg_put(fp: u64, value: u32);
+    @indirect fn sg_resolve(fp: u64, name: u64, mut address: u32, mut port: u16) -> u8;
+    @indirect fn sg_contexts(fp: u64, @ptr mut names: [u64]) -> u32;
+    @indirect fn sg_rows(fp: u64, @ptr mut rows: [u64], most: u64) -> u64;
+    @indirect fn sg_rows_of(fp: u64, a: u64, b: u64, @ptr mut rows: [u64], most: u64) -> u64;
+    @indirect fn sg_peer_is(fp: u64, @ptr row: [u64], now: u64);
+    @indirect fn sg_dead(fp: u64, transport: u32, error: u32);
+}
+pub bundle SignalingSys = { SignalingOut, SignalingOwn, guest.Sys }
+
+@target(os: "windows")
+pub shareable extern service SignalingOwn {
+    @c_symbol("bb_net_signaling_step") fn sg_own_step() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_ask") fn sg_own_ask() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_start") fn sg_own_start() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_stop") fn sg_own_stop() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_add_user") fn sg_own_add_user() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_end_user") fn sg_own_end_user() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_wanted") fn sg_own_wanted() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_meet") fn sg_own_meet() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_leave") fn sg_own_leave() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_leave_peer") fn sg_own_leave_peer() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_hooks") fn sg_own_hooks() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_server") fn sg_own_server() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_send") fn sg_own_send() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_ensure") fn sg_own_ensure() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_local") fn sg_own_local() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_ipv4") fn sg_own_ipv4() -> std.ffi.CFn<u64>;
+}
+pub fn signaling_ports() -> Vec<guest.Port> needs { SignalingOwn } {
+    [
+        guest.Port { name: "net_signaling_start", at: SignalingOwn.sg_own_start().raw() }
+        guest.Port { name: "net_signaling_stop", at: SignalingOwn.sg_own_stop().raw() }
+        guest.Port { name: "net_signaling_add_user", at: SignalingOwn.sg_own_add_user().raw() }
+        guest.Port { name: "net_signaling_end_user", at: SignalingOwn.sg_own_end_user().raw() }
+        guest.Port { name: "net_signaling_wanted", at: SignalingOwn.sg_own_wanted().raw() }
+        guest.Port { name: "net_signaling_meet", at: SignalingOwn.sg_own_meet().raw() }
+        guest.Port { name: "net_signaling_leave", at: SignalingOwn.sg_own_leave().raw() }
+        guest.Port { name: "net_signaling_leave_peer", at: SignalingOwn.sg_own_leave_peer().raw() }
+        guest.Port { name: "net_signaling_hooks", at: SignalingOwn.sg_own_hooks().raw() }
+        guest.Port { name: "net_signaling_server", at: SignalingOwn.sg_own_server().raw() }
+        guest.Port { name: "net_signaling_send", at: SignalingOwn.sg_own_send().raw() }
+        guest.Port { name: "net_signaling_ensure", at: SignalingOwn.sg_own_ensure().raw() }
+        guest.Port { name: "net_signaling_local", at: SignalingOwn.sg_own_local().raw() }
+        guest.Port { name: "net_signaling_ipv4", at: SignalingOwn.sg_own_ipv4().raw() }
+    ]
+}
+
+// --- Small things ----------------------------------------------------------------------------------------------------
+
+/// The PC's time in microseconds, as the original's steady clock.
+pub fn signaling_now() -> u64 needs { guest.Sys } {
+    let given = guest.r64(SG_CLOCK)
+    if given != 0 { return given }
+    let ticks: u64 = 0
+    let second: u64 = 0
+    let _ = guest.Kernel.counter(mut ticks)
+    let _ = guest.Kernel.frequency(mut second)
+    ticks / second * 1_000_000 + ticks % second * 1_000_000 / second
+}
+/// How long ago `then` was; 0 when it is still to come.
+priv fn signaling_since(now: u64, then: u64) -> u64 { if now > then { now - then } else { 0 } }
+
+fn signaling_hex(v: u32) -> str { "0x${std.text.fmt_hex_u64(v.to_u64(), 1)}" }
+/// A port as people read it.
+fn signaling_port(p: u16) -> u16 { (p >> 8) | ((p & 255) << 8) }
+priv fn signaling_debug(at: str, message: str) needs { guest.Sys } { log(LOG_DEBUG, "Lib.NpSignaling", "signaling_handler.cpp:$at", message) }
+priv fn signaling_info(at: str, message: str) needs { guest.Sys } { log(LOG_INFO, "Lib.NpSignaling", "signaling_handler.cpp:$at", message) }
+
+/// An online ID: up to 16 characters, the rest zero.
+@derive(Copy)
+pub struct SignalingName { priv a: u64, priv b: u64 }
+fn SignalingName.of(b: [u8]) -> SignalingName {
+    let n = SignalingName { a: 0, b: 0 }
+    for i in 0..std.num.min(b.len(), 16) {
+        if b[i] == 0 { break }
+        let c = b[i].to_u64() << ((i & 7) * 8)
+        if i < 8 { n.a = n.a | c } else { n.b = n.b | c }
+    }
+    n
+}
+fn SignalingName.at(at: u64) -> SignalingName needs { std.Unsafe } {
+    let b: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut b[0..16], 0, guest.r64(at))
+    std.bytes.store_u64_le_slice(mut b[0..16], 8, guest.r64(at + 8))
+    SignalingName.of(b[0..16])
+}
+fn SignalingName.put(n: SignalingName, at: u64) needs { std.Unsafe } { guest.w64(at, n.a); guest.w64(at + 8, n.b) }
+fn SignalingName.same(n: SignalingName, m: SignalingName) -> bool { n.a == m.a && n.b == m.b }
+fn SignalingName.is_empty(n: SignalingName) -> bool { n.a == 0 }
+fn SignalingName.bytes(n: SignalingName) -> [u8; 16] {
+    let b: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut b[0..16], 0, n.a)
+    std.bytes.store_u64_le_slice(mut b[0..16], 8, n.b)
+    b
+}
+fn SignalingName.text(n: SignalingName) -> str {
+    let b = n.bytes()
+    let k: u64 = 0
+    while k < 16 && b[k] != 0 { k += 1 }
+    std.text.from_utf8_lossy(b[0..k])
+}
+
+priv fn signaling_world(what: u64) -> u64 needs { SignalingSys } {
+    let w = guest.r64(SG_WORLD)
+    if w == 0 {
+        w = SignalingOut.sg_world()
+        guest.w64(SG_WORLD, w)
+    }
+    guest.r64(w + what)
+}
+
+/// The next free id, 0 when all are taken.
+priv fn signaling_id(next: u64, used: u64) -> u32 needs { std.Unsafe } {
+    let id = std.num.max(guest.r32(next), 1)
+    for _ in 0..ID_MOST {
+        let this = id
+        id = if this >= ID_MOST { 1 } else { this + 1 }
+        let at = used + (this / 8).to_u64()
+        let bit = 1u8 << (this % 8).to_u8()
+        if (guest.r8(at) & bit) == 0 {
+            guest.w8(at, guest.r8(at) | bit)
+            guest.w32(next, id)
+            return this
+        }
+    }
+    0
+}
+priv fn signaling_id_free(id: u32, used: u64) needs { std.Unsafe } {
+    let at = used + (id / 8).to_u64()
+    guest.w8(at, guest.r8(at) & ((1u8 << (id % 8).to_u8()) ^ 0xff))
+}
+
+/// Whether the game has initialized the library.
+pub fn signaling_ready(is: bool) needs { guest.Sys } { guest.w32(SG_READY, if is { 1 } else { 0 }) }
+
+priv fn signaling_push(list: u64, node: u64) needs { std.Unsafe } { guest.w64(node + NEXT, guest.r64(list)); guest.w64(list, node) }
+priv fn signaling_append(list: u64, node: u64) needs { std.Unsafe } {
+    let p = list
+    while guest.r64(p) != 0 { p = guest.r64(p) }
+    guest.w64(node + NEXT, 0)
+    guest.w64(p, node)
+}
+/// Takes a node out of its list and frees it.
+priv fn signaling_drop(list: u64, node: u64) needs { guest.Sys } {
+    let p = list
+    while guest.r64(p) != 0 && guest.r64(p) != node { p = guest.r64(p) }
+    if guest.r64(p) == 0 { return }
+    guest.w64(p, guest.r64(node))
+    guest.Kernel.free(node)
+}
+priv fn signaling_clear(list: u64) needs { guest.Sys } {
+    let n = guest.r64(list)
+    guest.w64(list, 0)
+    while n != 0 {
+        let next = guest.r64(n)
+        guest.Kernel.free(n)
+        n = next
+    }
+}
+/// The node with this id; all have it in the same place.
+priv fn signaling_find(list: u64, id: u32) -> u64 needs { std.Unsafe } {
+    let n = guest.r64(list)
+    while n != 0 && guest.r32(n + C_ID) != id { n = guest.r64(n) }
+    n
+}
+
+// --- The P2P socket and the server -----------------------------------------------------------------------------------
+
+/// `hooks` is a `TransportHooks`, `resolver` asks the server for an address.
+@target(os: "windows")
+@c_fn("bb_net_signaling_hooks")
+pub fn signaling_hooks(hooks: u64) {
+    provide { std.Unsafe } { provide { guest.Os } {
+        for i in 0..HOOK_BYTES / 8 { guest.store64(SG_HOOKS + i * 8, if hooks == 0 { 0 } else { guest.r64(hooks + i * 8) }) }
+    } }
+}
+
+/// `what`: 0 the resolver, 1 whether the server knows matching, 2 its address and, above that, its UDP port. `get`
+/// changes nothing. Returns what is there now.
+@target(os: "windows")
+@c_fn("bb_net_signaling_server")
+pub fn signaling_server(what: u32, get: u32, value: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        match what {
+            0 => {
+                if get == 0 { guest.store64(SG_RESOLVER, value) }
+                guest.load64(SG_RESOLVER)
+            },
+            1 => {
+                if get == 0 { guest.store32(SG_MATCHING, if value != 0 { 1 } else { 0 }) }
+                guest.load32(SG_MATCHING).to_u64()
+            },
+            _ => {
+                if get == 0 {
+                    guest.w32(SG_SERVER, (value & 0xffff_ffff).to_u32())
+                    guest.w32(SG_SERVER_PORT, ((value >> 32) & 0xffff).to_u32())
+                }
+                guest.r32(SG_SERVER).to_u64() | (guest.r32(SG_SERVER_PORT).to_u64() << 32)
+            },
+        }
+    } }
+}
+
+/// `hook`: HOOK_SEND or HOOK_CONTROL_SEND.
+priv fn signaling_send(hook: u64, b: [u8], address: u32, port: u16) -> i32 needs { SignalingSys } {
+    let f = guest.load64(hook)
+    if f == 0 { return -1 }
+    SignalingOut.sg_send(f, b, b.len().to_u32(), address, port.to_u32())
+}
+priv fn signaling_hook(hook: u64) -> u32 needs { SignalingSys } {
+    let f = guest.load64(hook)
+    if f == 0 { 0 } else { SignalingOut.sg_get(f) }
+}
+/// Opens the socket if it is not open. Whether it is.
+fn signaling_ensure() -> bool needs { SignalingSys } {
+    if guest.load64(HOOK_ENSURE) == 0 { return (signaling_hook(HOOK_READY) & 255) != 0 }
+    (signaling_hook(HOOK_ENSURE) & 255) != 0
+}
+fn signaling_bound_port() -> u16 needs { SignalingSys } { (signaling_hook(HOOK_PORT) & 0xffff).to_u16() }
+/// Our address in the home network. The server gives it to players behind the same router: most routers do not send
+/// packets for their own public address back inside.
+priv fn signaling_local() -> u32 needs { SignalingSys } {
+    let a = signaling_hook(HOOK_LOCAL)
+    if a != 0 { a } else { signaling_hook(HOOK_ADVERTISED) }
+}
+
+@target(os: "windows")
+@c_fn("bb_net_signaling_send")
+pub fn signaling_send_c(at: u64, n: u32, address: u32, port: u16) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os, SignalingOut, SignalingOwn } {
+        signaling_send(HOOK_SEND, guest.bytes(at, n.to_u64()), address, port)
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_net_signaling_ensure")
+pub fn signaling_ensure_c() -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, SignalingOut, SignalingOwn } { if signaling_ensure() { 1 } else { 0 } } }
+}
+@target(os: "windows")
+@c_fn("bb_net_signaling_local")
+pub fn signaling_local_c() -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, SignalingOut, SignalingOwn } { signaling_local() } }
+}
+
+/// "1.2.3.4" in network order, 0 when it is none.
+pub fn signaling_ipv4(s: [u8]) -> u32 {
+    let parts: [u32; 4] = [0u32; 4]
+    let k: u64 = 0
+    let digits = false
+    for c in s {
+        if c == 0x2e {
+            if !digits || k == 3 { return 0 }
+            k += 1
+            digits = false
+            continue
+        }
+        if c < 0x30 || c > 0x39 { return 0 }
+        parts[k] = parts[k] * 10 + (c - 0x30).to_u32()
+        if parts[k] > 255 { return 0 }
+        digits = true
+    }
+    if !digits || k != 3 { return 0 }
+    parts[0] | (parts[1] << 8) | (parts[2] << 16) | (parts[3] << 24)
+}
+@target(os: "windows")
+@c_fn("bb_net_signaling_ipv4")
+pub fn signaling_ipv4_c(at: u64, n: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { signaling_ipv4(guest.bytes(at, n)) } }
+}
+
+/// Asks the server where a player is. Waits for the reply: hold no lock.
+priv fn signaling_resolve(name: SignalingName) -> Option<(u32, u16)> needs { SignalingSys } {
+    let f = guest.load64(SG_RESOLVER)
+    if f == 0 { return .None }
+    // A `string_view`, then its text.
+    let view = guest.Kernel.calloc(1, 40)
+    name.put(view + 16)
+    guest.w64(view, view + 16)
+    guest.w64(view + 8, guest.Kernel.strlen(view + 16))
+    let address: u32 = 0
+    let port: u16 = 0
+    let found = SignalingOut.sg_resolve(f, view, mut address, mut port) != 0
+    guest.Kernel.free(view)
+    if found && address != 0 && port != 0 { .Some((address, port)) } else { .None }
+}
+
+/// Tells the server our address, for one name.
+priv fn signaling_publish_name(name: SignalingName) -> bool needs { SignalingSys } {
+    if guest.load32(SG_MATCHING) == 0 || name.is_empty() { return false }
+    let server = guest.r32(SG_SERVER)
+    let port = (guest.r32(SG_SERVER_PORT) & 0xffff).to_u16()
+    if server == 0 || port == 0 { return false }
+    let b: [u8; 21] = [0u8; 21]
+    b[0] = 1
+    let n = name.bytes()
+    for i in 0..16 { b[1 + i] = n[i] }
+    let local = signaling_local()
+    std.bytes.store_u32_le_slice(mut b[0..21], 17, local)
+    let r = signaling_send(HOOK_SEND, b[0..21], server, port)
+    if log_on(LOG_DEBUG) {
+        signaling_debug("227 PublishSignalingInfo", "PublishSignalingInfo: id='${name.text()}' server=${signaling_hex(server)}:${signaling_port(port)} local_ip=${signaling_hex(local)} rc=$r")
+    }
+    r >= 0
+}
+
+/// The same for every name in use: the contexts' here and those of matching. How many were sent.
+pub fn signaling_publish() -> u32 needs { SignalingSys } {
+    let names: [u64; 40] = [0u64; 40]
+    let n = signaling_owners(mut names[0..20])
+    let more: [u64; 20] = [0u64; 20]
+    let k = SignalingOut.sg_contexts(signaling_world(WORLD_CONTEXTS), mut more[0..20])
+    for i in 0..std.num.min(k.to_u64(), 10) {
+        let b: [u8; 16] = [0u8; 16]
+        std.bytes.store_u64_le_slice(mut b[0..16], 0, more[i * 2])
+        std.bytes.store_u64_le_slice(mut b[0..16], 8, more[i * 2 + 1])
+        let o = SignalingName.of(b[0..16])
+        names[n * 2] = o.a
+        names[n * 2 + 1] = o.b
+        n += 1
+    }
+    let sent: u32 = 0
+    for i in 0..n {
+        let known = names[i * 2] == 0
+        for j in 0..i { if names[j * 2] == names[i * 2] && names[j * 2 + 1] == names[i * 2 + 1] { known = true } }
+        if !known && signaling_publish_name(SignalingName { a: names[i * 2], b: names[i * 2 + 1] }) { sent += 1 }
+    }
+    sent
+}
+/// The names of our own contexts, at most 8.
+priv fn signaling_owners(mut names: [u64]) -> u64 needs { guest.Sys } {
+    guest.Kernel.lock(SG_LOCK)
+    defer guest.Kernel.unlock(SG_LOCK)
+    let n: u64 = 0
+    let x = guest.r64(SG_CONTEXTS)
+    while x != 0 && n < 10 {
+        let o = SignalingName.at(x + X_NPID)
+        names[n * 2] = o.a
+        names[n * 2 + 1] = o.b
+        n += 1
+        x = guest.r64(x)
+    }
+    n
+}
+
+// --- Events for the game ---------------------------------------------------------------------------------------------
+
+/// Queues a call of a context's callback.
+priv fn signaling_tell(x: u64, connection: u32, event: u32, error: u32) needs { guest.Sys } {
+    if guest.r64(x + X_CALLBACK) == 0 { return }
+    let e = guest.Kernel.calloc(1, E_BYTES)
+    guest.w32(e + E_CONTEXT, guest.r32(x + X_ID))
+    guest.w32(e + E_CONNECTION, connection)
+    guest.w32(e + E_EVENT, event)
+    guest.w32(e + E_ERROR, error)
+    guest.w64(e + E_CALLBACK, guest.r64(x + X_CALLBACK))
+    guest.w64(e + E_ARG, guest.r64(x + X_ARG))
+    guest.Kernel.lock(SG_EVENT_LOCK)
+    let stop = guest.r32(SG_EVENT_STOP) != 0
+    if !stop { signaling_append(SG_EVENTS, e) }
+    guest.Kernel.unlock(SG_EVENT_LOCK)
+    if stop { guest.Kernel.free(e) } else { guest.Kernel.wake_all(SG_EVENT_CAME) }
+}
+/// Tells the connection's own context.
+priv fn signaling_tell_owner(c: u64, event: u32, error: u32) needs { guest.Sys } {
+    let x = signaling_find(SG_CONTEXTS, guest.r32(c + C_CONTEXT))
+    if x != 0 { signaling_tell(x, guest.r32(c + C_ID), event, error) }
+}
+/// Tells the other contexts of the same player that a peer has activated this connection.
+priv fn signaling_tell_others(c: u64) needs { guest.Sys } {
+    let own = signaling_find(SG_CONTEXTS, guest.r32(c + C_CONTEXT))
+    if own == 0 { return }
+    let x = guest.r64(SG_CONTEXTS)
+    while x != 0 {
+        if x != own && guest.Kernel.compare(x + X_NPID, own + X_NPID, NPID_BYTES) == 0 { signaling_tell(x, guest.r32(c + C_ID), SIGNALING_PEER_ACTIVATED, 0) }
+        x = guest.r64(x)
+    }
+}
+
+// --- Transports and connections, all under SG_LOCK -------------------------------------------------------------------
+
+priv fn signaling_status(state: u32) -> u32 { if state == ESTABLISHED { 2 } else if state == INACTIVE { 0 } else { 1 } }
+
+priv fn signaling_set_state(t: u64, state: u32) needs { std.Unsafe } {
+    guest.w32(t + T_STATE, state)
+    if state == ESTABLISHED || state == INACTIVE { guest.w64(t + T_BEGAN, 0) }
+}
+
+priv fn signaling_transport_of(peer: SignalingName) -> u64 needs { std.Unsafe } {
+    let t = guest.r64(SG_TRANSPORTS)
+    while t != 0 {
+        if guest.r32(t + T_STATE) != INACTIVE && SignalingName.at(t + T_PEER).same(peer) { return t }
+        t = guest.r64(t)
+    }
+    0
+}
+
+/// The peer's transport, a new one if there is none. 0 when there are too many.
+priv fn signaling_transport_for(local: SignalingName, peer: SignalingName, address: u32, port: u16) -> u64 needs { guest.Sys } {
+    let t = signaling_transport_of(peer)
+    if t == 0 {
+        let id = signaling_id(SG_TRANSPORT_NEXT, SG_TRANSPORT_IDS)
+        if id == 0 { return 0 }
+        t = guest.Kernel.calloc(1, T_BYTES)
+        guest.w32(t + T_ID, id)
+        guest.w32(t + T_STATE, OFFERING)
+        for i in 0..TRIPS.to_u64() { guest.w32(t + T_TRIPS + i * 4, 0xffff_ffff) }
+        peer.put(t + T_PEER)
+        local.put(t + T_LOCAL)
+        signaling_push(SG_TRANSPORTS, t)
+        signaling_set_address(t, address, port)
+        return t
+    }
+    if SignalingName.at(t + T_LOCAL).is_empty() { local.put(t + T_LOCAL) }
+    if address != 0 && port != 0 { signaling_set_address(t, address, port) }
+    t
+}
+priv fn signaling_set_address(t: u64, address: u32, port: u16) needs { std.Unsafe } {
+    guest.w32(t + T_ADDRESS, address)
+    guest.w16(t + T_PORT, port)
+}
+
+/// An established transport whose peer has stopped answering begins again: the server is asked for the peer's address
+/// (and tells the peer to connect to us), then come handshakes, and the way through the server.
+priv fn signaling_restart_stale(t: u64) -> bool needs { guest.Sys } {
+    let heard = guest.r64(t + T_HEARD)
+    let silent = signaling_since(signaling_now(), heard)
+    if guest.r32(t + T_STATE) != ESTABLISHED || heard == 0 || silent <= STALE_US { return false }
+    if log_on(LOG_INFO) {
+        signaling_info("345 RestartIfStaleLocked", "No answer from '${SignalingName.at(t + T_PEER).text()}' for ${silent / 1_000_000} s on the old connection: connecting to them again")
+    }
+    guest.w32(t + T_STATE, OFFERING)
+    guest.w8(t + T_UP, 0)
+    guest.w8(t + T_RELAYED, 0)
+    guest.w64(t + T_SHOOK, 0)
+    guest.w64(t + T_BEGAN, 0)
+    guest.w64(t + T_PINGED, 0)
+    true
+}
+
+priv fn signaling_note_trip(t: u64, us: u32) needs { std.Unsafe } {
+    let i = guest.r32(t + T_TRIP) % TRIPS
+    guest.w32(t + T_TRIPS + i.to_u64() * 4, us)
+    guest.w32(t + T_TRIP, i + 1)
+}
+priv fn signaling_trip(t: u64) -> u32 needs { std.Unsafe } {
+    let sum: u64 = 0
+    let n: u64 = 0
+    for i in 0..TRIPS.to_u64() {
+        let v = guest.r32(t + T_TRIPS + i * 4)
+        if v != 0 && v < 0x8000_0000 { sum += v.to_u64(); n += 1 }
+    }
+    if n == 0 { 0 } else { (sum / n).to_u32() }
+}
+
+/// Gives a transport's status to all its connections.
+priv fn signaling_sync(t: u64) needs { std.Unsafe } {
+    let status = signaling_status(guest.r32(t + T_STATE))
+    let id = guest.r32(t + T_ID)
+    let c = guest.r64(SG_CONNECTIONS)
+    while c != 0 {
+        if guest.r32(c + C_TRANSPORT) == id { guest.w32(c + C_STATUS, status) }
+        c = guest.r64(c)
+    }
+}
+
+/// A live connection to this peer, one of `context` if there is.
+priv fn signaling_connection_of(peer: SignalingName, context: u32) -> u64 needs { std.Unsafe } {
+    let any: u64 = 0
+    let c = guest.r64(SG_CONNECTIONS)
+    while c != 0 {
+        if guest.r32(c + C_STATUS) != 0 && SignalingName.at(c + C_NPID).same(peer) {
+            if context == 0 || guest.r32(c + C_CONTEXT) == context { return c }
+            if any == 0 { any = c }
+        }
+        c = guest.r64(c)
+    }
+    any
+}
+/// The one that this context has with this NP ID, dead or not.
+priv fn signaling_connection_with(context: u32, npid: u64) -> u64 needs { guest.Sys } {
+    let c = guest.r64(SG_CONNECTIONS)
+    while c != 0 {
+        if guest.r8(c + C_FOUND) != 0 && guest.r32(c + C_CONTEXT) == context && guest.Kernel.compare(c + C_NPID, npid, NPID_BYTES) == 0 { return c }
+        c = guest.r64(c)
+    }
+    0
+}
+/// A new connection, 0 when there are too many.
+priv fn signaling_connection_new(context: u32, npid: u64, t: u64) -> u64 needs { SignalingSys } {
+    if guest.r32(SG_CONNECTION_NEXT) == 0 {
+        let r: [u32; 1] = [0u32]
+        let _ = SignalingOut.sg_random(0, mut r[0..1], 4, 2)
+        guest.w32(SG_CONNECTION_NEXT, std.num.max(r[0] / 0x4001 & 0x7fff, 1))
+    }
+    let id = signaling_id(SG_CONNECTION_NEXT, SG_CONNECTION_IDS)
+    if id == 0 { return 0 }
+    let old = signaling_connection_with(context, npid)
+    if old != 0 { guest.w8(old + C_FOUND, 0) }
+    let c = guest.Kernel.calloc(1, C_BYTES)
+    guest.w32(c + C_ID, id)
+    guest.w32(c + C_CONTEXT, context)
+    guest.w32(c + C_TRANSPORT, guest.r32(t + T_ID))
+    guest.w32(c + C_STATUS, signaling_status(guest.r32(t + T_STATE)))
+    guest.w8(c + C_FOUND, 1)
+    let _ = guest.Kernel.copy(c + C_NPID, npid, NPID_BYTES)
+    signaling_push(SG_CONNECTIONS, c)
+    c
+}
+priv fn signaling_connection_drop(c: u64) needs { guest.Sys } {
+    signaling_id_free(guest.r32(c + C_ID), SG_CONNECTION_IDS)
+    signaling_drop(SG_CONNECTIONS, c)
+}
+
+/// A new context for the player `npid`, 0 when all 8 are taken. Their ids go round.
+pub fn signaling_context_new(npid: u64, callback: u64, arg: u64, sdk: u32) -> u32 needs { guest.Sys } {
+    let id = guest.r32(SG_CONTEXT_LAST)
+    for _ in 0..8 {
+        id = if id == 8 { 1 } else { id + 1 }
+        if signaling_find(SG_CONTEXTS, id) != 0 { continue }
+        let x = guest.Kernel.calloc(1, X_BYTES)
+        guest.w32(x + X_ID, id)
+        guest.w32(x + X_SDK, sdk)
+        guest.w64(x + X_CALLBACK, callback)
+        guest.w64(x + X_ARG, arg)
+        guest.w64(x + X_BUDGET, BUDGET_US)
+        guest.w64(x + X_BUDGET_AT, signaling_now())
+        let _ = guest.Kernel.copy(x + X_NPID, npid, NPID_BYTES)
+        signaling_push(SG_CONTEXTS, x)
+        guest.w32(SG_CONTEXT_LAST, id)
+        return id
+    }
+    0
+}
+/// With what is left of its connections.
+pub fn signaling_context_drop(id: u32) needs { guest.Sys } {
+    let c = guest.r64(SG_CONNECTIONS)
+    while c != 0 {
+        let next = guest.r64(c)
+        if guest.r32(c + C_CONTEXT) == id { signaling_connection_drop(c) }
+        c = next
+    }
+    let x = signaling_find(SG_CONTEXTS, id)
+    if x != 0 { signaling_drop(SG_CONTEXTS, x) }
+}
+
+/// Whether the context may activate another connection now: each costs 6 s of a budget that fills to 10 minutes.
+priv fn signaling_afford(x: u64) -> bool needs { guest.Sys } {
+    if guest.r32(x + X_SDK) <= 0x16f_ffff { return true }
+    let now = signaling_now()
+    let last = guest.r64(x + X_BUDGET_AT)
+    let budget = if last == 0 { BUDGET_US } else { std.num.min(BUDGET_US, guest.r64(x + X_BUDGET) + signaling_since(now, last)) }
+    guest.w64(x + X_BUDGET_AT, now)
+    let enough = budget >= ACTIVATION_US
+    guest.w64(x + X_BUDGET, if enough { budget - ACTIVATION_US } else { budget })
+    enough
+}
+
+// --- Sending, under SG_LOCK too --------------------------------------------------------------------------------------
+
+/// What handshakes and control packets begin with.
+priv fn signaling_begin(mut b: [u8], kind: u8, what: u8, t: u64) needs { SignalingSys } {
+    for i in 0..4 { b[i] = MAGIC[i] }
+    b[4] = kind
+    b[5] = what
+    let local = SignalingName.at(t + T_LOCAL).bytes()
+    let peer = SignalingName.at(t + T_PEER).bytes()
+    for i in 0..16 {
+        b[6 + i] = local[i]
+        b[22 + i] = peer[i]
+    }
+    std.bytes.store_u32_le_slice(mut b, 38, guest.r32(t + T_ID))
+    std.bytes.store_u32_le_slice(mut b, if kind == SHAKE { 46 } else { 42 }, SignalingOut.sg_get(signaling_world(WORLD_EXTERNAL)))
+}
+
+priv fn signaling_shake(t: u64, what: u8, nonce: u64) needs { SignalingSys } {
+    let id = guest.r32(t + T_ID)
+    let address = guest.r32(t + T_ADDRESS)
+    let port = guest.r16(t + T_PORT)
+    if address == 0 || port == 0 {
+        if log_on(LOG_DEBUG) { signaling_debug("522 SendHandshakeLocked", "Signaling handshake skipped: transport=$id kind=$what endpoint=${signaling_hex(address)}:${signaling_port(port)}") }
+        return
+    }
+    let b: [u8; 62] = [0u8; 62]
+    signaling_begin(mut b[0..SHAKE_BYTES], SHAKE, what, t)
+    std.bytes.store_u64_le_slice(mut b[0..62], 54, nonce)
+    let now = signaling_now()
+    guest.w64(t + T_SHOOK, now)
+    if guest.r64(t + T_BEGAN) == 0 { guest.w64(t + T_BEGAN, now) }
+    let r = signaling_send(HOOK_SEND, b[0..SHAKE_BYTES], address, port)
+    if log_on(LOG_DEBUG) { signaling_debug("533 SendHandshakeLocked", "Signaling handshake send: transport=$id kind=$what endpoint=${signaling_hex(address)}:${signaling_port(port)} rc=$r") }
+    signaling_sync(t)
+}
+
+/// False when the transport has no address yet.
+priv fn signaling_control(t: u64, what: u8, reason: u16, mut result: i32) -> bool needs { SignalingSys } {
+    let address = guest.r32(t + T_ADDRESS)
+    let port = guest.r16(t + T_PORT)
+    if address == 0 || port == 0 { return false }
+    let b: [u8; 50] = [0u8; 50]
+    signaling_begin(mut b[0..CONTROL_BYTES], CONTROL, what, t)
+    std.bytes.store_u16_le_slice(mut b[0..50], 48, reason)
+    result = signaling_send(HOOK_CONTROL_SEND, b[0..CONTROL_BYTES], address, port)
+    true
+}
+
+priv fn signaling_send_activate(c: u64) needs { SignalingSys } {
+    let t = signaling_find(SG_TRANSPORTS, guest.r32(c + C_TRANSPORT))
+    let r: i32 = 0
+    let sent = t != 0 && signaling_control(t, ACTIVATE, 0, mut r)
+    if !log_on(LOG_DEBUG) { return }
+    let who = "conn=${guest.r32(c + C_ID)} transport=${guest.r32(c + C_TRANSPORT)}"
+    if !sent { signaling_debug("574 SendActivate", "Signaling activate skipped: $who endpoint unavailable"); return }
+    signaling_debug("584 SendActivate", "Signaling activate send: $who peer='${SignalingName.at(c + C_NPID).text()}' endpoint=${signaling_hex(guest.r32(t + T_ADDRESS))}:${signaling_port(guest.r16(t + T_PORT))} rc=$r")
+}
+
+/// The handshake that is due in this state.
+priv fn signaling_shake_on(t: u64) needs { SignalingSys } {
+    match guest.r32(t + T_STATE) {
+        ESTABLISHED => return,
+        ACCEPTING => signaling_shake(t, ACCEPT, 0),
+        CHECKING => signaling_shake(t, CHECK, signaling_now()),
+        OFFERING => signaling_shake(t, OFFER, 0),
+        _ => {
+            signaling_set_state(t, OFFERING)
+            signaling_shake(t, OFFER, 0)
+        },
+    }
+}
+
+/// A transport is up, or something about its connections has changed while it is: tells the peer once, and the game
+/// what it does not know yet.
+priv fn signaling_up(t: u64) needs { SignalingSys } {
+    if guest.r8(t + T_UP) == 0 {
+        signaling_set_state(t, ESTABLISHED)
+        guest.w8(t + T_UP, 1)
+        guest.w64(t + T_HEARD, signaling_now())
+        let r: i32 = 0
+        let _ = signaling_control(t, IS_UP, 0, mut r)
+    }
+    signaling_sync(t)
+    let id = guest.r32(t + T_ID)
+    let active = guest.r32(t + T_STATE) == ESTABLISHED
+    for event in 0..3 {
+        let c = guest.r64(SG_CONNECTIONS)
+        while c != 0 {
+            let by_us = guest.r8(c + C_BY_US) != 0
+            let by_peer = guest.r8(c + C_BY_PEER) != 0
+            if guest.r32(c + C_TRANSPORT) == id {
+                if event == 0 && by_peer && !by_us && guest.r8(c + C_TOLD_PEER) == 0 { guest.w8(c + C_TOLD_PEER, 1); signaling_tell_others(c) }
+                if event == 1 && active && by_us && guest.r8(c + C_TOLD_UP) == 0 { guest.w8(c + C_TOLD_UP, 1); signaling_tell_owner(c, SIGNALING_ESTABLISHED, 0) }
+                if event == 2 && active && by_us && by_peer && guest.r8(c + C_TOLD_MUTUAL) == 0 { guest.w8(c + C_TOLD_MUTUAL, 1); signaling_tell_owner(c, SIGNALING_MUTUAL_ACTIVATED, 0) }
+            }
+            c = guest.r64(c)
+        }
+    }
+}
+
+/// Ends one connection and its transport. The others of that transport find out by its state, as in the original.
+priv fn signaling_close(c: u64, error: u32, matching_error: u32) needs { SignalingSys } {
+    if guest.r32(c + C_STATUS) == 0 { return }
+    let id = guest.r32(c + C_TRANSPORT)
+    let t = signaling_find(SG_TRANSPORTS, id)
+    if t != 0 { signaling_set_state(t, INACTIVE) }
+    if id != 0 { SignalingOut.sg_dead(signaling_world(WORLD_DEAD), id, matching_error) }
+    signaling_tell_owner(c, SIGNALING_DEAD, error)
+    signaling_connection_drop(c)
+}
+
+/// Ends a transport and all its connections.
+priv fn signaling_close_transport(id: u32, error: u32, matching_error: u32) needs { SignalingSys } {
+    let t = signaling_find(SG_TRANSPORTS, id)
+    if t == 0 || guest.r32(t + T_STATE) == INACTIVE { return }
+    signaling_set_state(t, INACTIVE)
+    SignalingOut.sg_dead(signaling_world(WORLD_DEAD), id, matching_error)
+    let c = guest.r64(SG_CONNECTIONS)
+    while c != 0 {
+        let next = guest.r64(c)
+        if guest.r32(c + C_TRANSPORT) == id {
+            signaling_tell_owner(c, SIGNALING_DEAD, error)
+            signaling_connection_drop(c)
+        }
+        c = next
+    }
+    signaling_id_free(id, SG_TRANSPORT_IDS)
+    signaling_drop(SG_TRANSPORTS, t)
+}
+
+// --- What arrives ----------------------------------------------------------------------------------------------------
+
+/// A packet from anybody.
+pub fn signaling_packet(b: [u8], address: u32, port: u16) needs { SignalingSys } {
+    if b.len() == ECHO_BYTES { signaling_echo(std.bytes.load_u32_le(b, 0), b[4].to_u16() | (b[5].to_u16() << 8)); return }
+    if b.len() < 5 || !b[0..4].eq(MAGIC[0..4]) { return }
+    match b[4] {
+        CONTROL => { if b.len() == CONTROL_BYTES { signaling_on_control(b, address, port) } },
+        PING => {
+            if b.len() != PING_BYTES { return }
+            let pong: [u8; 17] = [0u8; 17]
+            for i in 0..17 { pong[i] = b[i] }
+            pong[4] = PONG
+            let _ = signaling_send(HOOK_SEND, pong[0..17], address, port)
+        },
+        PONG => { if b.len() == PING_BYTES { signaling_on_pong(std.bytes.load_u32_le(b, 5), std.bytes.load_u64_le(b, 9)) } },
+        SHAKE => { if b.len() == SHAKE_BYTES { signaling_on_shake(b, address, port) } },
+        _ => {},
+    }
+}
+
+/// The server sees us at this address.
+priv fn signaling_echo(address: u32, port: u16) needs { SignalingSys } {
+    if log_on(LOG_DEBUG) {
+        guest.Kernel.lock(SG_LOCK)
+        let x = guest.r64(SG_CONTEXTS)
+        while x != 0 {
+            signaling_debug("102 HandleStunEcho", "STUN echo: ctxId=${guest.r32(x + X_ID)} ext_addr=${signaling_hex(address)} ext_port=${signaling_port(port)}")
+            x = guest.r64(x)
+        }
+        guest.Kernel.unlock(SG_LOCK)
+    }
+    SignalingOut.sg_put(signaling_world(WORLD_SET_EXTERNAL), address)
+}
+
+priv fn signaling_on_pong(id: u32, sent: u64) needs { SignalingSys } {
+    guest.Kernel.lock(SG_LOCK)
+    defer guest.Kernel.unlock(SG_LOCK)
+    let t = signaling_find(SG_TRANSPORTS, id)
+    if t == 0 { return }
+    let now = signaling_now()
+    guest.w64(t + T_HEARD, now)
+    let us = now.wrapping_sub(sent) & 0xffff_ffff
+    signaling_note_trip(t, if us < 0x8000_0000 { us.to_u32() } else { 0 })
+}
+
+/// Where a packet came from; what the peer thinks its address is does not help within one home network.
+priv fn signaling_came_from(t: u64, address: u32, mapped: u32, port: u16) needs { std.Unsafe } {
+    signaling_set_address(t, if address != 0 { address } else { mapped }, port)
+}
+
+priv fn signaling_on_shake(b: [u8], address: u32, port: u16) needs { SignalingSys } {
+    guest.Kernel.lock(SG_LOCK)
+    defer guest.Kernel.unlock(SG_LOCK)
+    let t = signaling_transport_of(SignalingName.of(b[6..22]))
+    if t == 0 { return }
+    let now = signaling_now()
+    guest.w64(t + T_HEARD, now)
+    let mapped = std.bytes.load_u32_le(b, 46)
+    let nonce = std.bytes.load_u64_le(b, 54)
+    let state = guest.r32(t + T_STATE)
+    let reply: u8 = 0
+    let up = false
+    match b[5] {
+        OFFER => {
+            signaling_came_from(t, address, mapped, port)
+            if state != ESTABLISHED { signaling_set_state(t, ACCEPTING) }
+            reply = ACCEPT
+            nonce = 0
+        },
+        ACCEPT => {
+            signaling_came_from(t, address, mapped, port)
+            if state == OFFERING || state == ACCEPTING {
+                signaling_set_state(t, CHECKING)
+                reply = CHECK
+                nonce = now
+            }
+        },
+        CHECK => {
+            reply = CHECKED
+            if state == ACCEPTING { signaling_set_state(t, CHECKING) }
+        },
+        CHECKED => {
+            let us = now.wrapping_sub(nonce)
+            if us < 0x8000_0000_0000_0000 { signaling_note_trip(t, (us & 0xffff_ffff).to_u32()) }
+            up = state != ESTABLISHED
+        },
+        _ => {},
+    }
+    signaling_sync(t)
+    if reply != 0 { signaling_shake(t, reply, nonce) }
+    if up { signaling_up(t) }
+}
+
+priv fn signaling_on_control(b: [u8], address: u32, port: u16) needs { SignalingSys } {
+    guest.Kernel.lock(SG_LOCK)
+    defer guest.Kernel.unlock(SG_LOCK)
+    let peer = SignalingName.of(b[6..22])
+    let mapped = std.bytes.load_u32_le(b, 42)
+    let t = signaling_transport_of(peer)
+    if b[5] == ACTIVATE { signaling_on_activate(t, peer, SignalingName.of(b[22..38]), address, mapped, port); return }
+    if t == 0 { return }
+    let state = guest.r32(t + T_STATE)
+    match b[5] {
+        ACTIVATED => {
+            if mapped != 0 { guest.w32(t + T_ADDRESS, mapped) }
+            let c = signaling_connection_of(peer, 0)
+            if c != 0 { signaling_log_activation("1113 HandleControlPacket", "ack", c, t, peer) }
+            signaling_sync(t)
+        },
+        IS_UP => { if state == ESTABLISHED { signaling_up(t) } },
+        CLOSE => {
+            let c = signaling_connection_of(peer, 0)
+            if c == 0 {
+                signaling_set_state(t, INACTIVE)
+                SignalingOut.sg_dead(signaling_world(WORLD_DEAD), guest.r32(t + T_ID), M2_BY_PEER)
+            } else if std.bytes.load_u16_le(b, 48) == DEACTIVATE && state == ESTABLISHED {
+                signaling_tell_owner(c, SIGNALING_PEER_DEACTIVATED, 0)
+            } else {
+                signaling_close(c, SG_BY_PEER, M2_BY_PEER)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// A peer wants to connect to us. The context it means gets a connection if it has none.
+priv fn signaling_on_activate(known: u64, peer: SignalingName, to: SignalingName, address: u32, mapped: u32, port: u16) needs { SignalingSys } {
+    let x = guest.r64(SG_CONTEXTS)
+    while x != 0 && !SignalingName.at(x + X_NPID).same(to) { x = guest.r64(x) }
+    let t = known
+    if t == 0 {
+        t = signaling_transport_for(to, peer, 0, 0)
+        if t == 0 { return }
+    }
+    signaling_came_from(t, address, mapped, port)
+    if x != 0 {
+        let c = signaling_connection_of(peer, guest.r32(x + X_ID))
+        if c == 0 {
+            let npid = guest.Kernel.calloc(1, 40)
+            peer.put(npid)
+            c = signaling_connection_new(guest.r32(x + X_ID), npid, t)
+            guest.Kernel.free(npid)
+            if c == 0 { return }
+        }
+        guest.w8(c + C_BY_PEER, 1)
+        guest.w32(c + C_TRANSPORT, guest.r32(t + T_ID))
+        signaling_log_activation("1087 HandleControlPacket", "request", c, t, peer)
+    }
+    signaling_sync(t)
+    let r: i32 = 0
+    let _ = signaling_control(t, ACTIVATED, 0, mut r)
+    if guest.r32(t + T_STATE) == ESTABLISHED { signaling_up(t) }
+}
+priv fn signaling_log_activation(at: str, what: str, c: u64, t: u64, peer: SignalingName) needs { guest.Sys } {
+    if !log_on(LOG_DEBUG) { return }
+    signaling_debug(at, "Signaling activation $what received: conn=${guest.r32(c + C_ID)} transport=${guest.r32(t + T_ID)} peer='${peer.text()}' state=${guest.r32(t + T_STATE)} local_active=${guest.r8(c + C_BY_US) != 0}")
+}
+
+/// The server says that a player wants to connect to us. Taken as that player's own request, which our router drops
+/// until we have sent something: our answer opens it.
+@target(os: "windows")
+@c_fn("bb_net_signaling_wanted")
+pub fn signaling_wanted(name: u64, n: u64, address: u32, port: u16) {
+    provide { std.Unsafe } { provide { guest.Os, SignalingOut, SignalingOwn } {
+        if n == 0 || address == 0 || port == 0 { return }
+        let peer = guest.bytes(name, n)
+        guest.Kernel.lock(SG_LOCK)
+        defer guest.Kernel.unlock(SG_LOCK)
+        let x = guest.r64(SG_CONTEXTS)
+        if x == 0 { return }
+        let to = SignalingName.at(x + X_NPID)
+        if to.is_empty() { return }
+        if log_on(LOG_INFO) { signaling_info("1629 HandlePeerConnectRequest", "Peer connect request from shadNet: peer='${std.text.from_utf8_lossy(peer)}' endpoint=${signaling_hex(address)}:${signaling_port(port)}") }
+        let from = SignalingName.of(peer)
+        signaling_on_activate(signaling_transport_of(from), from, to, address, 0, port)
+    } }
+}
+
+// --- The two threads -------------------------------------------------------------------------------------------------
+
+/// Takes what has arrived. Control packets first.
+pub fn signaling_drain() needs { SignalingSys } {
+    for hook in [HOOK_CONTROL_RECEIVE, HOOK_RECEIVE] {
+        loop {
+            let f = guest.load64(hook)
+            if f == 0 { break }
+            let b: [u8; 256] = [0u8; 256]
+            let address: u32 = 0
+            let port: u16 = 0
+            let n = SignalingOut.sg_receive(f, mut b[0..256], 256, mut address, mut port)
+            if n <= 0 { break }
+            signaling_packet(b[0..std.num.min(n.to_u64(), 256)], address, port)
+        }
+    }
+}
+
+const DUE_RELAY: u32 = 1
+const DUE_SHAKE: u32 = 2
+const DUE_END: u32 = 4
+
+/// Transports that are not up yet: repeats handshakes, goes through the server, gives up.
+pub fn signaling_step() needs { SignalingSys } {
+    let now = signaling_now()
+    guest.Kernel.lock(SG_LOCK)
+    defer guest.Kernel.unlock(SG_LOCK)
+    let any: u32 = 0
+    let t = guest.r64(SG_TRANSPORTS)
+    while t != 0 {
+        let due: u32 = 0
+        if signaling_status(guest.r32(t + T_STATE)) == 1 {
+            let began = guest.r64(t + T_BEGAN)
+            let took = if began == 0 { 0 } else { signaling_since(now, began) }
+            let shook = guest.r64(t + T_SHOOK)
+            if took > GIVE_UP_US { due = DUE_END } else {
+                // Also when the peer is heard: some networks let packets through in one direction only.
+                if took > RELAY_US && guest.r8(t + T_RELAYED) == 0 && guest.r32(t + T_ADDRESS) != 0 { due = DUE_RELAY }
+                if shook == 0 || signaling_since(now, shook) >= RETRY_US { due = due | DUE_SHAKE }
+            }
+        }
+        guest.w32(t + T_DUE, due)
+        any = any | due
+        t = guest.r64(t)
+    }
+    if any == 0 { return }
+    for what in [DUE_RELAY, DUE_SHAKE, DUE_END] {
+        t = guest.r64(SG_TRANSPORTS)
+        while t != 0 {
+            let next = guest.r64(t)
+            if (guest.r32(t + T_DUE) & what) != 0 {
+                match what {
+                    DUE_RELAY => signaling_relay(t),
+                    DUE_SHAKE => signaling_shake_on(t),
+                    _ => signaling_close_transport(guest.r32(t + T_ID), SG_TIMEOUT, M2_TIMEOUT),
+                }
+            }
+            t = next
+        }
+    }
+}
+
+priv fn signaling_relay(t: u64) needs { SignalingSys } {
+    let address = guest.r32(t + T_ADDRESS)
+    guest.w8(t + T_RELAYED, 1)
+    if log_on(LOG_INFO) { signaling_info("1311 StepPendingConnections", "No answer from peer ${signaling_hex(address)}: connecting through the relay") }
+    SignalingOut.sg_put(signaling_world(WORLD_RELAY), address)
+    // The peer may have missed our one request too.
+    let c = guest.r64(SG_CONNECTIONS)
+    while c != 0 {
+        if guest.r32(c + C_TRANSPORT) == guest.r32(t + T_ID) && guest.r8(c + C_BY_US) != 0 { signaling_send_activate(c) }
+        c = guest.r64(c)
+    }
+}
+
+/// Asks every established peer once a second whether it is there.
+pub fn signaling_ping() needs { SignalingSys } {
+    guest.Kernel.lock(SG_LOCK)
+    defer guest.Kernel.unlock(SG_LOCK)
+    let now = signaling_now()
+    let t = guest.r64(SG_TRANSPORTS)
+    while t != 0 {
+        let address = guest.r32(t + T_ADDRESS)
+        let port = guest.r16(t + T_PORT)
+        let last = guest.r64(t + T_PINGED)
+        if guest.r32(t + T_STATE) == ESTABLISHED && address != 0 && port != 0 && (last == 0 || signaling_since(now, last) >= PING_US) {
+            guest.w64(t + T_PINGED, now)
+            let b: [u8; 17] = [0u8; 17]
+            for i in 0..4 { b[i] = MAGIC[i] }
+            b[4] = PING
+            std.bytes.store_u32_le_slice(mut b[0..17], 5, guest.r32(t + T_ID))
+            std.bytes.store_u64_le_slice(mut b[0..17], 9, now)
+            let _ = signaling_send(HOOK_SEND, b[0..17], address, port)
+        }
+        t = guest.r64(t)
+    }
+}
+
+/// Brings matching's peers up to date. A row: context and transport, room, then member, port and status, address and
+/// round trip.
+pub fn signaling_peers() needs { SignalingSys } {
+    let rows: Vec<u64> = []
+    let n = signaling_peers_now(mut rows)
+    for i in 0..n {
+        let row = rows[i * 4..i * 4 + 4]
+        if row[0] != 0 { SignalingOut.sg_peer_is(signaling_world(WORLD_PEER_IS), row, signaling_now()) }
+    }
+}
+priv fn signaling_peers_now(mut rows: Vec<u64>) -> u64 needs { SignalingSys } {
+    guest.Kernel.lock(SG_LOCK)
+    defer guest.Kernel.unlock(SG_LOCK)
+    let f = signaling_world(WORLD_PEERS)
+    let n = SignalingOut.sg_rows(f, mut rows, 0)
+    if n == 0 { return 0 }
+    // Whoever joins in between is seen next time.
+    rows = [0u64 for _ in 0..n * 4]
+    n = std.num.min(n, SignalingOut.sg_rows(f, mut rows, n))
+    for i in 0..n {
+        let t = signaling_find(SG_TRANSPORTS, (rows[i * 4] >> 32).to_u32())
+        if t == 0 { rows[i * 4] = 0; continue }
+        rows[i * 4 + 2] = rows[i * 4 + 2] | (guest.r16(t + T_PORT).to_u64() << 16) | (signaling_status(guest.r32(t + T_STATE)).to_u64() << 32)
+        rows[i * 4 + 3] = guest.r32(t + T_ADDRESS).to_u64() | (signaling_trip(t).to_u64() << 32)
+    }
+    n
+}
+
+@target(os: "windows")
+@c_fn("bb_net_signaling_step")
+pub fn signaling_stepper(_nothing: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, SignalingOut, SignalingOwn } {
+        signaling_debug("1331 ThreadMain", "Signaling runtime thread started")
+        let published: u64 = 0
+        while guest.load32(SG_STOP) == 0 {
+            if !signaling_ensure() { guest.Kernel.sleep(50); continue }
+            let now = signaling_now()
+            signaling_drain()
+            signaling_step()
+            signaling_ping()
+            signaling_peers()
+            if (published == 0 || signaling_since(now, published) >= PUBLISH_US) && signaling_publish() != 0 { published = now }
+            guest.Kernel.sleep(5)
+        }
+        signaling_debug("1356 ThreadMain", "Signaling runtime thread stopped")
+    } }
+    0
+}
+
+/// Asks for the addresses of all peers that wait for it. Those without one wait on. Whether anything went on.
+pub fn signaling_ask() -> bool needs { SignalingSys } {
+    guest.Kernel.lock(SG_LOCK)
+    let w = guest.r64(SG_WAITING)
+    guest.w64(SG_WAITING, 0)
+    guest.Kernel.unlock(SG_LOCK)
+    let again: u64 = 0
+    let moved = false
+    while w != 0 {
+        let next = guest.r64(w)
+        if signaling_ask_one(w) { moved = true; guest.Kernel.free(w) } else {
+            guest.w64(w, again)
+            again = w
+        }
+        w = next
+    }
+    if again == 0 { return moved }
+    // `again` has the last one first, and they come after what was added meanwhile.
+    let back: u64 = 0
+    while again != 0 {
+        let next = guest.r64(again)
+        guest.w64(again, back)
+        back = again
+        again = next
+    }
+    guest.Kernel.lock(SG_LOCK)
+    let end = SG_WAITING
+    while guest.r64(end) != 0 { end = guest.r64(end) }
+    guest.w64(end, back)
+    guest.Kernel.unlock(SG_LOCK)
+    moved
+}
+/// False when the server did not know, or nobody could be asked.
+priv fn signaling_ask_one(w: u64) -> bool needs { SignalingSys } {
+    let id = guest.r32(w + W_CONNECTION)
+    let name = SignalingName.at(w + W_NAME)
+    if !signaling_is_live(id) { return true }
+    let found = signaling_resolve(name)
+    if found.is_none() && log_on(LOG_DEBUG) { signaling_debug("857 ProcessPendingActivations", "Signaling activation pending: conn=$id peer='${name.text()}' resolve failed") }
+    let (address, port) = found ?? (0, 0)
+    if address == 0 { return false }
+    guest.Kernel.lock(SG_LOCK)
+    defer guest.Kernel.unlock(SG_LOCK)
+    let c = signaling_find(SG_CONNECTIONS, id)
+    if c == 0 || guest.r32(c + C_STATUS) == 0 { return true }
+    let t = signaling_find(SG_TRANSPORTS, guest.r32(c + C_TRANSPORT))
+    if t == 0 { return true }
+    let shake = guest.r32(w + W_SHAKE) != 0
+    signaling_set_address(t, address, port)
+    guest.w32(c + C_STATUS, signaling_status(guest.r32(t + T_STATE)))
+    if log_on(LOG_DEBUG) {
+        signaling_debug("882 ProcessPendingActivations", "Signaling activation resolved: conn=$id transport=${guest.r32(t + T_ID)} peer='${name.text()}' endpoint=${signaling_hex(address)}:${signaling_port(port)} start_handshake=$shake")
+    }
+    signaling_send_activate(c)
+    if shake { signaling_shake_on(t) } else if guest.r32(t + T_STATE) == ESTABLISHED { signaling_up(t) }
+    true
+}
+priv fn signaling_is_live(id: u32) -> bool needs { guest.Sys } {
+    guest.Kernel.lock(SG_LOCK)
+    defer guest.Kernel.unlock(SG_LOCK)
+    let c = signaling_find(SG_CONNECTIONS, id)
+    c != 0 && guest.r32(c + C_STATUS) != 0
+}
+
+@target(os: "windows")
+@c_fn("bb_net_signaling_ask")
+pub fn signaling_asker(_nothing: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, SignalingOut, SignalingOwn } {
+        while guest.load32(SG_STOP) == 0 {
+            guest.Kernel.lock(SG_LOCK)
+            if guest.r64(SG_WAITING) == 0 { let _ = guest.Kernel.sleep_on(SG_ASK, SG_LOCK, 250, 0) }
+            let waiting = guest.r64(SG_WAITING) != 0
+            guest.Kernel.unlock(SG_LOCK)
+            // The original asks again at once, and keeps a processor busy while there is no server.
+            if waiting && guest.load32(SG_STOP) == 0 && !signaling_ask() { guest.Kernel.sleep(5) }
+        }
+    } }
+    0
+}
+
+fn signaling_start() needs { SignalingSys } {
+    guest.Kernel.lock(SG_RUN_LOCK)
+    defer guest.Kernel.unlock(SG_RUN_LOCK)
+    let users = guest.r32(SG_USERS)
+    if guest.r64(SG_STEPPER) != 0 { signaling_debug("1387 Start", "Signaling runtime already started refs=$users"); return }
+    guest.store32(SG_STOP, 0)
+    signaling_debug("1391 Start", "Signaling runtime starting refs=$users")
+    guest.w64(SG_STEPPER, SignalingOut.sg_thread(0, 0, SignalingOwn.sg_own_step(), 0, 0, 0))
+    guest.w64(SG_ASKER, SignalingOut.sg_thread(0, 0, SignalingOwn.sg_own_ask(), 0, 0, 0))
+}
+
+/// Ends the threads and waits for them, unless a context still needs them.
+fn signaling_stop() needs { SignalingSys } {
+    guest.Kernel.lock(SG_RUN_LOCK)
+    let used = guest.r32(SG_USERS) != 0
+    if !used { guest.store32(SG_STOP, 1) }
+    let threads = [guest.r64(SG_STEPPER), guest.r64(SG_ASKER)]
+    guest.Kernel.unlock(SG_RUN_LOCK)
+    if used { return }
+    guest.Kernel.wake_all(SG_ASK)
+    for t in threads { if t != 0 { let _ = guest.Kernel.wait(t, 0xffff_ffff) } }
+    guest.Kernel.lock(SG_RUN_LOCK)
+    defer guest.Kernel.unlock(SG_RUN_LOCK)
+    // Another thread may have waited too.
+    if threads[0] == 0 || guest.r64(SG_STEPPER) != threads[0] { return }
+    guest.w64(SG_STEPPER, 0)
+    guest.w64(SG_ASKER, 0)
+    for t in threads { let _ = guest.Kernel.close(t) }
+}
+
+fn signaling_add_user() needs { SignalingSys } {
+    guest.Kernel.lock(SG_RUN_LOCK)
+    let users = guest.r32(SG_USERS) + 1
+    guest.w32(SG_USERS, users)
+    guest.Kernel.unlock(SG_RUN_LOCK)
+    signaling_debug("1421 AddContextRef", "Signaling runtime ref added refs=$users")
+    signaling_start()
+}
+fn signaling_end_user() needs { SignalingSys } {
+    guest.Kernel.lock(SG_RUN_LOCK)
+    let users = guest.r32(SG_USERS)
+    if users > 0 { users -= 1 }
+    guest.w32(SG_USERS, users)
+    guest.Kernel.unlock(SG_RUN_LOCK)
+    signaling_debug("1437 ReleaseContextRef", "Signaling runtime ref released refs=$users")
+    if users == 0 { signaling_stop() }
+}
+
+@target(os: "windows")
+@c_fn("bb_net_signaling_start")
+pub fn signaling_start_c() { provide { std.Unsafe } { provide { guest.Os, SignalingOut, SignalingOwn } { signaling_start() } } }
+@target(os: "windows")
+@c_fn("bb_net_signaling_stop")
+pub fn signaling_stop_c() { provide { std.Unsafe } { provide { guest.Os, SignalingOut, SignalingOwn } { signaling_stop() } } }
+@target(os: "windows")
+@c_fn("bb_net_signaling_add_user")
+pub fn signaling_add_user_c() { provide { std.Unsafe } { provide { guest.Os, SignalingOut, SignalingOwn } { signaling_add_user() } } }
+@target(os: "windows")
+@c_fn("bb_net_signaling_end_user")
+pub fn signaling_end_user_c() { provide { std.Unsafe } { provide { guest.Os, SignalingOut, SignalingOwn } { signaling_end_user() } } }
+
+// --- The game's connections ------------------------------------------------------------------------------------------
+
+/// Connects a context to a peer (`npid` is an `OrbisNpId`). `out` gets the connection.
+pub fn signaling_activate(context: u32, npid: u64, out: u64) -> u32 needs { SignalingSys } {
+    guest.Kernel.lock(SG_LOCK)
+    defer guest.Kernel.unlock(SG_LOCK)
+    if guest.r32(SG_READY) == 0 { return SG_NOT_INITIALIZED }
+    let x = signaling_find(SG_CONTEXTS, context)
+    if x == 0 { return SG_CONTEXT_NOT_FOUND }
+    if guest.Kernel.compare(x + X_NPID, npid, NPID_BYTES) == 0 { return SG_OWN_NPID }
+    if !signaling_afford(x) { return SG_RATE_LIMIT }
+    let c = signaling_connection_with(context, npid)
+    if c != 0 && guest.r32(c + C_STATUS) == 0 { signaling_connection_drop(c); c = 0 }
+    let peer = SignalingName.at(npid)
+    let t = signaling_transport_for(SignalingName.at(x + X_NPID), peer, 0, 0)
+    if t == 0 { return SG_OUT_OF_MEMORY }
+    let again = signaling_restart_stale(t)
+    let ask = true
+    if c == 0 {
+        c = signaling_connection_new(context, npid, t)
+        if c == 0 { return SG_OUT_OF_MEMORY }
+    } else {
+        ask = guest.r8(c + C_BY_US) == 0 || again
+        // The game is told again when the new way is up.
+        if again { guest.w8(c + C_TOLD_UP, 0); guest.w8(c + C_TOLD_MUTUAL, 0) }
+        guest.w32(c + C_TRANSPORT, guest.r32(t + T_ID))
+    }
+    let state = guest.r32(t + T_STATE)
+    let status = signaling_status(state)
+    let up = state == ESTABLISHED
+    let id = guest.r32(c + C_ID)
+    guest.w8(c + C_BY_US, 1)
+    guest.w32(c + C_STATUS, status)
+    if log_on(LOG_DEBUG) {
+        let who = "ctx=$context conn=$id transport=${guest.r32(t + T_ID)} peer='${peer.text()}'"
+        if ask { signaling_debug("1579 ActivateSig1", "Signaling activation queued: $who start_handshake=${!up} state=$state status=$status") }
+        else { signaling_debug("1586 ActivateSig1", "Signaling activation reused: $who state=$state status=$status established=$up") }
+    }
+    if ask {
+        let w = guest.Kernel.calloc(1, W_BYTES)
+        guest.w32(w + W_CONNECTION, id)
+        guest.w32(w + W_SHAKE, if up { 0 } else { 1 })
+        peer.put(w + W_NAME)
+        signaling_append(SG_WAITING, w)
+        guest.Kernel.wake(SG_ASK)
+    }
+    guest.w32(out, id)
+    if up { signaling_up(t) }
+    0
+}
+
+/// Ends a connection and tells the peer: `deactivate` when the game may activate it again, and then only if it was up.
+pub fn signaling_end(id: u32, deactivate: bool) needs { SignalingSys } {
+    guest.Kernel.lock(SG_LOCK)
+    defer guest.Kernel.unlock(SG_LOCK)
+    let c = signaling_find(SG_CONNECTIONS, id)
+    if c == 0 { return }
+    let t = signaling_find(SG_TRANSPORTS, guest.r32(c + C_TRANSPORT))
+    if t != 0 && (!deactivate || guest.r32(t + T_STATE) == ESTABLISHED) {
+        let r: i32 = 0
+        let _ = signaling_control(t, CLOSE, if deactivate { DEACTIVATE } else { 0 }, mut r)
+    }
+    signaling_close(c, SG_BY_MYSELF, M2_BY_MYSELF)
+}
+
+// --- For matching ----------------------------------------------------------------------------------------------------
+
+/// Connects a room's members that shall be connected. `c` is matching's context, `id` its number, `name` its owner.
+@target(os: "windows")
+@c_fn("bb_net_signaling_meet")
+pub fn signaling_meet(c: u64, id: u32, name: u64) {
+    provide { std.Unsafe } { provide { guest.Os, SignalingOut, SignalingOwn } {
+        if !signaling_ensure() { return }
+        let local = SignalingName.at(name)
+        // A row: member and port, address, then the online ID.
+        let f = signaling_world(WORLD_TARGETS)
+        let rows: Vec<u64> = []
+        let n = SignalingOut.sg_rows_of(f, c, 0, mut rows, 0)
+        rows = [0u64 for _ in 0..n * 4]
+        n = std.num.min(n, SignalingOut.sg_rows_of(f, c, 0, mut rows, n))
+        let waiting: Vec<u32> = []
+        for i in 0..n {
+            let row = rows[i * 4..i * 4 + 4]
+            let b: [u8; 16] = [0u8; 16]
+            std.bytes.store_u64_le_slice(mut b[0..16], 0, row[2])
+            std.bytes.store_u64_le_slice(mut b[0..16], 8, row[3])
+            let peer = SignalingName.of(b[0..16])
+            let address = row[1].to_u32()
+            let port = (row[0] >> 16).to_u16()
+            if address == 0 || port == 0 {
+                if peer.is_empty() { continue }
+                let (a, p) = signaling_resolve(peer) ?? (0, 0)
+                if a == 0 { continue }
+                address = a
+                port = p
+            }
+            guest.Kernel.lock(SG_LOCK)
+            let t = signaling_transport_for(local, peer, address, port)
+            let transport: u32 = 0
+            let up = false
+            if t != 0 {
+                let _ = signaling_restart_stale(t)
+                transport = guest.r32(t + T_ID)
+                up = guest.r32(t + T_STATE) == ESTABLISHED
+            }
+            guest.Kernel.unlock(SG_LOCK)
+            if t == 0 { continue }
+            if !up { waiting.push(transport) }
+            SignalingOut.sg_peer_is(signaling_world(WORLD_PEER_NEW), [id.to_u64() | (transport.to_u64() << 32), 0, (row[0] & 0xffff) | (port.to_u64() << 16) | (if up { 2u64 } else { 1 } << 32), address.to_u64()], 0)
+        }
+        signaling_peers()
+        for transport in waiting {
+            guest.Kernel.lock(SG_LOCK)
+            let t = signaling_find(SG_TRANSPORTS, transport)
+            if t != 0 { signaling_shake_on(t) }
+            guest.Kernel.unlock(SG_LOCK)
+        }
+    } }
+}
+
+/// Ends the ways to a room's members, but not those that the game's own connections use.
+@target(os: "windows")
+@c_fn("bb_net_signaling_leave")
+pub fn signaling_leave(id: u32, room: u64, error: u32) {
+    provide { std.Unsafe } { provide { guest.Os, SignalingOut, SignalingOwn } {
+        let f = signaling_world(WORLD_MEMBERS)
+        let rows: Vec<u64> = []
+        let n = SignalingOut.sg_rows_of(f, id.to_u64(), room, mut rows, 0)
+        rows = [0u64 for _ in 0..n]
+        n = std.num.min(n, SignalingOut.sg_rows_of(f, id.to_u64(), room, mut rows, n))
+        guest.Kernel.lock(SG_LOCK)
+        defer guest.Kernel.unlock(SG_LOCK)
+        for i in 0..n {
+            let transport = rows[i].to_u32()
+            let used = false
+            let c = guest.r64(SG_CONNECTIONS)
+            while c != 0 {
+                if guest.r32(c + C_TRANSPORT) == transport && guest.r32(c + C_STATUS) != 0 { used = true }
+                c = guest.r64(c)
+            }
+            if !used { signaling_close_transport(transport, error, error) }
+        }
+    } }
+}
+
+/// A member has left: its transport ends, with the game's connections. A dead one that is kept would be used again
+/// when the player comes back.
+@target(os: "windows")
+@c_fn("bb_net_signaling_leave_peer")
+pub fn signaling_leave_peer(transport: u32) {
+    provide { std.Unsafe } { provide { guest.Os, SignalingOut, SignalingOwn } {
+        if transport == 0 { return }
+        guest.Kernel.lock(SG_LOCK)
+        defer guest.Kernel.unlock(SG_LOCK)
+        signaling_close_transport(transport, SG_BY_PEER, M2_BY_PEER)
+    } }
+}
