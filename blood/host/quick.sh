@@ -60,6 +60,7 @@ clang++ -O2 -g -shared -mwindows host/bbhost.def -o "$obj/bbhost.dll" "${objects
 llvm-strip --strip-debug -o out/bin/bbhost.dll "$obj/bbhost.dll"
 llvm-dlltool -m i386:x86-64 -d host/bbhost.def -l guest/lib/bbhost.lib
 cp -u /clang64/lib/libSDL3.dll.a guest/lib/SDL3.lib
+for l in avformat avcodec avutil swscale swresample; do cp -u /clang64/lib/lib$l.dll.a guest/lib/$l.lib; done
 # The other DLLs, from the checkout that has them.
 [[ $built == "$PWD" ]] || for f in "$built"/out/bin/*.dll; do n=out/bin/$(basename "$f"); [[ -e $n ]] || ln "$f" "$n"; done
 mkdir -p out/bin/LocalChalice; cp ../data/local_chalice/catalog.bin out/bin/LocalChalice/

@@ -1,0 +1,102 @@
+/// What the rasterizer's draw path writes: the original's warnings, its reports with BB_FRAME_STATS and BB_SCENE_DEBUG,
+/// and the asserts. None of it is on a draw's usual way.
+namespace gpu
+
+@cold fn ras_says_degamma() needs { guest.Sys } { log_warning("Render.Vulkan", "vk_rasterizer.cpp:249 PrepareRenderState", "Color buffers require gamma correction") }
+@cold fn ras_says_clamped(from: u64, to: u64, hash: u64) needs { guest.Sys } {
+    log_error("Render", "vk_rasterizer.cpp:2291 BindBuffers", "Clamped size from $from to $to for stage ${ras_hex(hash)}")
+}
+@cold fn ras_says_unaligned(hash: u64) needs { guest.Sys } {
+    log_warning("Render.Vulkan", "vk_rasterizer.cpp:2299 BindBuffers", "Buffer binding in shader ${ras_hex(hash)} isn't dword aligned")
+}
+@cold fn ras_says_meta() needs { guest.Sys } { log_warning("Render.Vulkan", "vk_rasterizer.cpp:2406 BindTextures", "Unexpected metadata read by a shader (texture)") }
+@cold fn ras_says_bad_texture(sharp: u64) needs { guest.Sys } {
+    let a = guest.r32(sharp + 4)
+    let b = guest.r32(sharp + 8)
+    log_warning("Render.Vulkan", "vk_rasterizer.cpp:2421 BindTextures", "Rejecting invalid T# address=${ras_hex(ras_sharp_address(sharp))}, pitch=${(guest.r32(sharp + 16) >> 13) & 0x3fff}, width=${b & 0x3fff}, data_format=${(a >> 20) & 63}, num_format=${(a >> 26) & 15}")
+}
+/// What is no draw after all.
+@cold fn ras_says_no_draw(line: u32, text: str) needs { guest.Sys } { if log_on(LOG_TRACE) { log(LOG_TRACE, "Render.Vulkan", "vk_rasterizer.cpp:$line FilterDraw", text) } }
+priv fn ras_hex(v: u64) -> str { "0x${std.text.fmt_hex_u64(v, 1)}" }
+
+@cold fn ras_stops_buffer(kind: u32) needs { guest.Sys } { unreachable("vk_rasterizer.cpp:2259 BindBuffers", "Unexpected buffer type $kind") }
+@cold fn ras_stops_stride() needs { guest.Sys } { assert_failed("vk_rasterizer.cpp:1291 DrawIndirectRecord", "") }
+@cold fn ras_stops_storage() needs { guest.Sys } { assert_failed("vk_rasterizer.cpp:2961 BeginRenderingFull", "Having image both as storage and render target is unsupported") }
+@cold fn ras_stops_depth() needs { guest.Sys } { assert_failed("vk_rasterizer.cpp:3026 BeginRenderingFull", "") }
+
+@cold fn ras_says_bias(bias: f32) needs { RasSys } { device_print(format("Upscaler: scene texture LOD bias %.2f\n", [real(bias.to_f64())])) }
+
+/// How the helper did, every five seconds.
+@cold fn ras_says_helper(r: u64) needs { RasSys } {
+    let now = sched_now()
+    let since = guest.r64(RASV_HELPER_SINCE)
+    if since == 0 {
+        guest.w64(RASV_HELPER_SINCE, now)
+        return
+    }
+    if now - since < 5_000_000_000 { return }
+    guest.w64(RASV_HELPER_SINCE, now)
+    let full = guest.r64(r + RAS_HELPER_FULL)
+    let partial = guest.r64(r + RAS_HELPER_PARTIAL)
+    let forks = std.num.max(full + partial, 1).to_f64()
+    let h = r + RAS_BIND_HELPER
+    let task = guest.swap64(h + HELPER_TASK_CYCLES, 0).to_f64()
+    device_print(format("Texture helper: %llu binds in parallel, %llu partly, %llu serial; per fork %.0f cycles helper task, %.0f cycles GPU thread wait\n",
+        [full, partial, guest.r64(r + RAS_HELPER_SERIAL), real(task / forks), real(guest.r64(h + HELPER_WAIT_CYCLES).to_f64() / forks)]))
+    guest.w64(h + HELPER_WAIT_CYCLES, 0)
+    guest.w64(r + RAS_HELPER_FULL, 0)
+    guest.w64(r + RAS_HELPER_PARTIAL, 0)
+    guest.w64(r + RAS_HELPER_SERIAL, 0)
+}
+/// How often the memos helped.
+@cold fn ras_says_memos(r: u64) needs { RasSys } {
+    let why = r + RAS_TEXTURE_SET_WHY
+    device_print("Render state memo: ${guest.r64(r + RAS_BEGIN_MEMO_HITS)} hits, ${guest.r64(r + RAS_BEGIN_MEMO_MISSES)} misses; texture sets: ${guest.r64(r + RAS_TEXTURE_SET_HITS)} hits, ${guest.r64(r + RAS_TEXTURE_SET_MISSES)} misses\n")
+    device_print("  texture set misses: other key ${guest.r64(why)}, generation ${guest.r64(why + 8)}, image check ${guest.r64(why + 16)}, other ${guest.r64(why + 24)}\n")
+    device_print("  scene proxies sampled directly: ${guest.r64(r + RAS_PROXY_SAMPLES)} bindings\n")
+    let all = [r + RAS_PROXY_SAMPLES, why, why + 8, why + 16, why + 24, r + RAS_BEGIN_MEMO_HITS, r + RAS_BEGIN_MEMO_MISSES, r + RAS_TEXTURE_SET_HITS, r + RAS_TEXTURE_SET_MISSES]
+    for at in all { guest.w64(at, 0) }
+}
+
+/// The first passes that could not go into the upscaler's pictures as a whole.
+@cold fn ras_says_not_redirected(x: Ras, color: bool, depth: bool, targets: u64) needs { RasSys } {
+    device_print("Upscaler: pass not redirected (color ${if color { "yes" } else { "no" }}: ${ras_told_target(x, ras_color_id(x, 0))}, depth ${if depth { "yes" } else { "no" }}: ${ras_told_target(x, ras_depth_id(x))}, $targets targets)\n")
+}
+priv fn ras_told_target(x: Ras, id: u32) -> str needs { RasSys } {
+    if id == TEX_NONE { return "-" }
+    let info = tex_image(ras_textures(x), id) + IMAGE_INFO
+    "${ras_hex(guest.r64(info + INFO_GUEST_ADDRESS))} ${ras_told_size(info)} ${ras_told_format(info)}"
+}
+priv fn ras_told_size(info: u64) -> str needs { std.Unsafe } { "${guest.r32(info + INFO_SIZE_WIDTH)}x${guest.r32(info + INFO_SIZE_HEIGHT)}" }
+priv fn ras_told_format(info: u64) -> str needs { RasSys } { device_name(NAME_FORMAT, guest.r32(info + INFO_PIXEL_FORMAT).to_u64()) }
+
+/// BB_SCENE_DEBUG: a target of the scene's is read at its native size, and why.
+@cold fn ras_says_native_read(info: u64, image: u64, res: u64, n: u32) needs { RasSys } {
+    let picture = image + IMAGE_INFO
+    device_print("Scene native read: ${if guest.r32(info + SHADER_SW_STAGE) == RAS_STAGE_COMPUTE.to_u32() { "cs" } else { "gfx" }} ${std.text.fmt_hex_u64(guest.r64(info + SHADER_PGM_HASH), 16)} ${ras_told_format(picture)} ${ras_told_size(picture)} needs_native ${guest.r8(res + IMAGE_RES_NEEDS_NATIVE)} written ${guest.r8(res + IMAGE_RES_IS_WRITTEN)} bindings $n mip_fallback ${guest.r16(res + IMAGE_RES_MIP_FALLBACK_MODE)}\n")
+}
+/// BB_SCENE_DEBUG: why a pass keeps the native size, or that it does not.
+@cold fn ras_says_scene_pass(x: Ras, pipeline: u64, reduced: bool) needs { RasSys } {
+    let key = pipeline + GRAPHICS_KEY
+    let mask = guest.r32(key + KEY_MRT_MASK)
+    let c = ras_textures(x)
+    let scene = ras_scene(x)
+    let ps = if mask != 0 { ras_told_hash(ras_stage(pipeline, RAS_STAGE_FRAGMENT)) } else { "00000000" }
+    let why = "pass vs ${ras_told_hash(ras_stage(pipeline, RAS_STAGE_VERTEX))} ps $ps mrt ${ras_hex(mask.to_u64())} samples ${guest.r8(key + KEY_NUM_SAMPLES)} raster_scaling ${upscaler_raster_scaling(ras_upscaler(x))}:"
+    for i in 0..(if ras_off(RAS_OFF_ATTACHMENTS_ONLY) { RAS_COLOR_BUFFERS } else { ras_mask_width(mask) }) {
+        let id = ras_color_id(x, i)
+        if id == TEX_NONE { continue }
+        let image = tex_image(c, id)
+        let flags = guest.r32(image + IMAGE_BINDING)
+        let range = x.r + RAS_CB_DESCS + i * RAS_TARGET_BYTES + RAS_TARGET_DESC + DESC_VIEW_INFO_RANGE
+        why.push(" [${ras_told_format(image + IMAGE_INFO)} ${ras_told_size(image + IMAGE_INFO)} eligible ${scene_eligible(scene, image)} bound ${ras_told_flag(flags & TEX_BOUND)} rebind ${ras_told_flag(flags & TEX_NEEDS_REBIND)} level ${guest.r32(range)} layer ${guest.r32(range + 4)}]")
+    }
+    if ras_depth_id(x) != TEX_NONE {
+        let image = tex_image(c, ras_depth_id(x))
+        why.push(" depth [${ras_told_format(image + IMAGE_INFO)} ${ras_told_size(image + IMAGE_INFO)} eligible ${scene_eligible(scene, image)}]")
+    }
+    device_print("Scene pass: reduced ${ras_told_flag(if reduced { 1 } else { 0 })} $why\n")
+}
+/// `{:08x}` of a 64-bit hash.
+priv fn ras_told_hash(info: u64) -> str needs { std.Unsafe } { std.text.fmt_hex_u64(guest.r64(info + SHADER_PGM_HASH), 8) }
+priv fn ras_told_flag(bits: u32) -> str { if bits != 0 { "1" } else { "0" } }

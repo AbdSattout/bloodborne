@@ -18,9 +18,9 @@ in the launcher, and before it a real evening of two people playing: no test her
 ## Rules on top of the others
 
 - **Never connect to a real server, never make an account.** All tests run against servers of our own on 127.0.0.1.
-- **Bind to 127.0.0.1 only**, or Windows asks the user about the firewall. The original's P2P socket binds to 0.0.0.0
-  (`StartLocked` in `net_p2p.cpp`): do not run that function, nor the game with `BB_ONLINE=1`, before piece 7 has a
-  setting for the address. `Transport::Create` takes the address as an argument and is fine.
+- **Bind to 127.0.0.1 only**, or Windows asks the user about the firewall. The socket between players binds to 0.0.0.0 unless
+  `BB_P2P_ADDRESS=127.0.0.1` is set (`net/transport_p2p.blood`): set it in every test that starts it. The original's
+  `StartLocked` in `net_p2p.cpp` does not know it: never run that. `Transport::Create` takes the address as an argument and is fine.
 - The game's own fallback address (`BB_SERVER_INFO_URL`, unset) is a real server. `0` turns it off.
 - What comes from a server or another player is not to be trusted, sizes above all: Blood traps, and a trap ends the game.
   Look at every length before it is used, also where the C++ does not.
@@ -37,6 +37,10 @@ in the launcher, and before it a real evening of two people playing: no test her
 | `net/client.blood` | piece 10, the connection to the shadNet server, whole; `host/ported_net/client.cpp` keeps the class and its callbacks. Other pieces use `client_submit` and its like |
 | `net/score.blood` | piece 13, the game's 14 functions for score boards and their replies. `host/ported_net/score.cpp` is the way to `NpHandler` and back: piece 11 must call `score_fail` where it fails a user's requests, and give `SCORE_STATE` and the following three in Blood |
 | `net_tests/talk.blood` | the shadNet server of the tests: plays a script, notes what it hears, serves several at once. Its header says how to use it |
+| `net/codec.blood`, `net/stream.blood`, `net/transport.blood`, `net/transport_p2p.blood` | pieces 1, 2 and 7: packets and keys, streams, the UDP socket between players with everything on it. `guest_net.cpp` still sees classes (`host/ported_net/transport.cpp`); they go with piece 4 |
+| `net/pc.blood`, `net/netctl.blood`, `net/resolver.blood` | piece 5: this PC's addresses, `sceNetCtl`, names to addresses |
+| `net/manager.blood`, `net/auth.blood`, `net/lookup.blood` | piece 12: the player's account, the ticket for the game's web server, who a name is. They ask `NpHandler`, in C++, through `host/ported_net/manager.cpp` |
+| `net_tests/shadnet.blood` | a small shadNet server on 127.0.0.1: both sides can sign in, and look players up |
 | `net_tests/` | Blood and C++ on the same input in one process, with servers on 127.0.0.1 (`loopback.blood`); compares results and log lines |
 | `host/quick.sh netref`, `tools/cut.py`, `host/CMakeLists.txt` | know `host/ported_net/`, and give its files the compiler flags of `bbnet` |
 
@@ -170,7 +174,7 @@ password goes in clear text: do not log requests.
 | OpenSSL (libcrypto and zlib stay in the release: ffmpeg's DLLs need them) | http (TLS), p2p_crypto | HMAC-SHA1 is in `std.crypto`. Its AES is only public as AES-GCM, so the AES of a block comes from Windows' BCrypt, which `net/` links; CFB is a loop around it. Random bytes: BCrypt too |
 | cpp-httplib, zlib | http | **WinHTTP**, which `win/http.blood` already uses for the launcher: TLS, keep-alive, gzip, Windows' certificates. That also makes `windows_trust.h` needless: it teaches OpenSSL Windows' roots |
 | wepoll | host_net | `WSAPoll` over the sockets of one epoll, at most 128, and a loopback pair to wake it |
-| miniupnpc | net_upnp | the only one to stay behind glue, or to go: `BB_UPNP` is off by default |
+| miniupnpc | net_upnp | stays, behind the glue (`host/ported_net/pc.cpp`): see "Not to be ported" |
 | Boost, fmt, nlohmann, magic_enum | everywhere | not needed |
 
 Blood's own `tls` speaks TLS 1.3 only and `http` stands on it; what the community server speaks is not known here, and
@@ -190,7 +194,7 @@ WinHTTP takes both. What WinHTTP cannot do is `BB_HOST_ROUTES` (connect to anoth
 | HTTP | a loopback server with fixed answers: lengths, chunks, gzip, redirects, silence. `SHADPS4_HTTP_HOST_OVERRIDES_JSON` with `{"*": "http://127.0.0.1:PORT"}` sends everything there. TLS: only that a wrong certificate is refused |
 | rooms, scores | a small shadNet server in `net_tests/`, a few hundred lines: signs anybody in, keeps rooms and scores in memory. It proves that both sides agree, not that the real server would: for that compare the requests' bytes |
 | two players | two processes on 127.0.0.1 with that server: one opens a room, the other finds it, they shake hands and send data |
-| the game | offline `game.sh` for every piece, that nothing broke. Online only when pieces 7, 8 and 10 can be kept on 127.0.0.1: overrides as above, `BB_SHADNET_SERVER=127.0.0.1:PORT`, `BB_SERVER_INFO_URL=0`. What the game wants from its web server is not known here; it may end at its error message |
+| the game | offline `game.sh` for every piece, that nothing broke. Online only when pieces 7, 8 and 10 can be kept on 127.0.0.1: overrides as above, `BB_SHADNET_SERVER=127.0.0.1:PORT`, `BB_SERVER_INFO_URL=0`, `BB_P2P_ADDRESS=127.0.0.1`. What the game wants from its web server is not known here; it may end at its error message |
 
 ## The pieces
 
@@ -256,10 +260,18 @@ no reached one calls. Static reach is generous in three places, where the port c
   that arrives is only logged.
 - `np_handler_tus`, and title storage in `NpHandler`, wait for replies to requests that nobody can send.
 
-IPv6, Linux and macOS branches go. UPnP: decide in piece 5; without it players use the relay or open the port by hand.
+IPv6, Linux and macOS branches go.
+
+**UPnP stays in C++** (`net_upnp.cpp`, 300 lines, and miniupnpc), decided in piece 5. It cannot go: `BB_UPNP` is off when
+nothing sets it, but the original's launcher sets it to 1 (`online_upnp`), and without it a host behind a router is
+reached only through the relay or a port opened by hand. It gains nothing to move: miniupnpc is linked into `bbhost.dll`,
+so no DLL would go, and a new version could only be tested with a real router.
 
 ## Differences known
 
+- Blood logs a name that is not UTF-8 with replacement signs; the lookup gets the bytes as they are.
+- An answer to `sceNpLookupNpId` that comes when the request is aborted, deleted or its context gone is dropped; the
+  original writes it to the game's memory all the same.
 - `probe` answers at once when a server refuses the connection; the original waited out its 3 s.
 - The client answers at once too: it gives up on a server that refuses after 15 s instead of 47 s. It refuses a greeting of
   more than 8 MiB. A web API event with a length of 2 GB or more crashed the original; here the field is empty.
@@ -267,8 +279,18 @@ IPv6, Linux and macOS branches go. UPnP: decide in piece 5; without it players u
   for ever (seen once in some thousand calls on loopback). Blood adds it first. An answer to a request that the game has
   given up is no longer written to the game's memory; an answer to another question than the one asked is refused, where
   the original wrote to address 0; and `sceNpScoreRecordGameData` refuses more than 256 MiB.
+- `transport` keeps at most 8,192 datagrams for a socket (the original only counts bytes, so empty ones had no end), and 4,096
+  addresses behind the relay. An address in `BB_P2P_ADDRESS` that is none leaves the players' network off.
 - Blood's `proto` refuses a message with a number of more than 64 bits, a field number of more than 29, or a field of the
   wrong kind; protobuf drops the upper bits, or keeps the field as unknown. No encoder writes such.
+
+## Seen on the way
+
+`_exit` runs the destructors of `bbhost.dll`'s C++ statics. Once signed in, `NpHandler` has threads there, and its
+destructor ends the process with "libc++abi: terminating" and code 127 (seen in `net-tests`, which therefore ends itself with
+`TerminateProcess`; not tried in the game). The original is one program and has no such step. The launcher would say "The
+game stopped unexpectedly" after an online game. Piece 11 takes the cause away; until then `bbhost.dll` would have to call
+`NpHandler::Shutdown` before the end.
 
 ## How these numbers were made
 
