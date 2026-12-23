@@ -1,0 +1,150 @@
+/// Names and addresses: the same series of calls on both sides. Names are such that Windows answers them without asking
+/// anybody: this PC's own, numbers, and ones that are none.
+namespace net_tests
+
+const RT_BYTES: u64 = 400
+
+/// A resolver of each side, and memory for each.
+priv struct Resolvers { ours: i32, theirs: u64, a: u64, b: u64, text: u64 }
+
+priv fn resolvers(t: Test) -> Resolvers needs { Os, std.Unsafe } {
+    Resolvers { ours: net.resolver_new(), theirs: Ref.call(t.original("ref_resolver_new"), 0, 0, 0, 0, 0) & 0xffff_ffff, a: guest.Kernel.calloc(1, RT_BYTES), b: guest.Kernel.calloc(1, RT_BYTES), text: guest.Kernel.calloc(1, RT_BYTES) }
+}
+priv fn Resolvers.end(r: Resolvers) needs { Os, std.Unsafe } { for at in [r.a, r.b, r.text] { guest.Kernel.free(at) } }
+
+/// Compares results, memory, log and the status afterwards.
+priv fn Resolvers.compare(r: Resolvers, mut t: Test, what: str, ours: u32, theirs: u64, said: str, said2: str) needs { Os, std.Unsafe } {
+    t.same("$what: result", ours.to_u64(), theirs & 0xffff_ffff)
+    t.same_text("$what: log", said, said2)
+    t.same_bytes("$what: memory", guest.bytes(r.a, RT_BYTES), guest.bytes(r.b, RT_BYTES))
+    let one = guest.Kernel.calloc(1, 16)
+    let good = net.resolver_status(r.ours, one)
+    let good2 = Ref.call(t.original("ref_resolver_status"), r.theirs, one + 8, 0, 0, 0)
+    t.same("$what: status asked", good.to_u64(), good2 & 0xffff_ffff)
+    t.same("$what: status", guest.r32(one).to_u64(), guest.r32(one + 8).to_u64())
+    guest.Kernel.free(one)
+}
+priv fn Resolvers.wipe(r: Resolvers) needs { Os, std.Unsafe } { for at in [r.a, r.b] { let _ = guest.Kernel.fill(at, 0xa5, RT_BYTES) } }
+
+/// `outs`: 1 an address, 2 a list, 3 both. `flags`: 1 on a thread, 2 no numbers.
+priv fn Resolvers.name(r: Resolvers, mut t: Test, name: str, outs: u32, flags: u32) needs { Os, std.Unsafe } {
+    r.wipe()
+    let at = guest.cstr(name)
+    let list: u64 = if outs & 2 != 0 { 8 } else { 0 }
+    let l = log_catch()
+    let ours = net.resolver_ntoa(r.ours, at, if outs & 1 != 0 { r.a } else { 0 }, if list != 0 { r.a + list } else { 0 }, flags & 1 != 0, flags & 2 == 0)
+    if flags & 1 != 0 { r.idle(t, true) }
+    let said = log_caught(l)
+    let l2 = log_catch()
+    let theirs = Ref.call(t.original("ref_resolver_ntoa"), r.theirs, at, if outs & 1 != 0 { r.b } else { 0 }, if list != 0 { r.b + list } else { 0 }, flags.to_u64())
+    if flags & 1 != 0 { r.idle(t, false) }
+    let said2 = log_caught(l2)
+    r.compare(mut t, "`$name` outs $outs flags $flags", ours, theirs, said, said2)
+    guest.Kernel.free(at)
+}
+/// Waits until nothing runs: a question without a name says so. Then the thread has only to end.
+priv fn Resolvers.idle(r: Resolvers, t: Test, ours: bool) needs { Os, std.Unsafe } {
+    guest.w32(r.text, 0x0100_007f)
+    for _ in 0..5000 {
+        let e = if ours { net.resolver_aton(r.ours, r.text, r.text + 8, 1, false).to_u64() } else { Ref.call(t.original("ref_resolver_aton"), r.theirs, r.text, r.text + 8, 1, 0) & 0xffff_ffff }
+        if e != 0x8041_01dd { return }
+        guest.Kernel.sleep(1)
+    }
+    guest.halt("a lookup does not end")
+}
+
+priv fn Resolvers.address(r: Resolvers, mut t: Test, address: u32, room: i32) needs { Os, std.Unsafe } {
+    r.wipe()
+    guest.w32(r.text, address)
+    let l = log_catch()
+    let ours = net.resolver_aton(r.ours, r.text, r.a, room, false)
+    let said = log_caught(l)
+    let l2 = log_catch()
+    let theirs = Ref.call(t.original("ref_resolver_aton"), r.theirs, r.text, r.b, (room.to_i64() & 0xffff_ffff).to_u64(), 0)
+    let said2 = log_caught(l2)
+    r.compare(mut t, "address ${net.pc_dotted(address)} room $room", ours, theirs, said, said2)
+}
+
+priv fn Resolvers.abort(r: Resolvers, mut t: Test, flags: u32) needs { Os, std.Unsafe } {
+    t.same("abort $flags", net.resolver_abort(r.ours, flags).to_u64(), Ref.call(t.original("ref_resolver_abort"), r.theirs, flags.to_u64(), 0, 0, 0) & 0xffff_ffff)
+}
+
+pub fn resolver(mut t: Test) needs { Os, std.Unsafe } {
+    let me = guest.env("COMPUTERNAME") ?? "localhost"
+    let long = "a"
+    while long.len() < 254 { long.push("b") }
+    for on in ["0", "1"] {
+        pc_setting(t, "BB_ONLINE", on)
+        let r = resolvers(t)
+        t.same("a number", if r.ours > 0 { 1 } else { 0 }, 1)
+        for name in ["localhost", "localhost.", "localhost.example", "localhos", "127.0.0.1", "1.2.3.4", "1.2.3.4.", "1.2.3", "01.2.3.4", "0x1.2.3.4", "", ".", me.clone(), "$me.", long.clone(), "${long}c", "${long}cc"] {
+            // Online, short forms and nonsense could be asked of a name server.
+            if on == "1" && (name == "localhos" || name == "1.2.3" || name == "01.2.3.4" || name == "0x1.2.3.4") { continue }
+            for outs in 0u32..4 { r.name(mut t, name, outs, 0) }
+            // Online, "1.2.3.4" without numbers is still one for Windows.
+            r.name(mut t, name, 3, 2)
+            r.name(mut t, name, 3, 1)
+        }
+        for a in [0x0100_007fu32, 0] {
+            // Online nobody is asked who 0.0.0.0 is.
+            if on == "1" && a == 0 { continue }
+            for room in [0i32, 0 - 1, 1, 9, 10, 100] { r.address(mut t, a, room) }
+        }
+        if on == "1" {
+            // This PC's own address has its name.
+            let to = guest.Kernel.calloc(1, 8)
+            let name = guest.cstr(me)
+            if net.resolver_ntoa(r.ours, name, to, 0, false, true) == 0 { for room in [1i32, 200] { r.address(mut t, guest.r32(to), room) } }
+        }
+        // Aborted beforehand: the next of its kind fails, once.
+        for flags in 0u32..5 {
+            r.abort(mut t, flags)
+            for _ in 0..2 {
+                r.name(mut t, "localhost", 1, 0)
+                r.address(mut t, 0x0100_007f, 10)
+            }
+        }
+        r.abort(mut t, 1)
+        r.name(mut t, "localhost", 1, 1)
+        for i in 0..2 {
+            t.same("destroy $i", net.resolver_destroy(r.ours).to_u64(), Ref.call(t.original("ref_resolver_destroy"), r.theirs, 0, 0, 0, 0) & 0xffff_ffff)
+            r.name(mut t, "localhost", 1, 0)
+            r.address(mut t, 0x0100_007f, 10)
+            r.abort(mut t, 1)
+        }
+        r.end()
+    }
+    resolver_races(mut t, me)
+    pc_setting(t, "BB_ONLINE", "0")
+}
+
+/// Aborted or destroyed while it runs: either the answer is there, or it never comes.
+priv fn resolver_races(mut t: Test, me: str) needs { Os, std.Unsafe } {
+    let name = guest.cstr(me)
+    let to = guest.Kernel.calloc(1, 16)
+    let l = log_catch()
+    let aborted: u64 = 0
+    let wrong: u64 = 0
+    for i in 0..150 {
+        guest.w32(to, 0xa5a5_a5a5)
+        let id = net.resolver_new()
+        if net.resolver_ntoa(id, name, to, 0, true, true) != 0 { wrong += 1 }
+        if i % 4 == 3 { guest.Kernel.sleep(1) }
+        if i % 2 == 0 { let _ = net.resolver_abort(id, 0) }
+        let _ = net.resolver_status(id, to + 8)
+        if i % 2 == 0 && guest.r32(to + 8) == 0x8041_0104 {
+            aborted += 1
+            // The resolver can be used again at once, and the orphan's answer goes nowhere.
+            if guest.r32(to) != 0xa5a5_a5a5 { wrong += 1 }
+            if net.resolver_ntoa(id, guest.cstr("1.2.3.4"), to + 4, 0, false, true) != 0 || guest.r32(to + 4) != 0x0403_0201 { wrong += 1 }
+        }
+        let _ = net.resolver_destroy(id)
+        let there = guest.r32(to)
+        if i % 10 == 0 { guest.Kernel.sleep(5) }
+        if guest.r32(to) != there { wrong += 1 }
+    }
+    guest.Kernel.sleep(300)
+    let _ = log_caught(l)
+    t.same("races: wrong", wrong, 0)
+    t.same("races: some were aborted", if aborted > 0 { 1 } else { 0 }, 1)
+}

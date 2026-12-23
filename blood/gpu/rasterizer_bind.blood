@@ -1,0 +1,1419 @@
+/// What a draw or dispatch reads: finds the buffers, textures and samplers of its shaders, the vertex and index buffers,
+/// and records the commands that bind them (`BindResources` and what it calls in vk_rasterizer.cpp, `Pipeline::BindResources`).
+///
+/// A draw's textures are mostly those of a draw before; three memos make that cheap: the T#'s description and image
+/// (`image_desc_cache`), an image's view (ViewMemo), and all textures of a shader at once (`texture_sets`).
+namespace gpu
+
+// ---- The lists being made, in memory of the glue's (RASD_ROOM): one draw at a time
+
+/// A descriptor to write: its number, how many, their kind, and the first one's place among the infos.
+const RAS_SLOTS: u64 = 0
+const RAS_SLOT_BYTES: u64 = 16
+const RAS_SLOTS_MOST: u64 = 128
+/// The same as VkWriteDescriptorSets, when they are not made in the recorded command.
+const RAS_WRITES: u64 = RAS_SLOTS + RAS_SLOTS_MOST * RAS_SLOT_BYTES
+const RAS_WRITE_BYTES: u64 = 64
+/// The images of one shader: number, flags, description (an ImageDesc), its entry in `image_desc_cache` or 0.
+const RAS_BINDS: u64 = RAS_WRITES + RAS_SLOTS_MOST * RAS_WRITE_BYTES
+const RAS_BIND_BYTES: u64 = 24
+const RAS_BIND_FLAGS: u64 = 4
+const RAS_BIND_DESC: u64 = 8
+const RAS_BIND_ENTRY: u64 = 16
+const RAS_BINDS_MOST: u64 = 64
+/// The scene's proxy will do: it is sampled with coordinates from 0 to 1.
+const RAS_BIND_PROXY: u32 = 1
+const RAS_BIND_STORAGE: u32 = 2
+/// Descriptions that are not in the cache.
+const RAS_DESCS: u64 = RAS_BINDS + RAS_BINDS_MOST * RAS_BIND_BYTES
+const RAS_DESCS_MOST: u64 = 2 * RAS_BINDS_MOST
+/// The glue's memory: RASD_ROOM.
+const RAS_MEMORY_BYTES: u64 = RAS_DESCS + RAS_DESCS_MOST * DESC_BYTES
+
+/// `Shader::Backend::Bindings`: the next free number of each kind.
+@derive(Copy)
+struct RasBinding {
+    unified: u32 = 0
+    buffer: u32 = 0
+    user: u32 = 0
+}
+
+/// A shader of the draw, with what it was given: from the snapshot the draw was decoded with, or as it is now.
+@derive(Copy)
+struct RasStage {
+    info: u64
+    /// Its PreparedStage, or 0: descriptors a worker read from the very same user data.
+    prepared: u64
+    user: u64
+    flat: u64
+    words: u64
+    program: u64
+}
+
+fn ras_shader(x: Ras, info: u64) -> RasStage needs { RasSys } {
+    let at = x.snapshots
+    let end = at + x.snapshot_count.to_u64() * RAS_SNAPSHOT_BYTES
+    while at != end && guest.r64(at) != info { at += RAS_SNAPSHOT_BYTES }
+    let prepared = ras_prepared(x, info)
+    if at != end {
+        return RasStage {
+            info: info, prepared: prepared, user: guest.r64(at + RAS_SNAPSHOT_USER), flat: guest.r64(at + RAS_SNAPSHOT_FLAT)
+            words: guest.r32(at + RAS_SNAPSHOT_FLAT_SIZE).to_u64(), program: guest.r64(at + RAS_SNAPSHOT_BASE)
+        }
+    }
+    let flat = guest.r64(info + SHADER_FLATTENED_UD_BUF)
+    RasStage {
+        info: info, prepared: prepared, user: guest.r64(info + SHADER_USER_DATA), flat: flat
+        words: (guest.r64(info + SHADER_FLATTENED_UD_BUF + 8) - flat) / 4, program: guest.r64(info + SHADER_PGM_BASE)
+    }
+}
+
+/// `FindPreparedStage`. A Program begins with its Info.
+fn ras_prepared(x: Ras, info: u64) -> u64 needs { RasSys } {
+    let draw = guest.r64(x.r + RAS_BIND_PREPARED)
+    if draw == 0 || ras_off(RAS_OFF_PREPARED) { return 0 }
+    let at = draw + PREPARED_STAGES
+    let end = at + guest.r32(draw + PREPARED_NUM_STAGES).to_u64() * PREP_STAGE_BYTES
+    while at != end {
+        if guest.r64(at + PREP_STAGE_PROGRAM) == info && guest.r32(at + PREP_STAGE_NUM_IMAGES).to_u64() == ras_images(info) &&
+            guest.r32(at + PREP_STAGE_NUM_SAMPLERS).to_u64() == ras_samplers(info) && guest.r32(at + PREP_STAGE_NUM_BUFFERS).to_u64() == ras_buffers(info) { return at }
+        at += PREP_STAGE_BYTES
+    }
+    0
+}
+
+@inline priv fn ras_slot(room: u64, slot: u64, binding: u32, count: u32, kind: u32, index: u64) needs { guest.Sys } {
+    if slot >= RAS_SLOTS_MOST { ras_list_full() }
+    let at = room + RAS_SLOTS + slot * RAS_SLOT_BYTES
+    guest.w64(at, binding.to_u64() | count.to_u64() << 32)
+    guest.w64(at + 8, kind.to_u64() | index << 32)
+}
+
+// ---- Everything of a draw or dispatch
+
+/// `BindResources`: false when a compute shader's work was done otherwise.
+fn ras_bind_resources(x: Ras, pipeline: u64, compute: bool) -> bool needs { RasSys } {
+    if compute && (rast_clears_meta(x.r, pipeline) || rast_copies_image(x.r, pipeline) || rast_clears_image(x.r, pipeline)) { return false }
+    let r = x.r
+    guest.w32(r + RAS_SET_WRITE_INDEX, 0)
+    guest.w64(r + RAS_BUFFER_INFOS + RAS_BUFFER_INFO_ROOM, 0)
+    guest.w64(r + RAS_IMAGE_INFOS + RAS_IMAGE_INFO_ROOM, 0)
+    ras_mip_bias(x, pipeline, compute)
+    if guest.r8(RASV_FRAME_STATS) != 0 { ras_report_helper(x) }
+    ras_first_push(x)
+    let dma = if ras_helper_fits(x, pipeline, compute) { ras_bind_with_help(x, pipeline) } else { ras_bind_alone(x, pipeline) }
+    if dma {
+        buffers_synchronize_all()
+        ras_set(x, RAS_FAULT_PROCESS_PENDING, true)
+    }
+    true
+}
+
+/// The G-buffer's passes sample the materials for a scene drawn smaller than it is shown: the upscaler restores the
+/// detail of the output's mipmap level (as FSR's guide has it). Shadows, post-processing and UI keep the game's bias.
+priv fn ras_mip_bias(x: Ras, pipeline: u64, compute: bool) needs { RasSys } {
+    let bias: f32 = 0.0
+    if !compute && !ras_off(RAS_OFF_MIP_BIAS) && std.u32.popcount(guest.r32(pipeline + GRAPHICS_KEY + KEY_MRT_MASK) & 0xff) >= 5 {
+        bias = upscaler_mip_bias(ras_upscaler(x))
+        if bias != guest.rf32(RASV_BIAS) {
+            guest.wf32(RASV_BIAS, bias)
+            ras_says_bias(bias)
+        }
+    }
+    guest.wf32(x.r + RAS_SAMPLER_LOD_BIAS, bias)
+}
+@cold priv fn ras_report_helper(x: Ras) needs { RasSys } {
+    if (guest.r64(x.r + RAS_HELPER_FULL) + guest.r64(x.r + RAS_HELPER_PARTIAL) + guest.r64(x.r + RAS_HELPER_SERIAL)) & 1023 == 0 { ras_says_helper(x.r) }
+}
+
+/// `MakeUserData`: the constants, but for the shaders' user data.
+priv fn ras_first_push(x: Ras) needs { guest.Sys } {
+    let push = x.r + RAS_PUSH_DATA
+    let on = ras_reg(x, RR_VIEWPORT_CONTROL)
+    let v = x.regs + RR_VIEWPORTS
+    let _ = guest.Kernel.fill(push + 16, 0, PUSHDATA_BYTES - 16)
+    guest.w32(push + PUSHDATA_XSCALE, if on & 1 != 0 { guest.r32(v) } else { 0x3f80_0000 })
+    guest.w32(push + PUSHDATA_XOFFSET, if on & 2 != 0 { guest.r32(v + 4) } else { 0 })
+    guest.w32(push + PUSHDATA_YSCALE, if on & 4 != 0 { guest.r32(v + 8) } else { 0x3f80_0000 })
+    guest.w32(push + PUSHDATA_YOFFSET, if on & 8 != 0 { guest.r32(v + 12) } else { 0 })
+}
+/// `Info::PushUd`: the user data registers the shader reads go into the constants.
+@inline priv fn ras_push_user(x: Ras, s: RasStage, mut b: RasBinding) needs { guest.Sys } {
+    let mask = guest.r32(s.info + SHADER_UD_MASK_MASK)
+    let to = x.r + RAS_PUSH_DATA + PUSHDATA_UD_REGS
+    while mask != 0 {
+        let i = std.u32.trailing_zeros(mask)
+        mask &= mask - 1
+        if b.user >= 16 || i >= 16 { ras_list_full() }
+        guest.w32(to + b.user.to_u64() * 4, guest.r32(s.user + i.to_u64() * 4))
+        b.user += 1
+    }
+}
+
+/// True when a shader reads memory by addresses.
+priv fn ras_bind_alone(x: Ras, pipeline: u64) -> bool needs { RasSys } {
+    guest.w64(x.r + RAS_HELPER_SERIAL, guest.r64(x.r + RAS_HELPER_SERIAL) + 1)
+    let b = RasBinding {}
+    let slot: u64 = 0
+    let dma = false
+    let i: u64 = 0
+    while i < RAS_STAGES {
+        let info = ras_stage(pipeline, i)
+        if info != 0 {
+            let s = ras_shader(x, info)
+            ras_push_user(x, s, mut b)
+            slot = ras_bind_buffers(x, s, mut b, slot)
+            let (next, barrier) = ras_bind_textures(x, s, mut b, slot, false)
+            slot = next
+            ras_need_barrier(x, barrier)
+            if guest.r8(info + SHADER_USES_DMA) != 0 { dma = true }
+        }
+        i += 1
+    }
+    guest.w32(x.r + RAS_SET_WRITE_INDEX, slot.to_u32())
+    dma
+}
+
+/// The commands that give the next draw or dispatch its constants and descriptors. They run later, on the recording
+/// thread, so a copy of everything goes along.
+fn ras_bind_pipeline(x: Ras, pipeline: u64, compute: bool) needs { RasSys } {
+    let s = ras_scheduler(x)
+    let n = guest.r32(x.r + RAS_SET_WRITE_INDEX).to_u64()
+    let images = guest.r64(x.r + RAS_IMAGE_INFOS + RAS_IMAGE_INFO_ROOM) * BIND_INFO_BYTES
+    let buffers = guest.r64(x.r + RAS_BUFFER_INFOS + RAS_BUFFER_INFO_ROOM) * BIND_INFO_BYTES
+    let pushed = guest.r8(pipeline + PIPELINE_USES_PUSH_DESCRIPTORS) != 0
+    let set: u64 = 0
+    let writes = ras_door(RASD_ROOM) + RAS_WRITES
+    if n != 0 && !pushed {
+        // Updating a set is a call of the device: now.
+        set = descriptor_heap_commit(guest.r64(pipeline + PIPELINE_DESC_HEAP), guest.r64(pipeline + PIPELINE_DESC_LAYOUT + GROUND_UNIQUE_HANDLE))
+        ras_make_writes(x, writes, n, set, x.r + RAS_IMAGE_INFOS, x.r + RAS_BUFFER_INFOS)
+        vk.update_descriptor_sets(device(), n.to_u32(), writes, 0, 0)
+    }
+    let along = n != 0 && pushed && sched_deferred(s)
+    let c = ras_later(s, RasCpp.run_bind().raw(), if along { RAS_BOUND_BYTES + n * RAS_WRITE_BYTES + images + buffers } else { RAS_BOUND_BYTES })
+    guest.w64(c + RAS_BOUND_LAYOUT, ras_pipeline_layout(pipeline))
+    guest.w64(c + RAS_BOUND_SET, set)
+    guest.w32(c + RAS_BOUND_COUNT, if pushed { n.to_u32() } else { 0 })
+    guest.w32(c + RAS_BOUND_COMPUTE, if compute { 1 } else { 0 })
+    let _ = guest.Kernel.copy(c + RAS_BOUND_PUSH, x.r + RAS_PUSH_DATA, PUSHDATA_BYTES)
+    if along {
+        let to = c + RAS_BOUND_BYTES
+        let infos = to + n * RAS_WRITE_BYTES
+        guest.w64(c + RAS_BOUND_WRITES, to)
+        ras_make_writes(x, to, n, 0, infos, infos + images)
+        ras_copy_words(infos, x.r + RAS_IMAGE_INFOS, images)
+        ras_copy_words(infos + images, x.r + RAS_BUFFER_INFOS, buffers)
+    } else if n != 0 && pushed {
+        ras_make_writes(x, writes, n, 0, x.r + RAS_IMAGE_INFOS, x.r + RAS_BUFFER_INFOS)
+        guest.w64(c + RAS_BOUND_WRITES, writes)
+    }
+    ras_now(s, c)
+}
+const RAS_BOUND_LAYOUT: u64 = 0
+const RAS_BOUND_SET: u64 = 8
+const RAS_BOUND_COUNT: u64 = 16
+const RAS_BOUND_COMPUTE: u64 = 20
+const RAS_BOUND_WRITES: u64 = 24
+const RAS_BOUND_PUSH: u64 = 32
+const RAS_BOUND_BYTES: u64 = 160
+
+/// Few bytes, a multiple of 8.
+@inline priv fn ras_copy_words(to: u64, from: u64, bytes: u64) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < bytes {
+        guest.w64(to + i, guest.r64(from + i))
+        i += 8
+    }
+}
+/// The slots as VkWriteDescriptorSets.
+priv fn ras_make_writes(x: Ras, out: u64, n: u64, set: u64, images: u64, buffers: u64) needs { RasSys } {
+    let to = out
+    let slot = ras_door(RASD_ROOM) + RAS_SLOTS
+    let end = to + n * RAS_WRITE_BYTES
+    while to != end {
+        let kind = guest.r64(slot + 8)
+        let index = kind >> 32
+        kind &= 0xffff_ffff
+        let buffer = kind == vk.DESCRIPTOR_TYPE_STORAGE_BUFFER.to_u64()
+        guest.w64(to, 35) // VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+        guest.w64(to + 8, 0)
+        guest.w64(to + 16, set)
+        guest.w64(to + 24, guest.r32(slot).to_u64())
+        guest.w64(to + 32, guest.r32(slot + 4).to_u64() | kind << 32)
+        guest.w64(to + 40, if buffer { 0 } else { images + index * BIND_INFO_BYTES })
+        guest.w64(to + 48, if buffer { buffers + index * BIND_INFO_BYTES } else { 0 })
+        guest.w64(to + 56, 0)
+        slot += RAS_SLOT_BYTES
+        to += RAS_WRITE_BYTES
+    }
+}
+/// The recorded command.
+fn ras_run_bind(c: u64, cmdbuf: u64) needs { vk.Sys } {
+    let layout = guest.r64(c + RAS_BOUND_LAYOUT)
+    let compute = guest.r32(c + RAS_BOUND_COMPUTE) != 0
+    let point = if compute { vk.PIPELINE_BIND_POINT_COMPUTE } else { vk.PIPELINE_BIND_POINT_GRAPHICS }
+    vk.cmd_push_constants(cmdbuf, layout, if compute { vk.SHADER_STAGE_COMPUTE_BIT } else { vk.SHADER_STAGE_ALL_GRAPHICS }, 0, PIPE_PUSH_BYTES, c + RAS_BOUND_PUSH)
+    if guest.r32(c + RAS_BOUND_COUNT) != 0 { vk.cmd_push_descriptor_set(cmdbuf, point, layout, 0, guest.r32(c + RAS_BOUND_COUNT), guest.r64(c + RAS_BOUND_WRITES)) }
+    if guest.r64(c + RAS_BOUND_SET) != 0 { vk.cmd_bind_descriptor_sets(cmdbuf, point, layout, 0, 1, c + RAS_BOUND_SET, 0, 0) }
+}
+
+// ---- Buffers
+
+@inline priv fn ras_buffer_info(x: Ras, handle: u64, offset: u64, bytes: u64) needs { guest.Sys } {
+    let at = ras_push(x.r + RAS_BUFFER_INFOS, 40, BIND_INFO_BYTES)
+    guest.w64(at, handle)
+    guest.w64(at + 8, offset)
+    guest.w64(at + 16, bytes)
+}
+const RAS_WHOLE: u64 = 0xffff_ffff_ffff_ffff
+/// The size of the block of constants that has the scene's camera.
+const RAS_CAMERA_BYTES: u32 = 864
+/// The G-buffer's constants tell the camera.
+@inline priv fn ras_watch_camera(x: Ras, address: u64) needs { RasSys } {
+    if ras_flag(x, RAS_GBUFFER_DRAW) && address != 0 && ras_mapped(address) && camera_constants(ras_camera(x), address) { camera_take(ras_camera(x), address) }
+}
+
+/// `BindBuffers`. Returns the next slot.
+priv fn ras_bind_buffers(x: Ras, s: RasStage, mut b: RasBinding, first_slot: u64) -> u64 needs { RasSys } {
+    let slot = first_slot
+    let n = ras_buffers(s.info)
+    let room = ras_door(RASD_ROOM)
+    // What the decoding thread put into the ring already, in the order of the shader's list.
+    let (ring, ring_end) = ras_ring_of(x, s.info)
+    let i: u64 = 0
+    while i < n {
+        let res = ras_buffer_res(s.info, i)
+        let kind = guest.r8(res + BUFFER_RES_BUFFER_TYPE)
+        if ring != ring_end && guest.r32(ring + RING_BINDING_INDEX).to_u64() == i {
+            let size = guest.r32(ring + RING_BINDING_SIZE)
+            if kind == 0 && size == RAS_CAMERA_BYTES { ras_watch_camera(x, guest.r64(ring + RING_BINDING_ADDRESS)) }
+            ras_buffer_info(x, ring_handle(guest.r64(x.r + RAS_CONSTANT_RING)), guest.r64(ring + RING_BINDING_OFFSET), size.to_u64())
+            ring += RING_BINDING_BYTES
+        } else if kind == 0 {
+            ras_bind_buffer(x, s, res, i, b.buffer)
+        } else {
+            ras_bind_special(x, s, kind, b.buffer)
+        }
+        ras_slot(room, slot, b.unified, 1, vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, guest.r64(x.r + RAS_BUFFER_INFOS + RAS_BUFFER_INFO_ROOM) - 1)
+        slot += 1
+        b.unified += 1
+        b.buffer += 1
+        i += 1
+    }
+    slot
+}
+@inline priv fn ras_ring_of(x: Ras, info: u64) -> (u64, u64) needs { std.Unsafe } {
+    let at = x.r + RAS_RING_STAGES
+    let end = at + guest.r32(x.r + RAS_NUM_RING_STAGES).to_u64() * RING_STAGE_BYTES
+    while at != end {
+        if guest.r64(at + RING_STAGE_INFO) == info {
+            let first = guest.r64(at + RING_STAGE_BINDINGS)
+            return (first, first + guest.r32(at + RING_STAGE_COUNT).to_u64() * RING_BINDING_BYTES)
+        }
+        at += RING_STAGE_BYTES
+    }
+    (0, 0)
+}
+
+/// The V# of the shader's buffer `i`.
+@inline priv fn ras_buffer_sharp(x: Ras, s: RasStage, res: u64, i: u64) -> u64 needs { std.Unsafe } {
+    if s.prepared != 0 { return guest.r64(s.prepared + PREP_STAGE_BUFFER_SHARPS) + i * 16 }
+    buffer_sharp(res, s.flat, s.program, x.room + RAS_SHARP)
+    x.room + RAS_SHARP
+}
+
+/// A buffer of the game's.
+priv fn ras_bind_buffer(x: Ras, s: RasStage, res: u64, i: u64, binding: u32) needs { RasSys } {
+    let sharp = ras_buffer_sharp(x, s, res, i)
+    let address = sharp_base(sharp)
+    let bytes = sharp_size(sharp)
+    if bytes == RAS_CAMERA_BYTES { ras_watch_camera(x, address) }
+    if ras_capturing() { let _ = ras_call(RASD_CAPTURED, RASN_BUFFER, x.r, s.info, binding.to_u64(), sharp) }
+    if address == 0 || bytes == 0 {
+        ras_buffer_info(x, 0, 0, RAS_WHOLE)
+        return
+    }
+    let size = ras_clamp(address, bytes.to_u64())
+    if size != bytes.to_u64() { ras_says_clamped(bytes.to_u64(), size, guest.r64(s.info + SHADER_PGM_HASH)) }
+    let written = guest.r8(res + BUFFER_RES_IS_WRITTEN) != 0
+    let buffer = ras_obtain(x, address, size, written, guest.r8(res + BUFFER_RES_IS_FORMATTED) != 0)
+    let offset = ras_obtained(x)
+    // The shader adds what the device's alignment leaves out.
+    let adjust = offset & (ras_door(RASD_STORAGE_ALIGN) - 1)
+    if adjust & 3 != 0 { ras_says_unaligned(guest.r64(s.info + SHADER_PGM_HASH)) }
+    if adjust > 255 || binding >= 40 { ras_list_full() }
+    guest.w8(x.r + RAS_PUSH_DATA + PUSHDATA_BUF_OFFSETS + binding.to_u64(), adjust.to_u8())
+    ras_buffer_info(x, buffer_handle(buffer), offset - adjust, size + adjust)
+    ras_bound(x, buffer, offset, size, written)
+    // A shader's writes can also outdate an image of the same memory.
+    if written { textures_invalidate_gpu(ras_textures(x), address, size) }
+    ras_need_barrier(x, runtime_is_accessed(ras_runtime(x), buffer, offset, size, written))
+}
+@inline @overflow(wrap) priv fn ras_bound(x: Ras, buffer: u64, offset: u64, size: u64, written: bool) needs { guest.Sys } {
+    let at = ras_push(x.r + RAS_BOUND_BUFFERS, 40, BOUND_BUFFER_BYTES)
+    guest.w64(at + BOUND_BUFFER_BUFFER, buffer)
+    guest.w64(at + BOUND_BUFFER_OFFSET, offset)
+    guest.w64(at + BOUND_BUFFER_SIZE, (size & 0xffff_ffff) | (if written { 1u64 << 32 } else { 0 }))
+}
+
+// `Shader::BufferType`.
+const RAS_KIND_FLAT: u8 = 1
+const RAS_KIND_PAGES: u8 = 2
+const RAS_KIND_FAULTS: u8 = 3
+const RAS_KIND_GDS: u8 = 4
+const RAS_KIND_SHARED: u8 = 5
+const RAS_KIND_PLANES: u8 = 6
+
+/// A buffer of the emulator's own.
+priv fn ras_bind_special(x: Ras, s: RasStage, kind: u8, binding: u32) needs { RasSys } {
+    match kind {
+        RAS_KIND_FLAT => {
+            if ras_capturing() { let _ = ras_call(RASD_CAPTURED, RASN_CONSTANTS, x.r, s.info, binding.to_u64(), s.flat, s.words * 4) }
+            ras_bind_copy(x, s.flat, s.words * 4)
+        }
+        RAS_KIND_GDS => {
+            let buffer = ras_own_buffer(x, RAS_BUFFER_GDS)
+            let size = buffer_size(buffer)
+            ras_buffer_info(x, buffer_handle(buffer), 0, size)
+            ras_need_barrier(x, runtime_is_accessed(ras_runtime(x), buffer, 0, size, false))
+        }
+        RAS_KIND_PAGES => { let buffer = ras_own_buffer(x, RAS_BUFFER_PAGE_TABLE); ras_buffer_info(x, buffer_handle(buffer), 0, buffer_size(buffer)) }
+        RAS_KIND_FAULTS => { let buffer = ras_own_buffer(x, RAS_BUFFER_FAULTS); ras_buffer_info(x, buffer_handle(buffer), 0, buffer_size(buffer)) }
+        // Shaders made without planes never read them.
+        RAS_KIND_PLANES => if ras_reg(x, RR_CLIPPER) & 63 == 0 { ras_buffer_info(x, 0, 0, RAS_WHOLE) } else { ras_bind_copy(x, x.regs + RR_CLIP_PLANES, 6 * 16) },
+        RAS_KIND_SHARED => ras_bind_shared(x),
+        _ => ras_stops_buffer(kind.to_u32()),
+    }
+}
+/// Puts `bytes` into the stream buffer and binds them.
+priv fn ras_bind_copy(x: Ras, from: u64, bytes: u64) needs { RasSys } {
+    let stream = ras_stream()
+    let offset = stream_map(stream, bytes, ras_door(RASD_STORAGE_ALIGN), true)
+    let _ = guest.Kernel.copy(buffer_mapped(stream) + offset, from, bytes)
+    stream_commit(stream)
+    ras_buffer_info(x, buffer_handle(stream), offset, bytes)
+}
+/// The groups' shared memory, for shaders that use more than Vulkan has.
+@overflow(wrap) priv fn ras_bind_shared(x: Ras) needs { RasSys } {
+    let stream = ras_stream()
+    let each = ((guest.r32(x.cs + 76) >> 15) & 511) * 512
+    let bytes = (each * (guest.r32(x.cs + 4) * guest.r32(x.cs + 8) * guest.r32(x.cs + 12))).to_u64()
+    let offset = stream_map(stream, bytes, ras_door(RASD_STORAGE_ALIGN), true)
+    let _ = guest.Kernel.fill(buffer_mapped(stream) + offset, 0, bytes)
+    stream_commit(stream)
+    ras_buffer_info(x, buffer_handle(stream), offset, bytes)
+}
+
+// ---- Textures
+
+/// `ImageDesc{sharp, res}`.
+priv fn ras_describe_texture(desc: u64, sharp: u64, res: u64) needs { RasSys } {
+    let written = guest.r8(res + IMAGE_RES_IS_WRITTEN) != 0
+    let used = (if guest.r8(res + IMAGE_RES_IS_DEPTH) != 0 { USE_DEPTH } else { 0 }) | (if guest.r8(res + IMAGE_RES_IS_ARRAY) != 0 { USE_ARRAY } else { 0 }) | (if written { USE_WRITTEN } else { 0 })
+    ras_describe_nothing(desc)
+    image_info_texture(desc + DESC_INFO, sharp, used, ras_door(RASD_NEO) != 0)
+    guest.w8(desc + DESC_VIEW_INFO_IS_STORAGE, if written { 1 } else { 0 })
+    image_view_texture(desc + DESC_VIEW_INFO, sharp, used)
+    guest.w32(desc + DESC_TYPE, if written { TEX_BIND_STORAGE } else { TEX_BIND_TEXTURE })
+}
+
+/// `CachedImageDescEntry`: the entry for this T# used in this way, or 0 when both its places are taken by this very shader's
+/// other textures. A frame has a few thousand T#s; computing the descriptions anew for each draw is slow.
+priv fn ras_desc_entry(x: Ras, sharp: u64, res: u64, hash: u64) -> u64 needs { RasSys } {
+    let flags = guest.r8(res + IMAGE_RES_IS_WRITTEN).to_u32() | guest.r8(res + IMAGE_RES_IS_DEPTH).to_u32() << 1 | guest.r8(res + IMAGE_RES_IS_ARRAY).to_u32() << 2
+    let first = x.r + RAS_IMAGE_DESC_CACHE + hash % 2048 * (2 * DESC_ENTRY_BYTES)
+    let count = guest.r64(x.r + RAS_DESC_USE_COUNTER) + 1
+    guest.w64(x.r + RAS_DESC_USE_COUNTER, count)
+    let on = !ras_off(RAS_OFF_IMAGE_DESC_CACHE)
+    if on && ras_same_sharp(first, sharp, flags) {
+        guest.w64(first + DESC_ENTRY_LAST_USE, count)
+        return first
+    }
+    let second = first + DESC_ENTRY_BYTES
+    if on && ras_same_sharp(second, sharp, flags) {
+        guest.w64(second + DESC_ENTRY_LAST_USE, count)
+        return second
+    }
+    ras_new_entry(x, sharp, res, flags, first, second, count)
+}
+@inline priv fn ras_same_sharp(entry: u64, sharp: u64, flags: u32) -> bool needs { std.Unsafe } {
+    guest.r32(entry + DESC_ENTRY_FLAGS) == flags && guest.r64(entry) == guest.r64(sharp) && guest.r64(entry + 8) == guest.r64(sharp + 8) &&
+        guest.r64(entry + 16) == guest.r64(sharp + 16) && guest.r64(entry + 24) == guest.r64(sharp + 24)
+}
+priv fn ras_new_entry(x: Ras, sharp: u64, res: u64, flags: u32, first: u64, second: u64, count: u64) -> u64 needs { RasSys } {
+    // The one used longer ago, unless a binding of this call has it.
+    let epoch = guest.r64(x.r + RAS_BIND_EPOCH)
+    let older = guest.r64(first + DESC_ENTRY_LAST_USE) <= guest.r64(second + DESC_ENTRY_LAST_USE)
+    let entry = if older { first } else { second }
+    if guest.r64(entry + DESC_ENTRY_PINNED) == epoch { entry = if older { second } else { first } }
+    if guest.r64(entry + DESC_ENTRY_PINNED) == epoch { return 0 }
+    guest.w64(entry + DESC_ENTRY_LAST_USE, count)
+    ras_describe_texture(entry + DESC_ENTRY_DESC, sharp, res)
+    ras_copy_words(entry, sharp, 32)
+    guest.w32(entry + DESC_ENTRY_FLAGS, flags)
+    guest.w64(entry + DESC_ENTRY_FOUND_GENERATION, 0xffff_ffff_ffff_ffff)
+    ras_no_view(entry + DESC_ENTRY_VIEW_MEMO)
+    entry
+}
+/// `ViewMemo{}`.
+@inline priv fn ras_no_view(memo: u64) needs { std.Unsafe } {
+    guest.w32(memo + VIEW_MEMO_IMAGE_ID, TEX_NONE)
+    guest.w64(memo + VIEW_MEMO_BACKING, 0)
+    guest.w32(memo + VIEW_MEMO_VIEW_ID, TEX_NONE)
+}
+
+/// `GetAssociatedDepth`: the depth image this one is the stencil of, or none.
+@inline priv fn ras_depth_of(c: u64, image: u64) -> u32 needs { std.Unsafe } {
+    let id = guest.r32(image + IMAGE_DEPTH_ID)
+    if id == TEX_NONE { return TEX_NONE }
+    if (guest.r64(guest.r64(c + TEXTURES_SLOT_IMAGES_STORED_BITSET) + (id >> 6).to_u64() * 8) >> (id & 63)) & 1 != 0 {
+        let depth = tex_image(c, id)
+        if guest.r64(depth + IMAGE_IMAGE_UID) == guest.r64(image + IMAGE_DEPTH_UID) && guest.r32(depth + IMAGE_FLAGS) & TEX_REGISTERED != 0 { return id }
+    }
+    // It is gone.
+    guest.w32(image + IMAGE_DEPTH_ID, TEX_NONE)
+    guest.w64(image + IMAGE_DEPTH_UID, 0)
+    TEX_NONE
+}
+/// `TextureCache::IsUpToDate`
+@inline priv fn ras_up_to_date(c: u64, image: u64) -> bool needs { guest.Sys } {
+    guest.load32(image + IMAGE_FLAGS) & (TEX_DIRTY | TEX_REGISTERED) == TEX_REGISTERED && guest.r64(image + IMAGE_TRACK_ADDR) == guest.r64(image + IMAGE_GUEST_BEGIN) &&
+        guest.r64(image + IMAGE_TRACK_ADDR_END) == guest.r64(image + IMAGE_GUEST_END) && guest.r64(image + IMAGE_LRU_TOUCHED_TICK) == guest.r64(c + TEXTURES_GC_TICK)
+}
+/// `TemporalUpscaler::RedirectsSampled`: the game's finished picture, which the upscaler has bigger.
+@inline priv fn ras_shows_upscaled(u: u64, id: u32) -> bool needs { std.Unsafe } { ras_upscaling(u) && guest.r8(u + TU_DISPLAY_REDIRECT) != 0 && id == guest.r32(u + TU_UI_COLOR) }
+
+@inline priv fn ras_sharp_address(sharp: u64) -> u64 needs { std.Unsafe } { (guest.r64(sharp) & 0x3f_ffff_ffff) << 8 }
+/// Bit n: the hardware has data format, or number format, n.
+const RAS_DATA_FORMATS: u64 = 0xffff_f3ff_007f_7fff
+const RAS_NUMBER_FORMATS: u64 = 0x3eff
+/// Whether the T#'s formats exist. The renderer's own names for some of them exist exactly when these do.
+@inline priv fn ras_known_format(sharp: u64) -> bool needs { std.Unsafe } {
+    let w = guest.r64(sharp)
+    (RAS_DATA_FORMATS >> ((w >> 52) & 63).to_u32()) & 1 != 0 && (RAS_NUMBER_FORMATS >> ((w >> 58) & 15).to_u32()) & 1 != 0
+}
+@inline priv fn ras_no_format(sharp: u64) -> bool needs { std.Unsafe } { (guest.r64(sharp) >> 52) & 63 == 0 }
+
+/// The T# of the shader's image `i`.
+@inline priv fn ras_image_sharp(x: Ras, s: RasStage, res: u64, i: u64) -> u64 needs { std.Unsafe } {
+    if s.prepared != 0 { return guest.r64(s.prepared + PREP_STAGE_IMAGE_SHARPS) + i * 32 }
+    image_sharp(res, s.flat, x.room + RAS_SHARP)
+    x.room + RAS_SHARP
+}
+@inline priv fn ras_sharp_hash(s: RasStage, res: u64, sharp: u64, i: u64) -> u64 needs { std.Unsafe } {
+    if s.prepared != 0 { guest.r64(guest.r64(s.prepared + PREP_STAGE_IMAGE_HASHES) + i * 8) } else { image_desc_hash(res, sharp) }
+}
+
+@inline priv fn ras_image_info(x: Ras, view: u64, layout: u32) needs { guest.Sys } {
+    let at = ras_push(x.r + RAS_IMAGE_INFOS, 64, BIND_INFO_BYTES)
+    guest.w64(at, 0)
+    guest.w64(at + 8, view)
+    guest.w64(at + 16, layout.to_u64())
+}
+@inline priv fn ras_flag_image(image: u64, at: u64, bits: u32) needs { std.Unsafe } { guest.w32(image + at, guest.r32(image + at) | bits) }
+
+/// `BindTextures`, and the samplers after them. Returns the next slot, and whether a barrier is needed.
+priv fn ras_bind_textures(x: Ras, s: RasStage, mut b: RasBinding, first_slot: u64, helping: bool) -> (u64, bool) needs { RasSys } {
+    let slot = first_slot
+    let n = ras_images(s.info)
+    if n == 0 { return (ras_bind_samplers(x, s, mut b, slot), false) }
+    let room = ras_door(RASD_ROOM)
+    let first = guest.r64(x.r + RAS_IMAGE_INFOS + RAS_IMAGE_INFO_ROOM)
+    let set: u64 = 0
+    if s.prepared != 0 && !helping && n <= RAS_SET_IMAGES && !ras_off(RAS_OFF_SET_MEMO) && !ras_capturing() {
+        set = ras_find_set(x, s, n)
+        if set & 1 != 0 {
+            let barrier = ras_bind_set(x, set - 1, n)
+            let i: u64 = 0
+            while i < n {
+                // One each: a set has no arrays of mipmaps.
+                ras_slot(room, slot, b.unified, 1, vk.DESCRIPTOR_TYPE_SAMPLED_IMAGE, first + i)
+                slot += 1
+                b.unified += 1
+                i += 1
+            }
+            return (ras_bind_samplers(x, s, mut b, slot), barrier)
+        }
+    }
+    guest.w64(x.r + RAS_BIND_EPOCH, guest.r64(x.r + RAS_BIND_EPOCH) + 1)
+    let proxies = !helping && !ras_off(RAS_OFF_SAMPLE_PROXIES) && guest.r32(ras_scene(x) + SCENE_SIZE_WIDTH) != 0
+    let binds: u64 = 0
+    let descs: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let (more, used, kind) = ras_find_texture(x, s, i, binds, descs, proxies)
+        ras_slot(room, slot, b.unified, (more - binds).to_u32(), kind, first + binds)
+        b.unified += (more - binds).to_u32()
+        slot += 1
+        binds = more
+        descs = used
+        i += 1
+    }
+    let barrier = ras_bind_found(x, binds, descs, set, helping)
+    (ras_bind_samplers(x, s, mut b, slot), barrier)
+}
+
+@inline priv fn ras_add_bind(at: u64, id: u32, flags: u32, desc: u64, entry: u64) needs { std.Unsafe } {
+    guest.w32(at, id)
+    guest.w32(at + RAS_BIND_FLAGS, flags)
+    guest.w64(at + RAS_BIND_DESC, desc)
+    guest.w64(at + RAS_BIND_ENTRY, entry)
+}
+/// The image is used by this draw; by one that writes it and another that does not, in a layout for both.
+@inline priv fn ras_mark_bound(image: u64, written: bool) needs { std.Unsafe } {
+    let had = guest.r32(image + IMAGE_BINDING)
+    guest.w32(image + IMAGE_BINDING, had | TEX_BOUND | (if written && had & TEX_BOUND != 0 { RAS_FORCE_GENERAL } else { 0 }))
+}
+
+/// First pass: the image or images of the shader's texture `i`. Returns how many bindings and descriptions there are now,
+/// and the descriptor's kind.
+priv fn ras_find_texture(x: Ras, s: RasStage, i: u64, binds: u64, descs: u64, proxies: bool) -> (u64, u64, u32) needs { RasSys } {
+    let c = ras_textures(x)
+    let res = ras_image_res(s.info, i)
+    let sharp = ras_image_sharp(x, s, res, i)
+    if guest.r8(RASV_WARN_META) != 0 && RestCpp.meta(c, RAS_META_IS, ras_sharp_address(sharp), 0) != 0 { ras_says_meta() }
+    let at = ras_door(RASD_ROOM) + RAS_BINDS + binds * RAS_BIND_BYTES
+    if binds >= RAS_BINDS_MOST { ras_list_full() }
+    if ras_sharp_address(sharp) == 0 || ras_no_format(sharp) || !ras_mapped(ras_sharp_address(sharp)) || !ras_known_format(sharp) {
+        if ras_sharp_address(sharp) != 0 && !ras_no_format(sharp) { ras_says_bad_texture(sharp) }
+        ras_add_bind(at, TEX_NONE, 0, 0, 0)
+        return (binds + 1, descs, vk.DESCRIPTOR_TYPE_SAMPLED_IMAGE)
+    }
+    let written = guest.r8(res + IMAGE_RES_IS_WRITTEN) != 0
+    let kind = if written { vk.DESCRIPTOR_TYPE_STORAGE_IMAGE } else { vk.DESCRIPTOR_TYPE_SAMPLED_IMAGE }
+    let entry = ras_desc_entry(x, sharp, res, ras_sharp_hash(s, res, sharp, i))
+    if guest.r16(res + IMAGE_RES_MIP_FALLBACK_MODE) == 0 {
+        let proxy = proxies && !written && guest.r8(res + IMAGE_RES_NEEDS_NATIVE) == 0
+        let flags = (if proxy { RAS_BIND_PROXY } else { 0 }) | (if written { RAS_BIND_STORAGE } else { 0 })
+        // The same T# is the same image while none was made or dropped.
+        if entry != 0 && guest.r64(entry + DESC_ENTRY_FOUND_GENERATION) == ras_generation(x) && !ras_off(RAS_OFF_BINDING_MEMO) {
+            guest.w64(entry + DESC_ENTRY_PINNED, guest.r64(x.r + RAS_BIND_EPOCH))
+            let id = guest.r32(entry + DESC_ENTRY_FOUND_ID)
+            let image = tex_image(c, id)
+            ras_mark_found(x, image)
+            // A stencil's image: the depth and stencil image is meant.
+            let depth = ras_depth_of(c, image)
+            if depth != TEX_NONE {
+                id = depth
+                image = tex_image(c, id)
+            }
+            if ras_flag(x, RAS_SCENE_DEBUG_FRAME) { ras_native_read(s, image, res, 1, proxy) }
+            ras_mark_bound(image, written)
+            ras_add_bind(at, id, flags, entry + DESC_ENTRY_FOUND_DESC, entry)
+            return (binds + 1, descs, kind)
+        }
+        ras_search_texture(x, s, sharp, res, entry, at, descs, flags, 0)
+        return (binds + 1, descs + 1, kind)
+    }
+    let (more, used) = ras_find_levels(x, s, sharp, res, entry, binds, descs)
+    (more, used, kind)
+}
+
+/// Shaders that write a mipmap level of their choice have a descriptor for each level, or one for the level that is meant.
+priv fn ras_find_levels(x: Ras, s: RasStage, sharp: u64, res: u64, entry: u64, binds: u64, descs: u64) -> (u64, u64) needs { RasSys } {
+    let levels = (guest.r64(sharp + 8) >> 44).to_u32()
+    let first = levels & 15
+    let last = (levels >> 4) & 15
+    let dynamic = guest.r16(res + IMAGE_RES_MIP_FALLBACK_MODE) == RAS_MIP_DYNAMIC
+    if dynamic && last < first { ras_list_full() }
+    let n = if dynamic { last - first + 1 } else { 1 }
+    if binds + n.to_u64() > RAS_BINDS_MOST { ras_list_full() }
+    let flags = if guest.r8(res + IMAGE_RES_IS_WRITTEN) != 0 { RAS_BIND_STORAGE } else { 0 }
+    let i: u32 = 0
+    while i < n {
+        let at = ras_door(RASD_ROOM) + RAS_BINDS + (binds + i.to_u64()) * RAS_BIND_BYTES
+        ras_search_texture(x, s, sharp, res, entry, at, descs + i.to_u64(), flags, 1 + (if dynamic { i } else { guest.r8(res + IMAGE_RES_CONSTANT_MIP_INDEX).to_u32() }))
+        i += 1
+    }
+    (binds + n.to_u64(), descs + n.to_u64())
+}
+const RAS_MIP_DYNAMIC: u16 = 1
+@cold priv fn ras_told_levels(sharp: u64, res: u64) -> u32 needs { std.Unsafe } {
+    let levels = (guest.r64(sharp + 8) >> 44).to_u32()
+    if guest.r16(res + IMAGE_RES_MIP_FALLBACK_MODE) == RAS_MIP_DYNAMIC { ((levels >> 4) & 15) - (levels & 15) + 1 } else { 1 }
+}
+
+/// Asks the texture cache. `level`: 0 for all of the view's, else one more than the level.
+priv fn ras_search_texture(x: Ras, s: RasStage, sharp: u64, res: u64, entry: u64, at: u64, descs: u64, flags: u32, level: u32) needs { RasSys } {
+    let c = ras_textures(x)
+    let desc = ras_new_desc(descs)
+    if entry != 0 { let _ = guest.Kernel.copy(desc, entry + DESC_ENTRY_DESC, DESC_BYTES) } else { ras_describe_texture(desc, sharp, res) }
+    if level != 0 {
+        guest.w32(desc + DESC_VIEW_INFO_RANGE, guest.r32(desc + DESC_VIEW_INFO_RANGE) + level - 1)
+        guest.w32(desc + DESC_VIEW_INFO_RANGE_EXTENT_LEVELS, 1)
+    }
+    let generation = ras_generation(x)
+    let id = textures_find(c, desc, false)
+    if level == 0 && entry != 0 && generation == ras_generation(x) && guest.r64(entry + DESC_ENTRY_PINNED) != guest.r64(x.r + RAS_BIND_EPOCH) {
+        guest.w64(entry + DESC_ENTRY_FOUND_GENERATION, generation)
+        guest.w32(entry + DESC_ENTRY_FOUND_ID, id)
+        let _ = guest.Kernel.copy(entry + DESC_ENTRY_FOUND_DESC, desc, DESC_BYTES)
+        ras_no_view(entry + DESC_ENTRY_VIEW_MEMO)
+    }
+    let image = tex_image(c, id)
+    let depth = ras_depth_of(c, image)
+    if depth != TEX_NONE {
+        id = depth
+        image = tex_image(c, id)
+    }
+    if ras_flag(x, RAS_SCENE_DEBUG_FRAME) { ras_native_read(s, image, res, ras_told_levels(sharp, res), flags & RAS_BIND_PROXY != 0) }
+    ras_mark_bound(image, flags & RAS_BIND_STORAGE != 0)
+    ras_add_bind(at, id, flags, desc, 0)
+}
+@inline priv fn ras_new_desc(descs: u64) -> u64 needs { guest.Sys } {
+    if descs >= RAS_DESCS_MOST { ras_list_full() }
+    ras_door(RASD_ROOM) + RAS_DESCS + descs * DESC_BYTES
+}
+@cold priv fn ras_native_read(s: RasStage, image: u64, res: u64, n: u32, proxy: bool) needs { RasSys } {
+    if !proxy && guest.r8(image + IMAGE_SCENE_PROXY) != 0 { ras_says_native_read(s.info, image, res, n) }
+}
+
+/// Second pass: the views, and the layouts to read them in. Images replaced since they were found are looked for again.
+/// `set`: the TextureSet to keep the result in, or 0. Returns whether a barrier is needed.
+priv fn ras_bind_found(x: Ras, binds: u64, had: u64, set: u64, helping: bool) -> bool needs { RasSys } {
+    let descs = had
+    let c = ras_textures(x)
+    let at = ras_door(RASD_ROOM) + RAS_BINDS
+    let barrier = false
+    let keep = set != 0
+    let i: u64 = 0
+    while i < binds {
+        let id = guest.r32(at)
+        if id == TEX_NONE {
+            ras_image_info(x, 0, vk.IMAGE_LAYOUT_GENERAL)
+            if keep { guest.w32(set + TEXSET_ENTRIES + i * TEXSET_ENTRY_BYTES, TEX_NONE) }
+        } else {
+            let old = tex_image(c, id)
+            if guest.r32(old + IMAGE_BINDING) & TEX_NEEDS_REBIND != 0 {
+                guest.w32(old + IMAGE_BINDING, 0)
+                let desc = ras_new_desc(descs)
+                descs += 1
+                let _ = guest.Kernel.copy(desc, guest.r64(at + RAS_BIND_DESC), DESC_BYTES)
+                id = textures_find(c, desc, false)
+                ras_add_bind(at, id, guest.r32(at + RAS_BIND_FLAGS), guest.r64(at + RAS_BIND_DESC), 0)
+                keep = false
+            }
+            ras_use_image(x, id)
+            let (wait, plain) = ras_bind_image(x, at, id, if keep { set + TEXSET_ENTRIES + i * TEXSET_ENTRY_BYTES } else { 0 }, helping)
+            if wait { barrier = true }
+            if !plain { keep = false }
+        }
+        at += RAS_BIND_BYTES
+        i += 1
+    }
+    if keep {
+        // The same T#s are the same images while none is made or dropped.
+        guest.w64(set + TEXSET_GENERATION, ras_generation(x))
+        guest.w64(set + TEXSET_SCENE_GENERATION, guest.r64(ras_scene(x) + SCENE_GENERATION))
+        guest.w32(set + TEXSET_COUNT, binds.to_u32())
+    } else if set != 0 {
+        guest.w64(set + TEXSET_KEY, 0)
+    }
+    barrier
+}
+
+/// One image. `entry`: where a set keeps it, or 0. Returns whether a barrier is needed, and whether it is only sampled.
+priv fn ras_bind_image(x: Ras, at: u64, id: u32, entry: u64, helping: bool) -> (bool, bool) needs { RasSys } {
+    let image = tex_image(ras_textures(x), id)
+    let flags = guest.r32(at + RAS_BIND_FLAGS)
+    let desc = guest.r64(at + RAS_BIND_DESC)
+    let found = guest.r64(at + RAS_BIND_ENTRY)
+    let view = textures_view(ras_textures(x), id, desc, if found != 0 { found + DESC_ENTRY_VIEW_MEMO } else { 0 }, !helping)
+    let u = ras_upscaler(x)
+    let binding = guest.r32(image + IMAGE_BINDING)
+    let shared = binding & (RAS_FORCE_GENERAL | TEX_TARGET) != 0
+    if flags & RAS_BIND_PROXY != 0 && !shared && guest.r8(image + IMAGE_SCENE_PROXY) != 0 && !ras_shows_upscaled(u, id) && ras_bind_proxy(x, image, desc, id, entry) { return (false, true) }
+    let storage = flags & RAS_BIND_STORAGE != 0
+    let barrier = ras_read_layout(x, image, desc, binding, storage)
+    ras_flag_image(image, IMAGE_USAGE, if storage { TEX_USED_STORAGE } else { TEX_USED_TEXTURE })
+    if ras_capturing() { let _ = ras_call(RASD_CAPTURED, RASN_SAMPLED, image + IMAGE_INFO, if storage { 1 } else { 0 }) }
+    let handle = ras_view_handle(view)
+    let layout = ras_layout(image)
+    if entry != 0 {
+        ras_keep_image(entry, id, handle, image, desc, false)
+    }
+    if ras_shows_upscaled(u, id) {
+        // The display pass reads the upscaled frame.
+        let to = x.room + RAS_TARGET
+        if upscaler_redirect_sampled(u, id, view + IMAGE_VIEW_INFO, to, to + 8) {
+            handle = guest.r64(to)
+            layout = guest.r32(to + 8)
+        }
+    }
+    ras_image_info(x, handle, layout)
+    (barrier, !storage && !shared)
+}
+@inline priv fn ras_keep_image(entry: u64, id: u32, view: u64, image: u64, desc: u64, proxy: bool) needs { std.Unsafe } {
+    guest.w32(entry + TEXSET_ENTRY_ID, id)
+    guest.w64(entry + TEXSET_ENTRY_VIEW, view)
+    guest.w64(entry + TEXSET_ENTRY_BACKING, guest.r64(image + IMAGE_BACKING))
+    guest.w64(entry + TEXSET_ENTRY_RANGE, guest.r64(desc + DESC_VIEW_INFO_RANGE))
+    guest.w64(entry + TEXSET_ENTRY_RANGE + 8, guest.r64(desc + DESC_VIEW_INFO_RANGE + 8))
+    guest.w8(entry + TEXSET_ENTRY_PROXY, if proxy { 1 } else { 0 })
+}
+/// The scene's proxy instead of the native image, which need not be brought up to date then. False: there is none.
+priv fn ras_bind_proxy(x: Ras, image: u64, desc: u64, id: u32, entry: u64) -> bool needs { RasSys } {
+    let scene = ras_scene(x)
+    let to = x.room + RAS_PROXY
+    let state = scene_sampled(scene, image, desc + DESC_VIEW_INFO, to)
+    if state == 0 || (state == 2 && !scene_sample(scene, image, desc + DESC_VIEW_INFO, to)) { return false }
+    ras_flag_image(image, IMAGE_USAGE, TEX_USED_TEXTURE)
+    ras_image_info(x, guest.r64(to + 8), guest.r32(to + 16))
+    if entry != 0 { ras_keep_image(entry, id, guest.r64(to + 8), image, desc, true) }
+    guest.w64(x.r + RAS_PROXY_SAMPLES, guest.r64(x.r + RAS_PROXY_SAMPLES) + 1)
+    true
+}
+
+/// Brings the image into the layout this binding needs.
+priv fn ras_read_layout(x: Ras, image: u64, desc: u64, binding: u32, storage: bool) -> bool needs { RasSys } {
+    let r = ras_runtime(x)
+    let depth = scene_is_depth(image)
+    let read = vk.ACCESS_2_SHADER_READ_BIT
+    // Also bound as storage, or drawn into by this very draw. Depth images cannot be the one, and reading one drawn
+    // with makes no sense.
+    if binding & (RAS_FORCE_GENERAL | TEX_TARGET) != 0 && !depth {
+        if binding & TEX_TARGET != 0 && guest.r8(ras_instance(x) + INST_ATTACHMENT_FEEDBACK_LOOP) != 0 {
+            return runtime_transit(r, image, vk.IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT, vk.PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, read, 0)
+        }
+        return runtime_transit(r, image, vk.IMAGE_LAYOUT_GENERAL, vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT, read | vk.ACCESS_2_SHADER_WRITE_BIT, 0)
+    }
+    if storage { return runtime_transit(r, image, vk.IMAGE_LAYOUT_GENERAL, vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT, read | vk.ACCESS_2_SHADER_WRITE_BIT, desc + DESC_VIEW_INFO_RANGE) }
+    runtime_transit(r, image, if depth { vk.IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL } else { vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }, vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT, read, desc + DESC_VIEW_INFO_RANGE)
+}
+
+/// `BindSamplers`. Returns the next slot.
+priv fn ras_bind_samplers(x: Ras, s: RasStage, mut b: RasBinding, first_slot: u64) -> u64 needs { RasSys } {
+    let slot = first_slot
+    let n = ras_samplers(s.info)
+    let room = ras_door(RASD_ROOM)
+    let i: u64 = 0
+    while i < n {
+        let res = s.info + SHADER_SAMPLERS + i * SAMPLER_RES_BYTES
+        let sharp = x.room + RAS_SHARP
+        if s.prepared != 0 { sharp = guest.r64(s.prepared + PREP_STAGE_SAMPLER_SHARPS) + i * 16 } else { sampler_sharp(res, s.flat, sharp) }
+        let depth = guest.r8(res + SAMPLER_RES_IS_DEPTH) != 0
+        let sampler = textures_sampler(ras_textures(x), sharp, x.regs + RR_BORDERS, depth, if depth { 0 } else { guest.r32(x.r + RAS_SAMPLER_LOD_BIAS) })
+        let at = ras_push(x.r + RAS_IMAGE_INFOS, 64, BIND_INFO_BYTES)
+        guest.w64(at, sampler)
+        guest.w64(at + 8, 0)
+        guest.w64(at + 16, vk.IMAGE_LAYOUT_GENERAL.to_u64())
+        ras_slot(room, slot, b.unified, 1, vk.DESCRIPTOR_TYPE_SAMPLER, guest.r64(x.r + RAS_IMAGE_INFOS + RAS_IMAGE_INFO_ROOM) - 1)
+        slot += 1
+        b.unified += 1
+        i += 1
+    }
+    slot
+}
+
+// ---- All of a shader's textures at once
+
+const RAS_SET_IMAGES: u64 = 16
+const RAS_SETS: u64 = (RAS_TEXTURE_SET_HITS - RAS_TEXTURE_SETS) / TEXSET_BYTES
+
+/// The set for these T#s, plus 1 when it can be used as it is. 0: textures like these are not kept.
+@overflow(wrap) priv fn ras_find_set(x: Ras, s: RasStage, n: u64) -> u64 needs { RasSys } {
+    let hashes = guest.r64(s.prepared + PREP_STAGE_IMAGE_HASHES)
+    let key = s.info * 0x9e37_79b9_7f4a_7c15
+    let i: u64 = 0
+    while i < n {
+        key = (key ^ guest.r64(hashes + i * 8)) * 0xff51_afd7_ed55_8ccd
+        key ^= key >> 32
+        i += 1
+    }
+    key |= 1 // 0: an empty place
+    let set = x.r + RAS_TEXTURE_SETS + key % RAS_SETS * TEXSET_BYTES
+    let current = guest.r64(set + TEXSET_KEY) == key && guest.r64(set + TEXSET_STAGE) == s.info && guest.r32(set + TEXSET_COUNT).to_u64() == n &&
+        guest.r64(set + TEXSET_GENERATION) == ras_generation(x) && guest.r64(set + TEXSET_SCENE_GENERATION) == guest.r64(ras_scene(x) + SCENE_GENERATION)
+    if current {
+        i = 0
+        while current && i < n {
+            if guest.r64(set + TEXSET_HASHES + i * 8) != guest.r64(hashes + i * 8) { current = false }
+            i += 1
+        }
+    }
+    if !current { return ras_start_set(x, s, n, key, set, hashes) }
+    if !ras_set_holds(x, set, n) {
+        ras_add_one(x.r + RAS_TEXTURE_SET_WHY + 16)
+        ras_add_one(x.r + RAS_TEXTURE_SET_MISSES)
+        guest.w64(set + TEXSET_GENERATION, 0xffff_ffff_ffff_ffff)
+        return set
+    }
+    ras_add_one(x.r + RAS_TEXTURE_SET_HITS)
+    set + 1
+}
+@inline priv fn ras_add_one(at: u64) needs { std.Unsafe } { guest.w64(at, guest.r64(at) + 1) }
+priv fn ras_start_set(x: Ras, s: RasStage, n: u64, key: u64, set: u64, hashes: u64) -> u64 needs { RasSys } {
+    // What is written, or has a descriptor for each mipmap level, is bound anew each time.
+    let i: u64 = 0
+    while i < n {
+        let res = ras_image_res(s.info, i)
+        if guest.r8(res + IMAGE_RES_IS_WRITTEN) != 0 || guest.r16(res + IMAGE_RES_MIP_FALLBACK_MODE) != 0 { return 0 }
+        i += 1
+    }
+    let why: u64 = if guest.r64(set + TEXSET_KEY) != key { 0 } else if guest.r64(set + TEXSET_GENERATION) != ras_generation(x) { 1 } else { 3 }
+    ras_add_one(x.r + RAS_TEXTURE_SET_WHY + why * 8)
+    ras_add_one(x.r + RAS_TEXTURE_SET_MISSES)
+    guest.w64(set + TEXSET_KEY, key)
+    guest.w64(set + TEXSET_STAGE, s.info)
+    guest.w32(set + TEXSET_COUNT, 0)
+    guest.w64(set + TEXSET_GENERATION, 0xffff_ffff_ffff_ffff)
+    ras_copy_words(set + TEXSET_HASHES, hashes, n * 8)
+    set
+}
+/// Whether every image still has the backing its view is of, and needs no refresh.
+priv fn ras_set_holds(x: Ras, set: u64, n: u64) -> bool needs { RasSys } {
+    let c = ras_textures(x)
+    let u = ras_upscaler(x)
+    let proxies = !ras_off(RAS_OFF_SAMPLE_PROXIES)
+    let entry = set + TEXSET_ENTRIES
+    let end = entry + n * TEXSET_ENTRY_BYTES
+    while entry != end {
+        let id = guest.r32(entry + TEXSET_ENTRY_ID)
+        if id != TEX_NONE {
+            let image = tex_image(c, id)
+            if guest.r64(image + IMAGE_BACKING) != guest.r64(entry + TEXSET_ENTRY_BACKING) || guest.r32(image + IMAGE_BINDING) & (TEX_NEEDS_REBIND | TEX_TARGET) != 0 ||
+                !ras_up_to_date(c, image) || ras_shows_upscaled(u, id) { return false }
+            if guest.r8(entry + TEXSET_ENTRY_PROXY) != 0 {
+                if !proxies || scene_current(ras_scene(x), image, guest.r32(entry + TEXSET_ENTRY_RANGE_BASE_LEVEL), guest.r32(entry + TEXSET_ENTRY_RANGE_EXTENT_LEVELS)) == 0 { return false }
+            } else if proxies && guest.r8(image + IMAGE_SCENE_PROXY) != 0 { return false } // the proxy may do
+        }
+        entry += TEXSET_ENTRY_BYTES
+    }
+    true
+}
+/// Binds the set. Returns whether a barrier is needed.
+priv fn ras_bind_set(x: Ras, set: u64, n: u64) -> bool needs { RasSys } {
+    let c = ras_textures(x)
+    let r = ras_runtime(x)
+    let barrier = false
+    let entry = set + TEXSET_ENTRIES
+    let end = entry + n * TEXSET_ENTRY_BYTES
+    while entry != end {
+        let id = guest.r32(entry + TEXSET_ENTRY_ID)
+        if id == TEX_NONE {
+            ras_image_info(x, 0, vk.IMAGE_LAYOUT_GENERAL)
+        } else {
+            let image = tex_image(c, id)
+            ras_mark_found(x, image)
+            ras_flag_image(image, IMAGE_BINDING, TEX_BOUND)
+            ras_use_image(x, id)
+            ras_flag_image(image, IMAGE_USAGE, TEX_USED_TEXTURE)
+            if guest.r8(entry + TEXSET_ENTRY_PROXY) != 0 {
+                ras_image_info(x, guest.r64(entry + TEXSET_ENTRY_VIEW), ras_ready_proxy(x, image, guest.r32(entry + TEXSET_ENTRY_RANGE_BASE_LEVEL)))
+                ras_add_one(x.r + RAS_PROXY_SAMPLES)
+            } else {
+                let layout = if scene_is_depth(image) { vk.IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL } else { vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }
+                if runtime_transit(r, image, layout, vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT, vk.ACCESS_2_SHADER_READ_BIT, entry + TEXSET_ENTRY_RANGE) { barrier = true }
+                ras_image_info(x, guest.r64(entry + TEXSET_ENTRY_VIEW), ras_layout(image))
+            }
+        }
+        entry += TEXSET_ENTRY_BYTES
+    }
+    barrier
+}
+/// `SceneTargets::PrepareSample`
+priv fn ras_ready_proxy(x: Ras, image: u64, level: u32) -> u32 needs { RasSys } {
+    let scene = ras_scene(x)
+    let proxy = scene_find(scene, scene_key(guest.r64(image + IMAGE_IMAGE_UID), level))
+    scene_to_sample(scene, proxy, image)
+    guest.r32(proxy + PROXY_LAYOUT)
+}
+
+// ---- Textures on the helper thread (BB_TEXTURE_HELPER)
+
+/// `HelperEligible`
+priv fn ras_helper_fits(x: Ras, pipeline: u64, compute: bool) -> bool needs { RasSys } {
+    if compute || guest.r8(x.r + RAS_BIND_HELPER + HELPER_RUNNING) == 0 || ras_capturing() || ras_off(RAS_OFF_HELPER | RAS_OFF_BINDING_MEMO | RAS_OFF_UPDATE_CHECK) { return false }
+    let i: u64 = 0
+    while i < RAS_STAGES {
+        let info = ras_stage(pipeline, i)
+        i += 1
+        if info == 0 { continue }
+        // With arrays of mipmaps the numbers of the descriptors depend on the T#s.
+        let k: u64 = 0
+        while k < ras_images(info) {
+            if guest.r16(ras_image_res(info, k) + IMAGE_RES_MIP_FALLBACK_MODE) != 0 { return false }
+            k += 1
+        }
+        // A buffer's writes outdate images.
+        k = 0
+        while k < ras_buffers(info) {
+            let res = ras_buffer_res(info, k)
+            if guest.r8(res + BUFFER_RES_BUFFER_TYPE) == 0 && guest.r8(res + BUFFER_RES_IS_WRITTEN) != 0 { return false }
+            k += 1
+        }
+    }
+    true
+}
+
+/// The textures on the helper, the buffers here. Each shader's descriptors are its buffers, images and samplers, one each,
+/// so both sides know their numbers.
+priv fn ras_bind_with_help(x: Ras, pipeline: u64) -> bool needs { RasSys } {
+    let task = x.r + RAS_TEXTURE_TASK
+    let list = x.room + RAS_STAGE_LIST
+    guest.w32(task + TEXTASK_COMPLETED, 0)
+    guest.w8(task + TEXTASK_BARRIER, 0)
+    let b = RasBinding {}
+    let slot: u64 = 0
+    let count: u64 = 0
+    let dma = false
+    for i in 0..RAS_STAGES {
+        let info = ras_stage(pipeline, i)
+        if info != 0 {
+            let s = ras_shader(x, info)
+            let buffers = ras_buffers(info).to_u32()
+            let all = buffers + (ras_images(info) + ras_samplers(info)).to_u32()
+            ras_push_user(x, s, mut b)
+            ras_task_stage(list + count * TEXTASK_STAGE_BYTES, s, b, slot)
+            let after = b
+            after.buffer += buffers
+            after.unified += buffers
+            ras_task_stage(task + TEXTASK_STAGES + count * TEXTASK_STAGE_BYTES, s, after, slot + buffers.to_u64())
+            count += 1
+            b.buffer += buffers
+            b.unified += all
+            slot += all.to_u64()
+            if guest.r8(info + SHADER_USES_DMA) != 0 { dma = true }
+        }
+    }
+    guest.w32(task + TEXTASK_COUNT, count.to_u32())
+    guest.w32(x.r + RAS_SET_WRITE_INDEX, slot.to_u32())
+    // The helper has no draw of its own: it gets this thread's.
+    let given = RAS_ROOMS + RAS_LANE_HELPER * RAS_ROOM_BYTES + RAS_CONTEXT
+    ras_give(x, given)
+    let helper = x.r + RAS_BIND_HELPER
+    helper_fork(helper, RasCpp.help().raw(), given)
+    for i in 0..count {
+        let (s, first, at) = ras_taken_stage(x, list + i * TEXTASK_STAGE_BYTES)
+        let _ = ras_bind_buffers(x, s, mut first, at)
+    }
+    let inputs = x.r + RAS_DRAW_INPUTS
+    if guest.r8(inputs + DRAW_INPUTS_PENDING) != 0 && !ras_off(RAS_OFF_EARLY_INPUTS) {
+        ras_find_inputs(x, guest.r64(inputs + DRAW_INPUTS_PIPELINE), guest.r64(inputs + DRAW_INPUTS_PREPARED))
+        if guest.r8(inputs + DRAW_INPUTS_IS_INDEXED) != 0 { ras_find_indices(x, guest.r32(inputs + DRAW_INPUTS_INDEX_OFFSET)) }
+        guest.w8(inputs + DRAW_INPUTS_RESOLVED, 1)
+    }
+    helper_join(helper)
+    ras_need_barrier(x, guest.r8(task + TEXTASK_BARRIER) != 0)
+    let done = guest.r32(task + TEXTASK_COMPLETED).to_u64()
+    ras_add_one(x.r + (if done == count { RAS_HELPER_FULL } else if done != 0 { RAS_HELPER_PARTIAL } else { RAS_HELPER_SERIAL }))
+    // What the helper left: an image that needs work.
+    while done < count {
+        let (s, next, at) = ras_taken_stage(x, task + TEXTASK_STAGES + done * TEXTASK_STAGE_BYTES)
+        let (_, barrier) = ras_bind_textures(x, s, mut next, at, false)
+        ras_need_barrier(x, barrier)
+        done += 1
+    }
+    dma
+}
+@inline priv fn ras_task_stage(at: u64, s: RasStage, b: RasBinding, slot: u64) needs { std.Unsafe } {
+    guest.w64(at + TEXTASK_STAGE_INFO, s.info)
+    guest.w64(at + TEXTASK_STAGE_PREPARED, s.prepared)
+    guest.w32(at + TEXTASK_STAGE_BINDING, b.unified)
+    guest.w32(at + TEXTASK_STAGE_BINDING + 4, b.buffer)
+    guest.w32(at + TEXTASK_STAGE_BINDING + 8, b.user)
+    guest.w32(at + TEXTASK_STAGE_WRITE_INDEX, slot.to_u32())
+}
+@inline priv fn ras_taken_stage(x: Ras, at: u64) -> (RasStage, RasBinding, u64) needs { RasSys } {
+    (ras_shader(x, guest.r64(at + TEXTASK_STAGE_INFO)), RasBinding { unified: guest.r32(at + TEXTASK_STAGE_BINDING), buffer: guest.r32(at + TEXTASK_STAGE_BINDING + 4), user: guest.r32(at + TEXTASK_STAGE_BINDING + 8) },
+        guest.r32(at + TEXTASK_STAGE_WRITE_INDEX).to_u64())
+}
+
+/// `RunTextureTask`, on the helper: `given` is the draw's context.
+fn ras_help(given: u64) needs { RasSys } {
+    let x = ras_given(given)
+    let task = x.r + RAS_TEXTURE_TASK
+    let n = guest.r32(task + TEXTASK_COUNT).to_u64()
+    let i: u64 = 0
+    while i < n {
+        let (s, b, at) = ras_taken_stage(x, task + TEXTASK_STAGES + i * TEXTASK_STAGE_BYTES)
+        if !ras_helper_can(x, s) { return }
+        let (_, barrier) = ras_bind_textures(x, s, mut b, at, true)
+        if barrier { guest.w8(task + TEXTASK_BARRIER, 1) }
+        i += 1
+        guest.w32(task + TEXTASK_COMPLETED, i.to_u32())
+    }
+}
+/// `SceneTargets::Tracks`: whether the image has a smaller one that may have to be copied back.
+priv fn ras_tracked(scene: u64, image: u64) -> bool needs { std.Unsafe } {
+    if guest.r8(image + IMAGE_SCENE_PROXY) == 0 || guest.r8(scene + SCENE_COPYING) != 0 { return false }
+    for level in 0u32..16 { if scene_find(scene, scene_key(guest.r64(image + IMAGE_IMAGE_UID), level)) != 0 { return true } }
+    false
+}
+/// `TexturesBindableOnHelper`: every image is known and up to date, so nothing is to be recorded.
+priv fn ras_helper_can(x: Ras, s: RasStage) -> bool needs { RasSys } {
+    let c = ras_textures(x)
+    let i: u64 = 0
+    while i < ras_images(s.info) {
+        let res = ras_image_res(s.info, i)
+        if guest.r8(res + IMAGE_RES_IS_WRITTEN) != 0 { return false }
+        let sharp = ras_image_sharp(x, s, res, i)
+        if ras_sharp_address(sharp) != 0 && !ras_no_format(sharp) && ras_mapped(ras_sharp_address(sharp)) && ras_known_format(sharp) {
+            let entry = ras_desc_entry(x, sharp, res, ras_sharp_hash(s, res, sharp, i))
+            if entry == 0 || guest.r64(entry + DESC_ENTRY_FOUND_GENERATION) != ras_generation(x) { return false }
+            let id = guest.r32(entry + DESC_ENTRY_FOUND_ID)
+            let image = tex_image(c, id)
+            let depth = ras_depth_of(c, image)
+            if depth != TEX_NONE {
+                id = depth
+                image = tex_image(c, id)
+            }
+            if guest.r32(image + IMAGE_BINDING) & TEX_NEEDS_REBIND != 0 || !ras_up_to_date(c, image) || ras_tracked(ras_scene(x), image) ||
+                ras_shows_upscaled(ras_upscaler(x), id) { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+// ---- Vertex and index buffers
+
+const RAS_INPUTS_MOST: u64 = 32
+const RAS_RANGE_BYTES: u64 = 32
+const RAS_RANGE_END: u64 = 8
+const RAS_RANGE_HANDLE: u64 = 16
+const RAS_RANGE_OFFSET: u64 = 24
+// What `ras_find_inputs` leaves for `ras_bind_inputs`, in the room.
+const RAS_INPUT_ATTRIBUTES: u64 = RAS_INPUT_VALUES
+const RAS_INPUT_BINDINGS: u64 = RAS_INPUT_VALUES + 8
+const RAS_INPUT_COUNT: u64 = RAS_INPUT_VALUES + 16
+
+/// `ResolveVertexBuffers`: the descriptions of the inputs, and where their buffers are, up to date.
+fn ras_find_inputs(x: Ras, pipeline: u64, prepared: u64) needs { RasSys } {
+    guest.w32(x.room + RAS_INPUT_COUNT, 0)
+    let fetch = ras_fetch(pipeline)
+    if fetch == 0 { return }
+    let attributes = guest.r64(fetch + FETCH_SHADER_ATTRIBUTES)
+    let n = (guest.r64(fetch + FETCH_SHADER_ATTRIBUTES + 8) - attributes) / FETCH_BYTES
+    if n == 0 { return }
+    if n > RAS_INPUTS_MOST { ras_list_full() }
+    let user = ras_user_data(x, ras_stage(pipeline, RAS_STAGE_VERTEX))
+    let ready = ras_ready_inputs(x, prepared, attributes, n, user)
+    let buffers = if ready != 0 { guest.r64(ready + PREP_INPUTS_BUFFERS) } else { ras_read_inputs(x, attributes, n, user) }
+    if ready != 0 {
+        guest.w64(x.room + RAS_INPUT_ATTRIBUTES, guest.r64(ready + PREP_INPUTS_ATTRIBUTES))
+        guest.w64(x.room + RAS_INPUT_BINDINGS, guest.r64(ready + PREP_INPUTS_BINDINGS))
+    }
+    guest.w32(x.room + RAS_INPUT_COUNT, n.to_u32())
+    // All streams: the same positions can go with other bones or instances.
+    if ras_flag(x, RAS_MOTION_DRAW) { guest.w64(x.r + RAS_MOTION_GEOMETRY, if ready != 0 { guest.r64(ready + PREP_INPUTS_BUFFERS_HASH) } else { ras_hash(buffers, n * 16, 0) }) }
+    if ras_capturing() && ras_flag(x, RAS_GBUFFER_DRAW) { let _ = ras_call(RASD_CAPTURED, RASN_VERTICES, buffers, n) }
+    let ranges = if ready != 0 { ras_take_ranges(x, ready) } else { ras_merge_ranges(x, buffers, n) }
+    ras_get_ranges(x, ranges)
+    ras_place_inputs(x, buffers, n, ranges, if ready != 0 { guest.r64(ready + PREP_INPUTS_RANGE_INDEX) } else { 0 })
+}
+
+/// The inputs a worker read from the same registers and user data, or 0. The pipeline's choice compared the V#s, but a
+/// write queued before this draw (WriteData, DMA) can change the table after that; old addresses or strides stretch
+/// polygons across the screen. So they are read again.
+@inline priv fn ras_ready_inputs(x: Ras, prepared: u64, attributes: u64, n: u64, user: u64) -> u64 needs { RasSys } {
+    if prepared == 0 { return 0 }
+    let ready = prepared + PREPARED_VERTEX
+    if guest.r8(ready + PREP_INPUTS_VALID) == 0 || guest.r32(ready + PREP_INPUTS_COUNT).to_u64() != n || guest.r8(ras_instance(x) + INST_VERTEX_INPUT_DYNAMIC_STATE) == 0 ||
+        ras_capturing() || ras_off(RAS_OFF_PREPARED) { return 0 }
+    if !ras_inputs_unchanged(x, attributes, n, user, guest.r64(ready + PREP_INPUTS_BUFFERS)) {
+        let _ = ras_call(RASD_STALE_INPUTS)
+        return 0
+    }
+    ready
+}
+/// `FetchShaderData::SharpsUnchanged`. Attributes one after another mostly have one table, and their V#s are side by side:
+/// it is read once for them.
+@overflow(wrap) priv fn ras_inputs_unchanged(x: Ras, attributes: u64, n: u64, user: u64, buffers: u64) -> bool needs { RasSys } {
+    let table = x.room + RAS_INPUTS_JOB
+    let register: u64 = 0x100
+    let base: u64 = 0
+    let from: u64 = 0
+    let to: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let head = guest.r64(attributes + i * FETCH_BYTES) // all but the number format
+        let own = (head >> 24) & 0xff
+        let offset = ((head >> 32) & 0xff) * 4
+        let at = user + offset
+        if own != PIPE_NUM_SCALAR_REGS.to_u64() {
+            if own != register {
+                register = own
+                base = guest.r64(user + own * 4) & 0xffff_ffff_ffff
+                from = offset
+                to = offset + 16
+                let k = i + 1
+                while k < n && guest.r8(attributes + k * FETCH_BYTES + FETCH_SGPR_BASE).to_u64() == own {
+                    let o = guest.r8(attributes + k * FETCH_BYTES + FETCH_DWORD_OFFSET).to_u64() * 4
+                    from = std.num.min(from, o)
+                    to = std.num.max(to, o + 16)
+                    k += 1
+                }
+                if !ras_read_table(table, base, from, to) { to = 0 }
+            }
+            at = table + offset
+            if to == 0 { ras_read_one(at, base, offset) }
+        }
+        if !ras_same_input(attributes + i * FETCH_BYTES, head, guest.r64(at), guest.r64(at + 8), buffers + i * 16) { return false }
+        i += 1
+    }
+    true
+}
+/// The page may be gone: only what all attributes read is read at once.
+@inline priv fn ras_read_table(table: u64, base: u64, from: u64, to: u64) -> bool needs { std.Unsafe, RasCpp } {
+    base >= 0x1_0000 && (base + from) >> 12 == (base + to - 1) >> 12 && ras_call(RASD_READ, table + from, base + from, to - from) & 0xff != 0
+}
+@cold priv fn ras_read_one(at: u64, base: u64, offset: u64) needs { std.Unsafe, RasCpp } {
+    guest.w64(at, 0)
+    guest.w64(at + 8, 0)
+    if base >= 0x1_0000 { let _ = ras_call(RASD_READ, at, base + offset, 16) }
+}
+@inline @overflow(wrap) priv fn ras_same_input(a: u64, head: u64, lo: u64, hi: u64, buffer: u64) -> bool needs { std.Unsafe } {
+    let first = (lo & 0xffff_ff00_0000_0000) | ((lo + ((head >> 48) & 0xff)) & 0xff_ffff_ffff)
+    let format = head >> 56
+    let second = if format == 0 { hi } else { (hi & 0xfff8_0fff_ffff_ffff) | (format & 15) << 47 | (guest.r8(a + FETCH_NUM_FORMAT).to_u64() & 7) << 44 }
+    first == guest.r64(buffer) && second == guest.r64(buffer + 8)
+}
+
+/// Reads the inputs' V#s and describes them. Returns where the V#s are.
+priv fn ras_read_inputs(x: Ras, attributes: u64, n: u64, user: u64) -> u64 needs { RasSys } {
+    let job = x.room + RAS_INPUTS_JOB
+    let v = x.r + RAS_VERTEX_BINDS
+    guest.w64(job + PIPE_INPUTS_ATTRIBUTES, attributes)
+    guest.w64(job + PIPE_INPUTS_USER_DATA, user)
+    guest.w64(job + PIPE_INPUTS_OUT_ATTRIBUTES, v + VBINDS_ATTRIBUTES)
+    guest.w64(job + PIPE_INPUTS_OUT_BINDINGS, v + VBINDS_BINDINGS)
+    guest.w64(job + PIPE_INPUTS_OUT_DIVISORS, x.room + RAS_DIVISORS)
+    guest.w64(job + PIPE_INPUTS_OUT_BUFFERS, x.room + RAS_INPUT_BUFFERS)
+    guest.w64(job + PIPE_INPUTS_READ, ras_door(RASD_READ))
+    guest.w32(job + PIPE_INPUTS_COUNT, n.to_u32())
+    guest.w32(job + PIPE_INPUTS_SECOND, 1)
+    guest.w32(job + PIPE_INPUTS_RATE_0, ras_reg(x, RR_STEP_RATE_0))
+    guest.w32(job + PIPE_INPUTS_RATE_1, ras_reg(x, RR_STEP_RATE_1))
+    let _ = vertex_inputs(job)
+    guest.w64(x.room + RAS_INPUT_ATTRIBUTES, v + VBINDS_ATTRIBUTES)
+    guest.w64(x.room + RAS_INPUT_BINDINGS, v + VBINDS_BINDINGS)
+    x.room + RAS_INPUT_BUFFERS
+}
+
+@inline priv fn ras_put_range(at: u64, base: u64, end: u64) needs { std.Unsafe } {
+    guest.w64(at, base)
+    guest.w64(at + RAS_RANGE_END, end)
+}
+priv fn ras_take_ranges(x: Ras, ready: u64) -> u64 needs { guest.Sys } {
+    let from = guest.r64(ready + PREP_INPUTS_RANGES)
+    let n = guest.r32(ready + PREP_INPUTS_NUM_RANGES).to_u64()
+    if n > RAS_INPUTS_MOST { ras_list_full() }
+    let i: u64 = 0
+    while i < n {
+        ras_put_range(x.room + RAS_RANGES + i * RAS_RANGE_BYTES, guest.r64(from + i * 16), guest.r64(from + i * 16 + 8))
+        i += 1
+    }
+    n
+}
+/// The memory of all buffers, in order, with what touches or overlaps put together. Returns how many ranges.
+priv fn ras_merge_ranges(x: Ras, buffers: u64, n: u64) -> u64 needs { guest.Sys } {
+    let ranges = x.room + RAS_RANGES
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let base = sharp_base(buffers + i * 16)
+        let size = sharp_size(buffers + i * 16).to_u64()
+        i += 1
+        if base == 0 || size == 0 { continue }
+        let at = ranges + count * RAS_RANGE_BYTES
+        while at != ranges && guest.r64(at - RAS_RANGE_BYTES) > base {
+            ras_put_range(at, guest.r64(at - RAS_RANGE_BYTES), guest.r64(at - RAS_RANGE_BYTES + RAS_RANGE_END))
+            at -= RAS_RANGE_BYTES
+        }
+        ras_put_range(at, base, base + size)
+        count += 1
+    }
+    if count == 0 { return 0 }
+    let last = ranges
+    i = 1
+    while i < count {
+        let at = ranges + i * RAS_RANGE_BYTES
+        if guest.r64(last + RAS_RANGE_END) < guest.r64(at) {
+            last += RAS_RANGE_BYTES
+            ras_put_range(last, guest.r64(at), guest.r64(at + RAS_RANGE_END))
+        } else {
+            guest.w64(last + RAS_RANGE_END, std.num.max(guest.r64(last + RAS_RANGE_END), guest.r64(at + RAS_RANGE_END)))
+        }
+        i += 1
+    }
+    (last - ranges) / RAS_RANGE_BYTES + 1
+}
+/// Asks the buffer cache for the ranges.
+priv fn ras_get_ranges(x: Ras, n: u64) needs { RasSys } {
+    let at = x.room + RAS_RANGES
+    let end = at + n * RAS_RANGE_BYTES
+    while at != end {
+        let base = guest.r64(at)
+        let size = ras_clamp(base, guest.r64(at + RAS_RANGE_END) - base)
+        let buffer = ras_obtain(x, base, size, false, false)
+        let offset = ras_obtained(x)
+        ras_need_barrier(x, runtime_is_accessed(ras_runtime(x), buffer, offset, size, false))
+        guest.w64(at + RAS_RANGE_HANDLE, buffer_handle(buffer))
+        guest.w64(at + RAS_RANGE_OFFSET, offset)
+        at += RAS_RANGE_BYTES
+    }
+}
+/// Each buffer's handle, offset, size and stride: four lists one behind the other, as Vulkan takes them. `index`: which
+/// range each buffer that has memory is in, or 0 to look for it.
+priv fn ras_place_inputs(x: Ras, buffers: u64, n: u64, ranges: u64, indices: u64) needs { RasSys } {
+    let index = indices
+    let to = x.room + RAS_INPUT_LISTS
+    let i: u64 = 0
+    while i < n {
+        let sharp = buffers + i * 16
+        let base = sharp_base(sharp)
+        let size = sharp_size(sharp).to_u64()
+        let handle: u64 = 0
+        let offset: u64 = 0
+        if base != 0 && size != 0 {
+            let range = x.room + RAS_RANGES
+            if index != 0 {
+                range += guest.r8(index).to_u64() * RAS_RANGE_BYTES
+                index += 1
+            } else {
+                let end = range + ranges * RAS_RANGE_BYTES
+                while range != end && !(base >= guest.r64(range) && base < guest.r64(range + RAS_RANGE_END)) { range += RAS_RANGE_BYTES }
+                if range == end { ras_list_full() }
+            }
+            handle = guest.r64(range + RAS_RANGE_HANDLE)
+            offset = guest.r64(range + RAS_RANGE_OFFSET) + base - guest.r64(range)
+        }
+        guest.w64(to + i * 8, handle)
+        guest.w64(to + (n + i) * 8, offset)
+        guest.w64(to + (2 * n + i) * 8, size)
+        guest.w64(to + (3 * n + i) * 8, vertex_input_stride(sharp).to_u64())
+        i += 1
+    }
+}
+
+/// `ResolveIndexBuffer`: an address of 0 or memory that is not mapped binds nothing, or zeros where the device needs a
+/// buffer; what is bound ends where the mapped memory does.
+fn ras_find_indices(x: Ras, first: u32) needs { RasSys } {
+    let narrow = ras_reg(x, RR_INDEX_TYPE) & 3 == 0
+    let each: u64 = if narrow { 2 } else { 4 }
+    let base = ras_index_base(x)
+    let address = base + first.to_u64() * each
+    let size = if base != 0 { ras_clamp(address, ras_reg(x, RR_NUM_INDICES).to_u64() * each) & 0xffff_ffff & ~(each - 1) } else { 0 }
+    let handle: u64 = 0
+    let offset: u64 = 0
+    if size != 0 {
+        let buffer = ras_obtain(x, address, size, false, false)
+        offset = ras_obtained(x)
+        ras_need_barrier(x, runtime_is_accessed(ras_runtime(x), buffer, offset, size, false))
+        handle = buffer_handle(buffer)
+    } else if guest.r8(ras_instance(x) + INST_MAINTENANCE_6) == 0 {
+        let buffer = ras_own_buffer(x, RAS_BUFFER_NO_INDICES)
+        size = buffer_size(buffer) & 0xffff_ffff
+        ras_need_barrier(x, runtime_is_accessed(ras_runtime(x), buffer, 0, size, false))
+        if guest.r64(x.r + RAS_BOUND_BUFFERS + RAS_BOUND_BUFFER_ROOM) < 40 { ras_bound(x, buffer, 0, size, false) }
+        handle = buffer_handle(buffer)
+    }
+    let to = x.r + RAS_INDEX_BIND
+    guest.w64(to + IBIND_HANDLE, handle)
+    guest.w64(to + IBIND_OFFSET, offset)
+    guest.w32(to + IBIND_SIZE, size.to_u32())
+    guest.w32(to + IBIND_TYPE, if narrow { vk.INDEX_TYPE_UINT16 } else { vk.INDEX_TYPE_UINT32 })
+}
+@inline fn ras_index_base(x: Ras) -> u64 needs { std.Unsafe } { (ras_reg(x, RR_INDEX_BASE + 4) & 0xffff_fffe).to_u64() | (ras_reg(x, RR_INDEX_BASE) & 0xff).to_u64() << 32 }
+
+const RAS_INPUTS_BOUND_ATTRIBUTES: u64 = 0
+const RAS_INPUTS_BOUND_BINDINGS: u64 = 8
+const RAS_INPUTS_BOUND_LISTS: u64 = 16
+const RAS_INPUTS_BOUND_COUNT: u64 = 24
+const RAS_INPUTS_BOUND_FLAGS: u64 = 28
+const RAS_INPUTS_BOUND_HANDLE: u64 = 32
+const RAS_INPUTS_BOUND_OFFSET: u64 = 40
+const RAS_INPUTS_BOUND_SIZE: u64 = 48
+const RAS_INPUTS_BOUND_TYPE: u64 = 56
+const RAS_INPUTS_BOUND_BYTES: u64 = 64
+const RAS_INPUTS_DYNAMIC: u32 = 1
+const RAS_INPUTS_INDEXED: u32 = 2
+const RAS_INPUTS_SIZED: u32 = 4
+
+/// `EmitVertexBuffers` and `EmitIndexBuffer`, in one recorded command: only the used places of each list go along.
+fn ras_bind_inputs(x: Ras, indexed: bool) needs { RasSys } {
+    let s = ras_scheduler(x)
+    let instance = ras_instance(x)
+    let n = guest.r32(x.room + RAS_INPUT_COUNT).to_u64()
+    let dynamic = guest.r8(instance + INST_VERTEX_INPUT_DYNAMIC_STATE) != 0
+    let along = n != 0 && sched_deferred(s)
+    let lists = if dynamic { n * 16 } else { n * 32 }
+    let c = ras_later(s, RasCpp.run_vertex().raw(), RAS_INPUTS_BOUND_BYTES + (if !along { 0 } else if dynamic { n * 64 + lists } else { lists }))
+    let attributes = guest.r64(x.room + RAS_INPUT_ATTRIBUTES)
+    let bindings = guest.r64(x.room + RAS_INPUT_BINDINGS)
+    let from = x.room + RAS_INPUT_LISTS
+    if along {
+        let to = c + RAS_INPUTS_BOUND_BYTES
+        if dynamic {
+            ras_copy_words(to, attributes, n * 32)
+            ras_copy_words(to + n * 32, bindings, n * 32)
+            attributes = to
+            bindings = to + n * 32
+            to += n * 64
+        }
+        ras_copy_words(to, from, lists)
+        from = to
+    }
+    guest.w64(c + RAS_INPUTS_BOUND_ATTRIBUTES, attributes)
+    guest.w64(c + RAS_INPUTS_BOUND_BINDINGS, bindings)
+    guest.w64(c + RAS_INPUTS_BOUND_LISTS, from)
+    guest.w32(c + RAS_INPUTS_BOUND_COUNT, n.to_u32())
+    guest.w32(c + RAS_INPUTS_BOUND_FLAGS, (if dynamic { RAS_INPUTS_DYNAMIC } else { 0 }) | (if indexed { RAS_INPUTS_INDEXED } else { 0 }) | (if guest.r8(instance + INST_MAINTENANCE_5) != 0 { RAS_INPUTS_SIZED } else { 0 }))
+    if indexed {
+        let bind = x.r + RAS_INDEX_BIND
+        guest.w64(c + RAS_INPUTS_BOUND_HANDLE, guest.r64(bind + IBIND_HANDLE))
+        guest.w64(c + RAS_INPUTS_BOUND_OFFSET, guest.r64(bind + IBIND_OFFSET))
+        guest.w64(c + RAS_INPUTS_BOUND_SIZE, guest.r32(bind + IBIND_SIZE).to_u64())
+        guest.w64(c + RAS_INPUTS_BOUND_TYPE, guest.r32(bind + IBIND_TYPE).to_u64())
+    }
+    ras_now(s, c)
+}
+/// The recorded command.
+fn ras_run_inputs(c: u64, cmdbuf: u64) needs { vk.Sys } {
+    let n = guest.r32(c + RAS_INPUTS_BOUND_COUNT)
+    let flags = guest.r32(c + RAS_INPUTS_BOUND_FLAGS)
+    let at = guest.r64(c + RAS_INPUTS_BOUND_LISTS)
+    let row = n.to_u64() * 8
+    if flags & RAS_INPUTS_DYNAMIC != 0 {
+        vk.cmd_set_vertex_input_ext(cmdbuf, n, guest.r64(c + RAS_INPUTS_BOUND_BINDINGS), n, guest.r64(c + RAS_INPUTS_BOUND_ATTRIBUTES))
+        if n != 0 { vk.cmd_bind_vertex_buffers(cmdbuf, 0, n, at, at + row) }
+    } else if n != 0 {
+        vk.cmd_bind_vertex_buffers2(cmdbuf, 0, n, at, at + row, at + 2 * row, at + 3 * row)
+    }
+    if flags & RAS_INPUTS_INDEXED != 0 {
+        let handle = guest.r64(c + RAS_INPUTS_BOUND_HANDLE)
+        let offset = guest.r64(c + RAS_INPUTS_BOUND_OFFSET)
+        let kind = guest.r32(c + RAS_INPUTS_BOUND_TYPE)
+        if flags & RAS_INPUTS_SIZED != 0 { vk.cmd_bind_index_buffer2(cmdbuf, handle, offset, guest.r64(c + RAS_INPUTS_BOUND_SIZE), kind) } else { vk.cmd_bind_index_buffer(cmdbuf, handle, offset, kind) }
+    }
+}
+
+// ---- Afterwards
+
+/// `ResetBindings`: the draw or dispatch is recorded. What it read and wrote is noted for the barriers of the next ones.
+fn ras_reset(x: Ras, compute: bool) needs { RasSys } {
+    let c = ras_textures(x)
+    let r = ras_runtime(x)
+    let images = x.r + RAS_BOUND_IMAGES
+    let n = guest.r64(images + RAS_BOUND_IMAGE_ROOM)
+    let i: u64 = 0
+    while i < n {
+        guest.w32(tex_image(c, guest.r32(images + i * 4)) + IMAGE_BINDING, 0)
+        i += 1
+    }
+    let stage = if compute { vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT } else { vk.PIPELINE_STAGE_2_ALL_GRAPHICS_BIT }
+    let at = x.r + RAS_BOUND_BUFFERS
+    let end = at + guest.r64(at + RAS_BOUND_BUFFER_ROOM) * BOUND_BUFFER_BYTES
+    while at != end {
+        let written = guest.r8(at + BOUND_BUFFER_IS_WRITTEN) != 0
+        runtime_access(r, guest.r64(at + BOUND_BUFFER_BUFFER), guest.r64(at + BOUND_BUFFER_OFFSET), guest.r32(at + BOUND_BUFFER_SIZE).to_u64(), stage,
+            if written { vk.ACCESS_2_SHADER_READ_BIT | vk.ACCESS_2_SHADER_WRITE_BIT } else { vk.ACCESS_2_SHADER_READ_BIT })
+        at += BOUND_BUFFER_BYTES
+    }
+    guest.w64(images + RAS_BOUND_IMAGE_ROOM, 0)
+    guest.w64(x.r + RAS_BOUND_BUFFERS + RAS_BOUND_BUFFER_ROOM, 0)
+    ras_set(x, RAS_NEEDS_BARRIER, false)
+    buffers_close_writes()
+}
