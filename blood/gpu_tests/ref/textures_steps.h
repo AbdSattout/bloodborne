@@ -275,7 +275,7 @@ static void Step() {
 
 REF void SIDE(begin)(u64 seed, u64 room) {
     tex_random = seed * 0x9e3779b97f4a7c15ull | 1; tex_room = room; tex_lines.clear();
-    tex_time = 5'000'000'000'000 + seed * 1'000'000; tex_uid = tex_sampler_handles = 0;
+    tex_time = 5'000'000'000'000 + seed * 100'000'000'000'000; tex_uid = tex_sampler_handles = 0;
     Begin();
 }
 // 1 where an assertion ended it; then there is no cache any more.
@@ -307,7 +307,29 @@ REF u32 SIDE(step)(u64 seed) {
     return stopped;
 }
 REF void SIDE(finish)() { if (cache) End(); }
-REF const char *SIDE(lines)(u64 *n) { *n = tex_lines.size(); return tex_lines.data(); }
+REF const char *SIDE(lines)(u64 *n) {
+    // Uploads of the same size come in the order of a hash map in C++'s log: a block of them in one order. At most
+    // eight are logged, and which of the smallest size among them is open too.
+    if (tex_lines.contains("Refresh: ")) {
+        std::vector<std::string> lines, block;
+        std::string line;
+        const auto size = [](const std::string &l) { return l.substr(l.find(" uploads, "), 18); };
+        const auto done = [&] {
+            if (block.size() == 8) { const auto least = size(block.back()); std::erase_if(block, [&](const auto &l) { return size(l) == least; }); }
+            std::ranges::sort(block);
+            lines.insert(lines.end(), block.begin(), block.end());
+            block.clear();
+        };
+        for (std::istringstream text{tex_lines}; std::getline(text, line);) {
+            if (line.contains("Refresh: ")) { block.push_back(line + "\n"); continue; }
+            done();
+            lines.push_back(line + "\n");
+        }
+        done();
+        tex_lines.clear();
+        for (const auto &one : lines) tex_lines += one;
+    }
+    *n = tex_lines.size(); return tex_lines.data(); }
 REF void SIDE(clear)() { tex_lines.clear(); }
 
 // All of the state the cache keeps in its object, as lines.
