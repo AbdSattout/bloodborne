@@ -1,0 +1,363 @@
+/// The changed pages and the sets of ranges against the original's: random operations in the same order on both, and
+/// after each the answers, the bits and what the watchers were told must be equal. Then threads that write, fault and
+/// upload at once, in Blood alone, and times.
+namespace gpu_tests
+
+const DIRTY_BASE: u64 = 0x10_4000_0000
+const DIRTY_AREAS: u64 = 5
+const DIRTY_ROOM: u64 = DIRTY_AREAS * 0x40_0000
+
+/// A table for the cache's outside with nothing but the watchers, for these tests.
+priv fn dirty_table(at: u64, watch: u64, log: u64, toggles: u64) needs { Os, std.Unsafe } {
+    let _ = guest.Kernel.fill(at, 0, 0x1000)
+    guest.w64(at, watch)
+    guest.w64(at + 264, log)
+    guest.w64(at + 392, 1)
+    guest.w64(at + 400, toggles)
+    for i in 52u64..59 { guest.w64(at + i * 8, at + 0x800 + i * 8) }
+    gpu.buffers_outside(at)
+}
+
+/// Copies back what the GPU changed, as the reference does.
+@overflow(wrap) priv fn dirty_flush(at: u64, size: u64) needs { Os, std.Unsafe } {
+    gpu.dirty_unmark_gpu(at & 0xffff_ffff_ffff_0000, 0x2_0000)
+    gpu.dirty_mark_cpu(at, size)
+}
+
+@overflow(wrap) priv fn dirty_invalidate_all(at: u64, size: u64) -> u64 needs { Os, std.Unsafe } {
+    let from = at
+    let left = size
+    let n: u64 = 0
+    while gpu.dirty_invalidate(mut from, mut left) { n += 1; dirty_flush(at, size) }
+    n
+}
+
+/// Writes the runs of a list out and gives it back.
+@overflow(wrap) priv fn dirty_runs(list: u64, out: u64) -> u64 needs { Os, std.Unsafe } {
+    if list == 0 { return 0 }
+    let n = gpu.copies_count(list)
+    let total: u64 = 0
+    for i in 0..n {
+        let c = gpu.copies_at(list) + i * gpu.COPY_BYTES
+        if guest.r64(c + gpu.COPY_FROM) != total { guest.halt("a copy starts at the wrong place") }
+        total += guest.r64(c + gpu.COPY_SIZE)
+        guest.w64(out + i * 16, guest.r64(c + gpu.COPY_TO))
+        guest.w64(out + i * 16 + 8, guest.r64(c + gpu.COPY_SIZE))
+    }
+    gpu.copies_give(list)
+    n * 2
+}
+
+@overflow(wrap) priv fn dirty_op(what: u64, at: u64, size: u64, out: u64) -> u64 needs { Os, std.Unsafe } {
+    match what {
+        0 => return if gpu.dirty_by_cpu(at, size) { 1 } else { 0 },
+        1 => return if gpu.dirty_by_gpu(at, size) { 1 } else { 0 },
+        2 => gpu.dirty_mark_cpu(at, size),
+        3 => gpu.dirty_unmark_gpu(at, size),
+        4 => return dirty_invalidate_all(at, size),
+        5 => {
+            let window: u64 = 0x4_0000
+            let from = at & ~(window - 1)
+            match gpu.dirty_fault(at, size, window) {
+                gpu.DIRTY_DONE => {},
+                gpu.DIRTY_COPY_BACK => { dirty_flush(at, size); gpu.dirty_extend(from, window); return 1 },
+                _ => { let n = dirty_invalidate_all(at, size); gpu.dirty_extend(from, window); return n },
+            }
+        }
+        6 => gpu.dirty_extend(at, size),
+        7 => return dirty_runs(gpu.dirty_upload(at, size, false), out),
+        8 => { let list = gpu.dirty_upload(at, size, true); gpu.dirty_uploaded(at, size); return dirty_runs(list, out) },
+        _ => return dirty_runs(gpu.dirty_downloads(at, size), out),
+    }
+    0
+}
+
+priv fn dirty_random(mut t: Test, table: u64, toggles: u64) needs { Os, std.Unsafe } {
+    let op = t.original("ref_dirty_op")
+    let state = t.original("ref_dirty_state")
+    let logs = room(0x1000)
+    guest.w64(table + 264, logs)
+    gpu.buffers_outside(table)
+    let c = Ref.call(t.original("ref_dirty_new"), logs + 64, 0, 0, 0, 0)
+    let before = room(0x1000)
+    let _ = Ref.call(t.original("ref_dirty_counters"), before, 0, 0, 0, 0)
+    let ours = room(0x10_0000)
+    let theirs = room(0x10_0000)
+    let r = Random.new(0xd1e7)
+    let runs: u64 = 0
+    let flushes: u64 = 0
+    for step in 0u64..400_000 {
+        // Now and then with other settings.
+        if step % 20_000 == 0 {
+            let mode = if r.below(3) == 0 { 2u32 } else { 1u32 }
+            // Changing the mode with the GPU's pages marked would leave their watchers as they are; both do.
+            let _ = Ref.call(t.original("ref_dirty_readbacks"), mode.to_u64(), 0, 0, 0, 0)
+            guest.w64(table + 392, mode.to_u64())
+            gpu.buffers_outside(table)
+            guest.w64(toggles, [0u64, 4, 64, 32768, 32768 | 64, 4 | 32768][r.below(6).to_u64()])
+        }
+        let what = [0u64, 1, 2, 3, 4, 5, 5, 5, 6, 7, 7, 7, 7, 8, 8, 9][r.below(16).to_u64()]
+        let size = (match r.below(16) { 0 => r.below(0x80_0000), 1 | 2 => r.below(0x8_0000), 3 => 0, 4 | 5 => 0x1000 * r.below(5), _ => 1 + r.below(0x5000) }).to_u64()
+        let at = DIRTY_BASE + r.below((DIRTY_ROOM - size).to_u32()).to_u64()
+        if r.below(4) == 0 { at &= 0xffff_ffff_ffff_f000 }
+        if what == 5 && r.below(8) != 0 { size = 8 }
+        let a = dirty_op(what, at, size, ours)
+        let b = Ref.call(op, c, what, at, size, theirs)
+        if what < 2 { b &= 0xff }
+        t.same("step $step, operation $what: answer", a, b)
+        if what >= 7 { t.same("step $step: first run that differs", first_difference(ours, theirs, b), b); runs += b / 2 }
+        if what == 4 || what == 5 { flushes += b }
+        for i in 0..DIRTY_AREAS {
+            let x = gpu.dirty_state((DIRTY_BASE >> 22) + i)
+            let y = Ref.call(state, c, (DIRTY_BASE >> 22) + i, 0, 0, 0)
+            t.same("step $step: region $i exists", if x == 0 { 0 } else { 1 }, if y == 0 { 0 } else { 1 })
+            if x != 0 && y != 0 { t.same("step $step, operation $what: first word of region $i that differs", first_difference(x, y, 64), 64) }
+        }
+        t.same("step $step: calls to the watchers", guest.r64(logs), guest.r64(logs + 64))
+        t.same("step $step: what they were told", guest.r64(logs + 8), guest.r64(logs + 72))
+        if t.bad != 0 { break }
+    }
+    let _ = Ref.call(t.original("ref_dirty_counters"), before + 64, 0, 0, 0, 0)
+    t.same("faults counted", guest.r64(guest.r64(table + 416)), guest.r64(before + 64) - guest.r64(before))
+    t.same("hot pages", guest.r64(guest.r64(table + 424)), guest.r64(before + 72) - guest.r64(before + 8))
+    guest.say("  ${guest.r64(logs)} changes of the watchers, $runs runs copied, $flushes copied back first, ${guest.r64(guest.r64(table + 416))} faults, ${guest.r64(guest.r64(table + 424))} hot pages at the end")
+    guest.w64(toggles, 0)
+    guest.w64(table + 392, 1)
+    gpu.buffers_outside(table)
+    let _ = Ref.call(t.original("ref_dirty_readbacks"), 1, 0, 0, 0, 0)
+}
+
+/// Times over addresses like the game's bindings, in a tracker of the original's of its own and other memory here.
+priv fn dirty_times(mut t: Test, table: u64) needs { Os, std.Unsafe } {
+    let run = t.original("ref_dirty_run")
+    let logs = room(0x1000)
+    guest.w64(table + 264, logs)
+    gpu.buffers_outside(table)
+    let c = Ref.call(t.original("ref_dirty_new"), logs + 64, 0, 0, 0, 0)
+    let ranges = room(0x1_0000)
+    let r = Random.new(77)
+    let base: u64 = 0x20_0000_0000
+    for i in 0u64..1024 {
+        guest.w64(ranges + i * 16, base + r.below(0x800_0000).to_u64())
+        guest.w64(ranges + i * 16 + 8, (match r.below(10) { 0 => 0x10000 + r.below(0x4_0000), 1 | 2 => 0x1000 + r.below(0x8000), _ => 16 + r.below(0x800) }).to_u64())
+    }
+    for i in 0..32 { let _ = dirty_runs(gpu.dirty_upload(base + i * 0x40_0000, 0x40_0000, false), logs + 0x100); let _ = Ref.call(t.original("ref_dirty_op"), c, 7, base + i * 0x40_0000, 0x40_0000, logs + 0x100) }
+    let rounds: u64 = 200_000
+    // 5 and 7 in turn, as writes and uploads are.
+    for what in [1u64, 7, 8, 57] {
+        let ours: u64 = 0
+        let theirs: u64 = 0
+        let sums: [u64; 2] = [0u64; 2]
+        for _ in 0u64..10 {
+            let t0 = std.perf.now_ns()
+            if what == 57 {
+                for k in 0..rounds / 1024 {
+                    for i in 0u64..1024 { sums[0] += dirty_run_one(5, ranges, i) }
+                    for i in 0u64..1024 { sums[0] += dirty_run_one(7, ranges, i) }
+                    let _ = k
+                }
+            } else { for i in 0..rounds { sums[0] += dirty_run_one(what, ranges, i % 1024) } }
+            let t1 = std.perf.now_ns()
+            if what == 57 {
+                for _ in 0..rounds / 1024 { sums[1] += Ref.call(run, c, 5, ranges, 1024, 0); sums[1] += Ref.call(run, c, 7, ranges, 1024, 0) }
+            } else { sums[1] += Ref.call(run, c, what, ranges, rounds, 0) }
+            ours += t1 - t0
+            theirs += std.perf.now_ns() - t1
+        }
+        let n = if what == 57 { rounds / 1024 * 1024 * 10 } else { rounds * 10 }
+        t.same("timed operation $what: sums", sums[0], sums[1])
+        guest.say("  ${match what { 1 => "did the GPU change it", 7 => "read-only binding, nothing changed", 8 => "written binding, nothing changed", _ => "write fault and the upload after it" }}: Blood ${tenths(ours, n)} ns, C++ ${tenths(theirs, n)} ns")
+    }
+}
+@inline @overflow(wrap) priv fn dirty_run_one(what: u64, ranges: u64, i: u64) -> u64 needs { Os, std.Unsafe } {
+    let at = guest.r64(ranges + i * 16)
+    let size = guest.r64(ranges + i * 16 + 8)
+    match what {
+        1 => if gpu.dirty_by_gpu(at, size) { 1 } else { 0 },
+        5 => { let _ = gpu.dirty_fault(at, 8, 0x4_0000); 0 },
+        7 => dirty_total(gpu.dirty_upload(at, size, false)),
+        _ => { let list = gpu.dirty_upload(at, size, true); gpu.dirty_uploaded(at, size); dirty_total(list) },
+    }
+}
+@inline priv fn dirty_total(list: u64) -> u64 needs { Os, std.Unsafe } {
+    if list == 0 { return 0 }
+    let n = gpu.copies_total(list)
+    gpu.copies_give(list)
+    n
+}
+
+// ---- threads ----
+
+const DIRTY_T: u64 = 0x6_2000_0000
+const DIRTY_T_BASE: u64 = 0x30_0000_0000
+const DIRTY_T_PAGES: u64 = 2048
+const DIRTY_T_THREADS: u64 = 6
+/// The "memory": a word for each page and thread. The "GPU's copy" of it, and pages the watchers protect.
+const DIRTY_T_MEMORY: u64 = DIRTY_T + 0x1_0000
+const DIRTY_T_COPY: u64 = DIRTY_T + 0x4_0000
+const DIRTY_T_WATCHED: u64 = DIRTY_T + 0x7_0000
+
+@target(os: "windows")
+shareable extern service DirtyTest {
+    @c_symbol("bb_gputest_dirty_watch") fn watch() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gputest_dirty_worker") fn worker() -> std.ffi.CFn<u64>;
+    fn thread(sec: u64, stack: u64, start: std.ffi.CFn<u64>, arg: u64, flags: u32, id: u64) -> u64 = "CreateThread";
+}
+
+/// Watchers that only note which pages are protected.
+@target(os: "windows") @c_fn("bb_gputest_dirty_watch")
+@overflow(wrap) pub fn dirty_watch(_pages: u64, base: u64, mask: u64, track: u32, _read: u32) {
+    provide { std.Unsafe } { provide { guest.Os } {
+        for i in 0u64..1024 {
+            if guest.r64(mask + i / 64 * 8) >> (i % 64) & 1 == 0 { continue }
+            guest.store64(DIRTY_T_WATCHED + ((base - DIRTY_T_BASE) / 0x1000 + i) * 8, track.to_u64())
+        }
+    } }
+}
+
+/// Writes a counter of its own into pages, as the game does: a protected one faults first.
+@target(os: "windows") @c_fn("bb_gputest_dirty_worker")
+@overflow(wrap) pub fn dirty_worker(number: u64) -> u32 {
+    provide { std.Unsafe } { provide { vk.Os, gpu.BuffersOut } {
+        let r = Random.new(number * 7919 + 5)
+        for i in 1u64..300_001 {
+            let page = r.below(DIRTY_T_PAGES.to_u32()).to_u64()
+            let at = DIRTY_T_BASE + page * 0x1000 + number * 8
+            if guest.load64(DIRTY_T_WATCHED + page * 8) != 0 {
+                let _ = gpu.dirty_fault(at, 8, 0x1_0000)
+                let _ = guest.add64(DIRTY_T + 8, 1)
+            }
+            // A store after the page is protected again faults again.
+            loop {
+                guest.store64(DIRTY_T_MEMORY + page * 64 + number * 8, i)
+                if guest.load64(DIRTY_T_WATCHED + page * 8) == 0 { break }
+                let _ = gpu.dirty_fault(at, 8, 0x1_0000)
+            }
+        }
+        let _ = guest.add64(DIRTY_T, 1)
+        0
+    } }
+}
+
+priv fn dirty_threads(mut t: Test, table: u64) needs { Os, std.Unsafe } {
+    if guest.Kernel.alloc(DIRTY_T, 0x10_0000, 0x3000, 4) != DIRTY_T { guest.halt("cannot place the test's variables") }
+    guest.w64(table, DirtyTest.watch().raw())
+    gpu.buffers_outside(table)
+    let threads: Vec<u64> = [DirtyTest.thread(0, 0, DirtyTest.worker(), i, 0, 0) for i in 0..DIRTY_T_THREADS]
+    let r = Random.new(3)
+    let uploads: u64 = 0
+    let done = false
+    while !done {
+        // One more time over everything after the last write.
+        done = guest.load64(DIRTY_T) == DIRTY_T_THREADS
+        for k in 0u64..200 {
+            let page = if done { k * 11 } else { r.below(DIRTY_T_PAGES.to_u32()).to_u64() }
+            if page >= DIRTY_T_PAGES { break }
+            let n = std.num.min(DIRTY_T_PAGES - page, if done { 11 } else { 1 + r.below(40).to_u64() })
+            let list = gpu.dirty_upload(DIRTY_T_BASE + page * 0x1000, n * 0x1000, false)
+            if list == 0 { continue }
+            for i in 0..gpu.copies_count(list) {
+                let c = gpu.copies_at(list) + i * gpu.COPY_BYTES
+                let first = (guest.r64(c + gpu.COPY_TO) - DIRTY_T_BASE) / 0x1000
+                for p in first..first + guest.r64(c + gpu.COPY_SIZE) / 0x1000 {
+                    for w in 0..DIRTY_T_THREADS { guest.w64(DIRTY_T_COPY + p * 64 + w * 8, guest.load64(DIRTY_T_MEMORY + p * 64 + w * 8)) }
+                }
+            }
+            uploads += 1
+            gpu.copies_give(list)
+        }
+    }
+    for h in threads { let _ = guest.Kernel.wait(h, 0xffff_ffff); let _ = guest.Kernel.close(h) }
+    t.same("threads: first page and thread whose last write the GPU has not", first_difference(DIRTY_T_MEMORY, DIRTY_T_COPY, DIRTY_T_PAGES * 8), DIRTY_T_PAGES * 8)
+    guest.say("  $DIRTY_T_THREADS threads: ${guest.r64(DIRTY_T + 8)} faults, $uploads uploads")
+}
+
+// ---- ranges ----
+
+priv fn ranges_op(sets: u64, op: u64) -> u64 needs { Os, std.Unsafe } {
+    let start = guest.r64(op + 8)
+    let end = guest.r64(op + 16)
+    match guest.r64(op) {
+        0 => gpu.ranges_add(sets, start, end),
+        1 => gpu.ranges_cut(sets, start, end),
+        2 => return if gpu.ranges_meet(sets, start, end) { 1 } else { 0 },
+        3 => gpu.ranges_put(sets + 24, start, end, guest.r64(op + 24), start),
+        4 => gpu.ranges_cut(sets + 24, start, end),
+        5 => gpu.ranges_put(sets + 48, start, end, guest.r64(op + 24), guest.r64(op + 32)),
+        _ => gpu.ranges_cut(sets + 48, start, end),
+    }
+    0
+}
+
+pub fn ranges(mut t: Test) needs { Os, std.Unsafe } {
+    let op = t.original("ref_ranges_op")
+    let dump = t.original("ref_ranges_dump")
+    let c = Ref.call(t.original("ref_ranges_new"), 0, 0, 0, 0, 0)
+    let sets = room(0x1000)
+    let r = Random.new(0x7a9e)
+    let o = sets + 0x100
+    let theirs = room(0x10_0000)
+    let most: u64 = 0
+    for step in 0u64..300_000 {
+        let start = r.below(2000).to_u64()
+        guest.w64(o, r.below(7).to_u64())
+        guest.w64(o + 8, start)
+        guest.w64(o + 16, start + (if r.below(30) == 0 { r.below(900) } else { r.below(12) }).to_u64())
+        if r.below(50) == 0 { guest.w64(o + 16, start) }
+        guest.w64(o + 24, 1 + r.below(3).to_u64())
+        // Often the piece that goes on where another range ends.
+        guest.w64(o + 32, start + r.below(3).to_u64() * 100)
+        let which = guest.r64(o)
+        t.same("step $step, operation $which: answer", ranges_op(sets, o), Ref.call(op, c, o, 0, 0, 0) & 0xff)
+        let k: u64 = if which < 3 { 0 } else if which < 5 { 1 } else { 2 }
+        let n = Ref.call(dump, c, k, theirs, 0, 0)
+        most = std.num.max(most, n)
+        t.same("step $step, operation $which: ranges", gpu.ranges_count(sets + k * 24), n)
+        if n != 0 { t.same("step $step, operation $which: first word that differs", first_difference(gpu.range(sets + k * 24, 0), theirs, n * 4), n * 4) }
+        if t.bad != 0 { return }
+    }
+    guest.say("  up to $most ranges in a set")
+    for size in [100u32, 3000] {
+        // As written buffers are: the same ranges again and again with a new number each time.
+        let list = room(0x100_0000)
+        let n: u64 = 50_000
+        let s = room(0x1000)
+        let d = Ref.call(t.original("ref_ranges_new"), 0, 0, 0, 0, 0)
+        for i in 0..n {
+            let q = Random.new(i % size.to_u64() * 977 + 13)
+            let _ = q.next()
+            // Each in its own 16 KiB, some of them touching the next.
+            let start = i * 7919 % size.to_u64() * 0x4000
+            let at = list + i * 40
+            guest.w64(at, if i % 5 == 0 { 0 } else { 3 })
+            guest.w64(at + 8, start)
+            guest.w64(at + 16, start + 0x100 + (if q.below(4) == 0 { 0x3f00 } else { q.below(0x2000) & 0xffff_fff0 }).to_u64())
+            guest.w64(at + 24, 1 + i / 100)
+        }
+        let ours: u64 = 0
+        let theirs_ns: u64 = 0
+        for _ in 0u64..5 {
+            let t0 = std.perf.now_ns()
+            for i in 0..n { let _ = ranges_op(s, list + i * 40) }
+            let t1 = std.perf.now_ns()
+            let _ = Ref.call(t.original("ref_ranges_run"), d, list, n, 0, 0)
+            ours += t1 - t0
+            theirs_ns += std.perf.now_ns() - t1
+        }
+        guest.say("  a written range noted, ${gpu.ranges_count(s + 24)} in the map: Blood ${tenths(ours, n * 5)} ns, C++ ${tenths(theirs_ns, n * 5)} ns")
+        t.same("ranges after the timing", gpu.ranges_count(s + 24), Ref.call(dump, d, 1, theirs, 0, 0))
+    }
+}
+
+pub fn dirty(mut t: Test) needs { Os, std.Unsafe } {
+    let _ = Ref.call(t.original("ref_dirty_env"), guest.cstr("BB_HOT_PAGES"), guest.cstr("1"), 0, 0, 0)
+    let toggles = Ref.call(t.original("ref_dirty_toggles"), 0, 0, 0, 0, 0)
+    let table = room(0x1000)
+    dirty_table(table, t.original("ref_dirty_watch"), 0, toggles)
+    gpu.dirty_open()
+    dirty_random(mut t, table, toggles)
+    guest.w64(toggles, 32768)
+    dirty_times(mut t, table)
+    dirty_threads(mut t, table)
+    guest.w64(toggles, 0)
+}

@@ -1,0 +1,154 @@
+/// Ranges of addresses that each have a value, sorted and without overlap, in one array. Neighbours become one range
+/// when the second goes on where the first ends: the same value, and an offset that continues. From range_set.h and
+/// interval_set.h.
+///
+///     gpu.ranges_put(r, start, end, value, offset)     // replaces what was there
+///     gpu.ranges_add(r, start, end)                    // a plain set: no value, and touching ranges always join
+///     gpu.ranges_cut(r, start, end)                    // takes the range out
+///     let i = gpu.ranges_first(r, at)                  // the first that ends after `at`; then
+///     while i < gpu.ranges_count(r) { let e = gpu.range(r, i); guest.r64(e + gpu.RANGE_START); ...; i += 1 }
+///
+/// `r` is 24 bytes, zero at the start. An empty or backward range does nothing. One thread at a time. Allocates only
+/// when there are more ranges than ever before.
+namespace gpu
+
+pub const RANGES_BYTES: u64 = 24
+const RANGES_AT: u64 = 0
+const RANGES_COUNT: u64 = 8
+const RANGES_ROOM: u64 = 16
+
+const RANGE_BYTES: u64 = 32
+pub const RANGE_START: u64 = 0
+pub const RANGE_END: u64 = 8
+pub const RANGE_VALUE: u64 = 16
+pub const RANGE_OFFSET: u64 = 24
+
+@inline pub fn ranges_count(r: u64) -> u64 needs { std.Unsafe } { guest.r64(r + RANGES_COUNT) }
+/// Good until the next change.
+@inline @overflow(wrap) pub fn range(r: u64, i: u64) -> u64 needs { std.Unsafe } { guest.r64(r + RANGES_AT) + i * RANGE_BYTES }
+@inline pub fn ranges_clear(r: u64) needs { std.Unsafe } { guest.w64(r + RANGES_COUNT, 0) }
+
+@inline @overflow(wrap) pub fn ranges_first(r: u64, at: u64) -> u64 needs { std.Unsafe } {
+    let base = guest.r64(r + RANGES_AT) + RANGE_END
+    let low: u64 = 0
+    let n = guest.r64(r + RANGES_COUNT)
+    while n > 0 {
+        let half = n / 2
+        if guest.r64(base + (low + half) * RANGE_BYTES) <= at {
+            low += half + 1
+            n -= half + 1
+        } else { n = half }
+    }
+    low
+}
+
+/// Whether a range has something of `start` to `end`.
+@inline pub fn ranges_meet(r: u64, start: u64, end: u64) -> bool needs { std.Unsafe } {
+    if start >= end { return false }
+    let i = ranges_first(r, start)
+    i < ranges_count(r) && guest.r64(range(r, i) + RANGE_START) < end
+}
+
+@inline pub fn ranges_add(r: u64, start: u64, end: u64) needs { guest.Sys } { ranges_put(r, start, end, 0, start) }
+
+@overflow(wrap) pub fn ranges_put(r: u64, start: u64, end: u64, value: u64, offset: u64) needs { guest.Sys } {
+    if start >= end { return }
+    let count = ranges_count(r)
+    // What an entry's offset would be at address 0: equal for ranges that go on in one another.
+    let origin = offset - start
+    let from = start
+    let to = end
+    // The entries `i` to `j` go, all or in part.
+    let i = ranges_first(r, start)
+    let j = i
+    if i < count && guest.r64(range(r, i) + RANGE_START) < start {
+        let e = range(r, i)
+        if range_goes_on(e, value, origin) {
+            if guest.r64(e + RANGE_END) >= end { return }
+            from = guest.r64(e + RANGE_START)
+        }
+    } else if i > 0 {
+        let e = range(r, i - 1)
+        if guest.r64(e + RANGE_END) == start && range_goes_on(e, value, origin) {
+            i -= 1
+            from = guest.r64(e + RANGE_START)
+        }
+    }
+    while j < count && guest.r64(range(r, j) + RANGE_START) < end { j += 1 }
+    // The last of them may go past the end, and the one after them may begin there.
+    if j > i && guest.r64(range(r, j - 1) + RANGE_END) > end {
+        if range_goes_on(range(r, j - 1), value, origin) { to = guest.r64(range(r, j - 1) + RANGE_END) }
+    } else if j < count && guest.r64(range(r, j) + RANGE_START) == end && range_goes_on(range(r, j), value, origin) {
+        to = guest.r64(range(r, j) + RANGE_END)
+        j += 1
+    }
+    let at = ranges_open(r, i, j, from, to, 1)
+    range_write(at, from, to, value, origin + from)
+}
+
+@overflow(wrap) pub fn ranges_cut(r: u64, start: u64, end: u64) needs { guest.Sys } {
+    if start >= end { return }
+    let count = ranges_count(r)
+    let i = ranges_first(r, start)
+    let j = i
+    while j < count && guest.r64(range(r, j) + RANGE_START) < end { j += 1 }
+    if j > i { let _ = ranges_open(r, i, j, start, end, 0) }
+}
+
+@inline @overflow(wrap) priv fn range_goes_on(e: u64, value: u64, origin: u64) -> bool needs { std.Unsafe } {
+    guest.r64(e + RANGE_VALUE) == value && guest.r64(e + RANGE_OFFSET) - guest.r64(e + RANGE_START) == origin
+}
+
+@inline priv fn range_write(e: u64, start: u64, end: u64, value: u64, offset: u64) needs { std.Unsafe } {
+    guest.w64(e + RANGE_START, start)
+    guest.w64(e + RANGE_END, end)
+    guest.w64(e + RANGE_VALUE, value)
+    guest.w64(e + RANGE_OFFSET, offset)
+}
+
+/// Takes `start` to `end` out of the entries `i` to `j`, which keep what they have before and after it, and makes room
+/// for `new` entries in the gap. Returns where that is.
+@overflow(wrap) priv fn ranges_open(r: u64, i: u64, j: u64, start: u64, end: u64, new: u64) -> u64 needs { guest.Sys } {
+    let first = i
+    let after_end: u64 = 0
+    let after_value: u64 = 0
+    let after_offset: u64 = 0
+    if j > i {
+        let e = range(r, j - 1)
+        if guest.r64(e + RANGE_END) > end {
+            after_end = guest.r64(e + RANGE_END)
+            after_value = guest.r64(e + RANGE_VALUE)
+            after_offset = guest.r64(e + RANGE_OFFSET) + (end - guest.r64(e + RANGE_START))
+        }
+        if guest.r64(range(r, i) + RANGE_START) < start {
+            guest.w64(range(r, i) + RANGE_END, start)
+            first += 1
+        }
+    }
+    let need = new + if after_end != 0 { 1 } else { 0 }
+    let count = ranges_count(r)
+    if first + need != j {
+        if count + need - (j - first) > guest.r64(r + RANGES_ROOM) { ranges_grow(r) }
+        if j < count { let _ = guest.Kernel.copy(range(r, first + need), range(r, j), (count - j) * RANGE_BYTES) }
+        guest.w64(r + RANGES_COUNT, count + need - (j - first))
+    }
+    if after_end != 0 { range_write(range(r, first + new), end, after_end, after_value, after_offset) }
+    range(r, first)
+}
+
+/// One change adds two entries at most.
+@cold priv fn ranges_grow(r: u64) needs { guest.Sys } {
+    let room = std.num.max(64, guest.r64(r + RANGES_ROOM) * 2)
+    let at = guest.Kernel.malloc(room * RANGE_BYTES)
+    if at == 0 { guest.halt("out of memory: $room ranges") }
+    let old = guest.r64(r + RANGES_AT)
+    if old != 0 { let _ = guest.Kernel.copy(at, old, ranges_count(r) * RANGE_BYTES) }
+    guest.Kernel.free(old)
+    guest.w64(r + RANGES_AT, at)
+    guest.w64(r + RANGES_ROOM, room)
+}
+
+pub fn ranges_free(r: u64) needs { guest.Sys } {
+    guest.Kernel.free(guest.r64(r + RANGES_AT))
+    let _ = guest.Kernel.fill(r, 0, RANGES_BYTES)
+}
