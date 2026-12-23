@@ -46,7 +46,7 @@ if [[ $ref == gpuref ]]; then
 fi
 if [[ -n $ref ]]; then
     # Everything the headers of C and C++ declare, so that tests can call it, without what only host/ported has.
-    { grep -vwFf <(grep -hoE '\b(host|bb_gpu|bb_tile|bb_image)_[a-z0-9_]+' host/ported/*.c host/ported_gpu/*.cpp | sort -u) host/bbhost.def; printf '    %s\n' lc_install lc_set_host runtime_thread_tcb_offset; grep -ohE '\bruntime_[a-z0-9_]+ ?\(' ../src/runtime.h ../gpu/shim/bbgpu.cpp | tr -d ' (' | sort -u | grep -vxFf <(awk '{print $1}' host/bbhost.def) | sed 's/^/    /'; } |
+    { grep -vwFf <(grep -hoE '\b(host|bb)_[a-z0-9_]+' host/ported/*.c host/ported_gpu/*.cpp | sort -u) host/bbhost.def; printf '    %s\n' lc_install lc_set_host runtime_thread_tcb_offset; grep -ohE '\bruntime_[a-z0-9_]+ ?\(' ../src/runtime.h ../gpu/shim/bbgpu.cpp | tr -d ' (' | sort -u | grep -vxFf <(awk '{print $1}' host/bbhost.def) | sed 's/^/    /'; } |
         sed 's/^LIBRARY.*/LIBRARY bbref.dll/' > "$obj/bbref.def"
     clang++ -O2 -g -shared -mwindows "$obj/bbref.def" -o out/ref/bbref.dll "${objects[@]}" $libs
     echo "Built out/ref/bbref.dll"; exit
