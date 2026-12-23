@@ -5,7 +5,8 @@
 # out/ref/bbgpuref.dll: the unchanged graphics, for gpu_tests/; with `netref` out/ref/bbnetref.dll: the unchanged online
 # side, for net_tests/. Runs in an MSYS2 CLANG64 shell.
 # $BB_GPU_OBJECTS: objects that take the place of the same ones in the graphics library
-# (shader/ref/build.sh makes them).
+# (shader/ref/build.sh makes them), or the tests' doors of the pieces whose classes the tests use as C++ does; with
+# those comes gpu_tests/glue: what only they still call of these classes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 built=${BB_BUILT:-$PWD}; tree=$built/..; obj=out/quick; ref=${1:-}; [[ -z $ref ]] || obj=out/quick-ref
@@ -31,6 +32,7 @@ done
 . host/gpu_flags.sh
 gpu=(host/ported_gpu/*.cpp host/ported_net/*.cpp); python tools/cut.py "$tree" out "${gpu[@]}"
 [[ -z $ref ]] || gpu=(); [[ $ref != gpuref ]] || gpu=(gpu_tests/ref/*.cpp); [[ $ref != netref ]] || gpu=(net_tests/ref/*.cpp)
+[[ -z ${BB_GPU_OBJECTS:-} ]] || gpu+=(gpu_tests/glue/*.cpp)
 for f in "${gpu[@]}"; do
     o=$obj/$(echo "$f" | tr '/.' '__').o; objects+=("$o")
     if [[ ! $o -nt $f || ! $o -nt host/ported_gpu/port_gpu.h || $f == net_tests/* && ! $o -nt net_tests/ref/ref.h ]]; then
