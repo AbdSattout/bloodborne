@@ -9,7 +9,7 @@
 # those comes gpu_tests/glue: what only they still call of these classes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-built=${BB_BUILT:-$PWD}; tree=$built/..; obj=out/quick; ref=${1:-}; [[ -z $ref ]] || obj=out/quick-ref
+built=$(cygpath -m "${BB_BUILT:-$PWD}"); tree=$built/..; obj=out/quick; ref=${1:-}; [[ -z $ref ]] || obj=out/quick-ref
 mkdir -p "$obj" out/bin out/ref guest/lib
 flags=(-O2 -g -DNDEBUG -DMINIZ_STATIC_DEFINE -DNOMINMAX -DPROTOBUF_USE_DLLS -DVK_USE_PLATFORM_WIN32_KHR -DWIN32_LEAN_AND_MEAN
     -Ihost -I.. -I../src -I"$tree" -I"$tree/gpu/third_party/magic_enum/include" -I"$tree/gpu/third_party/magic_enum/include/magic_enum"
@@ -74,7 +74,7 @@ llvm-dlltool -m i386:x86-64 -d host/bbhost.def -l guest/lib/bbhost.lib
 cp -u /clang64/lib/libSDL3.dll.a guest/lib/SDL3.lib
 for l in avformat avcodec avutil swscale swresample; do cp -u /clang64/lib/lib$l.dll.a guest/lib/$l.lib; done
 # The other DLLs, from the checkout that has them.
-[[ $built == "$PWD" ]] || for f in "$built"/out/bin/*.dll; do n=out/bin/$(basename "$f"); [[ -e $n ]] || ln "$f" "$n"; done
+[[ $built == "$(cygpath -m "$PWD")" ]] || for f in "$built"/out/bin/*.dll; do n=out/bin/$(basename "$f"); [[ -e $n ]] || ln "$f" "$n"; done
 mkdir -p out/bin/LocalChalice; cp ../data/local_chalice/catalog.bin out/bin/LocalChalice/
 # The original's pad by itself, for tests/pad.blood.
 if [[ ! out/bin/padref.dll -nt tests/pad_ref.c ]]; then
