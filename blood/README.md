@@ -19,9 +19,10 @@ other installation of the port.
 | Launcher: window, settings, downloads, updates | Blood |
 | Loader: maps the game, links its imports, handles faults, starts and restarts it | Blood |
 | Calls between the PlayStation's and Windows' conventions | Blood, writing the machine code |
-| The system's services: threads, files, sound, pads, saves | C, from the original port, next |
-| Graphics | C++, from the original port |
-| Preparing the game's files | Python, from the original port |
+| The system's services: memory, threads, locks, files, saves, small ones | Blood |
+| Sound and pads | C, from the original port, next |
+| Graphics | C++, from the original port; the first functions are Blood ([plan](GRAPHICS.md)) |
+| Preparing the game's files, and mods, patches and save backups | Blood |
 | Vulkan, SDL, FFmpeg, DLSS and FSR | libraries |
 
 The game itself is the PlayStation 4 program. Its machine code runs as it is.
@@ -42,6 +43,7 @@ describes. `tools/release.sh --pack 0.0.1` then builds and packs the rest.
     tests/               runs services in Blood and in the original's C, and compares
     bridge/              machine code between the two calling conventions, and the memory it lives in
     loader/              bb-blood.exe, which replaces src/probe.c
+    prep/                bb-prep.exe, which prepares the game's files and runs the game; see its README
     launcher/            BloodborneBlood.exe
     win/                 the Windows calls the launcher needs
     abi_probe/           a small test of calls and faults across the languages
