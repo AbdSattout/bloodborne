@@ -40,9 +40,18 @@ static bool chance(u32 percent, u64 a, u64 b = 0) { return pick(a, b) % 100 < pe
 static u64 text_number(const char *s) { u64 h = 5381; while (*s) h = h * 33 + u8(*s++); return h; }
 
 static std::string made; // what the driver was asked to make
-static void note(const char *format, ...) {
-    char line[1024]; va_list v; va_start(v, format); vsnprintf(line, sizeof(line), format, v); va_end(v); made += line;
+static std::mutex made_mutex;
+void mock_note(const char *format, ...) {
+    char line[1024]; va_list v; va_start(v, format); vsnprintf(line, sizeof(line), format, v); va_end(v);
+    std::scoped_lock lk{made_mutex};
+    made += line;
 }
+static std::string said; // by the thread that uses a scheduler, apart from what its recorder does meanwhile
+void mock_say(const char *format, ...) {
+    char line[1024]; va_list v; va_start(v, format); vsnprintf(line, sizeof(line), format, v); va_end(v); said += line;
+}
+#define note mock_note
+void *mock_command(const char *name); // scheduler.cpp: the functions a scheduler calls
 
 struct Kind { u32 type; u32 bytes; const char *name; };
 #define KIND(T) {u32(vk::T::structureType), sizeof(vk::T), #T}
@@ -320,6 +329,7 @@ static const std::pair<const char *, void *> mocked[] = {
 };
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m_get(void *, const char *name) {
     for (const auto &[n, f] : mocked) if (!strcmp(n, name)) return PFN_vkVoidFunction(f);
+    if (void *f = mock_command(name)) return PFN_vkVoidFunction(f);
     return PFN_vkVoidFunction(m_nothing);
 }
 
@@ -344,7 +354,7 @@ REF void ref_mock(u64 number) {
         FlushInstructionCache(GetCurrentProcess(), at, 12);
     }
 }
-REF u64 ref_made(char *out, u64 room) { const u64 n = std::min<u64>(made.size(), room); memcpy(out, made.data(), n); made.clear(); return n; }
+REF u64 ref_made(char *out, u64 room) { made += said; said.clear(); const u64 n = std::min<u64>(made.size(), room); memcpy(out, made.data(), n); made.clear(); return n; }
 
 // Everything written to stdout and stderr goes to a file until the next call without one.
 REF void ref_capture(const char *path) {

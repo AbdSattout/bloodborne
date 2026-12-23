@@ -1,0 +1,198 @@
+/// The scheduler: C++'s and Blood's get the same random calls (ref/scheduler_script.h) with a driver that writes down
+/// every command and submission; the lists must be the same. Then wake-ups after pauses of every length, and times.
+namespace gpu_tests
+
+priv fn sched_door(t: Test, blood: bool, name: str) -> u64 needs { Os, std.Unsafe } { t.original("${if blood { "blood" } else { "ref" }}_sched_$name") }
+
+priv fn sched_made(t: Test, at: u64, bytes: u64) -> str needs { Os, std.Unsafe } {
+    let n = Ref.call(t.original("ref_made"), at, bytes, 0, 0, 0)
+    if n == bytes { guest.halt("too many commands for the test's room") }
+    std.text.from_utf8_lossy(guest.bytes(at, n).view_of())
+}
+
+/// Blood's functions for the glue that ref/ has of its own.
+priv fn sched_give(t: Test) needs { Os, std.Unsafe } {
+    let port = t.original("ref_port")
+    for p in gpu.ports() { let _ = Ref.call(port, guest.cstr(p.name), p.at, 0, 0, 0) }
+    let missing = Ref.call(t.original("ref_port_missing"), 0, 0, 0, 0, 0)
+    if missing != 0 { guest.halt("no ${guest.text(missing)} in Blood") }
+}
+
+/// The names of `gpu.dyn_...` by ref_dyn_set's numbers.
+priv fn sched_set(d: u64, which: u32, w: u64, n: u64) needs { Os, std.Unsafe } {
+    let on = guest.r32(w) & 1 != 0
+    let a = guest.r32(w)
+    let b = guest.r32(w + 4)
+    match which {
+        0 => gpu.dyn_viewports(d, w, n), 1 => gpu.dyn_scissors(d, w, n),
+        2 => gpu.dyn_depth_test(d, on), 3 => gpu.dyn_depth_write(d, on), 4 => gpu.dyn_depth_compare(d, a),
+        5 => gpu.dyn_bounds_test(d, on), 6 => gpu.dyn_bounds(d, guest.rf32(w), guest.rf32(w + 4)),
+        7 => gpu.dyn_bias_enabled(d, on), 8 => gpu.dyn_bias(d, guest.rf32(w), guest.rf32(w + 4), guest.rf32(w + 8)),
+        9 => gpu.dyn_stencil_test(d, on),
+        10 => gpu.dyn_stencil_ops(d, [a, b, guest.r32(w + 8), guest.r32(w + 12)], [guest.r32(w + 16), guest.r32(w + 20), guest.r32(w + 24), guest.r32(w + 28)]),
+        11 => gpu.dyn_stencil_references(d, a, b), 12 => gpu.dyn_stencil_write_masks(d, a, b), 13 => gpu.dyn_stencil_compare_masks(d, a, b),
+        14 => gpu.dyn_restart(d, on), 15 => gpu.dyn_cull(d, a), 16 => gpu.dyn_front_face(d, a),
+        17 => gpu.dyn_blend_constants(d, [guest.rf32(w), guest.rf32(w + 4), guest.rf32(w + 8), guest.rf32(w + 12)]),
+        18 => gpu.dyn_discard(d, on),
+        19 => gpu.dyn_write_masks(d, [a, b, guest.r32(w + 8), guest.r32(w + 12), guest.r32(w + 16), guest.r32(w + 20), guest.r32(w + 24), guest.r32(w + 28)]),
+        20 => gpu.dyn_line_width(d, guest.rf32(w)),
+        _ => gpu.dyn_feedback(d, on),
+    }
+}
+priv fn sched_setters(mut t: Test, room: u64) needs { Os, std.Unsafe } {
+    let set = t.original("ref_dyn_set")
+    let any = t.original("ref_dyn_dirty")
+    let r = Random.new(5)
+    let a = room
+    let b = room + 0x1000
+    let w = room + 0x2000
+    // 0, 1, -0, NaN, half
+    let values: [u32; 5] = [0u32, 0x3f80_0000, 0x8000_0000, 0x7fc0_0000, 0x3f00_0000]
+    for i in 0u64..40_000 {
+        let which = r.below(22)
+        for k in 0u64..96 { guest.w32(w + k * 4, if which == 0 || which == 6 || which == 8 || which == 17 || which == 20 { values[r.below(if r.below(4) == 0 { 5 } else { 2 }).to_u64()] } else { r.below(2) }) }
+        let n = if r.below(3) == 0 { r.below(17) } else { 1 }.to_u64()
+        sched_set(a, which, w, n)
+        let _ = Ref.call(set, b, which.to_u64(), w, n, 0)
+        t.same("setter $which, round $i", first_difference(a, b, gpu.DYN_BYTES / 8), gpu.DYN_BYTES / 8)
+        if r.below(8) == 0 {
+            t.same("anything changed", if gpu.dyn_any(a) { 1 } else { 0 }, Ref.call(any, b, 0, 0, 0, 0) & 1)
+            // Some bits go, as after a commit.
+            let keep = r.next()
+            for d in [a, b] { guest.w32(d, guest.r32(d) & keep) }
+        }
+    }
+}
+
+/// What only Blood calls: recording C functions with words, data in chunks, operations for later.
+priv fn sched_calls(mut t: Test, instance: u64, room: u64, bytes: u64) needs { Os, std.sys.Fs, std.Unsafe } {
+    let function = t.original("ref_call")
+    let dispatch = Ref.call(function, 0, 0, 0, 0, 0)
+    let update = Ref.call(function, 1, 0, 0, 0, 0)
+    let deferred = Ref.call(function, 2, 0, 0, 0, 0)
+    for threaded in 0u64..2 {
+        let _ = Ref.call(t.original("ref_mock_reset"), 0, 0, 0, 0, 0)
+        let _ = sched_made(t, room, bytes)
+        let s = Ref.call(sched_door(t, true, "new"), instance, threaded, 0, 0, 0)
+        let want = ""
+        let cmdbuf = "${std.text.fmt_hex_u64(guest.r64(s + gpu.SCHED_CURRENT_CMDBUF), 1)}"
+        let _ = sched_made(t, room, bytes)
+        for i in 0u64..3000 {
+            gpu.sched_record(s, dispatch, [i, i * 2])
+            want = "$want$cmdbuf dispatch $i ${i * 2} 77\n"
+            if i % 3 == 0 {
+                guest.w64(room, i)
+                let kept = gpu.sched_data(s, room, 100, 16)
+                gpu.sched_record(s, update, [kept, 100])
+                let h: u64 = 5381
+                for k in 0u64..100 { h = sched_hash(h, guest.r8(room + k)) }
+                want = "$want$cmdbuf update 1 0 100 ${std.text.fmt_hex_u64(h, 1)}\n"
+            }
+            if i % 700 == 0 { gpu.sched_kick(s, false) }
+        }
+        gpu.sched_sync(s)
+        let made = sched_made(t, room, bytes)
+        device_same_text(mut t, "Blood's own commands", made, want)
+        gpu.sched_defer(s, deferred, [1, 2, 3, 4, 5, 6])
+        gpu.sched_pop(s)
+        t.same("not before the GPU is done", sched_made(t, room, bytes).len(), 0)
+        gpu.sched_finish(s, 0)
+        let after = sched_made(t, room, bytes)
+        t.same("a deferred function ran", if after.contains("deferred 1 6\n") { 1 } else { 0 }, 1)
+        t.same("the semaphore's tick", gpu.sched_tick(s), 2)
+        let _ = Ref.call(sched_door(t, true, "delete"), s, 0, 0, 0, 0)
+    }
+}
+@overflow(wrap) priv fn sched_hash(h: u64, b: u8) -> u64 { h * 33 + b.to_u64() }
+
+/// Without the callers inside the test's own library, where C++'s and Blood's are at different places.
+priv fn sched_given_callers(text: str) -> str {
+    let out = ""
+    for line in text.lines() {
+        let at = line.split("+0x")
+        if at.len() == 2 && at[1].len() <= 5 { out = "$out$line\n" }
+    }
+    out
+}
+
+pub fn scheduler(mut t: Test) needs { Os, std.Unsafe, std.sys.Fs } {
+    let _ = guest.open()
+    guest.give(gpu.ports())
+    sched_give(t)
+    let d = device_doors(t)
+    let bytes: u64 = 64 << 20
+    let room = room(bytes)
+    d.set("BB_RECORDER_TRACE=1")
+    d.set("BB_GPU_PROFILE=1")
+    let reset = t.original("ref_mock_reset")
+    let texts: [str; 2] = ["", ""]
+
+    sched_setters(mut t, room)
+    // Several GPUs: with and without the features the state's commands need, big and small.
+    let commands: u64 = 0
+    for seed in 1u64..401 {
+        let both = device_pair(mut t, d, 1 + seed % 6, 1, 0xffff_ffff, false, false, room)
+        for side in 0u64..2 {
+            let blood = side == 0
+            let _ = Ref.call(reset, seed % 4, 0, 0, 0, 0)
+            let _ = sched_made(t, room, bytes)
+            let s = Ref.call(sched_door(t, blood, "new"), if blood { both.0 } else { both.1 }, if seed % 5 == 0 { 0 } else { 1 }, if seed % 7 == 0 { 0x444_4010 } else { 0 }, 0, 0)
+            let _ = Ref.call(sched_door(t, blood, "script"), s, seed, 500, gpu.sched_toggles_at(), 0)
+            let _ = Ref.call(sched_door(t, blood, "delete"), s, 0, 0, 0, 0)
+            texts[side] = sched_made(t, room, bytes)
+        }
+        device_same_text(mut t, "script $seed", texts[0], texts[1])
+        commands += texts[0].lines().len()
+        if t.bad > 10 { return }
+    }
+    guest.say("  400 scripts of 500 calls: $commands lines of commands compared")
+
+    let both = device_pair(mut t, d, 1, 1, 0xffff_ffff, false, false, room)
+    sched_calls(mut t, both.0, room, bytes)
+    for what in ["profile", "trace"] {
+        for side in 0u64..2 {
+            let blood = side == 0
+            let _ = Ref.call(reset, 0, 0, 0, 0, 0)
+            let _ = Ref.call(d.capture, guest.cstr("scheduler.txt"), 0, 0, 0, 0)
+            if what == "trace" { let _ = Ref.call(sched_door(t, blood, what), 9, 0, 0, 0, 0) }
+            else {
+                // The profiler keeps its scheduler for good, so this one is not deleted.
+                let _ = sched_made(t, room, bytes)
+                let s = Ref.call(sched_door(t, blood, "new"), if blood { both.0 } else { both.1 }, 1, 0, 0, 0)
+                let _ = Ref.call(sched_door(t, blood, what), if blood { both.0 } else { both.1 }, s, 3, 0, 0)
+            }
+            gpu.device_flush()
+            let _ = Ref.call(d.capture, 0, 0, 0, 0, 0)
+            texts[side] = "${sched_made(t, room, bytes)}${device_read("scheduler.txt")}"
+        }
+        t.same("$what: something was printed", if texts[1].len() > 300 { 1 } else { 0 }, 1)
+        if what == "trace" { for side in 0u64..2 { texts[side] = sched_given_callers(texts[side]) } }
+        device_same_text(mut t, what, texts[0], texts[1])
+    }
+
+    for round in 0u64..3 {
+        let _ = Ref.call(reset, 2, 1, 0, 0, 0)
+        let s = Ref.call(sched_door(t, true, "new"), both.0, 1, 0, 0, 0)
+        t.same("work lost after a pause, round $round", Ref.call(sched_door(t, true, "stress"), s, round + 11, 20_000, 0, 0), 0)
+        let _ = Ref.call(sched_door(t, true, "delete"), s, 0, 0, 0, 0)
+    }
+
+    let names = ["dynamic state, nothing new", "dynamic state of a usual draw", "dynamic state, everything", "the same render pass", "another render pass",
+        "look for finished operations", "one command", "record a small copy", "a small copy, waited for", "wait for the recorder", "submission"]
+    let rounds: [u64; 11] = [20_000_000u64, 2_000_000, 200_000, 20_000_000, 500_000, 20_000_000, 5_000_000, 1_000_000, 200_000, 100_000, 100_000]
+    for i in 0..names.len() {
+        let best: [u64; 2] = [std.u64.MAX, std.u64.MAX]
+        for _ in 0u32..5 {
+            for side in 0u64..2 {
+                let blood = side == 0
+                let _ = Ref.call(reset, 0, 1, 0, 0, 0)
+                let s = Ref.call(sched_door(t, blood, "new"), if blood { both.0 } else { both.1 }, 1, 0, 0, 0)
+                let ps = Ref.call(sched_door(t, blood, "time"), s, i, rounds[i], 0, 0)
+                if ps < best[side] { best[side] = ps }
+                let _ = Ref.call(sched_door(t, blood, "delete"), s, 0, 0, 0, 0)
+            }
+        }
+        guest.say("  ${names[i]}: Blood ${tenths(best[0], 1000)} ns, C++ ${tenths(best[1], 1000)} ns")
+    }
+    let _ = Ref.call(d.mock, 0, 0, 0, 0, 0)
+}
