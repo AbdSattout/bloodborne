@@ -51,6 +51,20 @@ struct RefClock {
 static int restarts, renderings;
 extern "C" void ref_overlay_restarted(void) { ++restarts; }
 
+// Where the things are that a player can point at, so that the test can.
+struct SeenItem { ImVec2 at; int kind; }; // 1 an entry of a list, 2 a list, 3 a button, 0 other things
+static std::vector<SeenItem> seen_items;
+static bool seeing = true;
+namespace ImGui {
+static void See(int kind = 0) {
+    const ImVec2 a = GetItemRectMin(), b = GetItemRectMax();
+    if (seeing && IsItemVisible()) seen_items.push_back({{(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f}, kind});
+}
+static bool SeenBeginItemTooltip() { See(); return BeginItemTooltip(); }
+#define SEEN(name, kind) template <class... A> static bool Seen##name(A... a) { const bool r = name(a...); See(kind); return r; }
+SEEN(Button, 3) SEEN(SmallButton, 0) SEEN(RadioButton, 3) SEEN(Selectable, 1) SEEN(Checkbox, 0) SEEN(SliderInt, 0) SEEN(SliderFloat, 0) SEEN(BeginCombo, 2)
+}
+
 // Keeps what the original's trophy sound gives to SDL.
 static std::vector<float> last_sound;
 static bool RefPut(SDL_AudioStream *stream, const void *data, int bytes) {
@@ -80,7 +94,9 @@ REF u64 ref_overlay(u32 which, u32 what, u64 a, u64 b, u64 c) {
 static SDL_Window *window;
 // 0 begins: SDL without a screen and without sound hardware; 1 the time; 2 restarts; 3 how often a frame was drawn;
 // 4 how many "quit" events wait, and takes them; 5 the last sound; 6 whether text input is on, b: 1 on, 2 off;
-// 7 the draw data of a viewport; 8 a text about FSR 4.1; 9 where a restart is noted.
+// 7 the draw data of a viewport; 8 a text about FSR 4.1; 9 where a restart is noted;
+// 10 the place of thing `a` of the last frame, of kind b (4 any), 0 without any; 11 whether to note them; 12 takes the PC's clipboard from
+// the ImGui with this io.
 REF u64 ref_overlay_test(u32 what, u64 a, u64 b) {
     switch (what) {
     case 0:
@@ -106,6 +122,18 @@ REF u64 ref_overlay_test(u32 what, u64 a, u64 b) {
     case 7: return u64(&reinterpret_cast<ImGuiViewportP *>(a)->DrawDataP);
     case 8: return u64(a < 13 ? Fsr41Ui::texts[a][b] : Fsr41Ui::languages[b]);
     case 9: return u64(&ref_overlay_restarted);
+    case 10: {
+        std::vector<ImVec2> found;
+        for (const SeenItem &i : seen_items) if (b == 4 || i.kind == int(b)) found.push_back(i.at);
+        return found.empty() ? 0 : std::bit_cast<u64>(found[a % found.size()]);
+    }
+    case 11: seeing = a; return 0;
+    case 12: {
+        ImGuiPlatformIO &platform = reinterpret_cast<ImGuiIO *>(a)->Ctx->PlatformIO;
+        platform.Platform_GetClipboardTextFn = [](ImGuiContext *) -> const char * { return "0.75"; };
+        platform.Platform_SetClipboardTextFn = [](ImGuiContext *, const char *) {};
+        return 0;
+    }
     }
     return 0;
 }

@@ -8,7 +8,25 @@ namespace CASE { using BbOverlay::TextArea; }
 #define ImGui_ImplVulkan_Init(...) true
 #define ImGui_ImplVulkan_NewFrame() (void)0
 #define ImGui_ImplVulkan_RenderDrawData(...) (void)0
+#define BeginItemTooltip SeenBeginItemTooltip
+#define Button SeenButton
+#define SmallButton SeenSmallButton
+#define RadioButton SeenRadioButton
+#define Selectable SeenSelectable
+#define Checkbox SeenCheckbox
+#define SliderInt SeenSliderInt
+#define SliderFloat SeenSliderFloat
+#define BeginCombo SeenBeginCombo
 #include "bbport_overlay.cpp"
+#undef BeginItemTooltip
+#undef Button
+#undef SmallButton
+#undef RadioButton
+#undef Selectable
+#undef Checkbox
+#undef SliderInt
+#undef SliderFloat
+#undef BeginCombo
 #undef BbOverlay
 #undef steady_clock
 #undef asm
@@ -31,7 +49,7 @@ static u64 Door(u32 what, u64 a, u64 b, u64 c) {
         return u64(ImGui::GetMainViewport());
     }
     case 1: return HandleEvent(*reinterpret_cast<const SDL_Event *>(a));
-    case 2: Render({}, {}, {u32(a), u32(b)}); return 0;
+    case 2: seen_items.clear(); Render({}, {}, {u32(a), u32(b)}); return 0;
     case 3: SetTextEntry(c, text(a), text(b)); return 0;
     case 4: return CASE::TextEntryArea(*reinterpret_cast<TextArea *>(a));
     case 5: Warn(text(a), text(b), std::bit_cast<float>(u32(c))); return 0;
