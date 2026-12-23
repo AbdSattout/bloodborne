@@ -1,0 +1,143 @@
+/// The copy threads. Rounds of random copies of all kinds, which overlap in where they read and never in where they
+/// write, against the same bytes copied at once; callbacks must come in order and after the copies before them.
+/// Then the times, through the same C++ code that uses the original.
+namespace gpu_tests
+
+const CP_BYTES: u64 = 0x800_0000
+
+priv struct CopyDoors { queue: u64, many: u64, start: u64, each: u64, after: u64, wait: u64, flush: u64 }
+
+priv fn copy_doors(t: Test, side: str) -> CopyDoors needs { Os, std.Unsafe } {
+    CopyDoors {
+        queue: t.original("${side}_copy_queue"), many: t.original("${side}_copy_queue_many"), start: t.original("${side}_copy_async"),
+        each: t.original("${side}_copy_each"), after: t.original("${side}_copy_after"), wait: t.original("${side}_copy_wait"), flush: t.original("${side}_copy_flush"),
+    }
+}
+
+@overflow(wrap) priv fn copy_random(mut t: Test, d: CopyDoors, from: u64, to: u64, want: u64, list: u64) needs { Os, std.Unsafe } {
+    let r = Random.new(0xc0b7)
+    for round in 0u64..300 {
+        guest.w64(list, 0)
+        let at: u64 = 0
+        let callbacks: u64 = 0
+        for _ in 0..r.below(400) {
+            let size = (match r.below(20) { 0 => r.below(0x20_0000), 1 | 2 | 3 => r.below(0x1_0000), _ => r.below(700) }).to_u64()
+            if at + size > 0x400_0000 { break }
+            let source = from + r.below((CP_BYTES - size).to_u32()).to_u64()
+            let _ = guest.Kernel.copy(want + at, source, size)
+            match r.below(4) {
+                0 => { let _ = Ref.call(d.start, source, to + at, size, 0, 0) },
+                1 => { if size != 0 { let _ = Ref.call(d.each, source, to + at, size, 1 + r.below(0x8000).to_u64() + size / 40, 0) } },
+                _ => { let _ = Ref.call(d.queue, source, to + at, size, 0, 0) },
+            }
+            at += size
+            match r.below(30) {
+                0 => { let _ = Ref.call(d.after, list, callbacks, 0, 0, 0); callbacks += 1 },
+                1 => { let _ = Ref.call(d.flush, 0, 0, 0, 0, 0) },
+                2 => {
+                    let _ = Ref.call(d.wait, 0, 0, 0, 0, 0)
+                    t.same("round $round: bytes after a wait", if guest.Kernel.compare(to, want, at) == 0 { 1 } else { 0 }, 1)
+                    t.same("round $round: callbacks after a wait", guest.load64(list), callbacks)
+                }
+                _ => {},
+            }
+        }
+        let _ = Ref.call(d.after, list, callbacks, 0, 0, 0)
+        callbacks += 1
+        if round % 2 == 0 {
+            let _ = Ref.call(d.wait, 0, 0, 0, 0, 0)
+        } else {
+            // The last callback alone says that all is done.
+            while guest.load64(list) != callbacks { let _ = guest.Kernel.yield() }
+        }
+        t.same("round $round: bytes", if guest.Kernel.compare(to, want, at) == 0 { 1 } else { 0 }, 1)
+        t.same("round $round: callbacks", guest.load64(list), callbacks)
+        for i in 0..callbacks { t.same("round $round: callback", guest.r64(list + 8 + i * 8), i) }
+    }
+}
+
+@target(os: "windows") @c_fn("bb_gputest_copier")
+@overflow(wrap) pub fn copy_copier(number: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, gpu.CopyOs, PagesTest } {
+        let room = guest.Kernel.alloc(0, 0x200_0000, 0x3000, 4)
+        let r = Random.new(number * 77 + 5)
+        for i in 0..0x100_0000u64 / 8 { guest.w64(room + i * 8, i * 0x9e37_79b9 + number) }
+        for _ in 0u32..200 {
+            let size = 0x1_0000 + r.below(0xe0_0000).to_u64()
+            let from = r.below((0x100_0000 - size).to_u32()).to_u64()
+            let args = [room + from, room + 0x100_0000, size, 0x8000]
+            guest.w64(room + 0x1ff_f000, args[0])
+            guest.w64(room + 0x1ff_f008, args[1])
+            guest.w64(room + 0x1ff_f010, args[2])
+            gpu.copy_each((size + 0x7fff) / 0x8000, PagesTest.chunk().raw(), room + 0x1ff_f000)
+            if guest.Kernel.compare(room + from, room + 0x100_0000, size) != 0 { return 1 }
+        }
+        let _ = PagesTest.release(room, 0, 0x8000)
+        0
+    } }
+}
+
+@target(os: "windows") @c_fn("bb_gputest_chunk")
+pub fn copy_chunk(at: u64, i: u64) {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let size = guest.r64(at + 16)
+        let _ = guest.Kernel.copy(guest.r64(at + 8) + i * 0x8000, guest.r64(at) + i * 0x8000, std.num.min(0x8000, size - i * 0x8000))
+    } }
+}
+
+/// What a copy costs until it is done, by size, and what it costs only to hand one over.
+priv fn copy_times(ours: CopyDoors, theirs: CopyDoors, from: u64, to: u64) needs { Os, std.Unsafe } {
+    for what in [0u64, 1, 2, 3] {
+        for size in [64u64, 1024, 0x1_0000, 0x10_0000, 0x40_0000, 0x400_0000] {
+            if what == 0 && size > 0x1_0000 || what == 3 && size > 1024 || what == 2 && size < 0x10_0000 { continue }
+            let n = match what { 0 => std.num.min(2000, 0x40_0000 / size), 1 => std.num.max(1, std.num.min(200, 0x400_0000 / size)), 3 => 250, _ => 1 }
+            let best: [u64; 2] = [0xffff_ffffu64; 2]
+            let total: [u64; 2] = [0u64; 2]
+            for _ in 0u64..if size > 0x10_0000 { 12 } else { 60 } {
+                for s in 0u64..2 {
+                    let d = if s == 0 { ours } else { theirs }
+                    let t0 = std.perf.now_ns()
+                    match what {
+                        0 | 3 => { let _ = Ref.call(d.many, from, to, size, n, 0) },
+                        1 => { for i in 0..n { let _ = Ref.call(d.start, from + i * size, to + i * size, size, 0, 0) } },
+                        _ => { let _ = Ref.call(d.each, from, to, size, 0x8_0000, 0) },
+                    }
+                    let t1 = std.perf.now_ns()
+                    let _ = Ref.call(d.wait, 0, 0, 0, 0, 0)
+                    let ns = if what == 3 { t1 - t0 } else { std.perf.now_ns() - t0 }
+                    best[s] = std.num.min(best[s], ns)
+                    total[s] += ns
+                }
+            }
+            let name = match what { 0 => "queued and done", 1 => "started and done", 2 => "one loop over", _ => "only queued" }
+            let rounds: u64 = if size > 0x10_0000 { 12 } else { 60 }
+            guest.say("  $name, $n of $size bytes: Blood ${tenths(best[0], n)} ns each at best, ${tenths(total[0], n * rounds)} on average, C++ ${tenths(best[1], n)} and ${tenths(total[1], n * rounds)}")
+        }
+    }
+}
+
+pub fn copy(mut t: Test) needs { Os, std.Unsafe } {
+    let set = t.original("ref_set_port")
+    for p in gpu.copy_table() { let _ = Ref.call(set, guest.cstr(p.name), p.at, 0, 0, 0) }
+    let from = room(CP_BYTES)
+    let to = room(CP_BYTES)
+    let want = room(CP_BYTES)
+    let r = Random.new(3)
+    for i in 0..CP_BYTES / 4 { guest.w32(from + i * 4, r.next()) }
+    let ours = copy_doors(t, "glue")
+    let theirs = copy_doors(t, "ref")
+    copy_random(mut t, ours, from, to, want, room(0x1_0000))
+    // Loops of several threads at once.
+    let threads: Vec<u64> = [PagesTest.thread(0, 0, PagesTest.copier(), i, 0, 0) for i in 0u64..4]
+    for h in threads {
+        let _ = guest.Kernel.wait(h, 0xffff_ffff)
+        let code: u32 = 9
+        let _ = PagesTest.exit_code(h, mut code)
+        t.same("loops of several threads", code.to_u64(), 0)
+    }
+    // Batches of threads that end.
+    let _ = guest.Kernel.fill(to, 0, 0x100_0000)
+    let _ = Ref.call(t.original("glue_copy_threads"), from, to, 400, 0, 0)
+    t.same("copies of threads that ended", if guest.Kernel.compare(to, from, 400 * 64 * 512) == 0 { 1 } else { 0 }, 1)
+    copy_times(ours, theirs, from, to)
+}

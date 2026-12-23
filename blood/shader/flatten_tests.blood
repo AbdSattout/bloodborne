@@ -1,0 +1,133 @@
+/// The table walker's code and the walk itself; the golden shaders have only the simplest of both (shader/test.sh).
+namespace shader
+
+priv fn hex(c: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in c { for d in [b >> 4, b & 15] { out.push(digits[d.to_u64()..d.to_u64() + 1]) } }
+    out
+}
+/// What Xbyak 7.43 writes for the calls named.
+test "x86 as Xbyak has it" {
+    let c: Vec<u8> = []
+    x86_load64(mut c, RDI, RDI, 0); x86_load(mut c, R10, RDI, 0); x86_load(mut c, R10, RSI, 4); x86_store(mut c, RSI, 124, R10); x86_lea64(mut c, RDI, RSI, 128)
+    assert hex(c) == "488b3f448b17448b56044489567c488dbe80000000"
+    c.clear()
+    x86_load64_indexed(mut c, RDI, RDI, R10); x86_load_indexed(mut c, R10, RDI, R10); x86_push(mut c, RDI); x86_pop(mut c, RDI); x86_push(mut c, R10); x86_pop(mut c, R10)
+    assert hex(c) == "4a8b3c17468b1417575f4152415a"
+    c.clear()
+    for k in [1u32, 127, 128, 0xffff_ff80, 0xffff_ff7f] { x86_group1(mut c, 0, R10, k); x86_imul_imm(mut c, R10, k); x86_shift(mut c, X86_SHR, R10, k) }
+    assert hex(c) == "4183c201456bd20141d1ea4183c27f456bd27f41c1ea7f4181c2800000004569d28000000041c1ea804183c280456bd28041c1ea804181c27fffffff4569d27fffffff41c1ea7f"
+    c.clear()
+    for ext in [5u32, 4, 1, 6] { x86_group1(mut c, ext, R10, 40) }
+    x86_mov_imm(mut c, RCX, 128); x86_mov_imm(mut c, R10, 0); x86_group3(mut c, X86_NEG, R10); x86_group3(mut c, X86_NOT, R10); x86_mov(mut c, RCX, R10)
+    assert hex(c) == "4183ea284183e2284183ca284183f228b98000000041ba0000000041f7da41f7d24489d1"
+    c.clear()
+    x86_shift_cl(mut c, X86_SHL, R10); x86_shift_cl(mut c, X86_SHR, R10); x86_rm(mut c, 0x39, RCX, R10); x86_two(mut c, X86_CMOVA, R10, RCX); x86_two(mut c, X86_CMOVB, R10, RCX)
+    assert hex(c) == "41d3e241d3ea4139ca440f47d1440f42d1"
+    c.clear()
+    for o in [0x03u8, 0x23, 0x0b, 0x33, 0x3b] { x86_stack(mut c, o, R10) }
+    x86_two_stack(mut c, 0xaf, R10); x86_two_stack(mut c, X86_CMOVA, R10); x86_two_stack(mut c, X86_CMOVB, R10); x86_drop(mut c)
+    assert hex(c) == "4403142444231424440b142444331424443b1424440faf1424440f471424440f4214244883c408"
+    c.clear()
+    x86_shr_stack_cl(mut c); x86_mov_imm(mut c, RDX, 1); x86_shift_cl(mut c, X86_SHL, RDX); x86_dec(mut c, RDX); x86_stack(mut c, 0x21, RDX)
+    x86_mov_r10_long(mut c, 0xffff_ffff_ffff); x86_and64(mut c, RDI, R10); x86_rm(mut c, 0x31, RAX, RAX); x86_rep_stosd(mut c); x86_ret(mut c)
+    assert hex(c) == "d32c24ba01000000d3e2ffca21142449baffffffffffff00004c21d731c0f3abc3"
+}
+
+/// A program of one block that reads through the pointer in s0 and s1.
+priv fn flat_program(mut u: Unit) -> Value {
+    u.ir.clear()
+    let b = u.ir.new_block()
+    u.ir.order.push(b)
+    u.ir.post_order.push(b)
+    u.ir.at(b, NIL)
+    let low = u.ir.get_user_data(0)
+    let high = u.ir.get_user_data(1)
+    u.ir.construct([low, high])
+}
+priv fn flat_word(mut u: Unit, table: Value, offset: Value) -> Value { u.ir.emit(op.ReadConst, [table, offset]) }
+
+/// All arithmetic an offset may have, each with registers and constants on either side: `a` and `b` are the first
+/// two words of the table. What the walk makes of it, against the same computed here.
+pub fn flat_arithmetic(mut u: Unit, a: u32, b: u32, k: u32, mut expected: Vec<u32>) {
+    let table = flat_program(mut u)
+    let x = flat_word(mut u, table, imm(0))
+    let y = flat_word(mut u, table, imm(1))
+    expected.clear()
+    let both: Vec<Value> = []
+    for o in [op.IAdd32, op.ISub32, op.IMul32, op.ShiftLeftLogical32, op.ShiftRightLogical32, op.BitwiseAnd32, op.BitwiseOr32, op.BitwiseXor32, op.UMin32, op.UMax32] {
+        both.push(u.ir.emit(o, [x, y])); expected.push(flat_result(o, a, b))
+        both.push(u.ir.emit(o, [x, imm(k)])); expected.push(flat_result(o, a, k))
+        both.push(u.ir.emit(o, [imm(k), x])); expected.push(flat_result(o, k, if o == op.ShiftLeftLogical32 { a << (k & 31) } else { a }))
+    }
+    both.push(u.ir.emit(op.BitwiseNot32, [x])); expected.push(~a)
+    for form in 0..7u32 {
+        let args = [if form & 1 == 0 { x } else { imm(a) }, if form & 2 == 0 { y } else { imm(b) }, if form & 4 == 0 { y } else { imm(b) }]
+        both.push(u.ir.emit(op.BitFieldUExtract, args))
+        expected.push(a >> (b & 31) & flat_mask(b))
+    }
+    // Its low and its high bits.
+    for v in both {
+        let low = u.ir.band(v, imm(31))
+        let _ = flat_word(mut u, table, u.ir.iadd(low, imm(32)))
+        let high = u.ir.shr(v, imm(27))
+        let _ = flat_word(mut u, table, u.ir.iadd(high, imm(32)))
+    }
+}
+pub fn flat_table(a: u32, b: u32) -> Vec<u32> {
+    let t: Vec<u32> = [a, b]
+    for i in 2..64u32 { t.push(i * 1000) }
+    t
+}
+priv const FLAT_CASES: [(u32, u32, u32); 6] = [(5, 3, 7), (0xffff_ffff, 1, 0x8000_0000), (0x1234_5678, 0x9abc_def0, 0xffff_fff0), (0, 0xffff_ffff, 1), (77, 32, 33), (0x8000_0001, 31, 300)]
+test "offsets are computed" {
+    provide { GuestMemory } {
+        let u = Unit {}
+        let expected: Vec<u32> = []
+        for (a, b, k) in FLAT_CASES {
+            flat_arithmetic(mut u, a, b, k, mut expected)
+            let words = [1u32, 0x4000, 0, 64]
+            u.memory = Memory.recorded(words)
+            u.memory.areas[0].at = 4
+            for x in flat_table(a, b) { u.memory.words.push(x) }
+            u.user_data[0] = 0x4000
+            pass_flatten(mut u)?
+            assert u.info.flattened_bufsize_dw == u.flat.len().to_u32()
+            // Each instruction names the place of its word.
+            let n: u64 = 0
+            let i = u.ir.blocks[0].first
+            while i != NIL {
+                if u.ir.insts[i].op == op.ReadConst && u.ir.arg(i, 1).is_inst() {
+                    let v = expected[n / 2]
+                    let bits = if n % 2 == 0 { v & 31 } else { v >> 27 }
+                    assert u.flat[flat_offset(u.ir, i)] == (bits + 32) * 1000
+                    n += 1
+                }
+                i = u.ir.insts[i].next
+            }
+            assert n == expected.len() * 2
+        }
+    }
+}
+test "tables in tables, and a null one" {
+    provide { GuestMemory } {
+        for null in [false, true] {
+            let u = Unit {}
+            let table = flat_program(mut u)
+            let low = flat_word(mut u, table, imm(2))
+            let high = flat_word(mut u, table, imm(3))
+            let inner = u.ir.construct([low, high])
+            let one = flat_word(mut u, inner, imm(1))
+            let again = flat_word(mut u, inner, imm(1))
+            let last = flat_word(mut u, table, imm(0))
+            u.memory = Memory.recorded([2, 0x4000, 0, 4, 11, 12, if null { 0 } else { 0x5000 }, 0xabcd_0000, 0x5000, 0, 2, 21, 22])
+            u.user_data[0] = 0x4000
+            pass_flatten(mut u)?
+            assert u.flat.len() == 20
+            assert u.flat[flat_offset(u.ir, last.inst())] == 11
+            assert u.flat[flat_offset(u.ir, one.inst())] == if null { 0 } else { 22 }
+            assert flat_offset(u.ir, one.inst()) == flat_offset(u.ir, again.inst())
+        }
+    }
+}

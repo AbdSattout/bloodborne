@@ -15,6 +15,7 @@ awk '/^build bbhost.dll/{on=1} on && /LINK_LIBRARIES =/{sub(/.*LINK_LIBRARIES = 
 # The copy with debug information stays in out/host.
 mkdir -p out/bin guest/lib && llvm-strip --strip-debug -o out/bin/bbhost.dll out/host/bbhost.dll
 llvm-dlltool -m i386:x86-64 -d host/bbhost.def -l guest/lib/bbhost.lib
+cp -u /clang64/lib/libSDL3.dll.a guest/lib/SDL3.lib
 # FFmpeg's libraries, which only Blood calls (gpu/video.blood).
 for l in avformat avcodec avutil swscale swresample; do cp -u /clang64/lib/lib$l.dll.a guest/lib/$l.lib; cp -u /clang64/bin/$l-*.dll out/bin/; done
 # The MSYS2 DLLs that all these need, beside them. The Vulkan loader is the graphics driver's own.

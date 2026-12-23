@@ -1,0 +1,240 @@
+/// BB_WRITE_LOG=1: a ring of the writes the GPU's side makes to the game's memory (fences, WriteData, downloads),
+/// printed when the game faults: which of them landed where its data went bad. =2 notes them where the command
+/// thread reads the packet, off the path of the write. A diagnosis only. From gpu/shim/bbport_write_log.cpp.
+namespace gpu
+
+const WLOG: u64 = V_PAGES + 0x3000
+/// The mode plus 1; 0 before it is known.
+const WLOG_MODE: u64 = WLOG + 0
+const WLOG_RING: u64 = WLOG + 8
+const WLOG_HEAD: u64 = WLOG + 16
+const WLOG_HITS_HEAD: u64 = WLOG + 24
+/// The line being written: its length, then its text. Only the thread that ends the program writes lines.
+const WLOG_LINE_LEN: u64 = WLOG + 32
+const WLOG_LINE: u64 = WLOG + 0x100
+const WLOG_LINE_MAX: u64 = 1024
+/// Writes that had the suspicious word, with its place.
+const WLOG_HITS: u64 = WLOG + 0x1000
+const WLOG_HITS_MAX: u64 = 256
+const WLOG_MAX: u64 = 0x10_0000
+const WLOG_PATTERN: u64 = 0x53_0000_0000
+
+// An entry.
+const WL_ADDRESS: u64 = 0
+const WL_SIZE: u64 = 8
+const WL_FIRST: u64 = 16
+const WL_TSC: u64 = 24
+const WL_SOURCE: u64 = 32
+const WL_THREAD: u64 = 36
+const WL_BYTES: u64 = 40
+
+@inline priv fn wlog_mode() -> u32 needs { guest.Sys } {
+    let known = guest.r32(WLOG_MODE)
+    if known != 0 { known - 1 } else { wlog_start() }
+}
+
+@cold priv fn wlog_start() -> u32 needs { guest.Sys } {
+    let mode = match guest.env("BB_WRITE_LOG") { .Some(v) => copy_atoi(v), .None => 0 }
+    if mode != 1 && mode != 2 { mode = 0 }
+    if mode != 0 {
+        let ring = guest.Kernel.alloc(0, WLOG_MAX * WL_BYTES, 0x3000, 4)
+        if ring == 0 { mode = 0 } else { let _ = guest.cas64(WLOG_RING, 0, ring) }
+    }
+    guest.store32(WLOG_MODE, mode.to_u32() + 1)
+    mode.to_u32()
+}
+
+/// `mode` is the one the caller is for: 1 at the write itself, 2 where the packet is read.
+@inline pub fn write_note(mode: u32, address: u64, data: u64, size: u64, source: u32) needs { guest.Sys } {
+    if wlog_mode() == mode { wlog_record(address, data, size, source) }
+}
+
+@cold @overflow(wrap) priv fn wlog_record(address: u64, data: u64, size: u64, source: u32) needs { guest.Sys } {
+    let first: u64 = 0
+    for i in 0..std.num.min(size, 8) { first |= guest.r8(data + i).to_u64() << (i * 8) }
+    let now = guest.tsc()
+    wlog_put(guest.r64(WLOG_RING) + guest.add64(WLOG_HEAD, 1) % WLOG_MAX * WL_BYTES, address, size, first, now, source)
+    // Only small writes are searched: searching downloads of megabytes would delay them and hide the race.
+    if size > 64 { return }
+    let at = (8 - (address & 7)) & 7
+    while at + 8 <= size {
+        if guest.r64(data + at) == WLOG_PATTERN {
+            wlog_put(WLOG_HITS + guest.add64(WLOG_HITS_HEAD, 1) % WLOG_HITS_MAX * WL_BYTES, address + at, size, WLOG_PATTERN, now, source)
+        }
+        at += 8
+    }
+}
+
+priv fn wlog_put(e: u64, address: u64, size: u64, first: u64, tsc: u64, source: u32) needs { guest.Sys } {
+    guest.w64(e + WL_ADDRESS, address)
+    guest.w64(e + WL_SIZE, size)
+    guest.w64(e + WL_FIRST, first)
+    guest.w64(e + WL_TSC, tsc)
+    guest.w32(e + WL_SOURCE, source)
+    guest.w32(e + WL_THREAD, guest.Kernel.thread_id())
+}
+
+// ---- the report ----
+// It runs in the exception handler of a program that is ending, so it allocates nothing.
+
+priv fn wl_text(t: [u8]) needs { guest.Sys } {
+    let n = guest.r64(WLOG_LINE_LEN)
+    if n + t.len() > WLOG_LINE_MAX { return }
+    let _ = guest.Kernel.copy_in(WLOG_LINE + n, t, t.len())
+    guest.w64(WLOG_LINE_LEN, n + t.len())
+}
+
+@overflow(wrap) priv fn wl_number(v: u64, base: u64, least: u64) needs { guest.Sys } {
+    let t: [u8; 24] = [48u8; 24]
+    let at: u64 = 24
+    let rest = v
+    while rest != 0 || 24 - at < least {
+        let d = (rest % base).to_u8()
+        at -= 1
+        t[at] = if d < 10 { '0' + d } else { 'a' + d - 10 }
+        rest /= base
+    }
+    wl_text(t[at..24])
+}
+/// As C's "%#llx".
+priv fn wl_hex(v: u64) needs { guest.Sys } { if v != 0 { wl_text(b"0x") }; wl_number(v, 16, 1) }
+priv fn wl_count(v: u64) needs { guest.Sys } { wl_number(v, 10, 1) }
+priv fn wl_end() needs { guest.Sys, WlogOs } {
+    wl_text(b"\n")
+    let done: u32 = 0
+    let _ = WlogOs.write(guest.Kernel.std_handle(0xffff_fff4), WLOG_LINE, guest.r64(WLOG_LINE_LEN).to_u32(), mut done, 0)
+    guest.w64(WLOG_LINE_LEN, 0)
+}
+
+@overflow(wrap) priv fn wl_entry(e: u64, what: [u8], now: u64) needs { guest.Sys, WlogOs } {
+    wl_text(b"Write log: ")
+    wl_text(what)
+    wl_text(b" ")
+    match guest.r32(e + WL_SOURCE) {
+        0 => wl_text(b"backing"),
+        1 => wl_text(b"WriteData"),
+        2 => wl_text(b"fence"),
+        3 => wl_text(b"EOP (decoded)"),
+        4 => wl_text(b"WriteData (decoded)"),
+        5 => wl_text(b"EOS (decoded)"),
+        _ => wl_text(b"?"),
+    }
+    wl_text(b" ")
+    wl_hex(guest.r64(e + WL_ADDRESS))
+    wl_text(b" +")
+    wl_count(guest.r64(e + WL_SIZE))
+    wl_text(b" first ")
+    wl_hex(guest.r64(e + WL_FIRST))
+    wl_text(b" tid ")
+    wl_count(guest.r32(e + WL_THREAD).to_u64())
+    wl_text(b", ")
+    // 3 GHz, to the nearest millisecond.
+    let ms = (now - guest.r64(e + WL_TSC) + 1_500_000) / 3_000_000
+    wl_count(ms / 1000)
+    wl_text(b".")
+    wl_number(ms % 1000, 10, 3)
+    wl_text(b" s before the fault")
+    wl_end()
+}
+
+/// Calls `wl_entry` for the last `most` entries, newest first, that `kind` takes: 0 those that touch the block `a` is
+/// in, 1 those with 0x53 in a half of their first word, 2 those near one of the 8 registers at `a`.
+@overflow(wrap) priv fn wl_search(kind: u32, a: u64, most: u32, now: u64) needs { guest.Sys, WlogOs } {
+    let n = guest.r64(WLOG_HEAD)
+    let i = n
+    let last = if n > WLOG_MAX { n - WLOG_MAX } else { 0 }
+    let shown: u32 = 0
+    while i > last && shown < most {
+        i -= 1
+        let e = guest.r64(WLOG_RING) + i % WLOG_MAX * WL_BYTES
+        let from = guest.r64(e + WL_ADDRESS)
+        let to = from + guest.r64(e + WL_SIZE)
+        let first = guest.r64(e + WL_FIRST)
+        let take = false
+        match kind {
+            0 => { take = to > a - 0x30 && from < a + 0x60 },
+            1 => { take = first & 0xffff_ffff == 0x53 || first >> 32 == 0x53 },
+            _ => { for r in 0..8 { let v = guest.r64(a + r * 8); if v + 0x1000 > from && v < to + 0x1000 { take = true } } },
+        }
+        if !take { continue }
+        match kind {
+            0 => wl_entry(e, b"in block", now),
+            1 => wl_entry(e, b"value 0x53", now),
+            _ => wl_entry(e, b"near", now),
+        }
+        shown += 1
+    }
+}
+
+/// Prints what may have to do with a fault; `info` is Windows' EXCEPTION_POINTERS.
+@overflow(wrap) pub fn write_log_dump(info: u64) needs { guest.Sys, WlogOs } {
+    if wlog_mode() == 0 { return }
+    let context = guest.r64(info + 8)
+    let regs = WLOG + 64
+    // Rax, Rbx, Rcx, Rdx, Rsi, Rdi, R14, R15
+    let at: [u64; 8] = [0x78, 0x90, 0x80, 0x88, 0xa8, 0xb0, 0xe8, 0xf0]
+    let names = b"rax\0rbx\0rcx\0rdx\0rsi\0rdi\0r14\0r15\0"
+    for i in 0..8 {
+        guest.w64(regs + i * 8, guest.r64(context + at[i]))
+        wl_text(b"Write log: ")
+        wl_text(names[i * 4..i * 4 + 3])
+        wl_text(b"=")
+        wl_hex(guest.r64(regs + i * 8))
+        wl_end()
+    }
+    let now = guest.tsc()
+    let hits = guest.r64(WLOG_HITS_HEAD)
+    for i in (if hits > WLOG_HITS_MAX { hits - WLOG_HITS_MAX } else { 0 })..hits { wl_entry(WLOG_HITS + i % WLOG_HITS_MAX * WL_BYTES, b"pattern", now) }
+    // The block the game read (rax), and all writes noted into it and its neighbours.
+    let block = guest.r64(regs)
+    for i in 0..18 {
+        let word = block - 0x30 + i * 8
+        guest.w64(WLOG + 128, 0)
+        let got: u64 = 0
+        // Where rax points to nothing, the original faulted here, which ended the report.
+        if WlogOs.read(0xffff_ffff_ffff_ffff, word, WLOG + 128, 8, mut got) == 0 { continue }
+        wl_text(b"Write log: [")
+        wl_hex(word)
+        wl_text(b"] = ")
+        wl_hex(guest.r64(WLOG + 128))
+        wl_end()
+    }
+    wl_search(0, block, 200, now)
+    wl_search(1, 0, 40, now)
+    wl_search(2, regs, 64, now)
+    wl_text(b"Write log: ")
+    wl_count(guest.r64(WLOG_HEAD))
+    wl_text(b" writes logged")
+    wl_end()
+}
+
+@target(os: "windows")
+pub shareable extern service WlogOs {
+    fn write(file: u64, data: u64, n: u32, mut done: u32, overlapped: u64) -> i32 = "WriteFile";
+    fn read(process: u64, at: u64, to: u64, n: u64, mut got: u64) -> i32 = "ReadProcessMemory";
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_write_mode")
+pub fn write_mode_c() -> u32 { provide { std.Unsafe } { provide { guest.Os } { wlog_mode() } } }
+@target(os: "windows")
+@c_fn("bb_gpu_write_note")
+pub fn write_note_c(mode: u32, address: u64, data: u64, size: u64, source: u32) { provide { std.Unsafe } { provide { guest.Os } { write_note(mode, address, data, size, source) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_write_dump")
+pub fn write_dump_c(info: u64) { provide { std.Unsafe } { provide { guest.Os, WlogOs } { write_log_dump(info) } } }
+
+@target(os: "windows")
+pub shareable extern service WlogOwn {
+    @c_symbol("bb_gpu_write_mode") fn mode() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_write_note") fn note() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_write_dump") fn dump() -> std.ffi.CFn<u64>;
+}
+
+pub fn write_log_ports() -> Vec<guest.Port> needs { WlogOwn } {
+    [
+        guest.Port { name: "gpu_write_mode", at: WlogOwn.mode().raw() }
+        guest.Port { name: "gpu_write_note", at: WlogOwn.note().raw() }
+        guest.Port { name: "gpu_write_dump", at: WlogOwn.dump().raw() }
+    ]
+}
