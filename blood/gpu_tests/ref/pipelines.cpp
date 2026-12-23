@@ -965,4 +965,5 @@ REF u32 ref_pipelines_scan(const char *text, s64 *out) {
     return n == 2;
 }
 REF void ref_pipelines_result(int result, char *out) { std::strcpy(out, vk::to_string(vk::Result(result)).c_str()); }
-PipelinesShared SharePipelines() { return {seen, quiet, next_handle, checks, bad, *threaded, u64(static_cast<VkDevice>(device->GetDevice())), Same, Said}; }
+PipelinesShared SharePipelines() { return {seen, quiet, next_handle, checks, bad, *threaded, u64(static_cast<VkDevice>(device->GetDevice())), Same, Said, reinterpret_cast<int &>(make_fails)}; }
+Vulkan::Instance &PipelinesDevice() { return *device; }

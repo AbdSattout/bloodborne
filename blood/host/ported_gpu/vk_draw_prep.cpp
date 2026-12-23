@@ -18,7 +18,15 @@ BLOOD(void, gpu_prep_work, (PrepHand * hand, AmdGpu::Regs *regs))
 BLOOD(void, gpu_prep_release, (void *block))
 BLOOD(void, gpu_prep_count, (DrawPreparation * prep))
 
+#ifndef PORTED
+/// A worker's selection for its registers, which begins with its `PrepHand`; with `old` its end (gpu/pipeline_cache.blood).
+BLOOD(PrepHand *, gpu_pcache_worker, (AmdGpu::Regs * regs, PrepHand *old))
+BLOOD(u64, gpu_pcache_prepare, (PrepHand * hand))
+#endif
+
 namespace {
+#ifdef PORTED
+// The test's own choice of pipelines (gpu_tests/ref/commands.cpp).
 /// A worker: `hand` first, which is what Blood sees of it.
 struct Worker {
     PrepHand hand{};
@@ -49,6 +57,9 @@ u64 Prepare(PrepHand *hand) {
     }
     return w.found.stages.size();
 }
+#else
+u64 Prepare(PrepHand *hand) { return gpu_pcache_prepare(hand); }
+#endif
 
 /// Puts a shared pointer's counts into the block itself, at 192 (PB_SHARED), and gives the block back when the last
 /// pointer is gone.
@@ -99,11 +110,17 @@ DrawPreparation::DrawPreparation(PipelineCache &pipeline_cache_) : pipeline_cach
             Common::SetCurrentThreadName(("bb:DrawPrep" + std::to_string(i)).c_str());
             BbThreads::MakeBackground();
             const auto regs = std::make_unique<AmdGpu::Regs>();
+#ifdef PORTED
             const auto worker = std::make_unique<Worker>();
             worker->cache = &pipeline_cache;
             worker->sel.regs = regs.get();
             worker->sel.worker = &worker->found;
             gpu_prep_work(&worker->hand, regs.get());
+#else
+            PrepHand *hand = gpu_pcache_worker(regs.get(), nullptr);
+            gpu_prep_work(hand, regs.get());
+            gpu_pcache_worker(nullptr, hand);
+#endif
         });
     }
 }

@@ -1,0 +1,996 @@
+/// Which pipeline a draw or a dispatch uses. From renderer_vulkan/vk_pipeline_cache.cpp.
+///
+/// The registers and the shaders make a key; each shader is a program, by the hash its code carries, with a module for
+/// every way its resources and the registers around it can be (pipeline_stage.blood). A key that is new gets a pipeline,
+/// which the driver builds on threads of its own while the draws that want it are skipped. What was made is written to
+/// the cache folder and made again at the next start (pipeline_files.blood).
+///
+/// The command thread has one selection, a block PSEL_…; each worker of the draw preparation has another, with its own
+/// copy of the registers, and only looks things up. The pipelines are C++ objects, which the table PLC_WORLD makes.
+///
+///     let p = gpu.pcache_graphics(prepared, 0, 0)     // a GraphicsPipeline *, or 0: the draw is skipped
+///     let c = gpu.pcache_compute()
+namespace gpu
+
+const PLC: u64 = V_PIPELINES + 0x1000
+/// The command thread's selection.
+const PLC_SEL: u64 = PLC + 0
+/// Programs by hash: a map. The lock is held to change the map or a program's modules, and shared by the workers that
+/// look. The command thread is the only one that changes them, so it looks without.
+const PLC_PROGRAMS: u64 = PLC + 8
+const PLC_LOCK: u64 = PLC + 32
+/// Pipelines: by the compute key, and by a hash of the graphics key.
+const PLC_COMPUTES: u64 = PLC + 40
+const PLC_GRAPHICS: u64 = PLC + 64
+/// VkPipelineCache.
+const PLC_DRIVER_CACHE: u64 = PLC + 88
+/// Pipelines made since the driver's cache was last saved.
+const PLC_CHANGES: u64 = PLC + 96
+/// Builds in the background: how many the threads have ended, and how many of those are registered.
+const PLC_DONE: u64 = PLC + 112
+const PLC_SEEN: u64 = PLC + 120
+/// Those under way, a vector of BUILD_…
+const PLC_BUILDS: u64 = PLC + 128
+/// The threads: their number (0 until the first is needed), handles, queue (a vector of pipelines and where it begins).
+const PLC_THREADS: u64 = PLC + 152
+const PLC_HANDLES: u64 = PLC + 160
+const PLC_QUEUE: u64 = PLC + 192
+const PLC_QUEUE_AT: u64 = PLC + 216
+const PLC_QUEUE_LOCK: u64 = PLC + 224
+const PLC_QUEUE_WORK: u64 = PLC + 232
+const PLC_STOP: u64 = PLC + 240
+const PLC_DELAY: u64 = PLC + 248
+/// Settings from the environment, SET_…
+const PLC_SETTINGS: u64 = PLC + 256
+/// For BB_FRAME_STATS.
+const PLC_MOTION_SELECTED: u64 = PLC + 264
+const PLC_MOTION_FALLBACK: u64 = PLC + 272
+const PLC_MOTION_FRAMES: u64 = PLC + 280
+const PLC_STALE: u64 = PLC + 288
+const PLC_STALE_SAID: u64 = PLC + 296
+const PLC_NULL_SAID: u64 = PLC + 304
+/// BB_MOTION_SELECT_LOG: the lines there were, a map, and its lock.
+const PLC_LOGGED: u64 = PLC + 312
+const PLC_LOGGED_LOCK: u64 = PLC + 336
+// From PLC + 0x180: pipeline_files.blood, pipeline_driver.blood and pipeline_shaders.blood.
+const PLC_WORLD: u64 = PLC + 0x400
+
+const SET_ASYNC: u64 = 1
+const SET_ALL_MOTION: u64 = 2
+const SET_MOTION_LOG: u64 = 4
+
+// The table (`struct PipelineWorld` in host/ported_gpu/pipeline_world.h), by place.
+const PLX_INSTANCE: u64 = 0
+const PLX_LIVERPOOL: u64 = 1
+/// Addresses of `profile`, `used_prepared`, `MotionVectors::storage_buffers` and `positions_address`,
+/// `BbStats::enabled`, `g_bb_compile_ns` and `g_bb_compiles`.
+const PLX_PROFILE: u64 = 2
+const PLX_USED: u64 = 3
+const PLX_MOTION_STORAGE: u64 = 4
+const PLX_MOTION_POSITIONS: u64 = 5
+const PLX_STATS: u64 = 6
+const PLX_COMPILE_NS: u64 = 7
+const PLX_COMPILES: u64 = 8
+/// BB_SHADER_BUILD, a C string.
+const PLX_BUILD: u64 = 9
+const PLX_SPARSE_SHIFT: u64 = 10
+/// WORLD_…
+const PLX_FLAGS: u64 = 11
+/// The C++ object, for the functions.
+const PLX_OWNER: u64 = 12
+/// (owner, PLM_…): a pipeline.
+const PLX_MAKE_GRAPHICS: u64 = 13
+const PLX_MAKE_COMPUTE: u64 = 14
+/// (pipeline): builds one that was made to be built later.
+const PLX_BUILD_LATER: u64 = 15
+/// (pipeline, is compute)
+const PLX_DROP: u64 = 16
+/// (data, bytes): XXH3.
+const PLX_HASH: u64 = 17
+/// (to, from, bytes): 0, and zeros, when there is nothing to read.
+const PLX_READ: u64 = 18
+/// (walker, user data, flat): 0 when it read what is not there.
+const PLX_WALK: u64 = 19
+/// (handler): for faults no other handler takes, when their thread has no recovery point.
+const PLX_ON_FAULT: u64 = 20
+/// (0): opens the cache folder.
+const PLX_OPEN_FILES: u64 = 21
+/// `runtime_disabled_optimizations` of bbport_toggles.h.
+const PLX_TOGGLES: u64 = 22
+const PLX_ALL: u64 = 23
+
+const WORLD_DUMP: u64 = 1
+const WORLD_DMA: u64 = 2
+const WORLD_FILES: u64 = 4
+
+@inline priv fn plx(i: u64) -> u64 needs { std.Unsafe } { guest.r64(PLC_WORLD + i * 8) }
+@inline priv fn plx_flag(f: u64) -> bool needs { std.Unsafe } { plx(PLX_FLAGS) & f != 0 }
+@inline priv fn plc_set(f: u64) -> bool needs { std.Unsafe } { guest.r64(PLC_SETTINGS) & f != 0 }
+
+@target(os: "windows")
+pub shareable extern service PcacheFns {
+    @indirect fn c1(fp: u64, a: u64) -> u64;
+    @indirect fn c2(fp: u64, a: u64, b: u64) -> u64;
+    @indirect fn c3(fp: u64, a: u64, b: u64, c: u64) -> u64;
+    fn system(@ptr mut out: [u64]) = "GetSystemInfo";
+    fn words_out(to: u64, @ptr from: [u32], bytes: u64) -> u64 = "memcpy";
+    @c_symbol("bb_gpu_pcache_build_thread") fn build_thread() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_pcache_preload_thread") fn preload_thread() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_pcache_saver_thread") fn saver_thread() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_pcache_fault") fn fault() -> std.ffi.CFn<u64>;
+}
+pub bundle PcacheSys = { guest.Sys, FilesWin, PcacheFns, vk.Api, shader.GuestMemory, CacheFns, PipelinesC }
+
+// A selection. It begins with `PrepHand` (HAND_…), what the draw preparation reads of a worker's.
+const PSEL_FOUND: u64 = 96
+/// Only looks things up; what it looked for was not there.
+const PSEL_WORKER: u64 = 480
+const PSEL_FAILED: u64 = 484
+const PSEL_REGS: u64 = 488
+const PSEL_MOTION: u64 = 496
+/// The registers an indirect draw puts its first vertex and instance in.
+const PSEL_VERTEX_SGPR: u64 = 500
+const PSEL_INSTANCE_SGPR: u64 = 504
+const PSEL_COUNT: u64 = 508
+/// `Bindings`: unified, buffer, user data.
+const PSEL_BINDING: u64 = 512
+/// The vertex shader's fetch shader (FETB_…), or 0.
+const PSEL_FETCH: u64 = 528
+const PSEL_INFOS: u64 = 536
+const PSEL_MODULES: u64 = 584
+const PSEL_RUNTIMES: u64 = 640
+const PSEL_KEY: u64 = 2320
+/// A worker's copies of `Info`, a map by program.
+const PSEL_COPIES: u64 = 2672
+/// Fetch shaders by address, a map.
+const PSEL_PARSES: u64 = 2696
+/// Room for a specialization (SPEC_…), for the attributes' descriptors, and for a fetch shader's code.
+const PSEL_SPEC: u64 = 2728
+const PSEL_SHARPS: u64 = 2736
+const PSEL_CODE: u64 = 2744
+const PSEL_BYTES: u64 = 2752
+
+// A program: `Info` first, as C++ holds pointers to it.
+/// The command thread has used it: workers may.
+const PGM_READY: u64 = 6792
+/// The module of the draw before.
+const PGM_LAST: u64 = 6800
+/// Addresses of modules (MOD_…); 0 for a number without one.
+const PGM_MODULES: u64 = 6816
+const PGM_COUNT: u64 = 6824
+const PGM_ROOM: u64 = 6832
+const PGM_BYTES: u64 = 6840
+
+// A module: VkShaderModule, then its specialization.
+const MOD_HANDLE: u64 = 0
+const MOD_SPEC: u64 = 8
+
+// A graphics pipeline: its key, the object or 0, and whether the entry counts.
+const GPL_PIPELINE: u64 = 352
+const GPL_STATE: u64 = 360
+const GPL_NEXT: u64 = 368
+const GPL_BYTES: u64 = 376
+
+// One under way in the background: the entry, the pipeline, the number in the file's name, and the file.
+const BUILD_ENTRY: u64 = 0
+const BUILD_PIPELINE: u64 = 8
+const BUILD_HASH: u64 = 16
+const BUILD_DATA: u64 = 24
+const BUILD_SIZE: u64 = 32
+const BUILD_BYTES: u64 = 40
+
+// `PipelineMake`: key, infos, runtime infos, modules, fetch shader or 0, `SerializationSupport`, VkPipelineCache; then
+// whether it is a preload, and whether it is to be built later, 4 bytes each.
+const PLM_BYTES: u64 = 64
+
+const HW_FRAGMENT: u32 = 0
+const HW_VERTEX: u32 = 1
+const HW_GEOMETRY: u32 = 2
+const HW_EXPORT: u32 = 3
+const HW_HULL: u32 = 4
+const HW_LOCAL: u32 = 5
+const HW_COMPUTE: u32 = 6
+const SW_FRAGMENT: u32 = 0
+const SW_CONTROL: u32 = 1
+const SW_EVAL: u32 = 2
+const SW_VERTEX: u32 = 3
+const SW_GEOMETRY: u32 = 4
+const SW_COMPUTE: u32 = 5
+
+// Registers, by number.
+const PLR_DEPTH_OVERRIDE: u64 = 0xa003
+const PLR_Z_INFO: u64 = 0xa010
+const PLR_STENCIL_INFO: u64 = 0xa011
+const PLR_Z_BASE: u64 = 0xa012
+const PLR_STENCIL_BASE: u64 = 0xa013
+const PLR_TARGET_MASK: u64 = 0xa08e
+const PLR_SHADER_MASK: u64 = 0xa08f
+const PLR_PS_INPUTS: u64 = 0xa191
+const PLR_PS_ENABLE: u64 = 0xa1b3
+const PLR_PS_ADDRESS: u64 = 0xa1b4
+const PLR_PS_COUNT: u64 = 0xa1b6
+const PLR_BARYCENTRIC: u64 = 0xa1b8
+const PLR_Z_EXPORT: u64 = 0xa1c4
+const PLR_COLOR_EXPORT: u64 = 0xa1c5
+const PLR_BLEND: u64 = 0xa1e0
+const PLR_COLOR_CONTROL: u64 = 0xa202
+const PLR_DEPTH_SHADER: u64 = 0xa203
+const PLR_CLIPPER: u64 = 0xa204
+const PLR_POLYGON: u64 = 0xa205
+const PLR_VS_OUTPUT: u64 = 0xa207
+const PLR_GS_MODE: u64 = 0xa290
+const PLR_GS_OUT: u64 = 0xa29b
+const PLR_ESGS_SIZE: u64 = 0xa2ab
+const PLR_GS_VERTICES: u64 = 0xa2ce
+const PLR_STAGES: u64 = 0xa2d5
+const PLR_LS_HS: u64 = 0xa2d6
+const PLR_GS_SIZE: u64 = 0xa2d7
+const PLR_TESS: u64 = 0xa2db
+const PLR_GS_INSTANCES: u64 = 0xa2e4
+const PLR_STREAM_OUT: u64 = 0xa2e5
+const PLR_SAMPLES: u64 = 0xa2f8
+/// 15 for each color buffer.
+const PLR_COLOR: u64 = 0xa318
+const PLR_PRIMITIVE: u64 = 0xc242
+/// Where the programs of the stages are, by `HwStage`.
+const PLR_PROGRAMS: [u64; 6] = [0x2c08, 0x2c48, 0x2c88, 0x2cc8, 0x2d08, 0x2d48]
+
+const STAGES_VS: u32 = 0
+const STAGES_ES_GS: u32 = 0xb0
+const STAGES_LS_HS: u32 = 0x45
+const STAGES_LS_HS_ES_GS: u32 = 0xad
+const PRIM_RECTS: u32 = 17
+const PRIM_QUADS: u32 = 19
+/// `MotionVectors::Output`
+const MOTION_TARGET: u64 = 7
+/// `Attribute::Param0`
+const ATTRIBUTE_PARAMS: u64 = 32
+/// The handle in a vk::UniqueHandle, after its deleter.
+const UNIQUE_AT: u64 = 24
+
+@inline @overflow(wrap) priv fn plr(regs: u64, r: u64) -> u32 needs { std.Unsafe } { guest.r32(regs + r * 4) }
+@inline @overflow(wrap) priv fn plc_bits(v: u32, at: u32, n: u32) -> u32 { (v >> at) & ((1u32 << n) - 1) }
+@inline priv fn plc_flag(v: bool) -> u32 { if v { 1 } else { 0 } }
+
+priv fn plc_calloc(bytes: u64) -> u64 needs { guest.Sys } {
+    let at = guest.Kernel.calloc(1, bytes)
+    if at == 0 { guest.halt("out of memory: $bytes bytes for the pipeline cache") }
+    at
+}
+/// `{:#018x}`
+priv fn hex_16(v: u64) -> str { "0x${std.text.fmt_hex_u64(v, 16)}" }
+
+// ---- maps ----
+
+// From a number to another that is not 0: the slots' address, how many there are (a power of two), how many are used.
+const PMAP_ROOM: u64 = 8
+const PMAP_USED: u64 = 16
+
+@inline @overflow(wrap) priv fn pmap_place(key: u64, room: u64) -> u64 { let h = key * 0x9e37_79b9_7f4a_7c15; (h ^ h >> 32) & (room - 1) }
+
+/// The address of the value, or 0.
+@inline @overflow(wrap) priv fn pmap_find(map: u64, key: u64) -> u64 needs { std.Unsafe } {
+    let room = guest.r64(map + PMAP_ROOM)
+    if room == 0 { return 0 }
+    let slots = guest.r64(map)
+    let i = pmap_place(key, room)
+    loop {
+        let at = slots + i * 16
+        if guest.r64(at + 8) == 0 { return 0 }
+        if guest.r64(at) == key { return at + 8 }
+        i = (i + 1) & (room - 1)
+    }
+}
+@inline priv fn pmap_get(map: u64, key: u64) -> u64 needs { std.Unsafe } { let at = pmap_find(map, key); if at == 0 { 0 } else { guest.r64(at) } }
+
+@overflow(wrap) priv fn pmap_set(map: u64, key: u64, value: u64) needs { guest.Sys } {
+    let at = pmap_find(map, key)
+    if at != 0 { guest.w64(at, value); return }
+    if (guest.r64(map + PMAP_USED) + 1) * 4 > guest.r64(map + PMAP_ROOM) * 3 {
+        let old = guest.r64(map)
+        let had = guest.r64(map + PMAP_ROOM)
+        let room = if had == 0 { 64u64 } else { had * 2 }
+        let new = plc_calloc(room * 16)
+        for i in 0..had {
+            if guest.r64(old + i * 16 + 8) != 0 { pmap_put(new, room, guest.r64(old + i * 16), guest.r64(old + i * 16 + 8)) }
+        }
+        guest.w64(map, new)
+        guest.w64(map + PMAP_ROOM, room)
+        guest.Kernel.free(old)
+    }
+    guest.w64(map + PMAP_USED, guest.r64(map + PMAP_USED) + 1)
+    pmap_put(guest.r64(map), guest.r64(map + PMAP_ROOM), key, value)
+}
+@overflow(wrap) priv fn pmap_put(slots: u64, room: u64, key: u64, value: u64) needs { std.Unsafe } {
+    let i = pmap_place(key, room)
+    while guest.r64(slots + i * 16 + 8) != 0 { i = (i + 1) & (room - 1) }
+    guest.w64(slots + i * 16, key)
+    guest.w64(slots + i * 16 + 8, value)
+}
+priv fn pmap_free(map: u64) needs { guest.Sys } {
+    guest.Kernel.free(guest.r64(map))
+    let _ = guest.Kernel.fill(map, 0, 24)
+}
+
+// ---- pipelines by key ----
+
+/// What stands for a compute pipeline that the driver could not make, and for one that is forgotten.
+const CPL_NONE: u64 = 1
+const CPL_GONE: u64 = 2
+
+@inline @overflow(wrap) priv fn key_hash(key: u64) -> u64 needs { std.Unsafe } {
+    let a: u64 = 0x9e37_79b9_7f4a_7c15
+    let b: u64 = 0xc2b2_ae3d_27d4_eb4f
+    let c: u64 = 0x1656_67b1_9e37_79f9
+    let d: u64 = 0x85eb_ca77_c2b2_ae63
+    let at = key
+    for _ in 0u64..11 {
+        a = (a ^ guest.r64(at)).rotate_left(29) * 0x9e37_79b1_85eb_ca87
+        b = (b ^ guest.r64(at + 8)).rotate_left(29) * 0x9e37_79b1_85eb_ca87
+        c = (c ^ guest.r64(at + 16)).rotate_left(29) * 0x9e37_79b1_85eb_ca87
+        d = (d ^ guest.r64(at + 24)).rotate_left(29) * 0x9e37_79b1_85eb_ca87
+        at += 32
+    }
+    let h = a ^ b.rotate_left(17) ^ c.rotate_left(31) ^ d.rotate_left(47)
+    h * 0xff51_afd7_ed55_8ccd
+}
+/// The entry of a graphics key, or 0. Two keys with one hash are in a list.
+@inline priv fn graphics_find(key: u64, hash: u64) -> u64 needs { guest.Sys } {
+    let e = pmap_get(PLC_GRAPHICS, hash)
+    while e != 0 && guest.Kernel.compare(e, key, KEY_BYTES) != 0 { e = guest.r64(e + GPL_NEXT) }
+    e
+}
+/// The entry, made if there is none. False when it is already in use.
+priv fn graphics_enter(key: u64, mut e: u64) -> bool needs { guest.Sys } {
+    let hash = key_hash(key)
+    e = graphics_find(key, hash)
+    if e == 0 {
+        e = plc_calloc(GPL_BYTES)
+        let _ = guest.Kernel.copy(e, key, KEY_BYTES)
+        guest.w64(e + GPL_NEXT, pmap_get(PLC_GRAPHICS, hash))
+        pmap_set(PLC_GRAPHICS, hash, e)
+    }
+    let new = guest.r64(e + GPL_STATE) == 0
+    guest.w64(e + GPL_STATE, 1)
+    new
+}
+/// The entry's pipeline goes away, and the key can come again.
+priv fn graphics_forget(e: u64) needs { guest.Sys, PcacheFns } {
+    pipeline_drop(guest.r64(e + GPL_PIPELINE), false)
+    guest.w64(e + GPL_PIPELINE, 0)
+    guest.w64(e + GPL_STATE, 0)
+}
+priv fn pipeline_drop(p: u64, compute: bool) needs { std.Unsafe, PcacheFns } { if p != 0 { let _ = PcacheFns.c2(plx(PLX_DROP), p, plc_flag(compute).to_u64()) } }
+
+/// Its VkPipeline; 0 when the driver could not make it.
+@inline priv fn graphics_handle(p: u64) -> u64 needs { std.Unsafe } { guest.r64(p + GRAPHICS_PIPELINE + UNIQUE_AT) }
+/// One that a draw can use now: built, and the driver made it.
+@inline priv fn usable(p: u64) -> u64 needs { std.Unsafe } { if p != 0 && guest.r8(p + GRAPHICS_BUILT) != 0 && graphics_handle(p) != 0 { p } else { 0 } }
+
+/// How long compiling takes, for BB_FRAME_STATS.
+priv fn compile_took(start: u64) needs { guest.Sys } {
+    let _ = guest.add64(plx(PLX_COMPILE_NS), clock_ns() - start)
+    let _ = guest.add32(plx(PLX_COMPILES), 1)
+}
+
+// ---- the key ----
+
+/// The key of the registers' draw, with its stages found or made. False when nothing can be drawn.
+@overflow(wrap) priv fn key_refresh(s: u64) -> bool needs { PcacheSys } {
+    let regs = guest.r64(s + PSEL_REGS)
+    let key = s + PSEL_KEY
+    let _ = guest.Kernel.fill(key, 0, KEY_BYTES)
+    let z_info = plr(regs, PLR_Z_INFO)
+    let z_format = z_info & 3
+    let depth = z_format != 0 && plr(regs, PLR_Z_BASE) != 0
+    let stencil = plr(regs, PLR_STENCIL_INFO) & 1 != 0 && plr(regs, PLR_STENCIL_BASE) != 0
+    let clipper = plr(regs, PLR_CLIPPER)
+    let polygon = plr(regs, PLR_POLYGON)
+    let stages = plr(regs, PLR_STAGES)
+    let clamps = plc_bits(plr(regs, PLR_DEPTH_OVERRIDE), 16, 1) ^ 1
+    guest.w32(key + KEY_DEPTH_BITS, (if depth { z_format } else { 0 }) | plc_flag(stencil) << KEY_STENCIL_FORMAT_BIT | clamps << KEY_DEPTH_CLAMP_ENABLE_BIT)
+    let primitive = plr(regs, PLR_PRIMITIVE)
+    // Filled, unless the front's mode counts.
+    let mode = if plc_bits(polygon, 3, 2) != 0 { plc_bits(polygon, 5, 3) } else { 2 }
+    guest.w32(key + KEY_RASTER_BITS, primitive & 31 | (mode & 3) << 5 | plc_bits(clipper, 19, 1) << 7 | plc_bits(polygon, 19, 1) << 8 | plc_flag(plc_bits(clipper, 26, 2) == 0) << 9)
+    guest.w32(key + KEY_PATCH_CONTROL_POINTS, if stages & 4 != 0 { plc_bits(plr(regs, PLR_LS_HS), 8, 6) } else { 0 })
+    let control = plr(regs, PLR_COLOR_CONTROL)
+    guest.w32(key + KEY_LOGIC_OP, plc_bits(control, 16, 8))
+    let depth_samples = if depth || stencil { 1u32 << plc_bits(z_info, 2, 2) } else { 1 }
+    guest.w8(key + KEY_DEPTH_SAMPLES, depth_samples.to_u8())
+    guest.w8(key + KEY_NUM_SAMPLES, depth_samples.to_u8())
+    guest.w32(key + KEY_CB_SHADER_MASK, plr(regs, PLR_SHADER_MASK))
+
+    let colors = plc_bits(control, 4, 3) != 0
+    let target_mask = plr(regs, PLR_TARGET_MASK)
+    // What the pixel shader has to know of each target, and how many there are.
+    let bound: u32 = 0
+    if colors {
+        for cb in 0u64..8 {
+            let c = regs + (PLR_COLOR + cb * 15) * 4
+            if (target_mask >> (cb.to_u32() * 4)) & 15 == 0 || !color_bound(c) { continue }
+            bound += 1
+            guest.w64(key + KEY_COLOR_BUFFERS + cb * 8, color_for_shader(regs, c, cb))
+        }
+    }
+    // Only draws into the G-buffer that may be animated get the attachment for motion. The ordinary variant is needed
+    // first, for the vertex shader's resources.
+    let maybe_moves = bound >= 5 && depth && guest.r64(plx(PLX_MOTION_POSITIONS)) != 0 && !color_bound(regs + (PLR_COLOR + MOTION_TARGET * 15) * 4) &&
+        plc_bits(z_info, 2, 2) == 0 && !clip_disabled(clipper, primitive) && stages == STAGES_VS
+    guest.w32(s + PSEL_MOTION, 0)
+    if !stages_refresh(s) { return false }
+    if maybe_moves && !motion_choose(s) { return false }
+
+    // Targets that the shader does not write go, and the rest is filled in.
+    let samples: u32 = 0
+    let same = true
+    let written = guest.r32(key + KEY_MRT_MASK)
+    if colors {
+        for cb in 0..guest.r32(key + KEY_NUM_COLOR_ATTACHMENTS).to_u64() {
+            let c = regs + (PLR_COLOR + cb * 15) * 4
+            let mask = (target_mask >> (cb.to_u32() * 4)) & 15
+            if mask == 0 || !color_bound(c) { continue }
+            if (written >> cb.to_u32()) & 1 == 0 { guest.w64(key + KEY_COLOR_BUFFERS + cb * 8, 0); continue }
+            let blend = plr(regs, PLR_BLEND + cb)
+            if plc_bits(blend, 30, 1) != 0 && plc_bits(guest.r32(c + 16), 16, 1) == 0 { guest.w32(key + KEY_BLEND_CONTROLS + cb * 4, blend) }
+            guest.w32(key + KEY_WRITE_MASKS + cb * 4, swizzle_mask(guest.r32(key + KEY_COLOR_BUFFERS + cb * 8 + 4), mask))
+            let before = samples
+            samples = 1u32 << plc_bits(guest.r32(c + 20), 15, 2)
+            same = same && (samples == before || before == 0)
+            guest.w8(key + KEY_COLOR_SAMPLES + cb, samples.to_u8())
+            if samples > guest.r8(key + KEY_NUM_SAMPLES).to_u32() { guest.w8(key + KEY_NUM_SAMPLES, samples.to_u8()) }
+        }
+    }
+    if guest.r32(s + PSEL_MOTION) != 0 {
+        guest.w32(key + KEY_MOTION_VECTORS, 1)
+        guest.w32(key + KEY_MRT_MASK, written | 1 << MOTION_TARGET.to_u32())
+        guest.w32(key + KEY_NUM_COLOR_ATTACHMENTS, MOTION_TARGET.to_u32() + 1)
+        guest.w32(key + KEY_COLOR_BUFFERS + MOTION_TARGET * 8, DF_32_32_32_32 | NF_FLOAT << 6)
+        guest.w32(key + KEY_COLOR_BUFFERS + MOTION_TARGET * 8 + 4, SWIZZLE_IDENTITY)
+        guest.w32(key + KEY_WRITE_MASKS + MOTION_TARGET * 4, 15)
+        guest.w8(key + KEY_COLOR_SAMPLES + MOTION_TARGET, 1)
+    }
+    // Numbers of samples that the card cannot mix all become the depth's.
+    if samples != 0 {
+        let instance = plx(PLX_INSTANCE)
+        let mixed = guest.r8(instance + INST_AMD_MIXED_ATTACHMENT_SAMPLES) != 0
+        let mixed_depth = mixed || guest.r8(instance + INST_NV_FRAMEBUFFER_MIXED_SAMPLES) != 0
+        let depth_differs = (depth || stencil) && samples != depth_samples
+        if !same && !mixed || same && depth_differs && !mixed_depth {
+            for i in 0u64..8 { guest.w8(key + KEY_COLOR_SAMPLES + i, depth_samples.to_u8()) }
+            guest.w8(key + KEY_NUM_SAMPLES, depth_samples.to_u8())
+        }
+    }
+    true
+}
+
+/// `ColorBuffer`'s `operator bool`, from its 15 registers at `c`.
+@inline priv fn color_bound(c: u64) -> bool needs { std.Unsafe } { guest.r32(c) != 0 && plc_bits(guest.r32(c + 16), 2, 5) != 0 }
+/// `Regs::IsClipDisabled`
+@inline priv fn clip_disabled(clipper: u32, primitive: u32) -> bool { plc_bits(clipper, 16, 1) != 0 || primitive == PRIM_RECTS }
+
+/// `PsColorBuffer`: what the pixel shader has to know of target `cb`, whose registers are at `c`.
+@inline @overflow(wrap) priv fn color_for_shader(regs: u64, c: u64, cb: u64) -> u64 needs { guest.Sys } {
+    let info = guest.r32(c + 16)
+    let blend = plr(regs, PLR_BLEND + cb)
+    // The card multiplies by the factors before it takes the smaller or larger; Vulkan does not. For a color with
+    // itself the shader does it.
+    let func = plc_bits(blend, 5, 3)
+    let squares = plc_bits(blend, 30, 1) != 0 && plc_bits(info, 16, 1) == 0 && (func == 2 || func == 3) && blend & 31 == 2 && plc_bits(blend, 8, 5) == 8
+    let word = color_data_format(info) & 63 | (color_number_format(info) & 15) << 6 | (color_number_conversion(info) & 7) << 10 |
+        ((plr(regs, PLR_COLOR_EXPORT) >> (cb.to_u32() * 4)) & 15) << 13 | plc_flag(squares) << 17
+    word.to_u64() | color_swizzle(info).to_u64() << 32
+}
+
+/// Whether this draw's vertices leave their positions for the next frame; then its stages are chosen once more. False
+/// when that fails.
+@overflow(wrap) priv fn motion_choose(s: u64) -> bool needs { PcacheSys } {
+    let vs = guest.r64(s + PSEL_INFOS + SW_VERTEX.to_u64() * 8)
+    // BB_OBJECT_MOTION_ALL=1 takes them all, to compare by eye.
+    let moves = plc_set(SET_ALL_MOTION)
+    if vs != 0 && !moves {
+        // Shaders with a bone palette (motion_history.blood). Small skeletons (weapons, props) also include pieces of
+        // the world that do not move: the rasterizer gives those a history only while their constants change.
+        let flat = guest.r64(vs + SHADER_FLATTENED_UD_BUF)
+        let sharp = guest.r64(s + PSEL_SHARPS)
+        for i in 0..guest.r64(vs + PIPE_COUNT_BUFFERS) {
+            let res = vs + SHADER_BUFFERS + i * BUFFER_RES_BYTES
+            if guest.r8(res + BUFFER_RES_BUFFER_TYPE) != 0 { continue }
+            buffer_sharp(res, flat, guest.r64(vs + SHADER_PGM_BASE), sharp)
+            if guest.r32(sharp + 12) >> 30 == 0 && plc_bits(guest.r32(sharp + 4), 16, 14) == 16 && motion_buffer_role(sharp_size(sharp)) != BUFFER_OTHER { moves = true; break }
+        }
+    }
+    let in_storage = moves && guest.r8(plx(PLX_MOTION_STORAGE)) != 0
+    let no_room = false
+    if in_storage {
+        no_room = vs == 0 || guest.r64(s + PSEL_INFOS) == 0 || !motion_varyings_free(vs, s + PSEL_RUNTIMES)
+        if no_room { moves = false }
+    }
+    guest.w32(s + PSEL_MOTION, plc_flag(moves))
+    if moves && !stages_refresh(s) { return false }
+    if in_storage && guest.r8(plx(PLX_STATS)) != 0 { let _ = guest.add64(if no_room { PLC_MOTION_FALLBACK } else { PLC_MOTION_SELECTED }, 1) }
+    if plc_set(SET_MOTION_LOG) && vs != 0 { motion_log(s, vs, no_room) }
+    true
+}
+/// `SsboVaryingsAvailable`: the places from 24 on, between vertex and pixel shader, are free. `fs` is the pixel
+/// shader's runtime info.
+@overflow(wrap) priv fn motion_varyings_free(vs: u64, fs: u64) -> bool needs { std.Unsafe } {
+    let stores = vs + SHADER_STORES_FLAGS
+    let shift = if guest.r8(plx(PLX_PROFILE) + PROFILE_NEEDS_CLIP_DISTANCE_EMULATION) != 0 && guest.r8(stores + PIPE_ATTRIBUTE_CLIP_DISTANCE) != 0 { 1u64 } else { 0 }
+    for i in 24 - shift..32u64 { if guest.r8(stores + ATTRIBUTE_PARAMS + i) != 0 { return false } }
+    let clip = guest.r8(fs + RUNTIME_INFO_HW_FS_CLIP_DISTANCE_EMULATION).to_u32()
+    let n = guest.r32(fs + RUNTIME_INFO_HW_FS_NUM_INPUTS)
+    if n > 32 || n < clip { return false }
+    for i in 0..(n - clip).to_u64() {
+        let input = guest.r32(fs + RUNTIME_INFO_HW_FS_INPUTS + i * 4)
+        let by_default = plc_bits(input, 8, 8) != 0 && plc_bits(input, 16, 8) == 0
+        if !by_default && (input & 0xff) + clip >= 24 { return false }
+    }
+    true
+}
+
+/// BB_MOTION_SELECT_LOG=1: each vertex shader of the G-buffer once, with its buffers' sizes and what was chosen, to
+/// find animated models that the rule leaves out.
+@cold @overflow(wrap) priv fn motion_log(s: u64, vs: u64, no_room: bool) needs { PcacheSys } {
+    let sizes = ""
+    let sharp = guest.r64(s + PSEL_SHARPS)
+    for i in 0..guest.r64(vs + PIPE_COUNT_BUFFERS) {
+        let res = vs + SHADER_BUFFERS + i * BUFFER_RES_BYTES
+        if guest.r8(res + BUFFER_RES_BUFFER_TYPE) != 0 { continue }
+        buffer_sharp(res, guest.r64(vs + SHADER_FLATTENED_UD_BUF), guest.r64(vs + SHADER_PGM_BASE), sharp)
+        sizes = "$sizes ${sharp_size(sharp)}/${plc_bits(guest.r32(sharp + 4), 16, 14)}"
+    }
+    let moves = guest.r32(s + PSEL_MOTION) != 0
+    let h = guest.r64(vs + SHADER_PGM_HASH)
+    for c in std.bytes.of_str(sizes) { h = (h ^ c.to_u64()) * 0x100_0000_01b3 }
+    h = h ^ plc_flag(moves).to_u64() << 63 ^ plc_flag(no_room).to_u64() << 62
+    guest.Kernel.lock(PLC_LOGGED_LOCK)
+    let new = pmap_get(PLC_LOGGED, h) == 0
+    if new { pmap_set(PLC_LOGGED, h, 1) }
+    guest.Kernel.unlock(PLC_LOGGED_LOCK)
+    if !new { return }
+    let why = if no_room { " (SSBO varying location reserved/unavailable)" } else { "" }
+    guest.say("Motion select: vs ${std.text.fmt_hex_u64(guest.r64(vs + SHADER_PGM_HASH), 16)} ${if moves { "ON " } else { "off" }}$why, buffers (size/stride):$sizes")
+}
+
+// ---- pipelines ----
+
+/// The pipeline of a prepared draw whose registers and stages are still the draw's, else 0.
+@overflow(wrap) priv fn prepared_try(p: u64) -> u64 needs { PcacheSys } {
+    let cp = plx(PLX_LIVERPOOL)
+    if guest.load32(p + PREPARED_STATE) != DRAW_READY || guest.r64(p + PREPARED_REG_CHECKSUM) != guest.r64(cp + CP_GFX_REG_CHECKSUM) { return 0 }
+    // The registers are the same. The programs must be too, and the words their descriptors come from: all that a
+    // choice reads of the game's memory but the vertex buffers' descriptors.
+    for i in 0..guest.r32(p + PREPARED_NUM_STAGES).to_u64() {
+        let stage = p + PREPARED_STAGES + i * PREP_STAGE_BYTES
+        let program = cp + CP_REGS + PLR_PROGRAMS[guest.r32(stage + PREP_STAGE_HW_STAGE).to_u64()] * 4
+        let code = program_code(program)
+        if code == 0 || guest.r64(program_binary(code) + BINARY_HASH) != guest.r64(stage + PREP_STAGE_HASH) { return 0 }
+        let info = guest.r64(stage + PREP_STAGE_PROGRAM)
+        info_point(info, code, program + 16)
+        flat_refresh(info)
+        let bytes = guest.r32(stage + PREP_STAGE_FLAT_SIZE).to_u64() * 4
+        if code != guest.r64(stage + PREP_STAGE_PGM_BASE) || vector_bytes(info + SHADER_FLATTENED_UD_BUF) != bytes ||
+            guest.Kernel.compare(guest.r64(info + SHADER_FLATTENED_UD_BUF), guest.r64(stage + PREP_STAGE_FLAT), bytes) != 0 { return 0 }
+    }
+    let e = graphics_find(p + PREPARED_KEY, key_hash(p + PREPARED_KEY))
+    if e == 0 { return 0 }
+    let pipeline = usable(guest.r64(e + GPL_PIPELINE))
+    if pipeline == 0 { return 0 }
+    // The table with the vertex buffers' descriptors is the game's memory: a worker that read it before the game wrote
+    // it anew chose the shader from old ones. It is read once more when the draw is recorded, after the writes queued
+    // before it.
+    let vertex = p + PREPARED_VERTEX
+    let fetch = pipeline + GRAPHICS_FETCH_SHADER
+    // The optional's flag is behind it.
+    if guest.r8(vertex + PREP_INPUTS_VALID) != 0 && guest.r8(fetch + FETCH_SHADER_BYTES) != 0 {
+        let first = guest.r64(fetch + FETCH_SHADER_ATTRIBUTES)
+        let n = (guest.r64(fetch + FETCH_SHADER_ATTRIBUTES + 8) - first) / FETCH_BYTES
+        if n == guest.r32(vertex + PREP_INPUTS_COUNT).to_u64() && n <= ATTRIBUTES_MOST {
+            let now = guest.r64(guest.r64(PLC_SEL) + PSEL_SHARPS)
+            let info = guest.r64(pipeline + GRAPHICS_STAGES + SW_VERTEX.to_u64() * 8)
+            let _ = attribute_sharps(first, n, guest.r64(info + SHADER_USER_DATA), now)
+            if guest.Kernel.compare(now, guest.r64(vertex + PREP_INPUTS_BUFFERS), n * 16) != 0 { pcache_note_stale(); return 0 }
+        }
+    }
+    pipeline
+}
+
+/// `NoteStaleVertexInputs`: one more prepared draw whose descriptors were old; says how many at most every 5 s.
+@overflow(wrap) pub fn pcache_note_stale() needs { guest.Sys } {
+    let count = guest.add64(PLC_STALE, 1) + 1
+    let now = clock_ns() / 1_000_000
+    let last = guest.load64(PLC_STALE_SAID)
+    if last != 0 && now - last < 5000 || guest.cas64(PLC_STALE_SAID, last, now) != last { return }
+    guest.say("Vertex inputs: $count prepared draws in all had stale V#s and read them again")
+}
+
+/// The pipeline of the registers' draw: a `GraphicsPipeline`, or 0 when the draw is to be skipped. `prepared` is what a
+/// worker found for it, or 0; the registers are where an indirect draw puts its first vertex and instance.
+pub fn pcache_graphics(prepared: u64, vertex_sgpr: u32, instance_sgpr: u32) -> u64 needs { PcacheSys } {
+    let used = plx(PLX_USED)
+    guest.w64(used, 0)
+    if guest.r64(PLC_BUILDS) != guest.r64(PLC_BUILDS + 8) && guest.load32(PLC_DONE) != guest.r32(PLC_SEEN) { builds_finish() }
+    if prepared != 0 {
+        let p = prepared_try(prepared)
+        if p != 0 { guest.w64(used, prepared); return p }
+    }
+    let s = guest.r64(PLC_SEL)
+    guest.w32(s + PSEL_VERTEX_SGPR, vertex_sgpr & 0xffff)
+    guest.w32(s + PSEL_INSTANCE_SGPR, instance_sgpr)
+    if !key_refresh(s) { return 0 }
+    let e = graphics_find(s + PSEL_KEY, key_hash(s + PSEL_KEY))
+    if e != 0 && guest.r64(e + GPL_STATE) != 0 { return usable(guest.r64(e + GPL_PIPELINE)) }
+    graphics_make(s)
+}
+
+/// The first draw with its key.
+@cold priv fn graphics_make(s: u64) -> u64 needs { PcacheSys } {
+    let e: u64 = 0
+    let _ = graphics_enter(s + PSEL_KEY, mut e)
+    let name = PcacheFns.c2(plx(PLX_HASH), s + PSEL_KEY, KEY_BYTES)
+    if log_on(LOG_INFO) { log(LOG_INFO, "Render.Vulkan", "vk_pipeline_cache.cpp:700 GetGraphicsPipeline", "Compiling graphics pipeline 0x${std.text.fmt_hex_u64(name, 1)}") }
+    let start = clock_ns()
+    let sdata = plc_calloc(SDATA_BYTES)
+    let later = plc_set(SET_ASYNC)
+    let p = pipeline_make([s + PSEL_KEY, s + PSEL_INFOS, s + PSEL_RUNTIMES, s + PSEL_MODULES, guest.r64(s + PSEL_FETCH), sdata, guest.r64(PLC_DRIVER_CACHE), plc_flag(later).to_u64() << 32], false)
+    guest.w64(e + GPL_PIPELINE, p)
+    // The file, while everything it is made of is at hand.
+    let bytes: u64 = 0
+    let data = key_record(s + PSEL_KEY, sdata, mut bytes)
+    sdata_free(sdata)
+    if later {
+        let b = vector_push(PLC_BUILDS, BUILD_BYTES)
+        guest.w64(b + BUILD_ENTRY, e)
+        guest.w64(b + BUILD_PIPELINE, p)
+        guest.w64(b + BUILD_HASH, name)
+        guest.w64(b + BUILD_DATA, data)
+        guest.w64(b + BUILD_SIZE, bytes)
+        build_submit(p)
+        compile_took(start)
+        return 0
+    }
+    if graphics_handle(p) == 0 {
+        // The driver could not make it. The empty entry keeps the key from being tried again on every draw; it is not
+        // saved, so that the next start does not load it.
+        pipeline_drop(p, false)
+        guest.w64(e + GPL_PIPELINE, 0)
+    } else {
+        let _ = cache_save(BLOB_KEY, "g_${hex_16(name)}", data, bytes)
+        let _ = guest.add32(PLC_CHANGES, 1)
+    }
+    guest.Kernel.free(data)
+    compile_took(start)
+    guest.r64(e + GPL_PIPELINE)
+}
+priv fn pipeline_make(make: [u64; 8], compute: bool) -> u64 needs { guest.Sys, PcacheFns } {
+    let at = plc_calloc(PLM_BYTES)
+    for i in 0u64..8 { guest.w64(at + i * 8, make[i]) }
+    let p = PcacheFns.c2(plx(if compute { PLX_MAKE_COMPUTE } else { PLX_MAKE_GRAPHICS }), plx(PLX_OWNER), at)
+    guest.Kernel.free(at)
+    p
+}
+/// Frees a `SerializationSupport`, with what C++ put into it.
+priv fn sdata_free(sdata: u64) needs { guest.Sys } {
+    for v in [SDATA_TCS, SDATA_TES, SDATA_FRAGMENT] { guest.Kernel.free(guest.r64(sdata + v)) }
+    guest.Kernel.free(sdata)
+}
+
+/// The pipeline of the registers' dispatch: a `ComputePipeline`, or 0.
+pub fn pcache_compute() -> u64 needs { PcacheSys } {
+    let s = guest.r64(PLC_SEL)
+    let cp = plx(PLX_LIVERPOOL)
+    let program = queue_program(cp, guest.r32(cp + CP_CURR_QID).to_u64())
+    guest.w64(s + PSEL_BINDING, 0)
+    guest.w32(s + PSEL_BINDING + 8, 0)
+    let found = program_find(s, HW_COMPUTE, SW_COMPUTE, program, program_code(program + COMPUTE_CODE), program + COMPUTE_USER)
+    guest.w64(s + PSEL_INFOS, found.info)
+    guest.w64(s + PSEL_MODULES, found.module)
+    // Its shader could not be translated.
+    if found.module == 0 { return 0 }
+    let known = pmap_get(PLC_COMPUTES, found.hash)
+    if known > CPL_GONE { return known }
+    if known == CPL_NONE { return 0 }
+    compute_make(s, found.hash)
+}
+// Where in a dispatch's registers its program is, the settings, and the user data.
+const COMPUTE_CODE: u64 = 48
+const COMPUTE_SETTINGS: u64 = 72
+const COMPUTE_USER: u64 = 256
+
+@inline priv fn compute_handle(p: u64) -> u64 needs { std.Unsafe } { guest.r64(p + COMPUTE_PIPELINE + UNIQUE_AT) }
+
+@cold priv fn compute_make(s: u64, key: u64) -> u64 needs { PcacheSys } {
+    if log_on(LOG_INFO) { log(LOG_INFO, "Render.Vulkan", "vk_pipeline_cache.cpp:749 GetComputePipeline", "Compiling compute pipeline 0x${std.text.fmt_hex_u64(key, 1)}") }
+    let start = clock_ns()
+    let at = plc_calloc(8)
+    guest.w64(at, key)
+    let p = pipeline_make([at, s + PSEL_INFOS, 0, s + PSEL_MODULES, 0, 0, guest.r64(PLC_DRIVER_CACHE), 0], true)
+    guest.Kernel.free(at)
+    if compute_handle(p) == 0 {
+        pipeline_drop(p, true)
+        pmap_set(PLC_COMPUTES, key, CPL_NONE)
+        compile_took(start)
+        return 0
+    }
+    pmap_set(PLC_COMPUTES, key, p)
+    compute_save(key)
+    let _ = guest.add32(PLC_CHANGES, 1)
+    compile_took(start)
+    p
+}
+
+// ---- pipelines built in the background ----
+
+/// What the threads have ended is registered: a good one is saved, one the driver could not make is emptied, as in
+/// `graphics_make`.
+priv fn builds_finish() needs { PcacheSys } {
+    guest.w32(PLC_SEEN, guest.load32(PLC_DONE))
+    let b = guest.r64(PLC_BUILDS)
+    while b < guest.r64(PLC_BUILDS + 8) {
+        let p = guest.r64(b + BUILD_PIPELINE)
+        if guest.r8(p + GRAPHICS_BUILT) == 0 { b += BUILD_BYTES; continue }
+        if graphics_handle(p) != 0 {
+            let _ = cache_save(BLOB_KEY, "g_${hex_16(guest.r64(b + BUILD_HASH))}", guest.r64(b + BUILD_DATA), guest.r64(b + BUILD_SIZE))
+            let _ = guest.add32(PLC_CHANGES, 1)
+        } else {
+            pipeline_drop(p, false)
+            guest.w64(guest.r64(b + BUILD_ENTRY) + GPL_PIPELINE, 0)
+        }
+        guest.Kernel.free(guest.r64(b + BUILD_DATA))
+        vector_remove(PLC_BUILDS, b, BUILD_BYTES)
+    }
+}
+
+/// `hardware_concurrency`
+priv fn cpu_count() -> u32 needs { PcacheFns } {
+    let info: [u64; 6] = [0; 6]
+    PcacheFns.system(mut info)
+    // dwNumberOfProcessors, at 32.
+    (info[4] & 0xffff_ffff).to_u32()
+}
+
+priv fn build_submit(p: u64) needs { PcacheSys } {
+    if guest.r64(PLC_THREADS) == 0 {
+        // A few processors: the game's own threads and the command thread keep the rest.
+        let n = std.num.clamp(cpu_count() / 4, 1, 4)
+        guest.w64(PLC_THREADS, n.to_u64())
+        for i in 0..n.to_u64() { guest.w64(PLC_HANDLES + i * 8, FilesWin.thread(0, 0, PcacheFns.build_thread(), 0, 0, 0)) }
+        guest.say("Pipelines: built in the background on $n threads")
+    }
+    guest.Kernel.lock(PLC_QUEUE_LOCK)
+    let at = vector_push(PLC_QUEUE, 8)
+    guest.w64(at, p)
+    guest.Kernel.unlock(PLC_QUEUE_LOCK)
+    guest.Kernel.wake(PLC_QUEUE_WORK)
+}
+
+@inline priv fn queue_empty() -> bool needs { std.Unsafe } { guest.r64(PLC_QUEUE) + guest.r64(PLC_QUEUE_AT) == guest.r64(PLC_QUEUE + 8) }
+
+priv fn build_run() needs { PcacheSys } {
+    thread_name("bbport:PipelineBuild")
+    loop {
+        guest.Kernel.lock(PLC_QUEUE_LOCK)
+        while guest.r64(PLC_STOP) == 0 && queue_empty() { let _ = guest.Kernel.sleep_on(PLC_QUEUE_WORK, PLC_QUEUE_LOCK, 0xffff_ffff, 0) }
+        if guest.r64(PLC_STOP) != 0 { guest.Kernel.unlock(PLC_QUEUE_LOCK); return }
+        let p = guest.r64(guest.r64(PLC_QUEUE) + guest.r64(PLC_QUEUE_AT))
+        guest.w64(PLC_QUEUE_AT, guest.r64(PLC_QUEUE_AT) + 8)
+        if queue_empty() {
+            vector_clear(PLC_QUEUE)
+            guest.w64(PLC_QUEUE_AT, 0)
+        }
+        guest.Kernel.unlock(PLC_QUEUE_LOCK)
+        let _ = PcacheFns.c1(plx(PLX_BUILD_LATER), p)
+        // BB_ASYNC_DELAY_MS: each is ready that much later, so that its draws are skipped for longer.
+        let delay = guest.r64(PLC_DELAY)
+        if delay != 0 { guest.Kernel.sleep(delay.to_u32()) }
+        let _ = guest.add32(PLC_DONE, 1)
+    }
+}
+
+// ---- start and end ----
+
+priv fn selection_new(regs: u64, worker: bool) -> u64 needs { guest.Sys } {
+    let s = plc_calloc(PSEL_BYTES)
+    guest.w64(s + PSEL_REGS, regs)
+    guest.w32(s + PSEL_WORKER, plc_flag(worker))
+    guest.w64(s + PSEL_SPEC, plc_calloc(SPEC_MOST))
+    guest.w64(s + PSEL_SHARPS, plc_calloc(SHARPS_MOST))
+    guest.w64(s + PSEL_CODE, plc_calloc(FETCH_CODE_MOST))
+    s
+}
+priv fn selection_free(s: u64) needs { guest.Sys } {
+    let slots = guest.r64(s + PSEL_COPIES)
+    for i in 0..guest.r64(s + PSEL_COPIES + PMAP_ROOM) {
+        let info = guest.r64(slots + i * 16 + 8)
+        if info == 0 { continue }
+        guest.Kernel.free(guest.r64(info + SHADER_FLATTENED_UD_BUF))
+        guest.Kernel.free(info)
+    }
+    pmap_free(s + PSEL_COPIES)
+    parses_clear(s)
+    for at in [PSEL_SPEC, PSEL_SHARPS, PSEL_CODE] { guest.Kernel.free(guest.r64(s + at)) }
+    guest.Kernel.free(s)
+}
+
+priv fn env_is(name: str, first: u8) -> bool needs { guest.Sys } {
+    let .Some(v) = guest.env(name) else { return false }
+    let b = std.bytes.of_str(v)
+    b.len() != 0 && b[0] == first
+}
+
+/// The constructor. `world` is copied.
+pub fn pcache_open(world: u64) needs { PcacheSys } {
+    let _ = guest.Kernel.fill(PLC, 0, 0x400)
+    for i in 0..PLX_ALL { guest.w64(PLC_WORLD + i * 8, guest.r64(world + i * 8)) }
+    let set: u64 = 0
+    // A new cache's first walk had frames of 41 to 236 ms where each new pipeline was waited for, 10 to 23 ms with them
+    // built in the background. BB_ASYNC_PIPELINES=0: each is waited for, exact.
+    if !env_is("BB_ASYNC_PIPELINES", '0') { set |= SET_ASYNC }
+    if env_is("BB_OBJECT_MOTION_ALL", '1') { set |= SET_ALL_MOTION }
+    if env_is("BB_MOTION_SELECT_LOG", '1') { set |= SET_MOTION_LOG }
+    guest.w64(PLC_SETTINGS, set)
+    if guest.env("BB_ASYNC_DELAY_MS") is .Some(v) { guest.w64(PLC_DELAY, std.num.clamp(copy_atoi(v), 0, 1_000_000).to_u64()) }
+    guest.w64(PLC_SEL, selection_new(plx(PLX_LIVERPOOL) + CP_REGS, false))
+    walkers_open()
+    profile_make()
+    // The driver's cache before the preload, which builds its pipelines through it.
+    if plx_flag(WORLD_FILES) { let _ = PcacheFns.c1(plx(PLX_OPEN_FILES), 0) }
+    driver_cache_open()
+    if plx_flag(WORLD_FILES) { warm_up() }
+}
+
+/// The destructor.
+pub fn pcache_close() needs { PcacheSys } {
+    let n = guest.r64(PLC_THREADS)
+    if n != 0 {
+        // Waits for builds under way; what is only queued stays unbuilt.
+        guest.Kernel.lock(PLC_QUEUE_LOCK)
+        guest.w64(PLC_STOP, 1)
+        guest.Kernel.unlock(PLC_QUEUE_LOCK)
+        guest.Kernel.wake_all(PLC_QUEUE_WORK)
+        for i in 0..n {
+            let _ = guest.Kernel.wait(guest.r64(PLC_HANDLES + i * 8), 0xffff_ffff)
+            let _ = guest.Kernel.close(guest.r64(PLC_HANDLES + i * 8))
+        }
+    }
+    let b = guest.r64(PLC_BUILDS)
+    while b < guest.r64(PLC_BUILDS + 8) { guest.Kernel.free(guest.r64(b + BUILD_DATA)); b += BUILD_BYTES }
+    vector_free(PLC_BUILDS)
+    vector_free(PLC_QUEUE)
+    driver_cache_close()
+    deferred_free()
+    let slots = guest.r64(PLC_GRAPHICS)
+    for i in 0..guest.r64(PLC_GRAPHICS + PMAP_ROOM) {
+        let e = guest.r64(slots + i * 16 + 8)
+        while e != 0 {
+            let next = guest.r64(e + GPL_NEXT)
+            pipeline_drop(guest.r64(e + GPL_PIPELINE), false)
+            guest.Kernel.free(e)
+            e = next
+        }
+    }
+    pmap_free(PLC_GRAPHICS)
+    slots = guest.r64(PLC_COMPUTES)
+    for i in 0..guest.r64(PLC_COMPUTES + PMAP_ROOM) {
+        let p = guest.r64(slots + i * 16 + 8)
+        if p > CPL_GONE { pipeline_drop(p, true) }
+    }
+    pmap_free(PLC_COMPUTES)
+    slots = guest.r64(PLC_PROGRAMS)
+    for i in 0..guest.r64(PLC_PROGRAMS + PMAP_ROOM) {
+        let g = guest.r64(slots + i * 16 + 8)
+        if g != 0 { program_free(g) }
+    }
+    pmap_free(PLC_PROGRAMS)
+    pmap_free(PLC_LOGGED)
+    selection_free(guest.r64(PLC_SEL))
+    if guest.r64(PLC_DRIVER_CACHE) != 0 { vk.destroy_pipeline_cache(plc_device(), guest.r64(PLC_DRIVER_CACHE), 0) }
+    let _ = guest.Kernel.fill(PLC, 0, 0x400)
+}
+@inline priv fn plc_device() -> u64 needs { std.Unsafe } { guest.r64(plx(PLX_INSTANCE) + INST_DEVICE + 16) }
+
+/// `PrepareGraphicsPipeline`, for a worker of the draw preparation: chooses for its registers, and makes nothing. How
+/// many stages there are, or more than 6 when something is not there yet. `s` is what `pcache_worker` gave.
+@overflow(wrap) pub fn pcache_prepare(s: u64) -> u64 needs { PcacheSys } {
+    // Tessellation reads constants from memory to choose: not ahead of the command thread.
+    if plr(guest.r64(s + PSEL_REGS), PLR_STAGES) & 4 != 0 { return std.u64.MAX }
+    guest.w32(s + PSEL_FAILED, 0)
+    guest.w32(s + PSEL_COUNT, 0)
+    if !key_refresh(s) || guest.r32(s + PSEL_FAILED) != 0 { return std.u64.MAX }
+    guest.w64(s + HAND_KEY, s + PSEL_KEY)
+    guest.w64(s + HAND_STAGES, s + PSEL_FOUND)
+    let n = guest.r32(s + PSEL_COUNT).to_u64()
+    for i in 0..n { guest.w64(s + HAND_INFOS + i * 8, guest.r64(s + PSEL_FOUND + i * PREP_FOUND_BYTES + PREP_FOUND_FLAT) - SHADER_FLATTENED_UD_BUF) }
+    let fetch = guest.r64(s + PSEL_FETCH)
+    guest.w64(s + HAND_VERTEX, if fetch == 0 { 0 } else { guest.r64(s + PSEL_INFOS + SW_VERTEX.to_u64() * 8) })
+    if fetch != 0 {
+        guest.w64(s + HAND_ATTRIBUTES, fetch + FETB_ATTRIBUTES)
+        guest.w64(s + HAND_ATTRIBUTES_END, fetch + FETB_ATTRIBUTES + guest.r64(fetch + FETB_COUNT) * FETCH_BYTES)
+    }
+    n
+}
+
+/// Every frame: says how often motion was chosen, every 600 frames with BB_FRAME_STATS. The workers' choices count too.
+pub fn pcache_note_frame() needs { guest.Sys } {
+    if guest.r8(plx(PLX_STATS)) == 0 || guest.r8(plx(PLX_MOTION_STORAGE)) == 0 { return }
+    let n = guest.r64(PLC_MOTION_FRAMES) + 1
+    guest.w64(PLC_MOTION_FRAMES, n)
+    if n % 600 != 0 { return }
+    let selected = guest.swap64(PLC_MOTION_SELECTED, 0)
+    guest.say("Object motion SSBO: $selected selected, ${guest.swap64(PLC_MOTION_FALLBACK, 0)} varying fallbacks (selection attempts, 600 frames)")
+}
+
+// ---- for C++ (host/ported_gpu/vk_pipeline_cache.cpp) ----
+
+@target(os: "windows")
+@c_fn("bb_gpu_pcache_build_thread")
+pub fn pcache_build_thread(_arg: u64) -> u32 {
+    provide { std.Unsafe } { provide { vk.Os, FilesWin, PcacheFns, shader.GuestMemory, CacheFns, PipelinesC } { build_run() } }
+    0
+}
+@target(os: "windows")
+@c_fn("bb_gpu_pcache_open")
+pub fn pcache_open_c(world: u64) { provide { std.Unsafe } { provide { vk.Os, FilesWin, PcacheFns, shader.GuestMemory, CacheFns, PipelinesC } { pcache_open(world) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_pcache_close")
+pub fn pcache_close_c() { provide { std.Unsafe } { provide { vk.Os, FilesWin, PcacheFns, shader.GuestMemory, CacheFns, PipelinesC } { pcache_close() } } }
+@target(os: "windows")
+@c_fn("bb_gpu_pcache_graphics")
+pub fn pcache_graphics_c(prepared: u64, vertex_sgpr: u32, instance_sgpr: u32) -> u64 {
+    provide { std.Unsafe } { provide { vk.Os, FilesWin, PcacheFns, shader.GuestMemory, CacheFns, PipelinesC } { pcache_graphics(prepared, vertex_sgpr, instance_sgpr) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_pcache_compute")
+pub fn pcache_compute_c() -> u64 {
+    provide { std.Unsafe } { provide { vk.Os, FilesWin, PcacheFns, shader.GuestMemory, CacheFns, PipelinesC } { pcache_compute() } }
+}
+/// A worker's selection for the registers at `regs`, or with `old` the end of one.
+@target(os: "windows")
+@c_fn("bb_gpu_pcache_worker")
+pub fn pcache_worker_c(regs: u64, old: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } { if old != 0 { selection_free(old); 0 } else { selection_new(regs, true) } } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_pcache_prepare")
+pub fn pcache_prepare_c(s: u64) -> u64 {
+    provide { std.Unsafe } { provide { vk.Os, FilesWin, PcacheFns, shader.GuestMemory, CacheFns, PipelinesC } { pcache_prepare(s) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_pcache_note_frame")
+pub fn pcache_note_frame_c() { provide { std.Unsafe } { provide { guest.Os } { pcache_note_frame() } } }
+@target(os: "windows")
+@c_fn("bb_gpu_pcache_note_stale")
+pub fn pcache_note_stale_c() { provide { std.Unsafe } { provide { guest.Os } { pcache_note_stale() } } }
+@target(os: "windows")
+@c_fn("bb_gpu_pcache_warm_up_motion")
+pub fn pcache_warm_up_motion_c() { provide { std.Unsafe } { provide { vk.Os, FilesWin, PcacheFns, shader.GuestMemory, CacheFns, PipelinesC } { warm_up_motion() } } }
+
+@target(os: "windows")
+pub shareable extern service PcacheOwn {
+    @c_symbol("bb_gpu_pcache_open") fn open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_pcache_close") fn close() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_pcache_graphics") fn graphics() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_pcache_compute") fn compute() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_pcache_worker") fn worker() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_pcache_prepare") fn prepare() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_pcache_note_frame") fn note_frame() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_pcache_note_stale") fn note_stale() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_pcache_warm_up_motion") fn warm_up_motion() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_pcache_auxiliary") fn auxiliary() -> std.ffi.CFn<u64>;
+}
+
+pub fn pcache_ports() -> Vec<guest.Port> needs { PcacheOwn } {
+    [
+        guest.Port { name: "gpu_pcache_open", at: PcacheOwn.open().raw() }
+        guest.Port { name: "gpu_pcache_close", at: PcacheOwn.close().raw() }
+        guest.Port { name: "gpu_pcache_graphics", at: PcacheOwn.graphics().raw() }
+        guest.Port { name: "gpu_pcache_compute", at: PcacheOwn.compute().raw() }
+        guest.Port { name: "gpu_pcache_worker", at: PcacheOwn.worker().raw() }
+        guest.Port { name: "gpu_pcache_prepare", at: PcacheOwn.prepare().raw() }
+        guest.Port { name: "gpu_pcache_note_frame", at: PcacheOwn.note_frame().raw() }
+        guest.Port { name: "gpu_pcache_note_stale", at: PcacheOwn.note_stale().raw() }
+        guest.Port { name: "gpu_pcache_warm_up_motion", at: PcacheOwn.warm_up_motion().raw() }
+        guest.Port { name: "gpu_pcache_auxiliary", at: PcacheOwn.auxiliary().raw() }
+    ]
+}
