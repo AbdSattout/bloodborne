@@ -1,7 +1,5 @@
-// The doors for net_tests/transport.blood into the sockets between players, with the signatures of Blood's own. They only
-// use the classes, so they also fit a bbhost.dll, where Blood is behind those: net_tests/transport.blood says how.
+// The doors for net_tests/transport.blood into the sockets between players, with the signatures of Blood's own.
 #include "ref.h"
-#include "core/net/guest_net.h"
 #include "core/net/p2p_transport.h"
 using namespace Core::Net::P2P;
 struct Box { std::shared_ptr<DatagramSocket> d; std::shared_ptr<StreamSocket> s; };
@@ -73,25 +71,4 @@ REF u32 ref_transport_peer(Box *b, u32 stream, From *from) {
     const bool there = stream ? b->s->GetPeer(&e, &port) : b->d->GetPeer(&e, &port);
     *from = {Player(e), port};
     return there;
-}
-
-// The functions with ids above them.
-REF u64 ref_transport_guest(u32 what, s32 id, void *at, u64 n, From *with) {
-    using namespace Core::Net;
-    const auto pack = [](NetResult r) { return u32(r.value) | u64(u32(r.error)) << 32; };
-    Endpoint e = with ? Of(with->player) : Endpoint{};
-    u16 port = with ? u16(with->port) : 0;
-    u64 r;
-    switch (what) {
-    case 0: return pack(P2PSocketCreate(AF_INET, n != 0));
-    case 1: return pack(P2PSocketBind(id, u16(n)));
-    case 2: return pack(SocketListen(id, s32(n)));
-    case 3: return pack(P2PSocketConnect(id, e, port));
-    case 4: r = pack(P2PSocketAccept(id, &e, &port)); break;
-    case 5: return pack(P2PSocketSendTo(id, at, n, false, &e, port, {}));
-    case 6: r = pack(P2PSocketRecvFrom(id, at, n, false, false, &e, &port)); break;
-    default: return pack(SocketClose(id));
-    }
-    *with = {Player(e), port};
-    return r;
 }

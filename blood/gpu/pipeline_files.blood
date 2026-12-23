@@ -1,0 +1,630 @@
+/// The pipelines and shaders in the cache's folder: how each is written, and how they are all made again at the start, so that
+/// the game does not stop for them. From renderer_vulkan/vk_pipeline_serialization.cpp, whose files they are, byte for byte.
+///
+/// A key's record (`c_…` or `g_…`) says what a pipeline is made of, by its shaders' numbers. Each of these has a record with
+/// its specialization and what the recompiler found out (`info`), and a file of SPIR-V. A damaged record, or one of another
+/// version, is left out: its pipeline is made again when the game wants it.
+namespace gpu
+
+// Raise one of these when what is written there changes. They only go up, as other builds may use the same folder.
+const FILE_SPIRV_VERSION: u32 = 16
+const FILE_SHADER_VERSION: u32 = 10
+const FILE_KEY_VERSION: u32 = 9
+
+const PLF: u64 = PLC + 0x200
+/// Pipelines to build at the start: a vector of PLJ_…, and the next that a thread takes.
+const PLF_JOBS: u64 = PLF
+const PLF_NEXT: u64 = PLF + 24
+/// Records of pipelines with motion, which wait for the buffers of `warm_up_motion`: a vector of an address and a size.
+const PLF_WAITING: u64 = PLF + 32
+/// The start's files were read, and those records may follow.
+const PLF_OPEN: u64 = PLF + 56
+
+// A pipeline to build.
+const PLJ_KEY: u64 = 0
+const PLJ_INFOS: u64 = 352
+const PLJ_MODULES: u64 = 400
+const PLJ_RUNTIMES: u64 = 448
+const PLJ_SDATA: u64 = 2128
+/// A copy of its fetch shader, or 0.
+const PLJ_FETCH: u64 = 3424
+/// A graphics pipeline's entry; 0 for a compute pipeline, whose key is at PLJ_KEY.
+const PLJ_ENTRY: u64 = 3432
+const PLJ_MADE: u64 = 3440
+const PLJ_BYTES: u64 = 3448
+
+// ---- records ----
+
+/// A record that is written or read. `Archive` of common/serdes.h.
+struct FileRec { data: u64 = 0, room: u64 = 0, size: u64 = 0, at: u64 = 0, bad: bool = false }
+
+priv fn FileRec.free(mut r: FileRec) needs { guest.Sys } { guest.Kernel.free(r.data); r.data = 0 }
+priv fn FileRec.grow(mut r: FileRec, n: u64) needs { guest.Sys } {
+    if r.size + n > r.room {
+        let room = std.num.max(r.size + n, r.room * 2 + 1024)
+        let new = plc_calloc(room)
+        let _ = guest.Kernel.copy(new, r.data, r.size)
+        guest.Kernel.free(r.data)
+        r.data = new
+        r.room = room
+    }
+    r.size += n
+}
+/// C++ grows the record by what it writes when that comes to its end, and the room it made for a fetch shader before stays
+/// as zeros at the end.
+priv fn FileRec.put(mut r: FileRec, from: u64, n: u64) needs { guest.Sys } {
+    if r.at + n >= r.size { r.grow(n) }
+    let _ = guest.Kernel.copy(r.data + r.at, from, n)
+    r.at += n
+}
+priv fn FileRec.put_32(mut r: FileRec, v: u32) needs { guest.Sys } { if r.at + 4 >= r.size { r.grow(4) }; guest.w32(r.data + r.at, v); r.at += 4 }
+priv fn FileRec.put_64(mut r: FileRec, v: u64) needs { guest.Sys } { if r.at + 8 >= r.size { r.grow(8) }; guest.w64(r.data + r.at, v); r.at += 8 }
+/// A number of things, and each of them.
+priv fn FileRec.put_list(mut r: FileRec, from: u64, n: u64, bytes: u64) needs { guest.Sys } {
+    r.put_64(n)
+    for i in 0..n { r.put(from + i * bytes, bytes) }
+}
+
+/// The next `n` bytes to `to`. Past the end the record is `bad`, and the bytes are zeros.
+priv fn FileRec.take(mut r: FileRec, to: u64, n: u64) needs { guest.Sys } {
+    if r.bad || n > r.size - r.at { r.bad = true; let _ = guest.Kernel.fill(to, 0, n); return }
+    let _ = guest.Kernel.copy(to, r.data + r.at, n)
+    r.at += n
+}
+priv fn FileRec.take_32(mut r: FileRec) -> u32 needs { guest.Sys } {
+    if r.bad || r.size - r.at < 4 { r.bad = true; return 0 }
+    r.at += 4
+    guest.r32(r.data + r.at - 4)
+}
+priv fn FileRec.take_64(mut r: FileRec) -> u64 needs { guest.Sys } {
+    if r.bad || r.size - r.at < 8 { r.bad = true; return 0 }
+    r.at += 8
+    guest.r64(r.data + r.at - 8)
+}
+/// A list of at most `most` things: how many.
+priv fn FileRec.take_list(mut r: FileRec, to: u64, most: u64, bytes: u64) -> u64 needs { guest.Sys } {
+    let n = r.take_64()
+    if n > most { r.bad = true }
+    if r.bad { return 0 }
+    r.take(to, n * bytes)
+    if r.bad { 0 } else { n }
+}
+
+/// A blob of the cache; `data` is 0 when there is none, or nothing in it.
+priv fn file_load(kind: u32, name: str) -> FileRec needs { PcacheSys } {
+    let bytes: u64 = 0
+    let file = cache_find(kind, name, mut bytes)
+    if file == 0 { return FileRec {} }
+    file_of(kind, file, bytes)
+}
+priv fn file_of(kind: u32, file: u64, bytes: u64) -> FileRec needs { PcacheSys } {
+    let r = FileRec { data: plc_calloc(bytes + 8), room: bytes + 8, size: bytes }
+    if !cache_take(kind, file, r.data, bytes) || bytes == 0 { r.free() }
+    r
+}
+/// The name of a module's SPIR-V. It has the version in it, as SPIR-V has no place for one.
+priv fn spirv_name(hash: u64, i: u64) -> str { "${hex_16(hash)}_${i}_v$FILE_SPIRV_VERSION" }
+
+// ---- writing ----
+
+/// `RegisterPipelineData` of a compute pipeline.
+priv fn compute_save(key: u64) needs { PcacheSys } {
+    if guest.r64(CACHE_OPENED) == 0 { return }
+    let r = FileRec {}
+    r.put_32(FILE_KEY_VERSION)
+    r.put_32(1)
+    r.put_64(key)
+    let _ = cache_save(BLOB_KEY, "c_${hex_16(key)}", r.data, r.size)
+    r.free()
+}
+/// The same of a graphics pipeline, as `bytes` bytes that the caller saves and frees.
+priv fn key_record(key: u64, sdata: u64, mut bytes: u64) -> u64 needs { guest.Sys } {
+    let r = FileRec {}
+    r.put_32(FILE_KEY_VERSION)
+    r.put_32(0)
+    r.put(key, KEY_BYTES)
+    for p in SDATA_PIECES { r.put(sdata + p[0], p[1]) }
+    for v in [SDATA_TCS, SDATA_TES] { r.put_list(guest.r64(sdata + v), vector_bytes(sdata + v) / 4, 4) }
+    bytes = r.size
+    r.data
+}
+/// What of `SerializationSupport` is written as it is: where, and how much.
+const SDATA_PIECES: [[u64; 2]; 4] = [[SDATA_VERTEX_ATTRIBUTES, 520], [SDATA_VERTEX_BINDINGS, 392], [SDATA_DIVISORS, 264], [SDATA_MULTISAMPLING, 48]]
+
+/// `RegisterShaderMeta`: a module's specialization and its program's `info`.
+priv fn shader_save(info: u64, spec: u64, perm_hash: u64, perm: u64) needs { PcacheSys } {
+    if guest.r64(CACHE_OPENED) == 0 { return }
+    let r = FileRec {}
+    r.put_32(FILE_SHADER_VERSION)
+    r.put_32(FILE_SPIRV_VERSION)
+    r.put_64(perm_hash)
+    r.put_64(perm)
+
+    r.put(spec + SPEC_START, 12)
+    r.put(spec, RUNTIME_INFO_BYTES)
+    // The bits as text, the highest first.
+    let text = plc_calloc(BITS_TEXT)
+    for i in 0..BITS_TEXT { guest.w8(text + BITS_TEXT - 1 - i, if guest.r64(spec + SPEC_BITS + i / 64 * 8) >> (i % 64).to_u32() & 1 != 0 { '1' } else { '0' }) }
+    r.put_64(BITS_TEXT)
+    r.put(text, BITS_TEXT)
+    guest.Kernel.free(text)
+    let fetch = guest.r64(spec + SPEC_FETCH)
+    r.put_64(if fetch == 0 { 0 } else { FETCH_SHADER_BYTES })
+    if fetch != 0 {
+        let n = guest.r64(fetch + FETB_COUNT)
+        r.grow(6 + n * FETCH_BYTES)
+        r.put_32(guest.r32(fetch + FETB_SIZE))
+        r.put(fetch + FETB_VERTEX_OFFSET, 1)
+        r.put(fetch + FETB_INSTANCE_OFFSET, 1)
+        r.put_list(fetch + FETB_ATTRIBUTES, n, FETCH_BYTES)
+    }
+    let at = spec + SPEC_LISTS
+    for i in 0u64..5 {
+        let n = guest.r32(spec + SPEC_ATTRIBUTES + i * 4).to_u64()
+        r.put_list(at, n, SPEC_LIST_BYTES[i])
+        at += n * SPEC_LIST_BYTES[i]
+    }
+
+    r.put(info, INFO_KEPT)
+    let flat = info + SHADER_FLATTENED_UD_BUF
+    r.put_list(guest.r64(flat), vector_bytes(flat) / 4, 4)
+    r.put(info + SHADER_SRT_INFO, SRT_BYTES)
+    let walker = guest.r64(info + SHADER_SRT_INFO_WALKER_FUNC_SIZE)
+    if walker != 0 { r.put(guest.r64(info + SHADER_SRT_INFO_WALKER_FUNC), walker) }
+    let _ = cache_save(BLOB_META, hex_16(perm_hash), r.data, r.size)
+    r.free()
+}
+/// `MaxStageResources`
+const BITS_TEXT: u64 = 128
+/// `InfoPersistent`
+const INFO_KEPT: u64 = SHADER_USER_DATA
+/// The lists of a specialization: the bytes of an element, and how many there can be.
+const SPEC_LIST_BYTES: [u64; 5] = [SPV_BYTES, SPB_BYTES, SPI_BYTES, SPF_BYTES, 1]
+const SPEC_LIST_MOST: [u64; 5] = [ATTRIBUTES_MOST, 40, 64, 8, 16]
+
+// ---- reading ----
+
+/// `LoadShaderMeta`: a shader's record into `info`, which is empty, and `spec` (SPEC_MOST bytes, the fetch shader at `fetch`).
+/// The walker is still in the record. False when the record is of no use.
+priv fn shader_load(mut r: FileRec, info: u64, spec: u64, fetch: u64, mut perm: u64) -> bool needs { PcacheSys } {
+    if r.take_32() != FILE_SHADER_VERSION || r.take_32() != FILE_SPIRV_VERSION { return false }
+    let _ = r.take_64()
+    perm = r.take_64()
+    let _ = guest.Kernel.fill(spec, 0, SPEC_MOST)
+    r.take(spec + SPEC_START, 12)
+    r.take(spec, RUNTIME_INFO_BYTES)
+    // Its span is into the memory of the game that wrote it.
+    if guest.r32(spec + RUNTIME_INFO_HW_STAGE) == HW_GEOMETRY { guest.w64(spec + RUNTIME_INFO_HW_GS_VS_COPY, 0); guest.w64(spec + RUNTIME_INFO_HW_GS_VS_COPY + 8, 0) }
+    if r.take_64() != BITS_TEXT || r.bad || r.size - r.at < BITS_TEXT { return false }
+    for i in 0..BITS_TEXT {
+        let c = guest.r8(r.data + r.at + BITS_TEXT - 1 - i)
+        if c == '1' { guest.w64(spec + SPEC_BITS + i / 64 * 8, guest.r64(spec + SPEC_BITS + i / 64 * 8) | 1u64 << (i % 64).to_u32()) }
+        else if c != '0' { return false }
+    }
+    r.at += BITS_TEXT
+    if r.take_64() != 0 {
+        guest.w64(fetch, r.take_32().to_u64())
+        r.take(fetch + FETB_VERTEX_OFFSET, 1)
+        r.take(fetch + FETB_INSTANCE_OFFSET, 1)
+        guest.w64(fetch + FETB_COUNT, r.take_list(fetch + FETB_ATTRIBUTES, ATTRIBUTES_MOST, FETCH_BYTES))
+        guest.w64(spec + SPEC_FETCH, fetch)
+        guest.w64(spec + SPEC_HAS_FETCH, 1)
+    }
+    let at = spec + SPEC_LISTS
+    for i in 0u64..5 {
+        let n = r.take_list(at, SPEC_LIST_MOST[i], SPEC_LIST_BYTES[i])
+        guest.w32(spec + SPEC_ATTRIBUTES + i * 4, n.to_u32())
+        at += n * SPEC_LIST_BYTES[i]
+    }
+    guest.w64(spec + SPEC_SIZE, at - spec)
+
+    r.take(info, INFO_KEPT)
+    let words = r.take_64()
+    if r.bad || words > (r.size - r.at) / 4 { return false }
+    r.take(vector_push(info + SHADER_FLATTENED_UD_BUF, words * 4), words * 4)
+    r.take(info + SHADER_SRT_INFO, SRT_BYTES)
+    let walker = guest.r64(info + SHADER_SRT_INFO_WALKER_FUNC_SIZE)
+    // C++ takes the rest on trust. Here a number that cannot be would end the game later.
+    if r.bad || walker > r.size - r.at || guest.r64(info + PIPE_COUNT_BUFFERS) > 40 || guest.r64(info + PIPE_COUNT_IMAGES) > 64 || guest.r64(info + PIPE_COUNT_SAMPLERS) > 16 ||
+        guest.r64(info + COUNT_FMASKS) > 8 || guest.r32(info + SHADER_HW_STAGE) > HW_COMPUTE || guest.r32(info + SHADER_SW_STAGE) > SW_COMPUTE || perm >= 0x1_0000 ||
+        words < 16 || guest.r32(info + SHADER_SRT_INFO_FLATTENED_BUFSIZE_DW).to_u64() != words || !info_sound(info, words) { return false }
+    guest.w64(info + SHADER_SRT_INFO_WALKER_FUNC, if walker == 0 { 0 } else { r.data + r.at })
+    // A vertex shader with motion needs this session's buffers for positions.
+    !(guest.r32(info + SHADER_HW_STAGE) == HW_VERTEX && guest.r8(spec + RUNTIME_INFO_HW_VS_MOTION_VECTORS) != 0 && guest.r64(plx(PLX_MOTION_POSITIONS)) == 0)
+}
+/// Whether all descriptors of a program lie within its `words` words of flattened user data.
+priv fn info_sound(info: u64, words: u64) -> bool needs { std.Unsafe } {
+    for i in 0..guest.r64(info + PIPE_COUNT_BUFFERS) {
+        let res = info + SHADER_BUFFERS + i * BUFFER_RES_BYTES
+        if !fetch_sound(res + BUFFER_RES_SHARP_FETCH_OFFSETS, guest.r8(res + BUFFER_RES_SHARP_FETCH_LOAD_MASK), 4, words) { return false }
+    }
+    for i in 0..guest.r64(info + PIPE_COUNT_IMAGES) {
+        let res = info + SHADER_IMAGES + i * IMAGE_RES_BYTES
+        if !fetch_sound(res + IMAGE_RES_SHARP_FETCH_OFFSETS, guest.r8(res + IMAGE_RES_SHARP_FETCH_LOAD_MASK), 8, words) { return false }
+    }
+    for i in 0..guest.r64(info + PIPE_COUNT_SAMPLERS) {
+        let res = info + SHADER_SAMPLERS + i * SAMPLER_RES_BYTES
+        if !fetch_sound(res + SAMPLER_RES_SHARP_FETCH_OFFSETS, guest.r8(res + SAMPLER_RES_SHARP_FETCH_LOAD_MASK), 4, words) { return false }
+        if guest.r8(res + SAMPLER_RES_POST_OP) == POST_NO_ANISO_FOR_ONE_LOD && guest.r16(res + SAMPLER_RES_POST_OP_TSHARP_DW3_OFF).to_u64() >= words { return false }
+    }
+    for i in 0..guest.r64(info + COUNT_FMASKS) { if guest.r16(info + SHADER_FMASKS + i * 2).to_u64() + 3 > words { return false } }
+    // Pointers in the user data are two of its 16 words.
+    let stage = guest.r32(info + SHADER_SW_STAGE)
+    if stage == SW_CONTROL || stage == SW_EVAL {
+        let offset = guest.r32(info + SHADER_TESS_CONSTS_DWORD_OFFSET)
+        let base = guest.r32(info + SHADER_TESS_CONSTS_PTR_BASE)
+        if offset >> 31 != 0 || base >= 15 && (base != SGPR_NONE.to_u32() || offset > 12) { return false }
+    }
+    guest.r8(info + SHADER_HAS_FETCH_SHADER) == 0 || guest.r32(info + SHADER_FETCH_SHADER_SGPR_BASE) < 15
+}
+priv fn fetch_sound(offsets: u64, mask: u8, n: u64, words: u64) -> bool needs { std.Unsafe } {
+    for i in 0..n {
+        let at = guest.r16(offsets + i * 2).to_u64()
+        if (mask.to_u32() >> i.to_u32()) & 1 != 0 && at != 0xffff && at >= words { return false }
+    }
+    true
+}
+/// Whether a specialization is one with motion.
+priv fn spec_moves(spec: u64) -> bool needs { std.Unsafe } {
+    match guest.r32(spec + RUNTIME_INFO_HW_STAGE) {
+        HW_VERTEX => guest.r8(spec + RUNTIME_INFO_HW_VS_MOTION_VECTORS) != 0
+        HW_FRAGMENT => guest.r8(spec + RUNTIME_INFO_HW_FS_MOTION_VECTORS) != 0
+        _ => false
+    }
+}
+priv fn program_empty() -> u64 needs { guest.Sys } { let g = plc_calloc(PGM_BYTES); info_map_clear(g); g }
+
+/// `LoadPipelineStage`: the module numbered `hash` as stage `stage` of the selection.
+priv fn stage_load(s: u64, stage: u64, hash: u64) -> bool needs { PcacheSys } {
+    let r = file_load(BLOB_META, hex_16(hash))
+    if r.data == 0 { return false }
+    let g = program_empty()
+    let done = stage_take(s, stage, mut r, g)
+    // It is a program of the cache now, or there was one.
+    if done != g { info_free(g) }
+    r.free()
+    done != 0
+}
+/// The program that has the module now: `new` or the one there was; 0 when it cannot be loaded.
+priv fn stage_take(s: u64, stage: u64, mut r: FileRec, new: u64) -> u64 needs { PcacheSys } {
+    let spec = guest.r64(s + PSEL_SPEC)
+    let perm: u64 = 0
+    if !shader_load(mut r, new, spec, guest.r64(s + PSEL_CODE), mut perm) { return 0 }
+    let hash = guest.r64(new + SHADER_PGM_HASH)
+    let code = file_load(BLOB_SPIRV, spirv_name(hash, perm))
+    if code.data == 0 { return 0 }
+    let g = pmap_get(PLC_PROGRAMS, hash)
+    let module: u64 = 0
+    if g != 0 {
+        let i = module_find(g, spec)
+        if i < guest.r64(g + PGM_COUNT) {
+            // It may only be at its own number: else the folder has files of more than one generation, and this pipeline is made
+            // when the game wants it.
+            if i != perm {
+                log_warning("Render.Vulkan", "vk_pipeline_serialization.cpp:396 LoadPipelineStage", "Cached permutation $perm of ${PIPE_HW_NAMES[(guest.r32(new + SHADER_HW_STAGE) % 7).to_u64()]}_${std.text.fmt_hex_u64(hash, 1)} conflicts with index $i, skipping preload")
+                code.free()
+                return 0
+            }
+            module = guest.r64(guest.r64(guest.r64(g + PGM_MODULES) + i * 8))
+        }
+    } else {
+        g = new
+        guest.w64(g + SHADER_SRT_INFO_WALKER_FUNC, walker_put(guest.r64(g + SHADER_SRT_INFO_WALKER_FUNC), guest.r64(g + SHADER_SRT_INFO_WALKER_FUNC_SIZE)))
+        guest.Kernel.lock(PLC_LOCK)
+        pmap_set(PLC_PROGRAMS, hash, g)
+        guest.Kernel.unlock(PLC_LOCK)
+    }
+    if module == 0 { module = module_of(code.data, code.size & 0xffff_fffc) }
+    code.free()
+    let m = module_put(g, perm, module, spec)
+    // The runtime info as the draw had it that the module was compiled for: a pipeline without a pixel shader discards with one
+    // made from the vertex stage's outputs.
+    let _ = guest.Kernel.copy(s + PSEL_RUNTIMES + stage * RUNTIME_INFO_BYTES, spec, RUNTIME_INFO_BYTES)
+    guest.w64(s + PSEL_INFOS + stage * 8, g)
+    guest.w64(s + PSEL_MODULES + stage * 8, module)
+    let fetch = guest.r64(m + MOD_SPEC + SPEC_FETCH)
+    if fetch != 0 { guest.w64(s + PSEL_FETCH, fetch) }
+    g
+}
+
+/// The selection without stages.
+priv fn selection_clear(s: u64) needs { guest.Sys } {
+    let _ = guest.Kernel.fill(s + PSEL_INFOS, 0, 48)
+    let _ = guest.Kernel.fill(s + PSEL_MODULES, 0, 48)
+    guest.w64(s + PSEL_FETCH, 0)
+    // Without a pixel shader, that stage's runtime info is an empty one, as for a draw.
+    runtime_empty(s + PSEL_RUNTIMES, HW_FRAGMENT, SW_FRAGMENT)
+}
+/// A job of the selection, which has the stages.
+priv fn job_new(s: u64) -> u64 needs { guest.Sys } {
+    let j = plc_calloc(PLJ_BYTES)
+    let _ = guest.Kernel.copy(j + PLJ_INFOS, s + PSEL_INFOS, 48)
+    let _ = guest.Kernel.copy(j + PLJ_MODULES, s + PSEL_MODULES, 48)
+    let _ = guest.Kernel.copy(j + PLJ_RUNTIMES, s + PSEL_RUNTIMES, 6 * RUNTIME_INFO_BYTES)
+    let fetch = guest.r64(s + PSEL_FETCH)
+    if fetch != 0 {
+        let copy = plc_calloc(fetch_bytes(fetch))
+        let _ = guest.Kernel.copy(copy, fetch, fetch_bytes(fetch))
+        guest.w64(j + PLJ_FETCH, copy)
+    }
+    guest.w64(vector_push(PLF_JOBS, 8), j)
+    j
+}
+
+/// `LoadComputePipeline`
+priv fn compute_load(s: u64, mut r: FileRec) -> bool needs { PcacheSys } {
+    let key = r.take_64()
+    if r.bad { return false }
+    selection_clear(s)
+    if !stage_load(s, 0, key) || pmap_get(PLC_COMPUTES, key) != 0 { return false }
+    pmap_set(PLC_COMPUTES, key, CPL_GONE)
+    guest.w64(job_new(s) + PLJ_KEY, key)
+    true
+}
+/// `LoadGraphicsPipeline`. `moves` gets whether the key is one with motion, which is only loaded when `motion`.
+priv fn graphics_load(s: u64, mut r: FileRec, motion: bool, mut moves: bool) -> bool needs { PcacheSys } {
+    // A pipeline whose loading ended in the middle must not leave its stages to the next one.
+    selection_clear(s)
+    let key = s + PSEL_KEY
+    r.take(key, KEY_BYTES)
+    if r.bad { return false }
+    moves = guest.r32(key + KEY_MOTION_VECTORS) != 0
+    if moves && !motion { return false }
+    let sdata = plc_calloc(SDATA_BYTES)
+    if !sdata_load(sdata, mut r) || !stages_load(s, moves) { sdata_free(sdata); return false }
+    let e: u64 = 0
+    if !graphics_enter(key, mut e) { sdata_free(sdata); return false }
+    let j = job_new(s)
+    let _ = guest.Kernel.copy(j + PLJ_KEY, key, KEY_BYTES)
+    // With the lists it points to.
+    let _ = guest.Kernel.copy(j + PLJ_SDATA, sdata, SDATA_BYTES)
+    guest.Kernel.free(sdata)
+    guest.w64(j + PLJ_ENTRY, e)
+    true
+}
+priv fn sdata_load(sdata: u64, mut r: FileRec) -> bool needs { guest.Sys } {
+    for p in SDATA_PIECES { r.take(sdata + p[0], p[1]) }
+    for v in [SDATA_TCS, SDATA_TES] {
+        let n = r.take_64()
+        if r.bad || n > (r.size - r.at) / 4 { return false }
+        if n != 0 { r.take(vector_push(sdata + v, n * 4), n * 4) }
+    }
+    !r.bad && guest.r64(sdata + PIPE_COUNT_ATTRIBUTES) <= 32 && guest.r64(sdata + PIPE_COUNT_BINDINGS) <= 32 && guest.r64(sdata + PIPE_COUNT_DIVISORS) <= 32
+}
+priv fn stages_load(s: u64, moves: bool) -> bool needs { PcacheSys } {
+    for i in 0u64..6 {
+        let hash = guest.r64(s + PSEL_KEY + KEY_STAGE_HASHES + i * 8)
+        if hash == 0 { continue }
+        if !stage_load(s, i, hash) { return false }
+        // A key with motion only with such shaders, and one without only with the others: a number can be another module's than
+        // the key had.
+        let runtime = s + PSEL_RUNTIMES + i * RUNTIME_INFO_BYTES
+        let hw = guest.r32(runtime + RUNTIME_INFO_HW_STAGE)
+        if (hw == HW_VERTEX || hw == HW_FRAGMENT) && spec_moves(runtime) != moves { return false }
+    }
+    true
+}
+
+// ---- the start ----
+
+/// `WarmUp`: checks who wrote the cache, and builds its pipelines.
+priv fn warm_up() needs { PcacheSys } {
+    let build = guest.text(plx(PLX_BUILD))
+    // The versions above were not raised with every change of the recompiler, so the build that wrote the files is marked too: a
+    // fingerprint of the sources that decide what is in them.
+    let old = file_load(BLOB_PROFILE, "profile")
+    if old.data == 0 {
+        guest.say("Pipeline cache: new, for shader build $build")
+        cache_begin(build)
+        return
+    }
+    let whole = old.size == PROFILE_BYTES
+    if !whole { log_warning("Render", "vk_pipeline_serialization.cpp:462 WarmUp", "Pipeline cache profile has unexpected size (${old.size} != $PROFILE_BYTES)") }
+    // Without the bytes behind the last field.
+    let same = whole && guest.Kernel.compare(old.data, plx(PLX_PROFILE), PROFILE_RT_NAN_GUARD + 1) == 0
+    old.free()
+    if !same {
+        log_warning("Render", "vk_pipeline_serialization.cpp:474 WarmUp", "Pipeline cache isn't compatible with current system: rebuilding it")
+        cache_clear(false)
+        cache_begin(build)
+        return
+    }
+    let mark = file_load(BLOB_PROFILE, "build")
+    let by = if mark.data == 0 { "" } else { cache_name(mark.data, mark.size) }
+    mark.free()
+    if by != build {
+        let who = if by.is_empty() { "one without a shader build" } else { by[0..std.num.min(by.len(), 32)] }
+        log_warning("Render", "vk_pipeline_serialization.cpp:483 WarmUp", "Pipeline cache was written by another build ($who): rebuilding it for this one (shader build $build)")
+        cache_clear(false)
+        cache_begin(build)
+        return
+    }
+
+    let start = clock_ns()
+    let total: u32 = 0
+    let good: u32 = 0
+    let s = guest.r64(PLC_SEL)
+    // The files are read here, one after the other; the pipelines are built on all processors.
+    let each = cache_each(BLOB_KEY)
+    while each != 0 {
+        let bytes: u64 = 0
+        let file = cache_next(each, mut bytes)
+        if file == 0 { break }
+        total += 1
+        let r = file_of(BLOB_KEY, file, bytes)
+        let moves = false
+        if r.take_32() == FILE_KEY_VERSION && (if r.take_32() != 0 { compute_load(s, mut r) } else { graphics_load(s, mut r, false, mut moves) }) { good += 1 }
+        if moves {
+            // The motion's buffers are not there yet.
+            let w = vector_push(PLF_WAITING, 16)
+            guest.w64(w, r.data)
+            guest.w64(w + 8, r.size)
+        } else { r.free() }
+    }
+    cache_each_end(each)
+    selection_clear(s)
+    good -= jobs_build()
+    let _ = guest.add32(PLC_CHANGES, good)
+    guest.say("Pipeline cache: preload took ${hang_fixed((clock_ns() - start).to_f64() / 1e9, 1)} s")
+    if log_on(LOG_INFO) { log(LOG_INFO, "Render", "vk_pipeline_serialization.cpp:556 WarmUp", "Preloaded $good pipelines") }
+    let waiting = vector_bytes(PLF_WAITING) / 16
+    guest.say("Pipeline cache: $good of $total pipelines preloaded (shader build $build)${if waiting == 0 { "" } else { "; $waiting motion pipelines follow" }}")
+    if total.to_u64() > good.to_u64() + waiting { log_warning("Render", "vk_pipeline_serialization.cpp:563 WarmUp", "${total.to_u64() - good.to_u64() - waiting} stale pipelines were found. Consider re-generating the cache") }
+    guest.w64(PLF_OPEN, 1)
+}
+/// Marks the cache as this GPU's and this build's.
+priv fn cache_begin(build: str) needs { PcacheSys } {
+    let _ = cache_save(BLOB_PROFILE, "profile", plx(PLX_PROFILE), PROFILE_BYTES)
+    let _ = cache_save(BLOB_PROFILE, "build", plx(PLX_BUILD), build.len())
+}
+
+/// `WarmUpMotion`, when the motion's buffers exist, or not to be: the pipelines with motion, and then every other module of
+/// the programs there are.
+priv fn warm_up_motion() needs { PcacheSys } {
+    if guest.r64(CACHE_OPENED) == 0 { return }
+    let n = vector_bytes(PLF_WAITING) / 16
+    // Positions in storage buffers or behind addresses: the shaders are not the same, nor are the pipelines' layouts.
+    let path = if guest.r64(plx(PLX_MOTION_POSITIONS)) == 0 { "" } else if guest.r8(plx(PLX_MOTION_STORAGE)) != 0 { "ssbo" } else { "bda" }
+    let mark = file_load(BLOB_PROFILE, "motion")
+    let by = if mark.data == 0 { "" } else { cache_name(mark.data, mark.size) }
+    mark.free()
+    let usable = !path.is_empty() && path == by
+    let open = guest.r64(PLF_OPEN) != 0
+    if open && n != 0 && usable {
+        let start = clock_ns()
+        let s = guest.r64(PLC_SEL)
+        let loaded: u32 = 0
+        for i in 0..n {
+            let w = guest.r64(PLF_WAITING) + i * 16
+            let r = FileRec { data: guest.r64(w), room: guest.r64(w + 8), size: guest.r64(w + 8) }
+            let _ = r.take_64()
+            let moves = false
+            if graphics_load(s, mut r, true, mut moves) { loaded += 1 }
+            r.free()
+        }
+        vector_free(PLF_WAITING)
+        selection_clear(s)
+        loaded -= jobs_build()
+        let _ = guest.add32(PLC_CHANGES, loaded)
+        guest.say("Pipeline cache: $loaded of $n motion pipelines preloaded in ${hang_fixed((clock_ns() - start).to_f64() / 1e9, 1)} s")
+    } else if n != 0 {
+        guest.say("Pipeline cache: $n motion pipelines left out (${if path.is_empty() { "object motion is off" } else { "made for another motion path" }})")
+        deferred_free()
+    }
+    if open {
+        let start = clock_ns()
+        let filled = modules_fill(usable)
+        if filled != 0 { guest.say("Pipeline cache: $filled more shader permutations loaded in ${hang_fixed((clock_ns() - start).to_f64() / 1e9, 2)} s") }
+        guest.w64(PLF_OPEN, 0)
+    }
+    if !path.is_empty() && path != by {
+        let text = plc_calloc(8)
+        guest.put_bytes(text, std.bytes.of_str(path))
+        let _ = cache_save(BLOB_PROFILE, "motion", text, path.len())
+        guest.Kernel.free(text)
+    }
+}
+priv fn deferred_free() needs { guest.Sys } {
+    for i in 0..vector_bytes(PLF_WAITING) / 16 { guest.Kernel.free(guest.r64(guest.r64(PLF_WAITING) + i * 16)) }
+    vector_free(PLF_WAITING)
+    vector_free(PLF_JOBS)
+}
+
+/// `FillPermutations`. A draw that may move makes the ordinary module of its shaders first, to look at their resources, and
+/// then draws with another. No pipeline has the ordinary one, so it was never loaded, and every session translated it again,
+/// for a frame of 80 ms after a load. Here all modules with a file are taken in. How many.
+priv fn modules_fill(motion: bool) -> u32 needs { PcacheSys } {
+    let filled: u32 = 0
+    let slots = guest.r64(PLC_PROGRAMS)
+    for k in 0..guest.r64(PLC_PROGRAMS + PMAP_ROOM) {
+        let g = guest.r64(slots + k * 16 + 8)
+        if g == 0 { continue }
+        let i: u64 = 0
+        loop {
+            let n = guest.r64(g + PGM_COUNT)
+            if i >= n || guest.r64(guest.r64(g + PGM_MODULES) + i * 8) == 0 {
+                let r = file_load(BLOB_META, hex_16(module_hash(guest.r64(slots + k * 16), i)))
+                if r.data == 0 { if i >= n { break } }
+                else if module_fill(g, i, mut r, motion) { filled += 1 }
+                r.free()
+            }
+            i += 1
+        }
+    }
+    filled
+}
+priv fn module_fill(g: u64, i: u64, mut r: FileRec, motion: bool) -> bool needs { PcacheSys } {
+    let s = guest.r64(PLC_SEL)
+    let spec = guest.r64(s + PSEL_SPEC)
+    let info = program_empty()
+    let perm: u64 = 0
+    let hash = guest.r64(g + SHADER_PGM_HASH)
+    let fits = shader_load(mut r, info, spec, guest.r64(s + PSEL_CODE), mut perm) && perm == i && guest.r64(info + SHADER_PGM_HASH) == hash
+    info_free(info)
+    // Or it was loaded with another number.
+    if !fits || !motion && spec_moves(spec) || module_find(g, spec) < guest.r64(g + PGM_COUNT) { return false }
+    let code = file_load(BLOB_SPIRV, spirv_name(hash, i))
+    if code.data == 0 { return false }
+    let _ = module_put(g, i, module_of(code.data, code.size & 0xffff_fffc), spec)
+    code.free()
+    true
+}
+
+// ---- building ----
+
+/// `BuildPreloaded`: builds the jobs on all processors but one, or BB_PRELOAD_THREADS, and ends them. How many the driver could
+/// not make: those are left until the game wants them.
+priv fn jobs_build() -> u32 needs { PcacheSys } {
+    let n = vector_bytes(PLF_JOBS) / 8
+    if n == 0 { return 0 }
+    let threads = (std.num.clamp(cpu_count(), 2, 17) - 1).to_u64()
+    if guest.env("BB_PRELOAD_THREADS") is .Some(v) { if !v.is_empty() { threads = std.num.clamp(copy_atoi(v), 1, 64).to_u64() } }
+    threads = std.num.min(threads, n)
+    guest.store64(PLF_NEXT, 0)
+    let handles = plc_calloc(threads * 8)
+    for i in 1..threads { guest.w64(handles + i * 8, FilesWin.thread(0, 0, PcacheFns.preload_thread(), 0, 0, 0)) }
+    jobs_run()
+    for i in 1..threads {
+        let _ = guest.Kernel.wait(guest.r64(handles + i * 8), 0xffff_ffff)
+        let _ = guest.Kernel.close(guest.r64(handles + i * 8))
+    }
+    guest.Kernel.free(handles)
+    let failed: u32 = 0
+    for i in 0..n {
+        let j = guest.r64(guest.r64(PLF_JOBS) + i * 8)
+        let p = guest.r64(j + PLJ_MADE)
+        let e = guest.r64(j + PLJ_ENTRY)
+        let good = (if e == 0 { compute_handle(p) } else { graphics_handle(p) }) != 0
+        if !good { failed += 1 }
+        if e == 0 {
+            if good { pmap_set(PLC_COMPUTES, guest.r64(j + PLJ_KEY), p) } else { pipeline_drop(p, true) }
+        } else {
+            guest.w64(e + GPL_PIPELINE, p)
+            if !good { graphics_forget(e) }
+        }
+        for v in [SDATA_TCS, SDATA_TES, SDATA_FRAGMENT] { guest.Kernel.free(guest.r64(j + PLJ_SDATA + v)) }
+        guest.Kernel.free(guest.r64(j + PLJ_FETCH))
+        guest.Kernel.free(j)
+    }
+    vector_free(PLF_JOBS)
+    guest.say("Pipeline cache: $n pipelines built on $threads threads")
+    failed
+}
+/// Builds until none is left. It uses the device only, neither the game's memory nor command buffers.
+priv fn jobs_run() needs { PcacheSys } {
+    let n = vector_bytes(PLF_JOBS) / 8
+    loop {
+        let i = guest.add64(PLF_NEXT, 1)
+        if i >= n { return }
+        let j = guest.r64(guest.r64(PLF_JOBS) + i * 8)
+        let compute = guest.r64(j + PLJ_ENTRY) == 0
+        guest.w64(j + PLJ_MADE, pipeline_make([j + PLJ_KEY, j + PLJ_INFOS, j + PLJ_RUNTIMES, j + PLJ_MODULES, guest.r64(j + PLJ_FETCH), j + PLJ_SDATA, guest.r64(PLC_DRIVER_CACHE), 1], compute))
+    }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_pcache_preload_thread")
+pub fn pcache_preload_thread(_arg: u64) -> u32 {
+    provide { std.Unsafe } { provide { vk.Os, FilesWin, PcacheFns, shader.GuestMemory, CacheFns, PipelinesC } { jobs_run() } }
+    0
+}

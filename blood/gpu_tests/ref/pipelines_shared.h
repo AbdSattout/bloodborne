@@ -12,5 +12,6 @@ struct PipelinesShared {
     u64 device;
     void (*same)(const std::string &what, const std::string &ours, const std::string &theirs);
     std::string (*said)(); // what was logged since the last time
+    int &make_fails;    // the VkResult of making a pipeline
 };
 PipelinesShared SharePipelines();

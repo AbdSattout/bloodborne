@@ -1,0 +1,119 @@
+/// The sockets between players as the ids of objects_socket.blood use them: transport.blood's datagram and stream sockets
+/// under one number that is not 0, the socket's address, plus 1 for a stream. Players' addresses are Windows' here, errors
+/// are errnos.
+namespace net
+
+@inline priv fn peer_stream(p: u64) -> bool { p & 1 != 0 }
+@inline priv fn peer_socket(p: u64) -> u64 { p & ~1 }
+
+/// The player at Windows' address `at`, as codec.blood has him.
+priv fn peer_player(at: u64) -> u64 needs { guest.Sys } { guest.r32(at + 4).to_u64() | (guest.r16(at + 2).to_u64() << 32) }
+/// And back: `HOST_IN_BYTES` go to `at`.
+priv fn peer_address(at: u64, player: u64) needs { guest.Sys } {
+    guest.w16(at, 2)
+    guest.w16(at + 2, ((player >> 32) & 0xffff).to_u16())
+    guest.w32(at + 4, (player & 0xffff_ffff).to_u32())
+    guest.w64(at + 8, 0)
+}
+
+/// `handles` gets two that WSAPoll finds readable: when the socket is readable, and when it is writable. Without those it
+/// is of no use and ends: 0.
+priv fn peer_ready(p: u64, mut handles: [u64; 2]) -> u64 needs { TransportSys } {
+    let r = transport_ready(peer_socket(p), peer_stream(p))
+    handles[0] = guest.r64(r + TREADY_READ)
+    handles[1] = guest.r64(r + TREADY_WRITE)
+    if handles[0] != NO_SOCKET && handles[1] != NO_SOCKET { return p }
+    peer_end(p)
+    0
+}
+/// A socket of the transport that runs. 0 and `error` when it fails.
+priv fn peer_new(family: i32, stream: bool, mut handles: [u64; 2], mut error: u32) -> u64 needs { TransportSys } {
+    let t = if family == AF_INET { p2p_now() } else { 0 }
+    if t == 0 { error = ENETDOWN; return 0 }
+    let p = if stream { transport_stream_new(t) + 1 } else { transport_dgram_new(t) }
+    transport_drop(t)
+    p = peer_ready(p, mut handles)
+    if p == 0 { error = ENOBUFS }
+    p
+}
+priv fn peer_end(p: u64) needs { TransportSys } {
+    if peer_stream(p) { transport_stream_free(peer_socket(p)) } else { transport_dgram_free(p) }
+}
+/// EV_...
+priv fn peer_events(p: u64) -> u32 needs { guest.Sys } {
+    if peer_stream(p) { transport_stream_events(peer_socket(p)) } else { transport_dgram_events(p) }
+}
+/// Bit 0 encrypted, bit 1 signed.
+priv fn peer_protect(p: u64, how: u32) needs { guest.Sys } { transport_protect(peer_socket(p), peer_stream(p), how & 3) }
+priv fn peer_protection(p: u64) -> u32 needs { guest.Sys } { transport_protection(peer_socket(p), peer_stream(p)) }
+priv fn peer_bind(p: u64, port: u16) -> u32 needs { TransportSys } {
+    (if peer_stream(p) { transport_stream_bind(peer_socket(p), port) } else { transport_dgram_bind(p, port) }).to_u32()
+}
+priv fn peer_connect(p: u64, at: u64, port: u16) -> u32 needs { TransportSys } {
+    let player = peer_player(at)
+    (if peer_stream(p) { transport_stream_connect(peer_socket(p), player, port) } else { transport_dgram_connect(p, player, port) }).to_u32()
+}
+
+// Only of a stream.
+priv fn peer_listen(p: u64, waiting: i32) -> u32 needs { guest.Sys } { transport_stream_listen(peer_socket(p), waiting).to_u32() }
+/// How connecting went.
+priv fn peer_connected(p: u64) -> u32 needs { guest.Sys } { transport_stream_result(peer_socket(p)).to_u32() }
+priv fn peer_shutdown(p: u64, how: i32) -> u32 needs { TransportSys } { transport_stream_shutdown(peer_socket(p), how).to_u32() }
+/// The new socket, and whose it is to `at` and `port`; or 0 and `error`.
+priv fn peer_accept(p: u64, at: u64, mut port: u16, mut handles: [u64; 2], mut error: u32) -> u64 needs { TransportSys } {
+    let (new, whose) = transport_stream_accept(peer_socket(p))
+    if new == 0 { error = whose.error.to_u32(); return 0 }
+    peer_address(at, whose.player)
+    port = whose.port
+    let c = peer_ready(new + 1, mut handles)
+    if c == 0 { error = ENOBUFS }
+    c
+}
+
+/// The length or minus the errno. `at` 0 is the one it is connected to.
+priv fn peer_send(p: u64, from: u64, n: u64, to: To) -> i64 needs { TransportSys } {
+    let (done, error) = if peer_stream(p) {
+        transport_stream_send(peer_socket(p), from, n)
+    } else {
+        transport_dgram_send(p, from, n, if to.at != 0 { peer_player(to.at) } else { TRANSPORT_TO_PEER }, to.port, to.how & 3)
+    }
+    if error != P2P_OK { -error.to_i64() } else { done.to_i64() }
+}
+/// The sender goes to `address` and `port`, if `address` is not 0.
+priv fn peer_recv(p: u64, to: u64, n: u64, peek: bool, address: u64, mut port: u16) -> i64 needs { TransportSys } {
+    if peer_stream(p) {
+        let (got, error) = transport_stream_take(peer_socket(p), to, n, peek)
+        if error != P2P_OK { return -error.to_i64() }
+        if address != 0 {
+            let _ = peer_other(p, address, mut port)
+        }
+        return got.to_i64()
+    }
+    let taken = transport_dgram_take(p, to, n, peek)
+    if taken.error != P2P_OK { return -taken.error.to_i64() }
+    if address != 0 {
+        peer_address(address, taken.player)
+        port = taken.port
+    }
+    taken.n.to_i64()
+}
+
+/// The UDP port, and below it the other.
+priv fn peer_ports(p: u64) -> u32 needs { guest.Sys } {
+    let s = peer_socket(p)
+    (transport_port(transport_of(s, peer_stream(p))).to_u32() << 16) | transport_socket_port(s, peer_stream(p)).to_u32()
+}
+/// Whom it is connected to; false when to nobody.
+priv fn peer_other(p: u64, at: u64, mut port: u16) -> bool needs { guest.Sys } {
+    if peer_stream(p) {
+        let .Some(peer) = transport_stream_peer(peer_socket(p)) else { return false }
+        peer_address(at, peer.player)
+        port = peer.port
+        return true
+    }
+    let (player, his) = transport_dgram_peer(p)
+    if his == 0 { return false }
+    peer_address(at, player)
+    port = his
+    true
+}

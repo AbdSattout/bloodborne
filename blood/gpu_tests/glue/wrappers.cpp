@@ -1,3 +1,4 @@
 // The files here that a door into the original includes, too, under other names: for bbhost.dll with the tests' objects
 // ($BB_GPU_OBJECTS of host/quick.sh).
 #include "vk_scheduler.cpp"
+#include "texture_cache.cpp"

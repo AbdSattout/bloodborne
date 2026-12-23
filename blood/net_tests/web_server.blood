@@ -1,0 +1,167 @@
+/// A web server of the tests on 127.0.0.1: it answers one request after the other with what it was given, on as many
+/// connections as the other side makes, and keeps what it was asked. `@PORT@` in an answer becomes its port.
+namespace net_tests
+
+@target(os: "windows")
+pub shareable extern service WebOwn {
+    @c_symbol("bb_net_test_web") fn serve() -> std.ffi.CFn<u64>;
+}
+
+/// `bytes` in parts of `part` with a short pause between them, after `wait` ms; then the connection ends with `end`.
+pub struct Reply { pub bytes: Vec<u8>, pub end: bool = false, pub part: u64 = 0x7fff_ffff, pub wait: u32 = 0 }
+
+pub struct Web { priv socket: u64, priv thread: u64, priv job: u64, pub port: u16 }
+
+const W_SOCKET: u64 = 0
+const W_STOP: u64 = 8
+const W_COUNT: u64 = 16
+/// What was asked: address, length. Each request is its length in 8 bytes, then itself.
+const W_ASKED: u64 = 24
+const W_ASKED_BYTES: u64 = 32
+const W_PORT: u64 = 40
+const W_REPLIES: u64 = 48
+/// A reply: bytes, their number, end, part, wait.
+const W_REPLY_BYTES: u64 = 40
+
+pub fn web(replies: [Reply]) -> Web needs { Os, std.Unsafe } {
+    let (s, port) = loopback(net.SOCK_STREAM)
+    if net.Sock.listen(s, 16) != 0 { guest.halt("cannot listen on 127.0.0.1") }
+    let job = guest.Kernel.calloc(1, W_REPLIES + replies.len() * W_REPLY_BYTES)
+    guest.w64(job + W_SOCKET, s)
+    guest.w64(job + W_COUNT, replies.len())
+    guest.w64(job + W_PORT, port.to_u64())
+    for i in 0..replies.len() {
+        let at = job + W_REPLIES + i * W_REPLY_BYTES
+        let bytes = guest.Kernel.calloc(1, replies[i].bytes.len() + 1)
+        guest.put_bytes(bytes, replies[i].bytes)
+        guest.w64(at, bytes)
+        guest.w64(at + 8, replies[i].bytes.len())
+        guest.w64(at + 16, if replies[i].end { 1 } else { 0 })
+        guest.w64(at + 24, replies[i].part)
+        guest.w64(at + 32, replies[i].wait.to_u64())
+    }
+    Web { socket: s, thread: Ref.thread(0, 0, WebOwn.serve(), job, 0, 0), job: job, port: port }
+}
+
+/// Everything it was asked, in its order.
+pub fn Web.end(w: Web) -> Vec<Vec<u8>> needs { Os, std.Unsafe } {
+    guest.w64(w.job + W_STOP, 1)
+    if guest.Kernel.wait(w.thread, 20_000) != 0 { guest.halt("a web server of the tests does not end") }
+    let _ = guest.Kernel.close(w.thread)
+    let _ = net.Sock.close(w.socket)
+    let all: Vec<Vec<u8>> = []
+    let asked = guest.r64(w.job + W_ASKED)
+    let at: u64 = 0
+    while at < guest.r64(w.job + W_ASKED_BYTES) {
+        let n = guest.r64(asked + at)
+        all.push(guest.bytes(asked + at + 8, n))
+        at += 8 + n
+    }
+    guest.Kernel.free(asked)
+    for i in 0..guest.r64(w.job + W_COUNT) { guest.Kernel.free(guest.r64(w.job + W_REPLIES + i * W_REPLY_BYTES)) }
+    guest.Kernel.free(w.job)
+    all
+}
+
+priv struct WebClient { socket: u64, had: Vec<u8>, told: bool }
+
+/// The length of the first request in `b`, 0 until it is whole. `head` is set when its headers are there.
+priv fn web_request(b: [u8], mut head: bool) -> u64 {
+    let end = std.bytes.find(b, 0, b.len(), b"\r\n\r\n")
+    head = end < b.len()
+    if !head { return 0 }
+    let n: u64 = 0
+    for line in std.text.from_utf8_lossy(b[0..end]).split("\r\n") { if line.starts_with("Content-Length: ") { n = std.num.parse_u64(line[16..line.len()]) ?? 0 } }
+    if b.len() >= end + 4 + n { end + 4 + n } else { 0 }
+}
+
+@target(os: "windows")
+@c_fn("bb_net_test_web")
+pub fn web_thread(job: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, net.Sock } {
+        let clients: Vec<WebClient> = []
+        let asked: Vec<u8> = []
+        let next: u64 = 0
+        while guest.load64(job + W_STOP) == 0 {
+            // Who has something to say: 0x100 is POLLRDNORM.
+            let list: Vec<u64> = [guest.r64(job + W_SOCKET), 0x100u64]
+            for c in clients { list.push(c.socket); list.push(0x100) }
+            let n = (list.len() / 2).to_u32()
+            if net.Sock.poll(mut list, n, 5) <= 0 { continue }
+            let i: u64 = clients.len()
+            while i > 0 {
+                i -= 1
+                if list[i * 2 + 3] >> 16 == 0 { continue }
+                let b: Vec<u8> = Vec.zeroed_u8(0x1_0000)
+                let n = net.Sock.recv(clients[i].socket, mut b, 0x1_0000, 0)
+                // 0x16 begins TLS, which it does not speak.
+                if n <= 0 || b[0] == 0x16 {
+                    let _ = net.Sock.close(clients[i].socket)
+                    let _ = clients.swap_remove(i) catch { _ => continue }
+                    // The one that took its place was looked at already.
+                    continue
+                }
+                clients[i].had.push_bytes(b[0..n.to_u64()])
+                loop {
+                    let head = false
+                    let whole = web_request(clients[i].had, mut head)
+                    if head && whole == 0 && !clients[i].told && std.bytes.find(clients[i].had, 0, clients[i].had.len(), b"100-continue") < clients[i].had.len() {
+                        clients[i].told = true
+                        let _ = net.sock_write(clients[i].socket, b"HTTP/1.1 100 Continue\r\n\r\n")
+                    }
+                    if whole == 0 { break }
+                    asked.push_u64_le(whole)
+                    asked.push_bytes(clients[i].had[0..whole])
+                    let rest: Vec<u8> = []
+                    rest.push_bytes(clients[i].had[whole..clients[i].had.len()])
+                    clients[i].had = move rest
+                    clients[i].told = false
+                    web_reply(job, next, clients[i].socket)
+                    next += 1
+                }
+            }
+            if list[1] >> 16 != 0 {
+                let c = net.Sock.accept(guest.r64(job + W_SOCKET), 0, 0)
+                if c != net.NO_SOCKET { clients.push(WebClient { socket: c, had: [], told: false }) }
+            }
+        }
+        for c in clients { let _ = net.Sock.close(c.socket) }
+        let kept = guest.Kernel.malloc(asked.len() + 1)
+        guest.put_bytes(kept, asked)
+        guest.w64(job + W_ASKED, kept)
+        guest.w64(job + W_ASKED_BYTES, asked.len())
+        0
+    } }
+}
+
+priv fn web_reply(job: u64, i: u64, to: u64) needs { guest.Sys, net.Sock } {
+    if i >= guest.r64(job + W_COUNT) {
+        let _ = net.sock_write(to, b"HTTP/1.1 599 Not Expected\r\nContent-Length: 0\r\n\r\n")
+        return
+    }
+    let at = job + W_REPLIES + i * W_REPLY_BYTES
+    let b = replaced(guest.bytes(guest.r64(at), guest.r64(at + 8)), b"@PORT@", std.bytes.of_str("${guest.r64(job + W_PORT)}"))
+    let part = guest.r64(at + 24)
+    if guest.r64(at + 32) != 0 { guest.Kernel.sleep(guest.r64(at + 32).to_u32()) }
+    let sent: u64 = 0
+    while sent < b.len() {
+        let n = std.num.min(part, b.len() - sent)
+        if !net.sock_write(to, b[sent..sent + n]) { break }
+        sent += n
+        if sent < b.len() { guest.Kernel.sleep(1) }
+    }
+    if guest.r64(at + 16) != 0 { let _ = net.Sock.shutdown(to, 1) }
+}
+
+/// `b` with `new` for each `old`.
+pub fn replaced(b: [u8], old: [u8], new: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    loop {
+        let found = std.bytes.find(b, at, b.len(), old)
+        out.push_bytes(b[at..found])
+        if found == b.len() { return out }
+        out.push_bytes(new)
+        at = found + old.len()
+    }
+}

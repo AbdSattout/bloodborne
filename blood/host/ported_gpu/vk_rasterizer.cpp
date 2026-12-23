@@ -152,14 +152,6 @@ void OpenDoors(Rasterizer *self, const Instance &instance) {
             auto &c = r.buffer_cache;
             return which == 0 ? c.GetGdsBuffer() : which == 1 ? c.GetBdaPageTableBuffer() : which == 2 ? c.GetFaultBuffer() : c.GetNullIndexBuffer();
         }),
-        Door(+[](PipelineCache &c, const PreparedDraw *prepared, u64 sgprs, const PreparedDraw **used) noexcept {
-            const auto *pipeline = c.GetGraphicsPipeline({.vertex_sgpr_offset = u16(sgprs), .instance_sgpr_offset = u32(sgprs >> 32)}, prepared);
-            *used = c.UsedPrepared();
-            return pipeline;
-        }),
-        Door(+[](PipelineCache &c) noexcept { return c.GetComputePipeline(); }),
-        Door(+[](PipelineCache &c) noexcept -> u64 { c.NoteMotionFrame(); return 0; }),
-        Door(+[]() noexcept -> u64 { NoteStaleVertexInputs(); return 0; }),
         Door(+[](u64 address) noexcept -> u64 { return FrameCapture::IsDisplayBuffer(address); }),
         Door(&Captured),
         Door(+[](Rasterizer &r) noexcept -> u64 {
@@ -180,7 +172,7 @@ void OpenDoors(Rasterizer *self, const Instance &instance) {
         At(room),
         VerifyInterval(),
     };
-    static_assert(std::size(doors) == 30);
+    static_assert(std::size(doors) == 26);
     gpu_ras_open(self, doors);
 }
 } // namespace

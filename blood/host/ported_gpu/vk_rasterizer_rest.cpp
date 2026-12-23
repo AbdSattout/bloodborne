@@ -131,15 +131,6 @@ u32 bb_gpu_rest_walk(Shader::PFN_SrtWalker walker, const u32 *user, u32 *flat) n
     return 1;
 }
 
-// The texture cache's list of surfaces that describe others, a C++ map.
-u32 bb_gpu_rest_meta(VideoCore::TextureCache *cache, u32 what, u64 address, u32 slice) noexcept {
-    switch (what) {
-    case 0: return cache->IsMeta(address).has_value();
-    case 1: return cache->IsMetaCleared(address, slice);
-    case 2: return cache->ClearMeta(address);
-    default: return cache->TouchMeta(address, slice, false);
-    }
-}
 // An empty ImageDesc; whether the emulator is a PS4 Pro.
 u32 bb_gpu_rest_description(void *out) noexcept {
     static_assert(std::is_trivially_copyable_v<VideoCore::TextureCache::ImageDesc>);
