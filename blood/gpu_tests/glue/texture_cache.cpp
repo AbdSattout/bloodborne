@@ -1,6 +1,9 @@
 // The texture cache's functions in Blood for the C++ of the tests: gpu_tests/ref/textures_blood.cpp has it for classes
-// without a graphics card, wrappers.cpp for the real ones.
+// without a graphics card, and host/quick.sh glue for the real ones.
 #include "port_gpu.h"
+#ifndef SIDE // textures_blood.cpp has a scheduler of its own
+#include "video_core/renderer_vulkan/vk_scheduler.h"
+#endif
 #include "video_core/texture_cache/texture_cache.h"
 
 namespace VideoCore {

@@ -3,8 +3,7 @@
 ///
 /// The draw pipe: stage A reads PM4 and writes packets into a ring of 16 MiB, stage B, a thread of its own, runs them
 /// in order. Each side writes one position and only reads the other's. The bind helper: one task at a time beside the
-/// drawing thread. The objects are C++'s, and either side of each may be C++'s inline functions: sleeping and waking
-/// goes through C++'s atomic `wait` and `notify_one`, which only know each other.
+/// drawing thread. The objects are laid out as C++'s: in gpu_tests/ either side of each may be C++'s inline functions.
 namespace gpu
 
 const PIPE_ROOM: u64 = 16 << 20
@@ -13,13 +12,8 @@ const PIPE_HEADER: u64 = 8
 const PIPE_REASONS: u64 = 262
 pub const PIPE_REASON_RASTERIZER: u64 = 261
 
-/// C++'s part (host/ported_gpu/vk_draw_pipe.cpp).
 @target(os: "windows")
-pub shareable extern service PipeCpp {
-    fn wait32(at: u64, seen: u32) = "bb_pipe_wait32";
-    fn wait64(at: u64, seen: u64) = "bb_pipe_wait64";
-    fn wake32(at: u64) = "bb_pipe_wake32";
-    fn wake64(at: u64) = "bb_pipe_wake64";
+pub shareable extern service PipeFns {
     @indirect fn handle(fp: u64, context: u64, packet: u64, bytes: u32);
     @indirect fn task(fp: u64, context: u64);
 }
@@ -63,7 +57,7 @@ pub bundle PipeSys = { PipeOs, std.Unsafe }
     guest.w64(p + PIPE_PACKETS, guest.r64(p + PIPE_PACKETS) + 1)
     if guest.r8(p + PIPE_SLEEPING) != 0 {
         let _ = guest.add32(p + PIPE_WAKE, 1)
-        PipeCpp.wake32(p + PIPE_WAKE)
+        guest.Kernel.wake_one_at(p + PIPE_WAKE)
     }
 }
 
@@ -91,7 +85,7 @@ pub bundle PipeSys = { PipeOs, std.Unsafe }
 
 /// How long stage B looks for the next packet before it sleeps.
 priv fn pipe_spin_ns() -> u64 needs { PipeSys } {
-    let v = DeviceCpp.env(b"BB_PIPE_SPIN_US\0")
+    let v = DeviceC.env(b"BB_PIPE_SPIN_US\0")
     if v == 0 { return if copy_cpus() >= 12 { 200_000 } else { 50_000 } }
     let us: u64 = 0
     while guest.r8(v) == ' ' || guest.r8(v) == '+' { v += 1 }
@@ -123,7 +117,7 @@ priv fn pipe_spin_ns() -> u64 needs { PipeSys } {
             continue
         }
         let start = guest.tsc()
-        if handler == 0 { rast_packet(context, header + PIPE_HEADER, guest.r32(header + 4)) } else { PipeCpp.handle(handler, context, header + PIPE_HEADER, guest.r32(header + 4)) }
+        if handler == 0 { rast_packet(context, header + PIPE_HEADER, guest.r32(header + 4)) } else { PipeFns.handle(handler, context, header + PIPE_HEADER, guest.r32(header + 4)) }
         let _ = guest.add64(p + PIPE_BUSY_CYCLES, guest.tsc() - start)
         at += bytes
         guest.store64(p + PIPE_CONSUMED, at)
@@ -140,12 +134,16 @@ priv fn pipe_spin_ns() -> u64 needs { PipeSys } {
             // Says that it sleeps, then looks once more: see pipe_commit.
             let seen = guest.load32(p + PIPE_WAKE)
             pipe_sleeping(p, 1)
-            if guest.load64(p + PIPE_PUBLISHED) == at && !pipe_stopping(stop) { PipeCpp.wait32(p + PIPE_WAKE, seen) }
+            if guest.load64(p + PIPE_PUBLISHED) == at && !pipe_stopping(stop) { pipe_sleep(p + PIPE_WAKE, seen.to_u64(), 4) }
             pipe_sleeping(p, 0)
         }
         spins += 1
     }
     true
+}
+/// Sleeps while the `bytes` at `at` are `seen`.
+@cold priv fn pipe_sleep(at: u64, seen: u64, bytes: u64) needs { PipeSys } {
+    let _ = guest.Kernel.wait_on(at, [seen], bytes, 0xffff_ffff)
 }
 /// Writes the flag, a byte with a neighbour nobody uses, with a full barrier.
 @inline priv fn pipe_sleeping(p: u64, v: u32) needs { PipeSys } { guest.store32(p + PIPE_SLEEPING, v) }
@@ -159,7 +157,7 @@ pub fn helper_fork(h: u64, task: u64, context: u64) needs { PipeSys } {
     guest.w8(h + HELPER_ACTIVE, 1)
     // A full barrier, like pipe_commit's.
     let _ = guest.add64(h + HELPER_POSTED, 1)
-    if guest.r8(h + HELPER_SLEEPING) != 0 { PipeCpp.wake64(h + HELPER_POSTED) }
+    if guest.r8(h + HELPER_SLEEPING) != 0 { guest.Kernel.wake_one_at(h + HELPER_POSTED) }
 }
 /// Waits for the task, if one runs.
 @overflow(wrap) pub fn helper_join(h: u64) needs { PipeSys } {
@@ -185,7 +183,7 @@ pub fn helper_fork(h: u64, task: u64, context: u64) needs { PipeSys } {
             guest.pause()
             if spins & 255 == 0 && sched_now() >= until {
                 guest.store32(h + HELPER_SLEEPING, 1)
-                PipeCpp.wait64(h + HELPER_POSTED, seen)
+                pipe_sleep(h + HELPER_POSTED, seen, 8)
                 guest.store32(h + HELPER_SLEEPING, 0)
             }
             now = guest.load64(h + HELPER_POSTED)
@@ -194,7 +192,7 @@ pub fn helper_fork(h: u64, task: u64, context: u64) needs { PipeSys } {
         if pipe_stopping(stop) { return }
         seen = now
         let start = guest.tsc()
-        PipeCpp.task(guest.r64(h + HELPER_TASK), guest.r64(h + HELPER_CONTEXT))
+        PipeFns.task(guest.r64(h + HELPER_TASK), guest.r64(h + HELPER_CONTEXT))
         let _ = guest.add64(h + HELPER_TASK_CYCLES, guest.tsc() - start)
         guest.store64(h + HELPER_DONE, seen)
     }
@@ -267,10 +265,4 @@ pub fn helper_run_c(h: u64, stop: u64) { provide { std.Unsafe } { provide { Pipe
 pub shareable extern service PipeOwn {
     @c_symbol("bb_gpu_pipe_run") fn pipe_run() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_helper_run") fn helper_run() -> std.ffi.CFn<u64>;
-}
-pub fn pipe_ports() -> Vec<guest.Port> needs { PipeOwn } {
-    [
-        guest.Port { name: "gpu_pipe_run", at: PipeOwn.pipe_run().raw() }
-        guest.Port { name: "gpu_helper_run", at: PipeOwn.helper_run().raw() }
-    ]
 }

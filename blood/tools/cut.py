@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Copies of the original's C++ files without the functions that Blood has taken over, so that a large file can move
-one function at a time.
+"""Copies of the original's C++ files without some of their functions, which a test defines itself (shader/ref).
 
     python tools/cut.py ORIGINAL_ROOT OUT GLUE.cpp...
 
-A glue file in host/ported_gpu/ or host/ported_net/ names what goes, one function a line, by the start of its definition:
+The test's file names what goes, one function a line, by the start of its definition:
 
     // CUT video_core/amdgpu/liverpool.cpp: void Liverpool::ApplyGraphicsRegisterPacket(
 

@@ -60,6 +60,7 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #define TEST extern "C" __declspec(dllexport)
+extern "C" u64 *runtime_toggles();
 using namespace Vulkan;
 using AmdGpu::DataFormat;
 using AmdGpu::NumberFormat;
@@ -868,7 +869,7 @@ TEST const char *rasterizer_t_said(u64 which) {
         HMODULE me;
         GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<const char *>(&rasterizer_t_said), &me);
         GetModuleFileNameA(me, module, MAX_PATH);
-        if (auto *f = std::fopen(fmt::format("{}-{}-{}.txt", keep, std::strstr(module, "bbhost") ? "blood" : "cpp", which).c_str(), "ab")) std::fwrite(shown.data(), 1, shown.size(), f), std::fclose(f);
+        if (auto *f = std::fopen(fmt::format("{}-{}-{}.txt", keep, std::strstr(module, "bbglue") ? "blood" : "cpp", which).c_str(), "ab")) std::fwrite(shown.data(), 1, shown.size(), f), std::fclose(f);
     }
     return shown.c_str();
 }
@@ -890,7 +891,7 @@ TEST u64 rasterizer_t_round(u64 seed, u64 steps, u64 how) {
     w.Tables(r);
     static const u64 off[] = {0, 0, 0, BbToggle::TextureBindingMemo, BbToggle::RenderStateMemo, BbToggle::TextureSetMemo, BbToggle::PreparedResources, BbToggle::ConstantRing, BbToggle::TextureViewMemo,
                               BbToggle::UpdateImageFastPath, BbToggle::SceneAttachmentsOnly, BbToggle::IndirectDispatchCheck};
-    runtime_disabled_optimizations = off[seed % std::size(off)];
+    *runtime_toggles() = runtime_disabled_optimizations = off[seed % std::size(off)];
     // The scene at a lower resolution, as an upscaler wants it, in two of five rounds.
     if (w.r->scene_targets) w.r->scene_targets->SetSize(seed % 5 < 3 ? SceneResolution::Size{} : SceneResolution::Size{1280, 720});
     w.Pipelines(r, *instance, how != 2);
@@ -949,7 +950,7 @@ TEST u64 rasterizer_t_round(u64 seed, u64 steps, u64 how) {
     w.r->DrainDrawPipe();
     State(w, u32(steps));
     Settle(w);
-    runtime_disabled_optimizations = 0;
+    *runtime_toggles() = runtime_disabled_optimizations = 0;
     return logs[0].named.size();
 }
 
@@ -961,7 +962,7 @@ TEST u64 rasterizer_t_time(u64 what, u64 n) {
     Rand r{77};
     Forget(w);
     w.Tables(r);
-    runtime_disabled_optimizations = 0;
+    *runtime_toggles() = runtime_disabled_optimizations = 0;
     w.plain = true;
     w.Pipelines(r, *instance, false);
     w.prepared.clear(), w.kept.clear();

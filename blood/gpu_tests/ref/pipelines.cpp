@@ -35,6 +35,7 @@
 #undef private
 #undef protected
 #include "pipelines.h"
+#include "port_gpu.h"
 #include "record.h"
 #include "pipelines_shared.h"
 #include "common/serdes.h"
@@ -286,15 +287,12 @@ static Scheduler *threaded, *direct;
 static DescriptorHeap *heap;
 static u64 checks, bad;
 
+BLOOD(u32, gpu_guarded_fault, (CONTEXT *context))
 static LONG CALLBACK Fault(EXCEPTION_POINTERS *info) { // src/probe.c's vectored_fault
     if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
-    // Blood's guarded reads are in bbhost.dll, which has a recovery point of its own.
-    using Recover = sigjmp_buf **(*)();
-    static const auto host = reinterpret_cast<Recover>(GetProcAddress(GetModuleHandleW(L"bbhost.dll"), "host_fault_recover"));
-    sigjmp_buf **slot = runtime_fault_recover || !host ? &runtime_fault_recover : host();
-    if (!*slot) return EXCEPTION_CONTINUE_SEARCH;
-    void *buffer = **slot;
-    *slot = nullptr;
+    if (!runtime_fault_recover) return gpu_guarded_fault(info->ContextRecord) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+    void *buffer = *runtime_fault_recover;
+    runtime_fault_recover = nullptr;
     CONTEXT *c = info->ContextRecord;
     c->Rsp = ((c->Rsp - 128) & ~u64(15)) - 40;
     c->Rcx = u64(buffer);
@@ -395,7 +393,7 @@ static void BloodInputs(const Shader::Gcn::FetchShaderData &fetch, const Shader:
     divisors.resize(blood.inputs(&job));
 }
 
-// What host/ported_gpu/pipelines.cpp does around Blood's functions.
+// What the C++ around Blood's functions did when the class was still C++'s.
 static std::string Ported(const Case &c) {
     auto sdata = c.sdata;
     PipelineJob job{};

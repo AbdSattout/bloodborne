@@ -9,7 +9,7 @@
 #define REF extern "C" __declspec(dllexport)
 using namespace BbSettings;
 
-// What host/ported_gpu/bbport_settings.cpp numbers so, asked of the original.
+// What gpu/settings.blood numbers so, asked of the original.
 REF u64 ref_settings(u32 what, int i, u64 a, u64 b) {
     const auto text = [](u64 at) { return reinterpret_cast<const char *>(at); };
     switch (what) {

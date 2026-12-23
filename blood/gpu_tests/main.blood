@@ -8,9 +8,31 @@ pub shareable extern service Ref {
     @indirect fn call(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64;
 }
 
-pub bundle Os = { gpu.AllOs, Ref, bridge.Spawn, runtime.MemoryOwn, gpu.PagesOs, gpu.CopyOs, gpu.HangOs, gpu.WlogOs, gpu.PromptsC, gpu.PromptFont, PromptsMapped, PagesTest, gpu.Ground, gpu.RateOs, FilesTestWin, gpu.AimOs, RefFloat, EqueueCrew, GnmCrew, gpu.UpscalerOs, FrameGenC, WindowTest, WindowFns, RasterizerFns, VoTestFns, SettingsTest, TexTest, OvTestWin, gpu.PipeOs, gpu.ProfOs, gpu.TexOutside, gpu.BuffersOut, gpu.BuffersRun, DirtyTest, gpu.RestOs, gpu.RestOwn, VideoTestC }
+pub bundle Os = { gpu.AllOs, Ref, bridge.Spawn, runtime.Own, gpu.PagesOs, gpu.CopyOs, gpu.HangOs, gpu.WlogOs, gpu.PromptsC, gpu.PromptFont, PromptsMapped, PagesTest, GuardedTest, gpu.Guarded, gpu.Ground, gpu.RateOs, FilesTestWin, gpu.AimOs, RefFloat, EqueueCrew, GnmCrew, gpu.UpscalerOs, FrameGenC, WindowTest, WindowFns, RasterizerFns, GlueFns, VoTestFns, SettingsTest, TexTest, OvTestWin, gpu.PipeOs, gpu.ProfOs, gpu.TexOutside, gpu.BuffersOut, gpu.BuffersRun, DirtyTest, gpu.RestOs, gpu.RestOwn, VideoTestC }
 
-pub struct Test { priv reference: u64, pub bad: u64, pub checks: u64 }
+pub struct Test { priv reference: u64, priv glue: str, pub bad: u64, pub checks: u64 }
+
+/// The DLL beside the original's whose C++ classes have their functions in Blood (glue/), for a piece that drives both sides
+/// with the same C++.
+pub fn Test.glue(t: Test) -> u64 needs { Os, std.Unsafe } {
+    let dll = t.glue.clone()
+    let at = Ref.load(bridge.wide(dll))
+    if at == 0 { guest.halt("cannot load $dll (host/quick.sh glue): error ${guest.Kernel.last_error()}") }
+    let set = Ref.proc(at, b"glue_set_port\0")
+    let functions = all_ports()
+    functions.append_move(move ports.runtime_ports())
+    functions.push(ports.Port { name: "gpu_capture_display", at: RasterizerFns.display().raw() })
+    functions.push(ports.Port { name: "runtime_toggles", at: GlueFns.toggles().raw() })
+    for p in functions { let _ = Ref.call(set, guest.cstr(p.name), p.at, 0, 0, 0) }
+    let missing = Ref.call(Ref.proc(at, b"glue_port_missing\0"), 0, 0, 0, 0, 0)
+    if missing != 0 { guest.halt("Blood has no ${guest.text(missing)} for $dll") }
+    at
+}
+@target(os: "windows")
+pub extern service GlueFns { @c_symbol("bb_gputest_toggles") fn toggles() -> std.ffi.CFn<u64>; }
+@target(os: "windows")
+@c_fn("bb_gputest_toggles")
+pub fn glue_toggles_c() -> u64 { runtime.TOGGLES }
 
 /// The original's function of this name in ref/.
 pub fn Test.original(t: Test, name: str) -> u64 needs { Os, std.Unsafe } {
@@ -55,7 +77,7 @@ pub fn Random.below(mut r: Random, n: u32) -> u32 { r.next() % n }
 pub fn tenths(ns: u64, n: u64) -> str { let v = ns * 10 / n; "${v / 10}.${v % 10}" }
 
 // The film player first: its threads need a TLS slot below 64, and the others' tests use those up.
-const ALL: [str; 37] = ["video", "tiling", "pm4", "motion", "pages", "copy", "hang", "formats", "prompts", "ground", "video_out", "files", "settings", "pc_menu", "equeue", "gnm", "window", "overlay", "textures", "image", "runtime", "commands", "pipelines", "upscaler", "frame_gen", "device", "scheduler", "draw_pipe", "low_latency", "present", "ranges", "dirty", "buffers", "rasterizer_rest", "rasterizer", "capture", "pipeline_cache"]
+const ALL: [str; 38] = ["video", "tiling", "pm4", "motion", "pages", "guarded", "copy", "hang", "formats", "prompts", "ground", "video_out", "files", "settings", "pc_menu", "equeue", "gnm", "window", "overlay", "textures", "image", "runtime", "commands", "pipelines", "upscaler", "frame_gen", "device", "scheduler", "draw_pipe", "low_latency", "present", "ranges", "dirty", "buffers", "rasterizer_rest", "rasterizer", "capture", "pipeline_cache"]
 
 priv fn run(piece: str, mut t: Test) needs { Os, std.Unsafe, std.sys.Fs } {
     match piece {
@@ -67,6 +89,7 @@ priv fn run(piece: str, mut t: Test) needs { Os, std.Unsafe, std.sys.Fs } {
         "gnm" => gnm(mut t),
         "video_out" => video_out(mut t),
         "pages" => pages(mut t),
+        "guarded" => guarded(mut t),
         "copy" => copy(mut t),
         "hang" => hang(mut t),
         "formats" => formats(mut t),
@@ -106,13 +129,14 @@ pub fn main() -> u8 {
         if args.len() == 0 { guest.halt("usage: gpu-tests bbgpuref.dll [piece...]") }
         if !guest.open() || !gpu.open() { guest.halt("cannot place the graphics' variables") }
         if !bridge.claim_range() { guest.halt("the PS4 address range is taken in this process") }
-        let ports = gpu.all_ports()
-        guest.give(ports)
+        runtime.open()
+        gpu.prepare()
+        let functions = all_ports()
         let reference = Ref.load(bridge.wide(args[0]))
         if reference == 0 { guest.halt("cannot load ${args[0]}: error ${guest.Kernel.last_error()}") }
         // The reference has the glue of some pieces beside the original.
         let port = Ref.proc(reference, b"ref_set_port\0")
-        for p in ports { let _ = Ref.call(port, guest.cstr(p.name), p.at, 0, 0, 0) }
+        for p in functions { let _ = Ref.call(port, guest.cstr(p.name), p.at, 0, 0, 0) }
         // Named only where a test calls them, thin LTO would leave them out of the program.
         let kept = [
             gpu.GnmOwn.open(), gpu.MenuFns.open(), gpu.MenuFns.prepare(), gpu.TilingOwn.tiling(), gpu.FormatsOwn.map(), gpu.FormatsOwn.list(),
@@ -120,7 +144,6 @@ pub fn main() -> u8 {
             gpu.FilesFns.thread_priority()
         ]
         for f in kept { let _ = Ref.call(port, guest.cstr("only a test's"), f.raw(), 0, 0, 0) }
-        for p in gpu.copy_table() { let _ = Ref.call(port, guest.cstr(p.name), p.at, 0, 0, 0) }
         // Both sides read the log's level once. The device's test alone compares the lines for information, too.
         if args.len() == 2 && args[1] == "device" { let _ = Ref.call(Ref.proc(reference, b"ref_setting\0"), guest.cstr("BB_GPU_LOG=info"), 0, 0, 0, 0) }
         let failed: i32 = 0
@@ -128,7 +151,7 @@ pub fn main() -> u8 {
             let wanted = args.len() == 1
             for a in args[1..args.len()] { if a == p { wanted = true } }
             if !wanted { continue }
-            let t = Test { reference: reference, bad: 0, checks: 0 }
+            let t = Test { reference: reference, glue: args[0].replace("bbgpuref.dll", "bbglue.dll"), bad: 0, checks: 0 }
             run(p, mut t)
             guest.say("${if t.bad == 0 { "ok  " } else { "FAIL" }} $p: ${t.checks} comparisons, ${t.bad} differ")
             if t.bad != 0 { failed += 1 }

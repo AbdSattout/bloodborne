@@ -1,4 +1,4 @@
-// CUT video_core/renderer_vulkan/vk_instance.cpp: Instance::~Instance() {
+// FLAGS OF video_core/renderer_vulkan/vk_instance.cpp
 // The device's doors for gpu_tests/device.blood, and a driver that is not there: `ref_mock` puts it in the place of
 // the real one for both sides, with GPUs, extensions, features and queues made from a number, and writes down what
 // it is asked to make.

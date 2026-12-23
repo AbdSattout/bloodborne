@@ -1,7 +1,7 @@
 // The port's presenter in the test's world: the classes around it, made up in present_side.h, as the table of functions
-// that Blood calls (host/ported_gpu/present_world.h). In the game most of these are Blood's own (`present_do`).
-#include "../../host/ported_gpu/port_gpu.h"
-#include "../../host/ported_gpu/present_world.h"
+// that Blood calls (glue/present_world.h). In the game most of these are Blood's own (`present_do`).
+#include "../glue/port_gpu.h"
+#include "../glue/present_world.h"
 #include "bbport_overlay.h"
 #include "core/emulator_settings.h"
 #include "sdl_window.h"

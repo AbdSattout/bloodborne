@@ -6,7 +6,7 @@
 using namespace AmdGpu;
 using namespace Vulkan;
 
-// The numbers of host/ported_gpu/formats.cpp, then the headers' functions.
+// The numbers of gpu/formats.blood, then the headers' functions.
 REF u32 ref_formats_map(u32 what, u32 v, u32 df) {
     namespace L = LiverpoolToVK;
     const auto d = DataFormat(df);
@@ -107,4 +107,17 @@ REF void ref_said(u32 what, char *out, u32 room) {
         if (n) ReadFile(read, out, std::min<DWORD>(n, room - 1), &done, nullptr);
         out[done] = 0;
     }
+}
+
+// vulkan.hpp's names (vk/names.blood).
+REF void ref_vulkan_name(u32 kind, u64 value, char *to) {
+    const std::string text = kind == 0   ? vk::to_string(vk::Result(s32(value)))
+                             : kind == 1 ? vk::to_string(vk::Format(value))
+                             : kind == 2 ? vk::to_string(vk::ImageType(value))
+                             : kind == 3 ? vk::to_string(vk::DeviceFaultAddressTypeEXT(value))
+                             : kind == 4 ? vk::to_string(vk::PipelineStageFlagBits(value))
+                             : kind == 5 ? vk::to_string(vk::ImageCreateFlags(u32(value)))
+                             : kind == 6 ? vk::to_string(vk::ImageUsageFlags(u32(value)))
+                                         : vk::to_string(vk::FormatFeatureFlags2(value));
+    std::memcpy(to, text.c_str(), text.size() + 1);
 }

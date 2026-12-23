@@ -1,5 +1,5 @@
 // The same doors as scheduler.cpp's for the scheduler in Blood (blood_sched_...): C++'s header with its inline
-// functions and the glue of host/ported_gpu, with other names for the classes, so that both are in this library.
+// functions and glue/vk_scheduler.cpp, with other names for the classes, so that both are in this library.
 #define Scheduler BloodScheduler
 #define GpuProfiler BloodGpuProfiler
 #define BB_SCHED_MEMBERS_ONLY
@@ -21,7 +21,6 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #undef private
 #include "../glue/gpu_profiler.cpp"
-#include "../../host/ported_gpu/vk_scheduler.cpp"
 #include "../glue/vk_scheduler.cpp"
 #include <cstring>
 #define SIDE(name) blood_##name

@@ -1,4 +1,4 @@
-// The class of the pipeline cache (gpu_tests/glue/pipeline_cache.cpp) under another name, beside the original.
+// The class of the pipeline cache (gpu_tests/glue/pipeline_cache_class.h) under another name, beside the original.
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -31,7 +31,7 @@
 #define REF extern "C" __declspec(dllexport)
 BLOOD(void, gpu_cache_open, (const char *serial, u64 n))
 BLOOD(void, gpu_cache_close, ())
-#include "../glue/pipeline_cache.cpp"
+#include "../glue/pipeline_cache_class.h"
 namespace Vulkan {
 BLOOD(void, gpu_pcache_new, (PipelineCache * self, const Instance *instance, Scheduler *scheduler, AmdGpu::Liverpool *liverpool, u32 sparse_shift))
 BLOOD(void, gpu_pcache_close, ())

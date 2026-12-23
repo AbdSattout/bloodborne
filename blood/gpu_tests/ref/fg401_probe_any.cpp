@@ -1,4 +1,4 @@
-// CUT fg401_dx12/fg401_support.cpp: (that line only asks for this file's compiler flags)
+// FLAGS OF fg401_dx12/fg401_support.cpp
 // The original's look at the PC for AMD's ML-FG (frame_gen.h), without asking for a Radeon RX 9000, which this one may
 // not have.
 #include "../../../gpu/fg401_dx12/fg401_support.h"

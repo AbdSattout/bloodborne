@@ -1,30 +1,29 @@
-// shim/bbport_overlay.cpp is gpu/overlay*.blood now. ImGui stays a C++
-// library, with its Vulkan backend: Blood calls it by the plain functions below. A text comes with its length.
+// Dear ImGui (third_party/imgui, MIT) for Blood: the library has only a C++ interface, so these are its functions as plain
+// ones, for gpu/overlay_ui.blood, and nothing else. Its Vulkan backend and the font are here, too. A text comes with its
+// length.
+#include <algorithm>
 #include <bit>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
-#include <mutex>
-#include "port_gpu.h"
-#include "video_core/renderer_vulkan/vk_common.h"
+#include <string>
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "imgui_impl_vulkan.h"
-#include "video_core/renderer_vulkan/vk_instance.h"
-#include "video_core/renderer_vulkan/vk_scheduler.h"
 
-// DejaVu Sans (Cyrillic), embedded (third_party/fonts, Bitstream Vera license).
+// DejaVu Sans (third_party/fonts, Bitstream Vera's licence).
 asm(".section .rdata,\"dr\"\n"
     ".balign 16\n"
-    ".global bb_font_ttf\n"
     "bb_font_ttf:\n"
     ".incbin \"" BB_FONT_PATH "\"\n"
-    ".global bb_font_ttf_end\n"
     "bb_font_ttf_end:\n"
     ".text\n");
 extern "C" const unsigned char bb_font_ttf[];
 extern "C" const unsigned char bb_font_ttf_end[];
 
-// ImGui for Blood.
-
+using u8 = std::uint8_t;
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
 using S = const char *;
 /// A label, which ImGui wants with an end. None is near this long.
 struct Label {
@@ -89,19 +88,24 @@ int bb_gpu_ui_font_file(S path, u64 n, int all) {
     return ImGui::GetIO().Fonts->AddFontFromFileTTF(std::string(path, n).c_str(), 18.0f, &merge, all ? nullptr : glyphs.Data) != nullptr;
 }
 
-int bb_gpu_ui_vulkan_new(const Vulkan::Instance *instance, u32 format, u32 images) {
-    const vk::Instance vk_instance = instance->GetInstance();
-    ImGui_ImplVulkan_LoadFunctions(instance->ApiVersion(), [](const char *name, void *user) {
-        return VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr(*static_cast<const vk::Instance *>(user), name);
-    }, const_cast<vk::Instance *>(&vk_instance));
+/// The font's file as it is here, for stb_truetype.
+const unsigned char *bb_gpu_ui_font_data() { return bb_font_ttf; }
+
+int bb_gpu_ui_vulkan_new(PFN_vkGetInstanceProcAddr get, u32 api, VkInstance instance, VkPhysicalDevice physical, VkDevice device, u32 family,
+                         VkQueue queue, u32 format, u32 images) {
+    struct Loader { PFN_vkGetInstanceProcAddr get; VkInstance instance; } loader{get, instance};
+    ImGui_ImplVulkan_LoadFunctions(api, [](const char *name, void *user) {
+        const auto *from = static_cast<const Loader *>(user);
+        return from->get(from->instance, name);
+    }, &loader);
     const VkFormat color = VkFormat(format);
     ImGui_ImplVulkan_InitInfo info{};
-    info.ApiVersion = instance->ApiVersion();
-    info.Instance = vk_instance;
-    info.PhysicalDevice = instance->GetPhysicalDevice();
-    info.Device = instance->GetDevice();
-    info.QueueFamily = instance->GetGraphicsQueueFamilyIndex();
-    info.Queue = instance->GetGraphicsQueue();
+    info.ApiVersion = api;
+    info.Instance = instance;
+    info.PhysicalDevice = physical;
+    info.Device = device;
+    info.QueueFamily = family;
+    info.Queue = queue;
     info.DescriptorPoolSize = 16;
     info.MinImageCount = info.ImageCount = std::max(images, 2u);
     info.UseDynamicRendering = true;
@@ -110,11 +114,8 @@ int bb_gpu_ui_vulkan_new(const Vulkan::Instance *instance, u32 format, u32 image
     return ImGui_ImplVulkan_Init(&info);
 }
 void bb_gpu_ui_vulkan_frame() { ImGui_ImplVulkan_NewFrame(); }
-void bb_gpu_ui_vulkan_draw(VkCommandBuffer commands) {
-    // Font atlas uploads submit to the graphics queue themselves.
-    std::scoped_lock lock{Vulkan::Scheduler::submit_mutex};
-    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), commands);
-}
+/// Submits new letters of the font to the graphics queue at once: nobody else may use it meanwhile.
+void bb_gpu_ui_vulkan_draw(VkCommandBuffer commands) { ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), commands); }
 void bb_gpu_ui_frame() { ImGui::NewFrame(); }
 void bb_gpu_ui_render() { ImGui::Render(); }
 
