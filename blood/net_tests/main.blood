@@ -1,0 +1,129 @@
+/// `net-tests out/ref/bbnetref.dll [piece...]`: each piece runs in Blood and in the original on the same input, against
+/// servers of this program's own on 127.0.0.1 (loopback.blood). Never the internet, never an account.
+/// A piece is one file here with one function, one line in ALL and in `run`, and its doors in ref/.
+namespace net_tests
+
+pub shareable extern service Ref {
+    fn load(@ptr path: [u16]) -> u64 = "LoadLibraryW";
+    fn proc(module: u64, @ptr name: [u8]) -> u64 = "GetProcAddress";
+    @indirect fn call(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64;
+    fn std_set(which: u32, handle: u64) -> i32 = "SetStdHandle";
+    fn pipe(mut read: u64, mut write: u64, security: u64, bytes: u32) -> i32 = "CreatePipe";
+    fn read(file: u64, @ptr mut to: [u8], n: u32, mut done: u32, overlapped: u64) -> i32 = "ReadFile";
+    fn thread(security: u64, stack: u64, entry: std.ffi.CFn<u64>, argument: u64, flags: u32, id: u64) -> u64 = "CreateThread";
+    fn end(process: u64, code: u32) -> i32 = "TerminateProcess";
+}
+
+pub bundle Os = { bridge.Win, bridge.Spawn, guest.Os, net.Own, net.Sock, net.CodecCrypt, net.StreamCall, net.TransportSock, net.TransportCalls, net.P2pCpp, Ref, LoopbackOwn, ShadnetOwn, ManagerTestOwn, StreamTestOwn, TransportTest }
+
+pub struct Test { priv reference: u64, pub bad: u64, pub checks: u64 }
+
+/// The original's function of this name in ref/.
+pub fn Test.original(t: Test, name: str) -> u64 needs { Os, std.Unsafe } {
+    let n = std.bytes.of_str(name)
+    n.push(0)
+    let at = Ref.proc(t.reference, n)
+    if at == 0 { guest.halt("no $name in the original's DLL") }
+    at
+}
+
+/// Notes a comparison; the first 20 that differ are printed.
+pub fn Test.same(mut t: Test, what: str, blood: u64, original: u64) needs { Os, std.Unsafe } {
+    t.differ(what, blood == original, "${std.text.fmt_hex_u64(blood, 1)}", "${std.text.fmt_hex_u64(original, 1)}")
+}
+pub fn Test.same_text(mut t: Test, what: str, blood: str, original: str) needs { Os, std.Unsafe } { t.differ(what, blood == original, blood, original) }
+pub fn Test.same_bytes(mut t: Test, what: str, blood: [u8], original: [u8]) needs { Os, std.Unsafe } {
+    if blood.eq(original) { t.checks += 1; return }
+    t.differ(what, false, hex(blood), hex(original))
+}
+priv fn Test.differ(mut t: Test, what: str, same: bool, blood: str, original: str) needs { Os, std.Unsafe } {
+    t.checks += 1
+    if same { return }
+    t.bad += 1
+    if t.bad <= 20 { guest.say("  $what: Blood `$blood`, C++ `$original`") }
+}
+
+pub fn hex(b: [u8]) -> str {
+    let s = ""
+    for x in b { s.push(std.text.fmt_hex_u64(x.to_u64(), 2)) }
+    s
+}
+
+/// What is written to the log between `log_catch` and `log_caught`, by either side; no more than a few KiB.
+pub struct Log { priv read: u64, priv write: u64, priv before: u64 }
+const STDERR: u32 = 0xffff_fff4
+pub fn log_catch() -> Log needs { Os, std.Unsafe } {
+    let l = Log { read: 0, write: 0, before: guest.Kernel.std_handle(STDERR) }
+    if Ref.pipe(mut l.read, mut l.write, 0, 0x1_0000) == 0 { guest.halt("no pipe") }
+    let _ = Ref.std_set(STDERR, l.write)
+    l
+}
+pub fn log_caught(l: Log) -> str needs { Os, std.Unsafe } {
+    let _ = Ref.std_set(STDERR, l.before)
+    let _ = guest.Kernel.close(l.write)
+    let b: Vec<u8> = Vec.zeroed_u8(0x1_0000)
+    let n: u64 = 0
+    while n < 0x1_0000 {
+        let done: u32 = 0
+        if Ref.read(l.read, mut b[n..0x1_0000], (0x1_0000 - n).to_u32(), mut done, 0) == 0 || done == 0 { break }
+        n += done.to_u64()
+    }
+    let _ = guest.Kernel.close(l.read)
+    std.text.from_utf8_lossy(b[0..n])
+}
+
+/// Repeatable random numbers.
+pub struct Random { priv x: u64 }
+pub fn Random.new(seed: u64) -> Random { Random { x: seed | 1 } }
+@overflow(wrap) pub fn Random.next(mut r: Random) -> u32 {
+    let x = r.x
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    r.x = x
+    (x >> 32).to_u32()
+}
+pub fn Random.below(mut r: Random, n: u32) -> u32 { r.next() % n }
+
+const ALL: [str; 9] = ["codec", "messages", "probe", "pc", "resolver", "manager", "signaling", "stream", "transport"]
+
+priv fn run(piece: str, mut t: Test) needs { Os, std.Unsafe } {
+    match piece {
+        "codec" => codec(mut t),
+        "messages" => messages(mut t),
+        "probe" => probe(mut t),
+        "pc" => pc(mut t),
+        "resolver" => resolver(mut t),
+        "manager" => manager(mut t),
+        "signaling" => signaling(mut t),
+        "stream" => stream(mut t),
+        "transport" => transport(mut t),
+        _ => guest.halt("no test for $piece"),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { Os, std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 { guest.halt("usage: net-tests bbnetref.dll [piece...]") }
+        if !guest.open() || !net.open() { guest.halt("cannot place the online side's variables") }
+        guest.give(net.ports())
+        let reference = Ref.load(bridge.wide(args[0]))
+        if reference == 0 { guest.halt("cannot load ${args[0]}: error ${guest.Kernel.last_error()}") }
+        // Both sides read the log's level once, here from the same variable: lines for information are compared too.
+        let _ = Ref.call(Ref.proc(reference, b"ref_set_env\0"), guest.cstr("BB_GPU_LOG"), guest.cstr("info"), 0, 0, 0)
+        let failed: i32 = 0
+        for p in ALL {
+            let wanted = args.len() == 1
+            for a in args[1..args.len()] { if a == p { wanted = true } }
+            if !wanted { continue }
+            let t = Test { reference: reference, bad: 0, checks: 0 }
+            run(p, mut t)
+            guest.say("${if t.bad == 0 { "ok  " } else { "FAIL" }} $p: ${t.checks} comparisons, ${t.bad} differ")
+            if t.bad != 0 { failed += 1 }
+        }
+        // Not `exit_now`: that destroys the C++ side's statics, NpHandler with its running threads among them.
+        let _ = Ref.end(0xffff_ffff_ffff_ffff, failed.to_u32())
+        0
+    } }
+}

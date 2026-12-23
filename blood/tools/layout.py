@@ -3,6 +3,7 @@
 C++ still uses too.
 
     python tools/layout.py gpu/layouts/NAME.txt [BUILT]     writes gpu/layout_NAME.blood
+    python tools/layout.py net/layouts/NAME.txt [BUILT]     the online side's: writes net/layout_NAME.blood
 
 The list has `#include "..."` lines, then a class and its prefix on each line: `VideoCore::ImageInfo INFO`. That gives
 INFO_BYTES (its size) and INFO_GUEST_ADDRESS, INFO_RESOURCES_LEVELS and so on; bit fields also have .._BIT and .._BITS. Types of
@@ -13,12 +14,14 @@ they are (-fdump-record-layouts-complete), private or not. BUILT is a checkout's
 import os, pathlib, re, subprocess, sys, tempfile
 here = pathlib.Path(__file__).resolve().parent.parent
 listing = pathlib.Path(sys.argv[1]).resolve()
+package = listing.parent.parent.name
 built = pathlib.Path(sys.argv[2] if len(sys.argv) > 2 else os.environ.get("BB_BUILT", "S:/dev/blood-borne/blood"))
 clang = os.environ.get("BB_CLANG", str(built.parent / ".local/toolchain/msys64/clang64/bin"))
 OUTSIDE = re.compile(r"^(const )?(class |struct |union |enum )?(const )?(std|vk|tsl|boost|tracy|fmt|xxh)::")
 
 ninja = (built / "out/host/build.ninja").read_text()
-rule = ninja[ninja.index("build gpu/CMakeFiles/bbgpu.dir/shadps4/video_core/amdgpu/tiling.cpp.obj"):].split("\n\n")[0]
+any_file = {"gpu": "bbgpu.dir/shadps4/video_core/amdgpu/tiling", "net": "bbnet.dir/bbnet/vendor/shadps4/shadnet/server_probe"}[package]
+rule = ninja[ninja.index(f"build gpu/CMakeFiles/{any_file}.cpp.obj"):].split("\n\n")[0]
 flags = " ".join(re.search(rf"^  {k} = *(.*)$", rule, re.M)[1] for k in ("DEFINES", "FLAGS", "INCLUDES")).replace("$:", ":")
 lines = [l.strip() for l in listing.read_text().splitlines()]
 classes = [l.rsplit(" ", 1) for l in lines if l and l[0] != "#"]
@@ -38,7 +41,7 @@ for block in r.stdout.split("*** Dumping AST Record Layout\n"):
 
 listed = {c for c, _ in classes}
 classes = [(c, p) for c, p in classes if p != "-"]
-out = [f"/// Made by tools/layout.py from gpu/layouts/{listing.name}: do not edit.", "namespace gpu", ""]
+out = [f"/// Made by tools/layout.py from {package}/layouts/{listing.name}: do not edit.", f"namespace {package}", ""]
 def snake(n):
     n = n.rstrip("_")
     if n.startswith("m_"): n = n[2:]
@@ -73,6 +76,6 @@ for name, prefix in classes:
         out.append(f"pub const {const}: u64 = {at} // {kind if len(kind) < 90 else kind[:87] + '...'}")
         if lo is not None: out += [f"pub const {const}_BIT: u32 = {lo}", f"pub const {const}_BITS: u32 = {int(hi) - int(lo) + 1}"]
     out.append("")
-target = here / "gpu" / f"layout_{listing.stem}.blood"
+target = here / package / f"layout_{listing.stem}.blood"
 target.write_text("\n".join(out), encoding="utf-8", newline="\n")
 print(f"{target}: {len(classes)} classes, {sum(l.startswith('pub const') for l in out)} constants")

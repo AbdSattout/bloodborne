@@ -1,0 +1,370 @@
+/// What the rasterizer's draw path uses of C++, all in one place: the glue (host/ported_gpu/vk_rasterizer.cpp) gives a
+/// table of functions and addresses in this order, `ras_open` copies it here. A door is used only through its function
+/// below, so when a piece becomes Blood, that function is all to change.
+///
+/// Also the values the draw path has from the thread that runs it (`Ras`), and the GPU's registers it reads.
+namespace gpu
+
+// ---- The table
+
+const RAS_DOORS: u64 = V_RASTERIZER
+// Addresses of things C++ reads and writes too.
+const RASD_TOGGLES: u64 = 0
+const RASD_CAPTURE: u64 = 1
+const RASD_S_DRAWS: u64 = 2
+const RASD_S_DISPATCHES: u64 = 3
+const RASD_S_REDUCED: u64 = 4
+const RASD_S_SCENE: u64 = 5
+// Numbers.
+const RASD_STATS: u64 = 6
+// Memory.
+const RASD_CLAMP: u64 = 7
+const RASD_READ: u64 = 8
+const RASD_COPY_SPARSE: u64 = 9
+const RASD_HASH: u64 = 10
+// The buffer cache's own buffers.
+const RASD_BUFFER: u64 = 11
+// The frame capture, and whether this frame's passes are to be told of (BB_SCENE_DEBUG).
+const RASD_IS_DISPLAY: u64 = 12
+const RASD_CAPTURED: u64 = 13
+const RASD_SCENE_FRAME: u64 = 14
+// The object motion's cache of index ranges, and the shaders the emulator has functions for.
+const RASD_INDEX_RANGE: u64 = 15
+const RASD_HLE: u64 = 16
+/// The names of the checkpoints, four C strings.
+const RASD_WHATS: u64 = 17
+// More numbers: the device's limits, whether the console is a Pro, and the address of an `ImageDesc{}`.
+const RASD_STORAGE_ALIGN: u64 = 18
+const RASD_RING_ALIGN: u64 = 19
+const RASD_MAX_WIDTH: u64 = 20
+const RASD_MAX_HEIGHT: u64 = 21
+const RASD_NEO: u64 = 22
+const RASD_NO_DESC: u64 = 23
+/// Memory for the lists of rasterizer_bind.blood: RAS_MEMORY_BYTES.
+const RASD_ROOM: u64 = 24
+/// BB_PIPE_VERIFY: every how many packets all registers go along.
+const RASD_VERIFY: u64 = 25
+const RASD_COUNT: u64 = 26
+
+@target(os: "windows")
+pub shareable extern service RasCpp {
+    /// Every door that takes and gives whole numbers; it ignores what it has no parameter for.
+    @indirect fn call(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64;
+    // Commands recorded for later, and the helper's task.
+    @c_symbol("bb_gpu_ras_run_draw") fn run_draw() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ras_run_indirect") fn run_indirect() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ras_run_dispatch") fn run_dispatch() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ras_run_vertex") fn run_vertex() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ras_run_bind") fn run_bind() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ras_run_guard") fn run_guard() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ras_help") fn help() -> std.ffi.CFn<u64>;
+}
+pub bundle RasOs = { RestOs, MotionHost, MotionOwn, UpscalerOs, SettingsWin, PipelinesC, RasCpp, PcacheOs }
+pub bundle RasSys = { RasOs, std.Unsafe }
+
+/// `doors`: the table. Once for every rasterizer; they are all the same.
+pub fn ras_open(doors: u64) needs { guest.Sys } {
+    let _ = guest.Kernel.copy(RAS_DOORS, doors, RASD_COUNT * 8)
+    for i in 0..RAS_LANES { guest.w64(RAS_ROOMS + i * RAS_ROOM_BYTES, 0) }
+}
+
+@inline fn ras_door(which: u64) -> u64 needs { std.Unsafe } { guest.r64(RAS_DOORS + which * 8) }
+@inline fn ras_call(which: u64, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0, f: u64 = 0) -> u64 needs { std.Unsafe, RasCpp } {
+    RasCpp.call(ras_door(which), a, b, c, d, e, f)
+}
+/// Of a door that gives a `bool` as u32.
+@inline fn ras_yes(which: u64, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0) -> bool needs { std.Unsafe, RasCpp } { ras_call(which, a, b, c, d) & 0xffff_ffff != 0 }
+
+/// Whether this optimization is switched off (BB_DISABLE, BB_TOGGLE_FILE).
+@inline fn ras_off(bit: u64) -> bool needs { std.Unsafe } { guest.r64(ras_door(RASD_TOGGLES)) & bit != 0 }
+// bbport_toggles.h
+const RAS_OFF_IMAGE_DESC_CACHE: u64 = 32
+const RAS_OFF_BINDING_MEMO: u64 = 1024
+const RAS_OFF_PREPARED: u64 = 4096
+const RAS_OFF_UPDATE_CHECK: u64 = 1 << 30
+const RAS_OFF_HELPER: u64 = 1 << 34
+const RAS_OFF_EARLY_INPUTS: u64 = 1 << 35
+const RAS_OFF_CONSTANT_RING: u64 = 1 << 36
+const RAS_OFF_DISPATCH: u64 = 1 << 40
+const RAS_OFF_MEMORY_WRITES: u64 = 1 << 42
+const RAS_OFF_STATE_MEMO: u64 = 1 << 44
+const RAS_OFF_SET_MEMO: u64 = 1 << 45
+const RAS_OFF_INDIRECT: u64 = 1 << 46
+const RAS_OFF_ATTACHMENTS_ONLY: u64 = 1 << 47
+const RAS_OFF_SAMPLE_PROXIES: u64 = 1 << 48
+const RAS_OFF_MIP_BIAS: u64 = 1 << 57
+const RAS_OFF_DISPATCH_CHECK: u64 = 1 << 61
+
+// ---- Memory of the game's
+
+/// `IsValidGpuMapping` of an address; the lengths asked for are all 0.
+@inline fn ras_mapped(address: u64) -> bool { address < 0x100_0000_0000 }
+/// How much of the range is mapped, from its start.
+@inline fn ras_clamp(address: u64, size: u64) -> u64 needs { std.Unsafe, RasCpp } { ras_call(RASD_CLAMP, address, size) }
+/// XXH3, where C++ computes the same value elsewhere or there is much to hash.
+@inline fn ras_hash(at: u64, bytes: u64, seed: u64) -> u64 needs { std.Unsafe, RasCpp } { ras_call(RASD_HASH, at, bytes, seed) }
+
+// ---- Buffers
+
+/// The buffer that has this range of the game's memory, up to date; where in it goes to `ras_obtained`.
+@inline fn ras_obtain(x: Ras, address: u64, size: u64, written: bool, texel: bool) -> u64 needs { RasSys } {
+    let offset: u64 = 0
+    let buffer = buffers_obtain(address, size.to_u32(), written, texel, mut offset)
+    guest.w64(x.room + RAS_OBTAINED, offset)
+    buffer
+}
+@inline fn ras_obtained(x: Ras) -> u64 needs { std.Unsafe } { guest.r64(x.room + RAS_OBTAINED) }
+@inline fn ras_stream() -> u64 needs { std.Unsafe } { guest.r64(BUFFERS_STREAM) }
+const RAS_BUFFER_GDS: u64 = 0
+const RAS_BUFFER_PAGE_TABLE: u64 = 1
+const RAS_BUFFER_FAULTS: u64 = 2
+const RAS_BUFFER_NO_INDICES: u64 = 3
+/// One of the cache's own buffers.
+@inline fn ras_own_buffer(x: Ras, which: u64) -> u64 needs { std.Unsafe, RasCpp } { ras_call(RASD_BUFFER, x.r, which) }
+
+// ---- What the thread brings
+
+/// Which registers a draw reads, and more that C++ has in thread locals: the thread that decodes and the one that records
+/// run at the same time. `room` is memory for one call at a time on this thread.
+@derive(Copy)
+struct Ras {
+    r: u64
+    regs: u64
+    /// The CbDbExtent of each color buffer, and of the depth buffer.
+    color_extents: u64
+    depth_extent: u64
+    /// The registers of a dispatch.
+    cs: u64
+    /// The user data the shaders had when the draw was decoded, for as many shaders.
+    snapshots: u64
+    snapshot_count: u32
+    recording: bool
+    room: u64
+}
+// The same for the helper's thread, in memory.
+const RASC_RASTERIZER: u64 = 0
+const RASC_REGS: u64 = 8
+const RASC_COLOR_EXTENTS: u64 = 16
+const RASC_DEPTH_EXTENT: u64 = 24
+const RASC_CS: u64 = 32
+const RASC_SNAPSHOTS: u64 = 40
+const RASC_SNAPSHOT_COUNT: u64 = 48
+const RASC_RECORDING: u64 = 56
+
+// Three threads can be here at once: decoding, recording, and the helper that binds textures.
+const RAS_LANES: u64 = 3
+const RAS_ROOMS: u64 = V_RASTERIZER + 0x1000
+const RAS_ROOM_BYTES: u64 = 0x2000
+const RAS_LANE_HELPER: u64 = 2
+// What is in a room.
+const RAS_OBTAINED: u64 = 0
+const RAS_SHARP: u64 = 0x20
+const RAS_TARGET: u64 = 0x40
+const RAS_TARGET_DEPTH: u64 = 0x60
+const RAS_KEY: u64 = 0x80
+const RAS_PROXY: u64 = 0x100
+const RAS_INPUT_VALUES: u64 = 0x140
+const RAS_MOTION_KEY: u64 = 0x180
+const RAS_CONTEXT: u64 = 0x240
+const RAS_STAGE_LIST: u64 = 0x300
+const RAS_STATE_ROOM: u64 = 0x400
+const RAS_DIVISORS: u64 = 0x600
+const RAS_INPUT_BUFFERS: u64 = 0x700
+const RAS_INPUT_LISTS: u64 = 0x900
+const RAS_RANGES: u64 = 0xd00
+const RAS_INPUTS_JOB: u64 = 0x1100
+const RAS_ARGUMENTS: u64 = 0x1600
+
+// Behind the rooms: what the draw path remembers itself.
+const RAS_VARS: u64 = RAS_ROOMS + RAS_LANES * RAS_ROOM_BYTES
+/// 1 once the environment is read; the switches follow, a byte each.
+const RASV_READY: u64 = RAS_VARS + 0
+const RASV_WARN_META: u64 = RAS_VARS + 8
+const RASV_ALL_MOTION: u64 = RAS_VARS + 9
+const RASV_FRAME_STATS: u64 = RAS_VARS + 10
+const RASV_SCENE_DEBUG: u64 = RAS_VARS + 11
+const RASV_BIAS: u64 = RAS_VARS + 16
+const RASV_WARNED: u64 = RAS_VARS + 20
+const RASV_HELPER_SINCE: u64 = RAS_VARS + 24
+
+@cold fn ras_ask_environment() needs { guest.Sys } {
+    if guest.env("BB_WARN_META_TEXTURE") is .Some(_) { guest.w8(RASV_WARN_META, 1) }
+    if guest.env("BB_OBJECT_MOTION_ALL") is .Some(v) { if v.starts_with("1") { guest.w8(RASV_ALL_MOTION, 1) } }
+    if guest.env("BB_FRAME_STATS") is .Some(_) { guest.w8(RASV_FRAME_STATS, 1) }
+    if guest.env("BB_SCENE_DEBUG") is .Some(_) { guest.w8(RASV_SCENE_DEBUG, 1) }
+    guest.w64(RASV_READY, 1)
+}
+@inline fn ras_ready() needs { guest.Sys } { if guest.r64(RASV_READY) == 0 { ras_ask_environment() } }
+
+/// A draw's: on the recording thread its own copy of the registers and what came with the packet, else the GPU's state.
+@inline fn ras_here(r: u64) -> Ras needs { guest.Sys } {
+    if guest.Kernel.thread_id() == guest.r32(REST_B_TID) {
+        let regs = guest.r64(guest.r64(REST_B_REGS))
+        if regs != 0 {
+            return Ras {
+                r: r, regs: regs, color_extents: r + RAS_PIPE_CB_EXTENT, depth_extent: r + RAS_PIPE_DB_EXTENT, cs: guest.r64(guest.r64(REST_B_CS))
+                snapshots: guest.r64(REST_B_SHADERS), snapshot_count: guest.r32(guest.r64(REST_B_NUM_SHADERS)), recording: true, room: RAS_ROOMS + RAS_ROOM_BYTES
+            }
+        }
+    }
+    let cp = guest.r64(r + RAS_LIVERPOOL)
+    Ras { r: r, regs: cp + CP_REGS, color_extents: cp + CP_LAST_CB_EXTENT, depth_extent: cp + CP_LAST_DB_EXTENT, cs: 0, snapshots: 0, snapshot_count: 0, recording: false, room: RAS_ROOMS }
+}
+/// The same for a dispatch.
+@inline fn ras_here_compute(r: u64) -> Ras needs { guest.Sys } {
+    let x = ras_here(r)
+    if x.cs == 0 { x.cs = rest_cs_regs(r) }
+    x
+}
+
+/// Hands them to the helper.
+fn ras_give(x: Ras, at: u64) needs { std.Unsafe } {
+    guest.w64(at + RASC_RASTERIZER, x.r)
+    guest.w64(at + RASC_REGS, x.regs)
+    guest.w64(at + RASC_COLOR_EXTENTS, x.color_extents)
+    guest.w64(at + RASC_DEPTH_EXTENT, x.depth_extent)
+    guest.w64(at + RASC_CS, x.cs)
+    guest.w64(at + RASC_SNAPSHOTS, x.snapshots)
+    guest.w32(at + RASC_SNAPSHOT_COUNT, x.snapshot_count)
+    guest.w32(at + RASC_RECORDING, if x.recording { 1 } else { 0 })
+}
+fn ras_given(at: u64) -> Ras needs { std.Unsafe } {
+    Ras {
+        r: guest.r64(at + RASC_RASTERIZER), regs: guest.r64(at + RASC_REGS), color_extents: guest.r64(at + RASC_COLOR_EXTENTS)
+        depth_extent: guest.r64(at + RASC_DEPTH_EXTENT), cs: guest.r64(at + RASC_CS), snapshots: guest.r64(at + RASC_SNAPSHOTS)
+        snapshot_count: guest.r32(at + RASC_SNAPSHOT_COUNT), recording: guest.r32(at + RASC_RECORDING) != 0
+        room: RAS_ROOMS + RAS_LANE_HELPER * RAS_ROOM_BYTES
+    }
+}
+
+/// A command for later, `f(its data, the command buffer)`: returns the address for its data. `ras_now` once they are there.
+@inline fn ras_later(s: u64, f: u64, bytes: u64) -> u64 needs { RasSys } {
+    let c = sched_command(s, SCHED_CMD_CALL, 24 + bytes)
+    guest.w64(c + 16, f)
+    c + 24
+}
+@inline fn ras_now(s: u64, data: u64) needs { RasSys } { sched_made(s, data - 24) }
+
+@inline fn ras_scheduler(x: Ras) -> u64 needs { std.Unsafe } { guest.r64(x.r + RAS_SCHEDULER) }
+@inline fn ras_runtime(x: Ras) -> u64 needs { std.Unsafe } { guest.r64(x.r + RAS_RUNTIME) }
+@inline fn ras_instance(x: Ras) -> u64 needs { std.Unsafe } { guest.r64(x.r + RAS_INSTANCE) }
+@inline fn ras_textures(x: Ras) -> u64 { x.r + RAS_TEXTURE_CACHE }
+@inline fn ras_upscaler(x: Ras) -> u64 needs { std.Unsafe } { guest.r64(x.r + RAS_UPSCALER) }
+@inline fn ras_camera(x: Ras) -> u64 needs { std.Unsafe } { guest.r64(x.r + RAS_CAMERA_MOTION) }
+@inline fn ras_objects(x: Ras) -> u64 needs { std.Unsafe } { guest.r64(x.r + RAS_OBJECT_MOTION) }
+@inline fn ras_scene(x: Ras) -> u64 needs { std.Unsafe } { guest.r64(x.r + RAS_SCENE_TARGETS) }
+@inline fn ras_flag(x: Ras, at: u64) -> bool needs { std.Unsafe } { guest.r8(x.r + at) != 0 }
+@inline fn ras_set(x: Ras, at: u64, on: bool) needs { std.Unsafe } { guest.w8(x.r + at, if on { 1 } else { 0 }) }
+@inline fn ras_need_barrier(x: Ras, on: bool) needs { std.Unsafe } { if on { guest.w8(x.r + RAS_NEEDS_BARRIER, 1) } }
+
+/// Lists of the class: elements, then how many (boost's static_vector).
+@inline fn ras_list_count(list: u64, room: u64) -> u64 needs { std.Unsafe } { guest.r64(list + room) }
+const RAS_IMAGE_INFO_ROOM: u64 = 64 * 24
+const RAS_BUFFER_INFO_ROOM: u64 = 40 * 24
+const RAS_BOUND_IMAGE_ROOM: u64 = 64 * 4
+const RAS_BOUND_BUFFER_ROOM: u64 = 40 * BOUND_BUFFER_BYTES
+/// The next element's place in a list of `most`, which grows by it.
+@inline fn ras_push(list: u64, most: u64, bytes: u64) -> u64 needs { guest.Sys } {
+    let n = guest.r64(list + most * bytes)
+    if n >= most { ras_list_full() }
+    guest.w64(list + most * bytes, n + 1)
+    list + n * bytes
+}
+@cold priv fn ras_list_full() needs { guest.Sys } { guest.halt("vk_rasterizer.cpp: a draw binds more than there is room for") }
+
+/// Whether frames are looked at (vk_frame_capture.h).
+@inline fn ras_capturing() -> bool needs { std.Unsafe } { guest.r32(ras_door(RASD_CAPTURE)) != 0 }
+/// Adds one to one of the frame statistics.
+@inline fn ras_count(which: u64) needs { guest.Sys } { let _ = guest.add64(ras_door(which), 1) }
+
+// What `RASD_CAPTURED` notes.
+const RASN_DRAW: u64 = 0
+const RASN_DISPATCH: u64 = 1
+const RASN_PASS: u64 = 2
+const RASN_SAMPLED: u64 = 3
+const RASN_BUFFER: u64 = 4
+const RASN_CONSTANTS: u64 = 5
+const RASN_VERTICES: u64 = 6
+
+// ---- Shaders
+
+// `UdSnapshot`.
+const RAS_SNAPSHOT_BYTES: u64 = 48
+const RAS_SNAPSHOT_USER: u64 = 8
+const RAS_SNAPSHOT_FLAT: u64 = 24
+const RAS_SNAPSHOT_FLAT_SIZE: u64 = 32
+const RAS_SNAPSHOT_BASE: u64 = 40
+@inline priv fn ras_snapshot(x: Ras, info: u64) -> u64 needs { std.Unsafe } {
+    let at = x.snapshots
+    let end = at + x.snapshot_count.to_u64() * RAS_SNAPSHOT_BYTES
+    while at != end && guest.r64(at) != info { at += RAS_SNAPSHOT_BYTES }
+    if at == end { 0 } else { at }
+}
+@inline fn ras_user_data(x: Ras, info: u64) -> u64 needs { std.Unsafe } {
+    let s = ras_snapshot(x, info)
+    if s != 0 { guest.r64(s + RAS_SNAPSHOT_USER) } else { guest.r64(info + SHADER_USER_DATA) }
+}
+@inline fn ras_images(info: u64) -> u64 needs { std.Unsafe } { guest.r64(info + SHADER_IMAGES + IMAGES_MOST * IMAGE_RES_BYTES) }
+@inline fn ras_samplers(info: u64) -> u64 needs { std.Unsafe } { guest.r64(info + SHADER_SAMPLERS + SAMPLERS_MOST * SAMPLER_RES_BYTES) }
+@inline fn ras_buffers(info: u64) -> u64 needs { std.Unsafe } { guest.r64(info + SHADER_BUFFERS + BUFFERS_MOST * BUFFER_RES_BYTES) }
+@inline fn ras_image_res(info: u64, i: u64) -> u64 { info + SHADER_IMAGES + i * IMAGE_RES_BYTES }
+@inline fn ras_buffer_res(info: u64, i: u64) -> u64 { info + SHADER_BUFFERS + i * BUFFER_RES_BYTES }
+
+// A pipeline's stages, by SwStage; the last is compute's.
+const RAS_STAGES: u64 = 6
+const RAS_STAGE_FRAGMENT: u64 = 0
+const RAS_STAGE_VERTEX: u64 = 3
+const RAS_STAGE_COMPUTE: u64 = 5
+@inline fn ras_stage(pipeline: u64, i: u64) -> u64 needs { std.Unsafe } { guest.r64(pipeline + PIPELINE_STAGES + i * 8) }
+@inline fn ras_pipeline_handle(pipeline: u64) -> u64 needs { std.Unsafe } { guest.r64(pipeline + PIPELINE_PIPELINE + GROUND_UNIQUE_HANDLE) }
+@inline fn ras_pipeline_layout(pipeline: u64) -> u64 needs { std.Unsafe } { guest.r64(pipeline + PIPELINE_PIPELINE_LAYOUT + GROUND_UNIQUE_HANDLE) }
+/// The fetch shader's data, or 0 without one.
+@inline fn ras_fetch(pipeline: u64) -> u64 needs { std.Unsafe } { if guest.r8(pipeline + GRAPHICS_FETCH_SHADER + FETCH_SHADER_BYTES) != 0 { pipeline + GRAPHICS_FETCH_SHADER } else { 0 } }
+
+// ---- Registers (regs.h), as offsets in the file
+
+const RR_DEPTH_RENDER_CONTROL: u64 = 163840
+const RR_DEPTH_VIEW: u64 = 163848
+const RR_DEPTH_OVERRIDE: u64 = 163852
+const RR_HTILE: u64 = 163860
+const RR_STENCIL_CLEAR: u64 = 163880
+const RR_DEPTH_CLEAR: u64 = 163884
+const RR_DEPTH_BUFFER: u64 = 163904
+const RR_DEPTH_FORMAT: u64 = RR_DEPTH_BUFFER
+const RR_STENCIL_FORMAT: u64 = RR_DEPTH_BUFFER + 4
+const RR_DEPTH_READ: u64 = RR_DEPTH_BUFFER + 8
+const RR_STENCIL_READ: u64 = RR_DEPTH_BUFFER + 12
+const RR_DEPTH_WRITE: u64 = RR_DEPTH_BUFFER + 16
+const RR_STENCIL_WRITE: u64 = RR_DEPTH_BUFFER + 20
+const RAS_DEPTH_BUFFER_BYTES: u64 = 32
+const RR_BORDERS: u64 = 163968
+const RR_TARGET_MASK: u64 = 164408
+const RR_INDEX_OFFSET: u64 = 164872
+const RR_VIEWPORTS: u64 = 164924
+const RR_CLIP_PLANES: u64 = 165308
+const RR_BLEND: u64 = 165760
+const RR_INDEX_BASE: u64 = 165860
+const RR_DEPTH_CONTROL: u64 = 165888
+const RR_COLOR_CONTROL: u64 = 165896
+const RR_CLIPPER: u64 = 165904
+const RR_VIEWPORT_CONTROL: u64 = 165912
+const RR_INDEX_TYPE: u64 = 166524
+const RR_RESTART: u64 = 166548
+const RR_STEP_RATE_0: u64 = 166560
+const RR_STEP_RATE_1: u64 = 166564
+const RR_COLOR_BUFFERS: u64 = 167008
+const RR_PRIMITIVE: u64 = 198920
+const RR_NUM_INDICES: u64 = 198960
+const RR_NUM_INSTANCES: u64 = 198964
+const RAS_COLOR_BUFFER_BYTES: u64 = 60
+const RAS_COLOR_BUFFERS: u64 = 8
+const RAS_PRIMITIVE_RECTANGLES: u32 = 17
+
+@inline fn ras_reg(x: Ras, at: u64) -> u32 needs { std.Unsafe } { guest.r32(x.regs + at) }
+@inline fn ras_color_mode(x: Ras) -> u32 needs { std.Unsafe } { (ras_reg(x, RR_COLOR_CONTROL) >> 4) & 7 }
+@inline fn ras_instances(x: Ras) -> u32 needs { std.Unsafe } { let n = ras_reg(x, RR_NUM_INSTANCES); if n == 0 { 1 } else { n } }
+@inline fn ras_depth_valid(x: Ras) -> bool needs { std.Unsafe } { ras_reg(x, RR_DEPTH_READ) != 0 && ras_reg(x, RR_DEPTH_FORMAT) & 3 != 0 }
+@inline fn ras_stencil_valid(x: Ras) -> bool needs { std.Unsafe } { ras_reg(x, RR_STENCIL_READ) != 0 && ras_reg(x, RR_STENCIL_FORMAT) & 1 != 0 }
+@inline fn ras_no_clip(x: Ras) -> bool needs { std.Unsafe } { ras_reg(x, RR_CLIPPER) & 0x1_0000 != 0 || ras_reg(x, RR_PRIMITIVE) == RAS_PRIMITIVE_RECTANGLES }
+/// Whether a color buffer is there at all.
+@inline fn ras_color_buffer(at: u64) -> bool needs { std.Unsafe } { guest.r32(at) != 0 && (guest.r32(at + 16) >> 2) & 31 != 0 }
