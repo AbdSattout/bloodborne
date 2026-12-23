@@ -1,0 +1,292 @@
+/// Video out against the original: the frame rate's values and the code it changes, the end of a command buffer after
+/// garbage, present pacing, and the present thread in a made-up world with its own clock (ref/video_out.cpp), where
+/// both must do the same at the same times.
+namespace gpu_tests
+
+@inline priv fn bits32(v: f32) -> u64 { std.f32.to_bits(v).to_u64() }
+@inline priv fn bits64(v: f64) -> u64 { std.f64.to_bits(v) }
+
+/// Blood's functions as the table ref/video_out.cpp wants.
+priv fn vo_functions() -> u64 needs { Os, std.Unsafe } {
+    let table = room(256)
+    let at = table
+    for p in gpu.video_out_ports() { guest.w64(at, p.at); at += 8 }
+    guest.w64(at, gpu.VoOwn.present_thread().raw())
+    table
+}
+
+pub fn video_out(mut t: Test) needs { Os, std.Unsafe } {
+    let table = vo_functions()
+    vo_test_rate(mut t, table)
+    vo_test_tail(mut t)
+    vo_test_pacer(mut t)
+    let runs = Ref.call(t.original("ref_vo_runs"), 0, 0, 0, 0, 0)
+    let run = t.original("ref_vo_run")
+    let all: u64 = 0
+    for i in 0..runs {
+        let lines = 0
+        let count = room(8)
+        let bad = Ref.call(run, table, i, count, 0, 0)
+        lines = guest.r64(count)
+        t.same("run $i: lines that differ", bad, 0)
+        all += lines
+        t.checks += lines
+    }
+    guest.say("  $runs runs of the present thread and the game's calls: $all lines")
+    // The clock that both hand to the threads.
+    let c = t.original("ref_steady_clock")
+    for _ in 0..1000 {
+        let a = Ref.call(c, 0, 0, 0, 0, 0)
+        let b = Ref.call(gpu.VoOwn.now().raw(), 0, 0, 0, 0, 0)
+        let d = Ref.call(c, 0, 0, 0, 0, 0)
+        t.same("the clock", if a <= b && b <= d { 1 } else { 0 }, 1)
+    }
+}
+
+// ---- the frame rate's values
+
+priv fn vo_test_rate(mut t: Test, table: u64) needs { Os, std.Unsafe } {
+    let values = t.original("ref_rate_values")
+    let a = room(64)
+    let b = room(64)
+    let r = Random.new(0xf1a9)
+    let steps = [1.0f32 / 30.0f32, 1.0f32 / 60.0f32, 1.0f32 / 90.0f32, 1.0f32 / 120.0f32, 1.0f32 / 240.0f32, 1.0f32 / 480.0f32, 0.001f32, 0.5f32, 1.0f32]
+    for i in 0u64..200000 {
+        let dt = if i < 9 { steps[i] } else { 0.001f32 + r.next().to_f32() / 4294967296.0f32 * 0.05f32 }
+        gpu.rate_store(a, dt)
+        let _ = Ref.call(values, b, bits32(dt), 0, 0, 0)
+        t.same("values for a step of ${bits32(dt)}", first_difference(a, b, 4), 4)
+    }
+
+    // The main loop's step in its forms, and with bytes changed.
+    let size = gpu.MAIN_STEP_END + 0x1000
+    let image = room(size)
+    let main = t.original("ref_rate_main_step")
+    let step = t.original("ref_rate_step_for")
+    let at = image + 0x201_8e36
+    let bound = gpu.MAIN_STEP_END + 0x100
+    let odd = std.f32.from_bits(0x7fc0_0000)
+    for round in 0u64..3000 {
+        write_step(image, round % 4, [1.0f32 / 60.0f32, 1.0f32 / 30.0f32, 0.0f32, odd, 2.0f32][r.below(5).to_u64()], bound)
+        guest.wf32(image + bound, [1.0f32 / 30.0f32, 0.05f32, -1.0f32, odd][r.below(4).to_u64()])
+        if r.below(3) == 0 { let k = at + r.below(53).to_u64(); guest.w8(k, guest.r8(k) ^ 1) }
+        let n = [size, size, gpu.MAIN_STEP_END - 1, gpu.MAIN_STEP_END, bound + 2][r.below(5).to_u64()]
+        gpu.rate_main_step(image, n, a)
+        let _ = Ref.call(main, image, n, b, 0, 0)
+        t.same("main step $round", guest.r64(a), guest.r64(b))
+        t.same("main step's bound $round", guest.r32(a + 8).to_u64(), guest.r32(b + 8).to_u64())
+        for _ in 0u32..10 {
+            let some = [0.0f32, 1.0f32 / 30.0f32, 1.0f32 / 120.0f32, 1.0f32 / 240.0f32, 0.1f32, 0.0005f32, odd, r.next().to_f32() / 4294967296.0f32 * 0.05f32]
+            let measured = some[r.below(8).to_u64()]
+            let target = some[r.below(8).to_u64()]
+            t.same("step for a frame", bits32(gpu.rate_step_for(a, measured, target)), Ref.call(step, b, bits32(measured), bits32(target), 0, 0))
+        }
+    }
+    let _ = guest.Kernel.copy(a, b, 0)
+
+    vo_test_operands(mut t)
+    for form in [0u64, 1, 3, 4, 2] { vo_test_image(mut t, table, form) }
+
+    // The time for a flip, on the last image.
+    let n: u64 = 1_000_000
+    let begin = std.perf.now_ns()
+    for _ in 0..n { gpu.rate_on_flip() }
+    let ours = std.perf.now_ns() - begin
+    let ref_time = t.original("ref_rate_time")
+    begin = std.perf.now_ns()
+    let _ = Ref.call(ref_time, n, 0, 0, 0, 0)
+    guest.say("  values for a flip: Blood ${tenths(ours, n)} ns, C++ ${tenths(std.perf.now_ns() - begin, n)} ns")
+}
+
+/// The main loop's instructions: 0 the game's own, 1 the presets', 2 the patches folder's, 3 none.
+priv fn write_step(image: u64, form: u64, fixed: f32, bound: u64) needs { Os, std.Unsafe } {
+    let at = image + 0x201_8e36
+    let _ = guest.Kernel.fill(at, 0xcc, 53)
+    guest.put_bytes(at, b"\xc7\x45\xc8")
+    guest.wf32(at + 3, fixed)
+    match form {
+        0 => guest.put_bytes(at + 7, b"\x48\x8d\x05\xcc\x76\x52\x03\x48\x83\x38\x00\x75\x21"),
+        1 => {
+            guest.put_bytes(at + 7, b"\x81\x7b\x18\x89\x88\x08\x3d\x74\x1e\xc7\x45\xc8\x89\x88\x08\x3d\xf3\x0f\x10\x83\x64\x02\x00\x00")
+            guest.put_bytes(at + 31, b"\xf3\x0f\x5f\x43\x18\xf3\x0f\x5d\x45\xc8\xf3\x0f\x11\x45\xc8\x48\x8d\x05\xa5\x76\x52\x03")
+        }
+        2 => {
+            guest.put_bytes(at + 7, b"\xf3\x0f\x10\x83\x64\x02\x00\x00\xf3\x0f\x5f\x43\x18\xf3\x0f\x5d\x05")
+            guest.w32(at + 24, (bound - 0x201_8e36 - 28).to_u32())
+            guest.put_bytes(at + 28, b"\xf3\x0f\x11\x45\xc8\xf3\x0f\x11\x05")
+            guest.put_bytes(at + 41, b"\x48\x8d\x05\xaa\x76\x52\x03\x90\x90\x90\x90\x90")
+        }
+        _ => {}
+    }
+}
+
+/// An instruction that reads a constant, but for its distance.
+priv fn put_load(at: u64, long: bool) needs { Os, std.Unsafe } {
+    if long { guest.put_bytes(at, b"\xc4\xe1\x7a\x10\x05") } else { guest.put_bytes(at, b"\xc5\xfa\x59\x05") }
+}
+
+/// Single instructions, right and wrong ones, near and far.
+priv fn vo_test_operands(mut t: Test) needs { Os, std.Unsafe } {
+    let redirect = t.original("ref_rate_redirect")
+    let detour = t.original("ref_rate_detour")
+    let a = room(0x1_0000)
+    let r = Random.new(77)
+    for round in 0u64..20000 {
+        for i in 0u64..6 { guest.w64(a + 0x100 + i * 8, 0x9090_9090_9090_9090) }
+        let long = r.below(2) == 0
+        put_load(a + 0x100, long)
+        let next = if long { 0x109u64 } else { 0x108 }
+        guest.w32(a + next - 4, (0x8000 - next).to_u32())
+        if r.below(4) == 0 { let k = a + 0x100 + r.below(6).to_u64(); guest.w8(k, r.below(256).to_u8()) }
+        let value = [a + 0x9000, a + next + 0x7fff_ffff, a + next + 0x8000_0000, a + next - 0x8000_0000, a + next - 0x8000_0001][r.below(5).to_u64()]
+        let before = [guest.r64(a + 0x100), guest.r64(a + 0x108)]
+        let ours = gpu.rate_redirect(a, 0x100, 0x8000, value)
+        let after = [guest.r64(a + 0x100), guest.r64(a + 0x108)]
+        guest.w64(a + 0x100, before[0])
+        guest.w64(a + 0x108, before[1])
+        t.same("redirect $round", if ours { 1 } else { 0 }, Ref.call(redirect, a, 0x100, 0x8000, value, 0) & 1)
+        t.same("redirected code $round", after[0], guest.r64(a + 0x100))
+        t.same("redirected code $round, its end", after[1], guest.r64(a + 0x108))
+
+        guest.put_bytes(a + 0x200, b"\xc7\x45\xd0\x11\x22\x33\x44\x49\x8b\xbc\x24\xd0\x00\x00\x00\x90")
+        if r.below(4) == 0 { let k = a + 0x200 + r.below(15).to_u64(); guest.w8(k, guest.r8(k) ^ 1) }
+        let code = guest.bytes(a + 0x200, 16)
+        let _ = guest.Kernel.fill(a + 0x800, 0, 16)
+        let ours2 = gpu.rate_detour(a, 0x200, a + 0x800, value)
+        let seen = [guest.r64(a + 0x200), guest.r64(a + 0x208), guest.r64(a + 0x800), guest.r64(a + 0x808)]
+        guest.put_bytes(a + 0x200, code)
+        let _ = guest.Kernel.fill(a + 0x800, 0, 16)
+        t.same("detour $round", if ours2 { 1 } else { 0 }, Ref.call(detour, a, 0x200, a + 0x800, value, 0) & 1)
+        for i in 0u64..4 { t.same("detour's code $round, word $i", seen[i], guest.r64(a + [0x200u64, 0x208, 0x800, 0x808][i])) }
+    }
+}
+
+const IMAGE_BYTES: u64 = 0x555_0000
+/// Memory for an image with nothing in the 512 MiB below it, so that both get their page at the same distance.
+priv fn place_image() -> u64 needs { Os, std.Unsafe } {
+    let all = guest.Kernel.alloc(0, 0x2000_0000 + IMAGE_BYTES, 0x2000, 4)
+    if all == 0 { guest.halt("no room for an image") }
+    let _ = bridge.Win.free(all, 0, 0x8000)
+    let at = guest.Kernel.alloc(all + 0x1000_0000, IMAGE_BYTES, 0x3000, 4)
+    if at == 0 { guest.halt("no room for an image") }
+    at
+}
+
+/// A whole image as large as the game's, patched at load, then flips with changing frame times.
+priv fn vo_test_image(mut t: Test, table: u64, form: u64) needs { Os, std.Unsafe } {
+    let r = Random.new(form + 9)
+    let a = place_image()
+    let sites = room(4096)
+    let n = Ref.call(t.original("ref_rate_sites"), sites, 0, 0, 0, 0)
+    for i in 0..n {
+        let site = guest.r64(sites + i * 16)
+        let next = site + 8 + i % 2
+        put_load(a + site, i % 2 == 1)
+        guest.w32(a + next - 4, (guest.r64(sites + i * 16 + 8) - next).to_u32())
+    }
+    if form == 2 { guest.w8(a + guest.r64(sites + 5 * 16), 0x90) }
+    guest.put_bytes(a + 0x157_2a7d, b"\xc7\x45\xd0\x89\x88\x88\x3b\x49\x8b\xbc\x24\xd0\x00\x00\x00")
+    if form == 2 { guest.w8(a + 0x157_2a84, 0) }
+    let bound = gpu.MAIN_STEP_END + 0x100
+    guest.wf32(a + bound, 0.05f32)
+    // 3: no known form. 4: the game's own 1/30 s, which is left alone. 0: a fixed 1/60 s; last of those with flips: 2.
+    write_step(a, form % 4, if form == 4 { 1.0f32 / 30.0f32 } else { 1.0f32 / 60.0f32 }, bound)
+    let b = place_image()
+    let _ = guest.Kernel.copy(b, a, IMAGE_BYTES)
+    t.same("image $form: what is printed", Ref.call(t.original("ref_rate_patch"), table, a, b, IMAGE_BYTES, 0), 0)
+    t.same("image $form: first word that differs", first_difference(a, b, IMAGE_BYTES / 8), IMAGE_BYTES / 8)
+    if form >= 3 { return }
+    let flip = t.original("ref_rate_flip")
+    let pacer = room(0x1000)
+    for round in 0u64..500 {
+        if round == 3 { guest.w64(a + 0x554_04f8, pacer); guest.w64(b + 0x554_04f8, pacer) }
+        guest.wf32(pacer + 0x18, if r.below(4) == 0 { 1.0f32 / 30.0f32 } else { 1.0f32 / 240.0f32 })
+        guest.wf32(pacer + 0x264, r.next().to_f32() / 4294967296.0f32 * 0.06f32)
+        let _ = Ref.call(flip, 0, 0, 0, 0, 0)
+        gpu.rate_on_flip()
+        // The values' page and the stub's.
+        t.same("image $form, flip $round", first_difference(a - 0x80_0000, b - 0x80_0000, 1024), 1024)
+    }
+}
+
+// ---- the end of a command buffer after garbage
+
+priv fn vo_test_tail(mut t: Test) needs { Os, std.Unsafe } {
+    let keep = t.original("ref_keep_after_garbage")
+    let words = room(8192)
+    let r = Random.new(4)
+    let kept: u64 = 0
+    for round in 0u64..100000 {
+        let n = [1000u64, 64, 10, 65, 0][if r.below(2) == 0 { 0 } else { r.below(5).to_u64() }]
+        let _ = guest.Kernel.fill(words, 0xde, 8192)
+        // The buffer starts 100 words in.
+        let start = words + 400
+        if n >= 64 {
+            let tail = start + (n - 64) * 4
+            guest.w32(tail, if r.below(8) == 0 { r.next() } else { 0xc003_3700 })
+            guest.w32(tail + 20, if r.below(8) == 0 { r.next() } else { 0xc039_1000 })
+            guest.w32(tail + 24, if r.below(8) == 0 { 0x6875_0777 } else { 0x6875_0776 })
+        }
+        let at = [start, words, start + n * 4, start + r.below(1000).to_u64() * 4, start + (if n < 64 { 0 } else { n - 64 }) * 4, start + 935 * 4][r.below(6).to_u64()]
+        let ours = gpu.keep_after_garbage(start, n, at)
+        if ours != 0 { kept += 1 }
+        t.same("after garbage $round", ours, Ref.call(keep, start, n, at, 0, 0))
+    }
+    if kept < 1000 { t.same("buffers whose flip is kept", kept, 1000) }
+}
+
+// ---- present pacing
+
+/// The frames of tests/test_present_pacing.cpp, then random ones: every result and the pacer's memory.
+priv fn vo_test_pacer(mut t: Test) needs { Os, std.Unsafe } {
+    let start_new = t.original("ref_pacer_new")
+    let show = t.original("ref_pacer_show")
+    let shown = t.original("ref_pacer_shown")
+    let lead = t.original("ref_pacer_lead")
+    t.same("the pacer's size", gpu.PACER_BYTES, Ref.call(t.original("ref_pacer_bytes"), 0, 0, 0, 0, 0))
+    let a = room(4096)
+    let b = room(4096)
+    let r = Random.new(120)
+    let words = gpu.PACER_BYTES / 8
+    for kind in 0u32..8 {
+        let _ = guest.Kernel.fill(a, 0, gpu.PACER_BYTES)
+        let _ = Ref.call(start_new, b, 0, 0, 0, 0)
+        for n in 0u32..5000 {
+            let period = if kind == 7 && r.below(100) == 0 { r.below(20).to_f64() / 10.0 } else { 1000.0 / 120.0 }
+            let done = match kind {
+                0 => 4.0 + 2.0 * ((n * 37) % 100).to_f64() / 100.0,
+                1 => if n % 50 == 49 { 7.0 } else { 5.0 },
+                2 => if n == 200 { 50.0 } else { 5.0 },
+                3 => if n >= 200 && n < 220 { 6.0 } else { 4.0 },
+                4 => if n % 400 == 200 { 40.0 } else { 5.0 },
+                _ => r.next().to_f64() / 4294967296.0 * 12.0 - 1.0,
+            }
+            if kind == 3 {
+                t.same("lead $kind/$n", bits64(gpu.pacer_lead(a, done, period)), Ref.call(lead, b, bits64(done), bits64(period), 0, 0))
+            } else {
+                let start = n.to_f64() * (1000.0 / 120.0)
+                let at = gpu.pacer_show(a, start, start + done, period)
+                t.same("show $kind/$n", bits64(at), Ref.call(show, b, bits64(start), bits64(start + done), bits64(period), 0))
+                if kind > 3 {
+                    let late = at + (if r.below(20) == 0 { 1.4 } else { 0.0 })
+                    gpu.pacer_shown(a, late)
+                    let _ = Ref.call(shown, b, bits64(late), 0, 0, 0)
+                }
+            }
+            // The flag's padding is C++'s own.
+            t.same("pacer $kind/$n: first word that differs", first_difference(a, b, words - 1), words - 1)
+        }
+    }
+    let n: u64 = 200_000
+    let begin = std.perf.now_ns()
+    for i in 0..n {
+        let start = i.to_f64() * 8.0
+        let _ = gpu.pacer_show(a, start, start + 4.0 + (i * 37 % 100).to_f64() / 50.0, 8.0)
+        gpu.pacer_shown(a, start + 6.0)
+    }
+    let ours = std.perf.now_ns() - begin
+    let ref_time = t.original("ref_pacer_time")
+    begin = std.perf.now_ns()
+    let _ = Ref.call(ref_time, b, n, 0, 0, 0)
+    guest.say("  pacing a frame: Blood ${tenths(ours, n)} ns, C++ ${tenths(std.perf.now_ns() - begin, n)} ns")
+}
