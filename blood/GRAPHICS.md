@@ -17,9 +17,10 @@ same time; only their last step, dropping the C++ objects, has an order.
 | `vk_smoke/` | opens the device without a window, fills a buffer with a compute shader, checks 65,536 values |
 | `gpu/device.blood` | the game's own device and allocator for Blood: `gpu.device()`, `gpu.allocator()`, `vk.cmd_...` |
 | `gpu/tiling.blood`, `gpu/regs.blood` | whole files moved: `amdgpu/tiling.cpp`, `amdgpu/regs.cpp` |
-| `gpu/pm4.blood` | one function of a 1,849-line file moved: the packet reader in `amdgpu/liverpool.cpp` |
+| `gpu/queues.blood`, `gpu/pm4.blood`, `gpu/graphics_packets.blood`, `gpu/compute_packets.blood`, `gpu/fences.blood`, `gpu/draw_prep.blood` | whole files moved: `amdgpu/liverpool.cpp`, `vk_draw_prep.cpp`. The threads start in C++; choosing the pipeline of a prepared draw, and all of the rasterizer, are called there through the tables in `host/ported_gpu/command_world.h` |
 | `gpu/files.blood`, `gpu/cache_storage.blood` | whole files moved: `video_core/cache_storage.cpp`, `common/`: `io_file`, `path_util`, `string_util`, `thread`, `error` (of C++'s `IOFile` only the reading and writing in its header stays, for shader dumps) |
 | `gpu/settings.blood`, `gpu/pc_menu.blood` | whole files moved: `shim/bbport_settings.cpp`, `shim/bbport_pc_menu.cpp`; C++ reads the settings in Blood's memory. `bbport_toggles.h` and `bbport_pc_fsr.h` are only headers and stay while C++ includes them |
+| `gpu/pipelines.blood`, `gpu/shader_hle.blood` | whole files moved: `vk_graphics_pipeline.cpp`, `vk_compute_pipeline.cpp`, `vk_pipeline_common.cpp`, `vk_shader_hle.cpp`. C++ keeps the pipeline objects and calls the recompiler for the auxiliary shaders. `host/ported_gpu/record.h` lets Blood put a command into the scheduler's chunks. They use the first 0x1000 bytes of `V_PIPELINES`; piece 20 begins behind |
 | `gpu/overlay*.blood` | whole file moved: `shim/bbport_overlay.cpp`. ImGui and its Vulkan backend stay C++, called by the `bb_gpu_ui_...` functions of `host/ported_gpu/overlay.cpp` |
 | `gpu/buffers.blood`, `gpu/arena.blood`, `gpu/dirty.blood`, `gpu/ranges.blood`, `gpu/copies.blood`, `gpu/faults.blood` | whole files moved: `buffer_cache/`: `buffer_cache.cpp`, `fault_manager.cpp`, and what C++ had in the headers `memory_tracker.h`, `region_manager.h`, `range_set.h`. The object and its stream, GDS, page table and fault buffers are still made by the glue; `gpu/buffers_outside.blood` is what it calls in C++ |
 | `gpu_tests/` | Blood and C++ on the same input in one process, compared and timed |
@@ -39,11 +40,11 @@ this name. Then either
 
 - *the whole file*: define every function the original defines (`tiling.cpp`, `regs.cpp`). The glue is linked before
   `libbbgpu.a`, so the linker leaves the original's object alone. "duplicate symbol" means that one is missing.
-- *some functions*: name them in `// CUT` lines, include the rest, define those named (`liverpool.cpp`):
+- *some functions*: name them in `// CUT` lines, include the rest, define those named (`vk_instance.cpp`):
 
-      // CUT video_core/amdgpu/liverpool.cpp: void Liverpool::ApplyGraphicsRegisterPacket(
+      // CUT video_core/renderer_vulkan/vk_instance.cpp: Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
       #include "port_gpu.h"
-      #include "cut/liverpool.cpp"
+      #include "cut/vk_instance.cpp"
 
   The glue is then in the original's translation unit and can also reach its `static` functions. This is the way for
   every large file: a function, a build, a game, a commit.
@@ -191,9 +192,9 @@ starts at the top finds the fewest calls back into C++.
 | **22a rasterizer: binding** | `vk_rasterizer`, functions that bind resources and state for a draw | ~2,300 | 73% | needs 13 to 19 for speed | the game | 3 |
 | **22b rasterizer: the rest** | clears, resolves, memory notices, GDS, draw pipe; `vk_indirect_guard` | ~2,400 | 73% | after or before 22a, one glue file: **not at the same time** | `tests/test_indirect_guard`; the game | 3 |
 
-`liverpool.cpp` runs its three queues as C++ coroutines that yield in one macro, when a wait is not over. Blood gets the
-same with an explicit state: position in the buffer, a stack of the indirect buffers, and a step function that returns
-"waiting". The command thread's loop is already that simple.
+`liverpool.cpp` ran its three queues as C++ coroutines that yield in one macro, when a wait is not over. Blood has an
+explicit state instead: position in the buffer, a stack of the indirect buffers, and a step function that returns
+"waiting" (`gpu/queues.blood`).
 
 ### Wave 3: the picture
 
