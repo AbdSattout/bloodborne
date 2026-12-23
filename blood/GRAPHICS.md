@@ -1,7 +1,7 @@
 # Porting the graphics to Blood
 
-What is left in C++ is `gpu/`: 70,000 lines of our and shadPS4's code without the shader recompiler, which has its own
-plan. 7,300 of them are optional upscalers and frame generators, about 6,000 can never be reached by this game, and
+What is left in C++ is `gpu/`: 70,000 lines of our and shadPS4's code without the shader recompiler, which is Blood
+(SHADER.md). 7,300 of them are optional upscalers and frame generators, about 6,000 can never be reached by this game, and
 of the rest somewhat more than half the code ran in a scripted game. This file says what the pieces are, how one is moved, and in what order. Read `PORTING.md` first; its rules
 hold here too, above all: the C++ in `gpu/` stays unchanged.
 
@@ -20,7 +20,7 @@ same time; only their last step, dropping the C++ objects, has an order.
 | `gpu/queues.blood`, `gpu/pm4.blood`, `gpu/graphics_packets.blood`, `gpu/compute_packets.blood`, `gpu/fences.blood`, `gpu/draw_prep.blood` | whole files moved: `amdgpu/liverpool.cpp`, `vk_draw_prep.cpp`. The threads start in C++; choosing the pipeline of a prepared draw, and all of the rasterizer, are called there through the tables in `host/ported_gpu/command_world.h` |
 | `gpu/files.blood`, `gpu/cache_storage.blood` | whole files moved: `video_core/cache_storage.cpp`, `common/`: `io_file`, `path_util`, `string_util`, `thread`, `error` (of C++'s `IOFile` only the reading and writing in its header stays, for shader dumps) |
 | `gpu/settings.blood`, `gpu/pc_menu.blood` | whole files moved: `shim/bbport_settings.cpp`, `shim/bbport_pc_menu.cpp`; C++ reads the settings in Blood's memory. `bbport_toggles.h` and `bbport_pc_fsr.h` are only headers and stay while C++ includes them |
-| `gpu/pipelines.blood`, `gpu/shader_hle.blood` | whole files moved: `vk_graphics_pipeline.cpp`, `vk_compute_pipeline.cpp`, `vk_pipeline_common.cpp`, `vk_shader_hle.cpp`. C++ keeps the pipeline objects and calls the recompiler for the auxiliary shaders. `host/ported_gpu/record.h` lets Blood put a command into the scheduler's chunks. They use the first 0x1000 bytes of `V_PIPELINES`; piece 20 begins behind |
+| `gpu/pipelines.blood`, `gpu/shader_hle.blood` | whole files moved: `vk_graphics_pipeline.cpp`, `vk_compute_pipeline.cpp`, `vk_pipeline_common.cpp`, `vk_shader_hle.cpp`. C++ keeps the pipeline objects. `host/ported_gpu/record.h` lets Blood put a command into the scheduler's chunks. They use the first 0x1000 bytes of `V_PIPELINES`; piece 20 begins behind |
 | `gpu/pipeline_*.blood` | whole files moved: `vk_pipeline_cache.cpp`, `vk_pipeline_serialization.cpp`. C++ makes and frees the pipeline objects; `Info` and the runtime infos keep C++'s layout while C++ reads them. Shaders go straight to `shader/`. The rasterizer calls `PipelineCache`'s old names in the glue; from Blood they are `gpu.pcache_graphics(prepared, vertex_sgpr, instance_sgpr)`, `gpu.pcache_compute()`, `gpu.pcache_note_frame()` and `gpu.pcache_note_stale()`. Not moved: shader patches and shader collection, which this game's settings never turn on |
 | `gpu/presenter.blood`, `gpu/present_draw.blood`, `gpu/swapchain.blood`, `gpu/passes.blood`, `gpu/low_latency.blood` | whole files moved: `vk_presenter.cpp`, `vk_swapchain.cpp`, `host_passes/pp_pass.cpp`, `host_passes/fsr_pass.cpp`, `vk_low_latency.cpp`. The scheduler, the texture cache, the upscaler, frame generation and the overlay are called through the table in `host/ported_gpu/present_world.h`. The members of the C++ classes stay empty |
 | `gpu/overlay*.blood` | whole file moved: `shim/bbport_overlay.cpp`. ImGui and its Vulkan backend stay C++, called by the `bb_gpu_ui_...` functions of `host/ported_gpu/overlay.cpp` |

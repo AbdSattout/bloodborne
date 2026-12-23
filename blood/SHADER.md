@@ -38,8 +38,8 @@ Files are named sections of 32-bit words. The structures are written field by fi
 `host/ported_gpu/bb_shader_words.h`, which `shader/gen_record.blood` reads and writes; the program's form is described in
 `shader/image.blood`.
 
-More shaders: `BB_SHADER_CAPTURE=<folder>` (off by default) makes the game write each shader it translates, with what the
-C++ made of it. The pipeline cache must be empty, since cached shaders are not translated. Then make the stages:
+More shaders: a build of commit `d1919ad`, the last with the C++ recompiler in the game, and `BB_SHADER_CAPTURE=<folder>` make
+it write each shader it translates, with what the C++ made of it. The pipeline cache must be empty, since cached shaders are not translated. Then make the stages:
 
     # in the MSYS2 shell (.local/toolchain/sh.sh "..."), from the checkout
     BB_BUILT=S:/dev/blood-borne/blood bash blood/shader/ref/build.sh
@@ -137,7 +137,7 @@ and the value numbering it uses: 1,000 lines. Makes the list of pointers to foll
 Where the C++ sorts by a block's address, the reference has blocks in the order
 they were made. Test: `--stage flatten`, and `blood test shader/flatten_tests.blood` for arithmetic on offsets and tables in tables,
 which the golden shaders hardly have. Those were also compared with the C++ on golden shaders with changed instructions.
-In the game (`BB_SHADER_BLOOD=2`, empty cache) the tables filled from live memory equal the C++'s for every shader. With
+In the game (empty cache, both recompilers at once) the tables filled from live memory equal the C++'s for every shader. With
 `BB_READBACKS=2`, the only setting that locks pages the GPU wrote, `guest_page` (`memory.blood`) read 300 pages and none was
 locked: the game keeps no tables there so far. Its way through a locked page ran only in a test by itself, with a page
 that a fault handler unlocks and fills.
@@ -158,37 +158,30 @@ changed instructions, settings and profiles, and 210 auxiliary ones: motion vect
 atomics, direct memory access, packed floats, AMD's cube instruction, kinds 1 and 3. `Missing`, as in the C++: append,
 consume, increment and decrement of images.
 
-**8. The connection: done.** `entry.blood`, `host/ported_gpu/{bb_shader_blood,vk_pipeline_cache,emit_spirv_quad_rect,
-emit_spirv_discard_frag}.cpp`. Below. Test: the game, by `game.sh`, with an empty pipeline cache.
+**8. The connection: done.** `gpu/pipeline_shaders.blood`. Below. Test: `gpu_tests pipeline_cache`, and the game, by
+`game.sh`, with an empty pipeline cache.
 
 1 to 7 do not wait for each other. The order in which they help the chain most: 2, 1, 3, 4, 5.
 
 ## The connection
 
-`PipelineCache::CompileModule` is the only place that translates, on the GPU's thread. `host/ported_gpu/vk_pipeline_cache.cpp`
-cuts it out of the original and gives its shaders to `BbShader::Translate` (`bb_shader_blood.cpp`):
+The pipeline cache is Blood too (`gpu/pipeline_cache.blood`) and calls the recompiler directly. `shader_compile`
+(`gpu/pipeline_shaders.blood`) is the only place that translates, on the GPU's thread: it fills a `Unit` from `Info` and the
+runtime info, which keep C++'s layout while the rasterizer is C++, sets `memory.live`, runs `Unit.translate_all`, and puts what
+came out back. `gen_record.blood`'s words go between the two, so that no field is written down a second time. The table walkers
+that `flatten.blood` writes are x86 code, called with C++'s convention for them. The pipelines' own small shaders come from
+`pcache_auxiliary`.
 
-1. C++ writes the inputs as sections, as in the golden files without `memory` and `flat`, and calls `bb_shader_translate`
-   (`shader/entry.blood`). Blood has no globals: C++ keeps the number of the `Unit` that `bb_shader_open` gave it.
-2. Blood runs `Unit.load`, sets `memory.live`, then `Unit.translate_all`, and keeps an answer of sections `out.info`,
-   `out.flat`, `out.runtime`, `out.binding`, `out.walker`, `out.spirv`, or `missing` with the text. `bb_shader_answer` copies it out.
-3. C++ reads them back with the same `Fields`, registers the walker with `RegisterWalkerCode` (the pipeline cache does so
-   for cached shaders) and calls `RefreshFlatBuf`. `StageSpecialization` and the cache go on as they are.
-
-The pipelines' own small shaders take the same way, from `emit_spirv_{quad_rect,discard_frag}.cpp` with their one public
-function cut out.
-
-`BB_SHADER_BLOOD` chooses: `1` (the default) Blood, and the C++ for what is missing, with one log line for each missing
-piece; `0` the C++; `2` both: the C++'s result is used, and a difference in SPIR-V, Info, flat table, runtime, binding or
-walker is logged with the shader's hash ("differs in Blood"). From an empty cache `2` names the two shaders whose order
-depends on addresses in the C++ (`2da7fe60_0`, `42f2a521_0`, above) and nothing else. `BB_SHADER_CAPTURE` makes `1` a `2`, so that golden files are always the C++'s.
+The C++ recompiler is not in `bbhost.dll` any more, nor are the modes that ran it (`BB_SHADER_BLOOD=0` and `2`) and
+`BB_SHADER_CAPTURE`. Commit `d1919ad` has them all: new golden files are made with that. What Blood has no translation for is
+named once in the log ("Shaders: ... is left out"), and its draws are skipped. The tests still have the C++:
+`bb-shader-ref.exe`, and `bbgpuref.dll`, where `pipeline_cache` compares both sides' SPIR-V, Info and flat tables.
 
 In the game, from an empty cache (title, loading, the clinic; 340 to 396 shaders, the PC busy with other work): Blood 329
 and 441 ms, the longest shader 106 and 140 ms; the C++ 732 and 1,045 ms, the longest 184 and 249 ms. All shader and pipeline
 work on the GPU's thread: 585 and 750 ms with Blood, 1,049 and 1,379 ms with the C++.
 
-A line "Shaders: ... by Blood in ... ms, ... by C++ in ... ms" says what the translations took. The C++ goes when `missing`
-has been quiet for a play through.
+A line "Shaders: ... by Blood in ... ms (worst ...)" says what the translations took.
 
 `gpu/` is as in the original port, so `BB_SHADER_BUILD` is what it was in 0.1.4 (`7cf37e566be767f8`), and players keep
 their pipeline caches: the same bytes come out of both. When Blood's shaders change on purpose, the cache has to be told.

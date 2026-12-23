@@ -26,6 +26,7 @@
 #define NoteStaleVertexInputs BloodNoteStaleVertexInputs
 #define g_bb_compile_ns blood_compile_ns
 #define g_bb_compiles blood_compiles
+#include "pipeline_world.h"
 #include "pipeline_cache.h"
 #define REF extern "C" __declspec(dllexport)
 BLOOD(void, gpu_cache_open, (const char *serial, u64 n))

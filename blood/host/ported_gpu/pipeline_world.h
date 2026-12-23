@@ -1,6 +1,13 @@
-// What Blood's pipeline cache (gpu/pipeline_cache.blood) needs of the C++ around it.
+// What Blood's pipeline cache (gpu/pipeline_cache.blood) needs of the C++ around it. Comes before vk_pipeline_cache.h.
 #pragma once
 #include "common/types.h"
+// PipelineCache has a member of this type for the C++ recompiler: here it is only its room, so that nothing of that is linked.
+#define Pools OriginalPools
+#include "shader_recompiler/recompiler.h"
+#undef Pools
+namespace Shader {
+struct Pools { alignas(OriginalPools) char room[sizeof(OriginalPools)]; };
+} // namespace Shader
 
 /// A pipeline to make, PLM_… in Blood. The fetch shader is `FetchShaderData` in one piece, FETB_…
 struct PipelineMake {
