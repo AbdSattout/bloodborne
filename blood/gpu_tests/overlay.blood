@@ -1,0 +1,517 @@
+/// The overlay: the same input, settings and time for both sides, and ImGui's draw data compared after every frame
+/// (each vertex, index and command), with the settings, the saved file and what is printed. Each side has its own ImGui;
+/// the test takes the place of the Vulkan backend.
+namespace gpu_tests
+
+pub shareable extern service OvTestWin {
+    fn module(@ptr name: [u16]) -> u64 = "GetModuleHandleW";
+    fn make_dir(@ptr path: [u16], security: u64) -> i32 = "CreateDirectoryW";
+}
+
+/// What a run of the test starts with.
+struct OvCase { env: Vec<(str, str)>, seed: u64, frames: u64, gpu: str }
+struct OvBoth { which: u64, door: u64, tools: u64, compare: u64, print: u64, theirs: u64, view: u64, now: u64, count: u64, say: u64, frames: u64, saved: u64, event: u64 }
+
+const OT_FIRST: str = "test-overlay-a.txt"
+const OT_SECOND: str = "test-overlay-b.txt"
+const OT_INI: str = "test-overlay.ini"
+
+priv fn OvBoth.ask(b: OvBoth, what: u64, x: u64, y: u64, z: u64) -> u64 needs { Os, std.Unsafe } { Ref.call(b.door, b.which, what, x, y, z) }
+/// Of ref_overlay_test.
+priv fn OvBoth.tool(b: OvBoth, what: u64, x: u64, y: u64) -> u64 needs { Os, std.Unsafe } { Ref.call(b.tools, what, x, y, 0, 0) }
+priv fn OvBoth.to(b: OvBoth, side: u64) needs { Os, std.Unsafe } { let _ = Ref.call(b.print, side, 0, 0, 0, 0) }
+priv fn OvBoth.time(mut b: OvBoth, later: u64) needs { Os, std.Unsafe } { b.now += later; let _ = b.tool(1, b.now, 0) }
+
+/// The file that closing the menu wrote, and takes it away.
+priv fn ot_saved() -> str needs { Os, std.Unsafe } {
+    let s = st_read(OT_INI, true)
+    if s != "no file" { let _ = gpu.FilesWin.delete(guest.wide(OT_INI)) }
+    s
+}
+
+/// Gives both one SDL_Event.
+priv fn OvBoth.send(mut b: OvBoth, mut t: Test) needs { Os, std.Unsafe } {
+    let open = guest.r32(gpu.OV_OPEN) != 0
+    b.to(0)
+    let x = gpu.overlay_event(b.event)
+    let closed = open && guest.r32(gpu.OV_OPEN) == 0
+    let mine = if closed { ot_saved() } else { "" }
+    b.to(1)
+    let y = b.ask(1, b.event, 0, 0) & 0xff != 0
+    if closed {
+        let theirs = ot_saved()
+        if mine != "no file" { b.saved += 1 }
+        st_same_text(mut t, "frame ${b.frames}: saved by an event", mine, theirs)
+    }
+    b.to(2)
+    if x != y { t.same("frame ${b.frames}: event ${std.text.fmt_hex_u64(guest.r32(b.event).to_u64(), 1)} taken", if x { 1 } else { 0 }, if y { 1 } else { 0 }) } else { t.checks += 1 }
+}
+priv fn OvBoth.key(mut b: OvBoth, mut t: Test, key: u32, down: bool, held: u16 = 0) needs { Os, std.Unsafe } {
+    let _ = guest.Kernel.fill(b.event, 0, 128)
+    guest.w32(b.event, if down { 0x300 } else { 0x301 })
+    guest.w32(b.event + gpu.KEY_EVENT_KEY, key)
+    guest.w16(b.event + gpu.KEY_EVENT_MOD, held)
+    b.send(mut t)
+}
+priv fn OvBoth.pad(mut b: OvBoth, mut t: Test, button: u8, down: bool) needs { Os, std.Unsafe } {
+    let _ = guest.Kernel.fill(b.event, 0, 128)
+    guest.w32(b.event, if down { 0x651 } else { 0x652 })
+    guest.w8(b.event + gpu.PAD_EVENT_BUTTON, button)
+    b.send(mut t)
+}
+priv fn OvBoth.move_to(mut b: OvBoth, mut t: Test, x: f32, y: f32) needs { Os, std.Unsafe } {
+    let _ = guest.Kernel.fill(b.event, 0, 128)
+    guest.w32(b.event, 0x400)
+    guest.wf32(b.event + gpu.MOTION_EVENT_X, x)
+    guest.wf32(b.event + gpu.MOTION_EVENT_Y, y)
+    b.send(mut t)
+}
+priv fn OvBoth.click(mut b: OvBoth, mut t: Test, button: u8, down: bool) needs { Os, std.Unsafe } {
+    let _ = guest.Kernel.fill(b.event, 0, 128)
+    guest.w32(b.event, if down { 0x401 } else { 0x402 })
+    guest.w8(b.event + gpu.CLICK_EVENT_BUTTON, button)
+    b.send(mut t)
+}
+
+/// A frame of this size, after an image was presented.
+priv fn OvBoth.frame(mut b: OvBoth, mut t: Test, width: u32, height: u32, wait: u64, pixels: bool = false) needs { Os, std.Unsafe } {
+    b.time(wait)
+    b.frames += 1
+    // The thread that asks Windows for the graphics card's use is not started here.
+    let gpu_shown = [guest.r8(gpu.SETTINGS + gpu.SETTINGS_SHOW_GPU), guest.r8(b.theirs + gpu.SETTINGS_SHOW_GPU)]
+    guest.w8(gpu.SETTINGS + gpu.SETTINGS_SHOW_GPU, 0)
+    guest.w8(b.theirs + gpu.SETTINGS_SHOW_GPU, 0)
+    // The same use of the machine for both, in place of the measured one.
+    let r = Random.new(b.now / 700_000_000 + 77)
+    let cpu = if r.below(9) == 0 { 0xbf80_0000u32 } else { (r.below(1040).to_f32() / 10.0).to_bits() }
+    let card = if r.below(9) == 0 { 0xbf80_0000u32 } else { (r.below(1000).to_f32() / 10.0).to_bits() }
+    let ram = if r.below(9) == 0 { 0u64 } else { r.next().to_u64() * 4 }
+    b.to(0)
+    gpu.overlay_presented(b.now)
+    b.to(1)
+    let _ = b.ask(8, 0, 0, 0)
+    guest.w8(gpu.SETTINGS + gpu.SETTINGS_SHOW_GPU, gpu_shown[0])
+    guest.w8(b.theirs + gpu.SETTINGS_SHOW_GPU, gpu_shown[1])
+    gpu.overlay_loads(std.f32.from_bits(cpu), std.f32.from_bits(card))
+    guest.w64(gpu.OV_RAM, ram)
+    guest.w64(gpu.OV_RAM_FREE, ram * 3)
+    let _ = b.ask(12, cpu.to_u64(), card.to_u64(), ram)
+
+    let open = guest.r32(gpu.OV_OPEN) != 0
+    b.to(0)
+    let drawn = gpu.overlay_begin(b.now, width, height)
+    if drawn { gpu.overlay_draw(b.now, width, height) }
+    let captures = gpu.overlay_captures()
+    let closed = open && guest.r32(gpu.OV_OPEN) == 0
+    let mine = if closed { ot_saved() } else { "" }
+    let quits = b.tool(4, 0, 0)
+    let before = b.tool(3, 0, 0)
+    b.to(1)
+    let _ = b.ask(2, width.to_u64(), height.to_u64(), 0)
+    let theirs = if closed { ot_saved() } else { "" }
+    b.to(2)
+    t.same("frame ${b.frames}: drawn", if drawn { 1 } else { 0 }, b.tool(3, 0, 0) - before)
+    t.same("frame ${b.frames}: quits", quits, b.tool(4, 0, 0))
+    t.same("frame ${b.frames}: takes the input", if captures { 1 } else { 0 }, b.ask(10, 0, 0, 0) & 0xff)
+    if closed { b.saved += 1; st_same_text(mut t, "frame ${b.frames}: saved", mine, theirs) }
+    if drawn {
+        let x = b.tool(7, gpu.OvUi.viewport(), 0)
+        let y = b.tool(7, b.view, 0)
+        let bad = Ref.call(b.compare, x, y, b.say, b.count, if pixels || b.frames % 64 == 0 { 1 } else { 0 })
+        t.checks += 1
+        if bad != 0 { t.same("frame ${b.frames} (${width}x$height): $bad differ; ${guest.text(b.say)}", 1, 0) }
+        for d in [x, y] { let _ = Ref.call(t.original("ref_overlay_textures"), d, 0, 0, 0, 0) }
+    }
+    ot_same_settings(mut t, b)
+}
+/// Bytes that differ are named by st_same_values.
+priv fn ot_same_settings(mut t: Test, b: OvBoth) needs { Os, std.Unsafe } {
+    let words = gpu.SETTINGS_BYTES / 8
+    if first_difference(gpu.SETTINGS, b.theirs, words) != words { st_same_values(mut t, "frame ${b.frames}", gpu.SETTINGS, b.theirs) } else { t.checks += 1 }
+}
+
+/// Settings as a player and the PC may have them, the same for both.
+priv fn ot_settings(b: OvBoth, mut r: Random, texts: [u64]) needs { Os, std.Unsafe } {
+    let s = gpu.SETTINGS
+    let bools = [gpu.SETTINGS_SHARPEN, gpu.SETTINGS_JITTER, gpu.SETTINGS_REACTIVE, gpu.SETTINGS_OBJECT_MOTION, gpu.SETTINGS_OBJECT_MOTION_CACHE, gpu.SETTINGS_SHOW_FPS,
+        gpu.SETTINGS_SHOW_FRAME_TIMES, gpu.SETTINGS_SHOW_LATENCY, gpu.SETTINGS_COUNTER_COLORS, gpu.SETTINGS_SHOW_VRAM, gpu.SETTINGS_SHOW_GPU, gpu.SETTINGS_SHOW_CPU,
+        gpu.SETTINGS_SHOW_RAM, gpu.SETTINGS_SHOW_FPS_GRAPH, gpu.SETTINGS_MUTE_UNFOCUSED, gpu.SETTINGS_FSR4_AUTO_EXPOSURE, gpu.SETTINGS_FSR4_INVERT_JITTER,
+        gpu.SETTINGS_FSR4_SUPPORTED, gpu.SETTINGS_DLSS_SUPPORTED, gpu.SETTINGS_FRAME_GEN_FIT_DISPLAY, gpu.SETTINGS_FG401_SUPPORTED, gpu.SETTINGS_FG402_SUPPORTED,
+        gpu.SETTINGS_FRAME_GEN_HDR, gpu.SETTINGS_STARTUP_OBJECT_MOTION, gpu.SETTINGS_STARTUP_OBJECT_MOTION_CACHE]
+    for at in bools { guest.w8(s + at, r.below(2).to_u8()) }
+    for i in 0u64..25 { let on = r.below(2).to_u8(); guest.w8(s + gpu.SETTINGS_EFFECTS + i, on); guest.w8(s + gpu.SETTINGS_STARTUP_EFFECTS + i, if r.below(30) == 0 { 1 - on } else { on }) }
+    for i in 0u64..4 {
+        guest.w8(s + gpu.SETTINGS_FSR41_BACKEND_SUPPORTED + i, r.below(2).to_u8())
+        guest.wi32(s + gpu.SETTINGS_FSR41_STATUS + i * 4, r.below(13).to_i32() - 1)
+    }
+    if r.below(4) == 0 { guest.w32(s + gpu.SETTINGS_FSR41_BACKEND_SUPPORTED, 0) }
+    // What a number may be: the first and how many.
+    let numbers: [(u64, i32, u32); 26] = [(gpu.SETTINGS_UPSCALER, 0, 7), (gpu.SETTINGS_PRESET, 0, 5), (gpu.SETTINGS_FSR411_BACKEND, 0, 2), (gpu.SETTINGS_DEBUG_VIEW, 0, 3),
+        (gpu.SETTINGS_BUTTON_PROMPTS, 0, 5), (gpu.SETTINGS_ACTIVE_RENDER_WIDTH, 640, 4000), (gpu.SETTINGS_ACTIVE_RENDER_HEIGHT, 360, 2000), (gpu.SETTINGS_MODEL_LOD, -2, 5),
+        (gpu.SETTINGS_OUTPUT_RES, 0, 10), (gpu.SETTINGS_HUD_POSITION, 0, 101), (gpu.SETTINGS_FOV, 30, 61), (gpu.SETTINGS_FPS_MODE, 0, 4), (gpu.SETTINGS_FRAME_CAP, -1, 240),
+        (gpu.SETTINGS_LIVE_RESOLUTION, -1, 3), (gpu.SETTINGS_FRAME_GEN, 0, 5), (gpu.SETTINGS_FRAME_GEN_MULTIPLIER, 2, 3), (gpu.SETTINGS_DLSSG_MAX_MULTIPLIER, 1, 4),
+        (gpu.SETTINGS_FRAME_GEN_NOW, 0, 4), (gpu.SETTINGS_FRAME_GEN_DISPLAY_HZ, 0, 241), (gpu.SETTINGS_LATENCY_MODE, -1, 7), (gpu.SETTINGS_FRAME_GEN_FLIP_LIMIT, 0, 80),
+        (gpu.SETTINGS_STARTUP_PRESET, 0, 5), (gpu.SETTINGS_STARTUP_UPSCALER, 0, 7), (gpu.SETTINGS_STARTUP_OUTPUT_RES, 0, 10), (gpu.SETTINGS_STARTUP_HUD_POSITION, 0, 101),
+        (gpu.SETTINGS_FG401_FALLBACK, -1, 3)]
+    for n in numbers { guest.wi32(s + n.0, n.1 + r.below(n.2).to_i32()) }
+    guest.wi32(s + gpu.SETTINGS_FSR41_VERSION, if r.below(2) == 0 { 3 } else { 6 })
+    if r.below(3) == 0 { guest.wi32(s + gpu.SETTINGS_HUD_POSITION, if r.below(2) == 0 { 0 } else { 100 }) }
+    if r.below(3) == 0 { guest.wi32(s + gpu.SETTINGS_FOV, 43) }
+    guest.wi32(s + gpu.SETTINGS_FSR4_FALLBACK_SOURCE, if r.below(3) == 0 { guest.ri32(s + gpu.SETTINGS_UPSCALER) } else { -1 })
+    guest.wi32(s + gpu.SETTINGS_FG401_FALLBACK_SOURCE, if r.below(2) == 0 { guest.ri32(s + gpu.SETTINGS_FRAME_GEN) } else { -1 })
+    for p in [(gpu.SETTINGS_STARTUP_MODEL_LOD, gpu.SETTINGS_MODEL_LOD), (gpu.SETTINGS_STARTUP_FOV, gpu.SETTINGS_FOV), (gpu.SETTINGS_STARTUP_FPS_MODE, gpu.SETTINGS_FPS_MODE),
+        (gpu.SETTINGS_STARTUP_FRAME_CAP, gpu.SETTINGS_FRAME_CAP), (gpu.SETTINGS_STARTUP_LIVE_RESOLUTION, gpu.SETTINGS_LIVE_RESOLUTION),
+        (gpu.SETTINGS_STARTUP_OUTPUT_RES, gpu.SETTINGS_OUTPUT_RES), (gpu.SETTINGS_STARTUP_HUD_POSITION, gpu.SETTINGS_HUD_POSITION)] {
+        if r.below(8) != 0 { guest.w32(s + p.0, guest.r32(s + p.1)) }
+    }
+    if r.below(2) == 0 { guest.w8(s + gpu.SETTINGS_STARTUP_OBJECT_MOTION, guest.r8(s + gpu.SETTINGS_OBJECT_MOTION)); guest.w8(s + gpu.SETTINGS_STARTUP_OBJECT_MOTION_CACHE, guest.r8(s + gpu.SETTINGS_OBJECT_MOTION_CACHE)) }
+    for f in [(gpu.SETTINGS_SHARPNESS, 200u32), (gpu.SETTINGS_REACTIVE_SCALE, 400), (gpu.SETTINGS_REACTIVE_THRESHOLD, 100), (gpu.SETTINGS_REACTIVE_MAX, 100), (gpu.SETTINGS_GAME_FPS, 14000), (gpu.SETTINGS_LATENCY_MS, 9000)] {
+        guest.wf32(s + f.0, if r.below(5) == 0 { 0.0 } else { r.below(f.1).to_f32() / 100.0 })
+    }
+    for p in ST_POINTERS { guest.w64(s + p, if r.below(3) == 0 { texts[1 + r.below(4).to_u64()] } else { 0 }) }
+    guest.w64(s + gpu.SETTINGS_OBJECT_MOTION_UNAVAILABLE, if r.below(4) == 0 { texts[4] } else { 0 })
+    let _ = guest.Kernel.copy(b.theirs, s, gpu.SETTINGS_BYTES)
+}
+
+const OT_SIZES: [(u32, u32); 9] = [(1920, 1080), (1280, 720), (2560, 1440), (3840, 2160), (640, 480), (3440, 1440), (1366, 768), (5120, 1440), (1000, 3000)]
+/// Keys without those that would read or write the clipboard.
+const OT_KEYS: [u32; 20] = [9, 0x4000_0050, 0x4000_004f, 0x4000_0052, 0x4000_0051, 0x4000_0051, 0x4000_0051, 0x4000_004b, 0x4000_004e, 0x4000_004a, 0x4000_004d, 8, 32, 32, 13, 0x4000_0058, 0x4000_00e1, 0x4000_00e2, 'x', 0x4000_003a]
+const OT_TYPED: [str; 8] = ["1", "0.5", ".", "7", "-2", "99", "ä", "е"]
+
+priv fn ot_warn(b: OvBoth, headline: str, detail: str, fraction: f32) needs { Os, std.Unsafe } {
+    let h = guest.cstr(headline)
+    let d = guest.cstr(detail)
+    gpu.overlay_warn(b.now, h, std.bytes.of_str(headline).len(), d, std.bytes.of_str(detail).len(), fraction)
+    let _ = b.ask(5, h, d, fraction.to_bits().to_u64())
+    guest.Kernel.free(h)
+    guest.Kernel.free(d)
+}
+priv fn ot_text(b: OvBoth, active: bool, prompt: str, text: str) needs { Os, std.Unsafe } {
+    let p = guest.cstr(prompt)
+    let x = guest.cstr(text)
+    gpu.overlay_text_entry(active, p, std.bytes.of_str(prompt).len(), x, std.bytes.of_str(text).len())
+    let _ = b.ask(3, p, x, if active { 1 } else { 0 })
+    guest.Kernel.free(p)
+    guest.Kernel.free(x)
+}
+priv fn ot_area(mut t: Test, b: OvBoth) needs { Os, std.Unsafe } {
+    let area = guest.Kernel.calloc(8, 8)
+    let x = gpu.overlay_text_area(area)
+    let y = b.ask(4, area + 32, 0, 0) & 0xff != 0
+    t.same("frame ${b.frames}: the typed line's place is known", if x { 1 } else { 0 }, if y { 1 } else { 0 })
+    for i in 0u64..7 { t.same("frame ${b.frames}: the typed line's place, number $i", guest.r32(area + i * 4).to_u64(), guest.r32(area + 32 + i * 4).to_u64()) }
+    guest.Kernel.free(area)
+}
+
+priv fn ot_vram(b: OvBoth, mut r: Random) needs { Os, std.Unsafe } {
+    let v = guest.Kernel.calloc(5, 8)
+    if r.below(5) != 0 {
+        let limit = (r.below(20) + 4).to_u64() << 30
+        guest.w64(v, limit / 100 * r.below(110).to_u64())
+        guest.w64(v + 8, if r.below(5) == 0 { 0 } else { limit })
+        guest.w64(v + 16, if r.below(5) == 0 { 0 } else { limit / 10 * 7 })
+        guest.w64(v + 24, if r.below(5) == 0 { 0 } else { limit / 10 * 9 })
+        guest.w64(v + 32, r.next().to_u64() * 3)
+    }
+    gpu.overlay_vram(guest.r64(v), guest.r64(v + 8), guest.r64(v + 16), guest.r64(v + 24), guest.r64(v + 32))
+    let _ = b.ask(7, v, 0, 0)
+    guest.Kernel.free(v)
+}
+
+/// Starts both sides as they are at the game's start.
+priv fn ot_begin(mut t: Test, which: u64, c: OvCase) -> OvBoth needs { Os, std.Unsafe } {
+    for n in OT_ENV { st_env(t, n, "") }
+    for e in c.env { st_env(t, e.0, e.1) }
+    st_env(t, "BB_CONFIG", OT_INI)
+    let _ = guest.Kernel.fill(gpu.V_OVERLAY, 0, 0x1_0000)
+    let b = OvBoth { which: which, door: t.original("ref_overlay"), tools: t.original("ref_overlay_test"), compare: t.original("ref_overlay_compare"), print: t.original("ref_overlay_print"),
+        theirs: Ref.call(t.original("ref_settings"), 17, 0, 0, 0, 0), view: 0, now: 5_000_000_000, count: guest.Kernel.calloc(3, 8), say: guest.Kernel.calloc(256, 1), frames: 0, saved: 0,
+        event: guest.Kernel.calloc(128, 1) }
+    b.time(0)
+    let name = guest.cstr(c.gpu)
+    b.to(0)
+    gpu.overlay_context(name, std.bytes.of_str(c.gpu).len())
+    gpu.overlay_ready(b.now)
+    b.to(1)
+    b.view = b.ask(0, name, 0, 0)
+    b.to(2)
+    // What the Vulkan backend says it can: large meshes, and textures that change.
+    for io in [gpu.OvUi.io(), b.ask(14, 0, 0, 0)] { guest.w32(io + gpu.UI_IO_BACKEND_FLAGS, guest.r32(io + gpu.UI_IO_BACKEND_FLAGS) | 0x18) }
+    b
+}
+priv fn ot_end(b: OvBoth) needs { Os, std.Unsafe } {
+    gpu.OvUi.end()
+    let _ = b.ask(13, 0, 0, 0)
+}
+
+/// Walks the whole menu with the keys, or with the pad, and works each thing on it.
+priv fn ot_walk(mut b: OvBoth, mut t: Test, size: (u32, u32), steps: u64, pad: bool) needs { Os, std.Unsafe } {
+    for i in 0..steps {
+        let next = if pad { 639u32 } else { 0x4000_0051u32 }
+        for down in [true, false] {
+            if pad { b.pad(mut t, 12, down) } else { b.key(mut t, next, down) }
+            b.frame(mut t, size.0, size.1, 16_000_000)
+        }
+        // In and out of a list, a box on or off, a button, a slider that takes a step.
+        if i % 2 == 0 {
+            for down in [true, false] {
+                if pad { b.pad(mut t, 0, down) } else { b.key(mut t, if i % 4 == 0 { 32 } else { 13 }, down) }
+                b.frame(mut t, size.0, size.1, 16_000_000)
+            }
+            b.frame(mut t, size.0, size.1, 16_000_000)
+        }
+        if i % 5 == 0 {
+            for down in [true, false] {
+                if pad { b.pad(mut t, 14, down) } else { b.key(mut t, 0x4000_004f, down) }
+                b.frame(mut t, size.0, size.1, 16_000_000)
+            }
+        }
+        if guest.r32(gpu.OV_OPEN) == 0 { ot_open(mut b, mut t); b.frame(mut t, size.0, size.1, 16_000_000) }
+    }
+}
+/// Opens or closes the menu, by whatever this case has for it.
+priv fn ot_open(mut b: OvBoth, mut t: Test) needs { Os, std.Unsafe } {
+    let key = guest.r32(gpu.OV_MENU_KEY)
+    if key != 0 { b.key(mut t, key, true); b.key(mut t, key, false); return }
+    if guest.r32(gpu.OV_MENU_PAD) == 0 { return }
+    let buttons = if guest.r32(gpu.OV_MENU_PAD) == 3 { [4u8, 6] } else { [7u8, 8] }
+    for down in [true, false] { for k in buttons { b.pad(mut t, k, down) } }
+}
+
+/// A player who does anything.
+priv fn ot_play(mut b: OvBoth, mut t: Test, c: OvCase, texts: [u64]) needs { Os, std.Unsafe } {
+    let r = Random.new(c.seed)
+    let size = OT_SIZES[0]
+    let held: Vec<u32> = []
+    let button: u8 = 0
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    for turn in 0..c.frames {
+        if r.below(150) == 0 { size = OT_SIZES[r.below(9).to_u64()] }
+        if r.below(90) == 0 { ot_settings(b, mut r, texts) }
+        if r.below(60) == 0 { ot_vram(b, mut r) }
+        if r.below(if guest.r32(gpu.OV_OPEN) != 0 { 700 } else { 60 }) == 0 { ot_open(mut b, mut t) }
+        if r.below(500) == 0 {
+            ot_warn(b, st_pick(mut r, ["Video memory is nearly full", "", "Память видеокарты"]), st_pick(mut r, ["", "Save at a lamp now. The game may close when the graphics card has no memory left, and what you did since is lost.", "Two\nlines"]),
+                r.below(130).to_f32() / 100.0 - 0.1)
+        }
+        if r.below(300) == 0 { ot_text(b, r.below(3) != 0, st_pick(mut r, ["Enter a name", "이름을 입력하십시오", ""]), st_pick(mut r, ["", "Hunter", "사냥꾼 血源 かり", "a very long name that no hunter in Yharnam has ever had until this night came"])) }
+        if r.below(1500) == 0 { let id = r.below(45).to_i32() - 1; gpu.overlay_trophy(id); let _ = b.ask(6, id.to_i64().to_u64(), 0, 0) }
+        // The keys and buttons held are let go of soon.
+        if held.len() != 0 && r.below(3) != 0 { let k = held[held.len() - 1]; held.truncate(held.len() - 1); if k < 256 && k >= 128 { b.pad(mut t, (k - 128).to_u8(), false) } else { b.key(mut t, k, false) } }
+        match r.below(12) {
+            0 => { let k = OT_KEYS[r.below(20).to_u64()]; b.key(mut t, k, true); held.push(k) }
+            1 => { let k = r.below(17); b.pad(mut t, k.to_u8(), true); held.push(k + 128) }
+            2 => {
+                let _ = guest.Kernel.fill(b.event, 0, 128)
+                guest.w32(b.event, 0x303)
+                let typed = guest.cstr(st_pick(mut r, OT_TYPED))
+                guest.w64(b.event + gpu.TEXT_EVENT_TEXT, typed)
+                b.send(mut t)
+                guest.Kernel.free(typed)
+            }
+            3 => {
+                let _ = guest.Kernel.fill(b.event, 0, 128)
+                guest.w32(b.event, 0x403)
+                guest.wf32(b.event + gpu.WHEEL_EVENT_Y, r.below(9).to_f32() - 4.0)
+                b.send(mut t)
+            }
+            4 | 5 | 6 => {
+                // Mostly in the menu, often near where it was.
+                let scale = gpu.set_clamp((guest.rf32(gpu.OV_SCALE) * 100.0).to_i32(), 75, 1000).to_f32() / 100.0
+                if r.below(3) == 0 { x += r.below(60).to_f32() - 30.0; y += r.below(60).to_f32() - 30.0 } else { x = (40.0 + r.below(620).to_f32()) * scale; y = (40.0 + r.below((size.1.to_f32() / scale).to_u32()).to_f32()) * scale }
+                b.move_to(mut t, x, y)
+                if r.below(3) == 0 && button == 0 {
+                    button = if r.below(8) == 0 { r.below(4).to_u8() + 1 } else { 1 }
+                    // Control and a click: a slider that takes a typed number.
+                    if r.below(6) == 0 { b.key(mut t, 0x4000_00e0, true, 0x40) }
+                    b.click(mut t, button, true)
+                }
+            }
+            7 | 8 => if button != 0 {
+                b.click(mut t, button, false)
+                b.key(mut t, 0x4000_00e0, false)
+                button = 0
+            },
+            _ => {}
+        }
+        let wait: u64 = match r.below(40) { 0 => 700_000_000, 1 => 1_500_000_000, 2 => 0, 3 => 120_000_000, _ => 8_000_000 + (r.below(20_000_000)).to_u64() }
+        b.frame(mut t, size.0, size.1, wait)
+        if turn % 7 == 0 { ot_area(mut t, b) }
+        if turn % 3 == 0 { ot_typing(mut t, b, turn % 2 == 0) }
+    }
+}
+/// SDL's text input goes on and off with what the menu edits.
+priv fn ot_typing(mut t: Test, b: OvBoth, was: bool) needs { Os, std.Unsafe } {
+    let window = guest.r64(gpu.V_OVERLAY + 0xff00)
+    let set = if was { 1u64 } else { 2 }
+    let _ = b.tool(6, 0, set)
+    gpu.overlay_text_input(window)
+    let x = b.tool(6, 0, 0) & 0xff
+    let _ = b.tool(6, 0, set)
+    let _ = b.ask(11, window, 0, 0)
+    t.same("frame ${b.frames}: text input", x, b.tool(6, 0, 0) & 0xff)
+}
+
+const OT_ENV: [str; 14] = ["BB_MENU_KEY", "BB_MENU_PAD", "BB_UI_LANGUAGE", "BB_TROPHY_TEXT", "BB_TROPHY_ICONS", "BB_TROPHY_POPUPS", "BB_TROPHY_TEST", "BB_TROPHY_TEST_AT",
+    "BB_TROPHY_SOUND", "BB_FPS_LOG", "BB_AUTO_RENDER_RES", "BB_RENDER_RES", "BB_CONFIG", "BB_SHARED_GRAPHICS_CONFIG"]
+
+/// Each trophy's message from its beginning to its end, and two that wait for each other.
+priv fn ot_trophies(mut b: OvBoth, mut t: Test) needs { Os, std.Unsafe } {
+    for size in OT_SIZES {
+        for id in [0i32, 5, 7, 9, 12, 40] {
+            gpu.overlay_trophy(id)
+            let _ = b.ask(6, id.to_u64(), 0, 0)
+        }
+        for _ in 0u32..420 { b.frame(mut t, size.0, size.1, 73_000_001) }
+    }
+}
+
+pub fn overlay(mut t: Test) needs { Os, std.Unsafe } {
+    if gpu.set_i(gpu.SETTINGS_FOV) == 0 { gpu.settings_open() }
+    let first = guest.cstr(OT_FIRST)
+    let second = guest.cstr(OT_SECOND)
+    let print = t.original("ref_overlay_print")
+    let _ = Ref.call(print, 2, first, second, 0, 0)
+    let tool = t.original("ref_overlay_test")
+    let window = Ref.call(tool, 0, 0, 0, 0, 0)
+    t.same("SDL without a screen", if window != 0 { 1 } else { 0 }, 1)
+    // A restart is only counted.
+    let _ = Ref.call(Ref.proc(OvTestWin.module(guest.wide("bbhost.dll")), b"host_set_restart\0"), Ref.call(tool, 9, 0, 0, 0, 0), 0, 0, 0, 0)
+
+    // Every text about FSR 4.1.
+    for i in 0u64..13 {
+        for k in 0..gpu.FSR41_TEXT_COUNT { t.same("text $k in language $i", if gpu.FSR41_TEXTS[i * gpu.FSR41_TEXT_COUNT + k] == guest.text(Ref.call(tool, 8, i, k, 0, 0)) { 1 } else { 0 }, 1) }
+        t.same("language $i", if gpu.FSR41_LANGUAGES[i] == guest.text(Ref.call(tool, 8, 13, i, 0, 0)) { 1 } else { 0 }, 1)
+    }
+
+    // Trophies: grades, a name that is too long, Windows' line ends, the same one twice, lines that are not right; and pictures.
+    let _ = OvTestWin.make_dir(guest.wide("test-overlay-icons"), 0)
+    st_write("test-overlay-trophies.txt", std.bytes.of_str("lang\tja\r\nheading\tトロフィーを獲得しました\r\n0\tP\t血の証\tすべて\r\n5\tg\tThe First Hunter\tx\n5\tG\tHunter's Essence\tAcquire all weapons\n7\ts\tA name so long that it needs the smallest letters of all, and more\ty\n9\t\tNo grade\tz\n\nx\ty\tz\tw\n1\t2\t3\n12\tb\tБронза\t\nheading\t\n40\tb\tlast\tline without an end"))
+    let picture: Vec<u8> = Vec.with_capacity(65537)
+    for i in 0u64..65536 { picture.push((i * 7 / 5 & 0xff).to_u8()) }
+    st_write("test-overlay-icons\\5.rgba", picture)
+    st_write("test-overlay-icons\\12.rgba", picture)
+    st_write("test-overlay-icons\\9.rgba", picture[0..1000])
+    picture.push(1)
+    st_write("test-overlay-icons\\7.rgba", picture)
+
+    let texts = [0u64, guest.cstr("no ML instructions"), guest.cstr("driver too old: 31.0"), guest.cstr("100% of a problem that takes more than one line because it says so much about the driver, the card and everything else"), guest.cstr("RX 6000: off")]
+    let cases: [OvCase; 4] = [
+        OvCase { env: [("BB_TROPHY_SOUND", "0"), ("BB_UI_LANGUAGE", "de-AT")], seed: 11, frames: 9000, gpu: "NVIDIA GeForce RTX 5090" },
+        OvCase { env: [("BB_MENU_KEY", "f10"), ("BB_MENU_PAD", "Back+Start"), ("BB_UI_LANGUAGE", "ja"), ("BB_TROPHY_TEXT", "test-overlay-trophies.txt"), ("BB_TROPHY_ICONS", "test-overlay-icons"),
+            ("BB_TROPHY_TEST", "5, 0;-3x+7"), ("BB_TROPHY_TEST_AT", "2.5"), ("BB_FPS_LOG", "1"), ("BB_RENDER_RES", "1280x720")], seed: 12, frames: 6000, gpu: "" },
+        OvCase { env: [("BB_MENU_KEY", "None"), ("BB_TROPHY_TEXT", "test-overlay-trophies.txt"), ("BB_TROPHY_POPUPS", "0"), ("BB_UI_LANGUAGE", "engl"), ("BB_RENDER_RES", "1920x1080"), ("BB_AUTO_RENDER_RES", "1")],
+            seed: 13, frames: 6000, gpu: "AMD Radeon RX 9070 XT" },
+        OvCase { env: [("BB_MENU_KEY", "no such key"), ("BB_MENU_PAD", "off"), ("BB_UI_LANGUAGE", "ko_KR"), ("BB_TROPHY_TEST", "3")], seed: 14, frames: 6000, gpu: "Intel(R) Arc(TM)" },
+    ]
+    let total = [0u64; 3]
+    let frames: u64 = 0
+    let saved: u64 = 0
+    let _ = ot_saved()
+    for which in 0u64..4 {
+        let c = cases[which]
+        let b = ot_begin(mut t, which, c)
+        guest.w64(gpu.V_OVERLAY + 0xff00, window)
+        let r = Random.new(c.seed + 100)
+        // Nothing to draw, then the menu at each size, walked by keys and by pad.
+        ot_settings(b, mut r, texts)
+        for at in gpu.READOUTS_AT { guest.w8(gpu.SETTINGS + at, 0); guest.w8(b.theirs + at, 0) }
+        for _ in 0u32..5 { b.frame(mut t, 1920, 1080, 16_000_000) }
+        ot_open(mut b, mut t)
+        for i in 0u64..9 {
+            ot_settings(b, mut r, texts)
+            ot_walk(mut b, mut t, OT_SIZES[i], 90, i % 2 != 0 && guest.r32(gpu.OV_MENU_PAD) != 0)
+        }
+        if guest.r32(gpu.OV_OPEN) != 0 { ot_open(mut b, mut t) }
+        if which < 2 { ot_trophies(mut b, mut t) }
+        ot_play(mut b, mut t, c, texts)
+        b.frame(mut t, 1920, 1080, 16_000_000, true)
+        for i in 0u64..3 { total[i] += guest.r64(b.count + i * 8) }
+        frames += b.frames
+        saved += b.saved
+        if which == 0 { ot_times(mut b, mut t, mut r, texts); ot_machine(mut b, mut t) }
+        if which == 1 {
+            let mine = guest.r64(gpu.OV_CHIME)
+            let theirs = b.tool(5, 0, 0)
+            t.same("the chime is there", if mine != 0 { 1 } else { 0 }, if theirs != 0 { 1 } else { 0 })
+            if mine != 0 && theirs != 0 { t.same("the chime", first_difference(mine, theirs, gpu.CHIME_SAMPLES / 2), gpu.CHIME_SAMPLES / 2) }
+        }
+        t.same("the processor's name", if std.text.from_utf8_lossy(gpu.overlay_cpu_name()) == guest.text(b.ask(15, 0, 0, 0)) { 1 } else { 0 }, 1)
+        ot_end(b)
+    }
+    t.same("frames were saved, restarted and drawn", if saved > 20 && total[0] > 1_000_000 { 1 } else { 0 }, 1)
+    guest.say("  $frames frames with ${total[0]} vertices, ${total[1]} indices, ${total[2]} commands; $saved times saved; ${Ref.call(tool, 2, 0, 0, 0, 0)} restarts of both")
+    let _ = Ref.call(print, 2, 0, 0, 0, 0)
+    let printed = st_read(OT_FIRST, false)
+    st_same_text(mut t, "what they print", printed, st_read(OT_SECOND, false))
+    guest.say("  ${printed.split("\n").len() - 1} lines printed")
+    for n in OT_ENV { st_env(t, n, "") }
+}
+
+/// What Windows says of the machine, asked by both one after the other: nearly the same.
+priv fn ot_machine(mut b: OvBoth, mut t: Test) needs { Os, std.Unsafe } {
+    for turn in 0u64..3 {
+        // Some work for the processor.
+        let from = gpu.clock_ns()
+        while gpu.clock_ns() - from < 200_000_000 {}
+        b.time(300_000_000)
+        gpu.overlay_presented(b.now)
+        let _ = b.ask(8, 0, 0, 0)
+        if turn == 0 { continue }
+        let cpu = [gpu.overlay_load(gpu.OV_CPU).to_f64(), b.ask(18, 0, 0, 0).to_i64().to_f64()]
+        let ram = [guest.r64(gpu.OV_RAM).to_f64(), b.ask(17, 0, 0, 0).to_f64()]
+        t.same("the processor's use: ${cpu[0]} and ${cpu[1]}", if cpu[0] > 0.0 && cpu[0] - cpu[1] < 1.5 && cpu[0] - cpu[1] > -0.5 { 1 } else { 0 }, 1)
+        t.same("the memory's use: ${ram[0]} and ${ram[1]}", if ram[0] > 1.0e6 && std.f64.abs(ram[0] / ram[1] - 1.0) < 0.02 { 1 } else { 0 }, 1)
+        t.same("free memory", if guest.r64(gpu.OV_RAM_FREE) > 1 << 28 { 1 } else { 0 }, 1)
+        if turn == 2 { guest.say("  the processor's use: Blood ${cpu[0]}, C++ ${cpu[1]} percent") }
+    }
+    // Windows needs two looks for a rate.
+    for turn in 0u32..3 {
+        let x = gpu.overlay_gpu_load()
+        let y = b.ask(16, 0, 0, 0).to_i64()
+        guest.say("  the graphics card's use, look $turn: Blood $x, C++ $y percent")
+        t.same("the graphics card's use, look $turn", if x < 0.0 { 0 } else { 1 }, if y < 0 { 0 } else { 1 })
+        guest.Kernel.sleep(1000)
+    }
+}
+
+/// A frame of the menu, of the whole counter, and what every presented image costs.
+priv fn ot_times(mut b: OvBoth, mut t: Test, mut r: Random, texts: [u64]) needs { Os, std.Unsafe } {
+    ot_settings(b, mut r, texts)
+    for at in gpu.READOUTS_AT { guest.w8(gpu.SETTINGS + at, 1); guest.w8(b.theirs + at, 1) }
+    if guest.r32(gpu.OV_OPEN) != 0 { ot_open(mut b, mut t) }
+    ot_text(b, false, "", "")
+    b.time(20_000_000_000)
+    for what in ["the counter", "the menu"] {
+        if what == "the menu" { ot_open(mut b, mut t) }
+        for _ in 0u32..4 { b.frame(mut t, 1920, 1080, 16_000_000) }
+        let times = [0u64; 2]
+        for turn in 0u64..6 {
+            let side = turn % 2
+            let from = gpu.clock_ns()
+            for _ in 0u32..500 {
+                if side == 0 { if gpu.overlay_begin(b.now, 1920, 1080) { gpu.overlay_draw(b.now, 1920, 1080) } } else { let _ = b.ask(2, 1920, 1080, 0) }
+            }
+            times[side] += gpu.clock_ns() - from
+        }
+        guest.say("  a frame of $what: Blood ${tenths(times[0], 1_500_000)} us, C++ ${tenths(times[1], 1_500_000)} us")
+    }
+    ot_open(mut b, mut t)
+    for at in gpu.READOUTS_AT { guest.w8(gpu.SETTINGS + at, 0); guest.w8(b.theirs + at, 0) }
+    let calls = 400_000u64
+    let times = [0u64; 4]
+    let from = gpu.clock_ns()
+    for i in 0..calls { gpu.overlay_presented(b.now + i) }
+    times[0] = gpu.clock_ns() - from
+    from = gpu.clock_ns()
+    for _ in 0..calls { let _ = b.ask(8, 0, 0, 0) }
+    times[1] = gpu.clock_ns() - from
+    from = gpu.clock_ns()
+    for _ in 0..calls { let _ = gpu.overlay_visible(b.now) }
+    times[2] = gpu.clock_ns() - from
+    from = gpu.clock_ns()
+    for _ in 0..calls { let _ = b.ask(9, 0, 0, 0) }
+    times[3] = gpu.clock_ns() - from
+    guest.say("  presented: Blood ${tenths(times[0], calls)} ns, C++ ${tenths(times[1], calls)} ns; whether to draw: Blood ${tenths(times[2], calls)} ns, C++ ${tenths(times[3], calls)} ns")
+}
