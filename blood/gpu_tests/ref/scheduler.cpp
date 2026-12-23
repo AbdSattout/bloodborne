@@ -140,6 +140,7 @@ REF void ref_mock_reset(u32 lag_, u32 quiet_) { std::scoped_lock lk{mutex}; time
 #undef FACE
 #undef note
 #define SIDE(name) ref_##name
+#define HOOK(s)
 #include "scheduler_script.h"
 static void commit(Scheduler &s, u32 can) { s.GetDynamicState().CommitWith(can & 1, can & 2, can & 4, [&](auto &&command) { s.Record(std::move(command)); }); }
 

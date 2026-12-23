@@ -2,6 +2,7 @@
 #define SIDE(name) tex_original_##name
 #include "textures.h"
 #include "video_core/texture_cache/texture_cache.cpp"
+#define METAS(cache) (cache).surface_metas.size()
 #include "textures_steps.h"
 
 // The images on a page and those by use, in their order: up to `most` numbers. Returns how many.

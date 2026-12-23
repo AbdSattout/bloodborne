@@ -1163,62 +1163,60 @@ pub fn memory_hooks(map: u64, unmap: u64, invalidate: u64) {
 }
 
 /// Writes through the second view. 0 when part of the range is not mapped; what comes before it is written.
+@overflow(wrap)
+pub fn memory_write_backing(address: u64, data: u64, size: u64) -> i32 needs { guest.Sys } {
+    memory_share()
+    defer memory_unshare()
+    let at = address
+    let end = address + size
+    while at < end {
+        let i = vma_index(at)
+        if i == guest.r64(MEM_VMA_COUNT) { return 0 }
+        let v = vma_at(i)
+        let start = guest.r64(v + VMA_START)
+        if start > at || guest.r32(v + VMA_KIND) == RESERVED { return 0 }
+        let n = std.num.min(guest.r64(v + VMA_END), end) - at
+        let _ = guest.Kernel.copy(guest.r64(MEM_BACKING) + guest.r64(v + VMA_PHYS) + (at - start), data + (at - address), n)
+        at += n
+    }
+    1
+}
 @target(os: "windows")
 @c_fn("bb_memory_write_backing")
-@overflow(wrap)
-pub fn memory_write_backing(address: u64, data: u64, size: u64) -> i32 {
-    provide { std.Unsafe } { provide { guest.Os } {
-        memory_share()
-        defer memory_unshare()
-        let at = address
-        let end = address + size
-        while at < end {
-            let i = vma_index(at)
-            if i == guest.r64(MEM_VMA_COUNT) { return 0 }
-            let v = vma_at(i)
-            let start = guest.r64(v + VMA_START)
-            if start > at || guest.r32(v + VMA_KIND) == RESERVED { return 0 }
-            let n = std.num.min(guest.r64(v + VMA_END), end) - at
-            let _ = guest.Kernel.copy(guest.r64(MEM_BACKING) + guest.r64(v + VMA_PHYS) + (at - start), data + (at - address), n)
-            at += n
-        }
-        1
-    } }
-}
+pub fn memory_write_backing_c(address: u64, data: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { guest.Os } { memory_write_backing(address, data, size) } } }
 
 /// Reads through the second view, for the graphics library's own copies: where it protects pages against
 /// reads, a fault here would ask the GPU's thread for what waits for these copies. Gaps read as zeros.
-@target(os: "windows")
-@c_fn("bb_memory_read_backing")
 @overflow(wrap)
-pub fn memory_read_backing(address: u64, data: u64, size: u64) {
-    provide { std.Unsafe } { provide { guest.Os } {
-        memory_share()
-        defer memory_unshare()
-        let at = address
-        let end = address + size
-        while at < end {
-            let i = vma_index(at)
-            let to = data + (at - address)
-            let next = end
-            if i < guest.r64(MEM_VMA_COUNT) {
-                let v = vma_at(i)
-                let start = guest.r64(v + VMA_START)
-                if start > at { next = std.num.min(start, end) }
-                else {
-                    next = std.num.min(guest.r64(v + VMA_END), end)
-                    if guest.r32(v + VMA_KIND) != RESERVED {
-                        let _ = guest.Kernel.copy(to, guest.r64(MEM_BACKING) + guest.r64(v + VMA_PHYS) + (at - start), next - at)
-                        at = next
-                        continue
-                    }
+pub fn memory_read_backing(address: u64, data: u64, size: u64) needs { guest.Sys } {
+    memory_share()
+    defer memory_unshare()
+    let at = address
+    let end = address + size
+    while at < end {
+        let i = vma_index(at)
+        let to = data + (at - address)
+        let next = end
+        if i < guest.r64(MEM_VMA_COUNT) {
+            let v = vma_at(i)
+            let start = guest.r64(v + VMA_START)
+            if start > at { next = std.num.min(start, end) }
+            else {
+                next = std.num.min(guest.r64(v + VMA_END), end)
+                if guest.r32(v + VMA_KIND) != RESERVED {
+                    let _ = guest.Kernel.copy(to, guest.r64(MEM_BACKING) + guest.r64(v + VMA_PHYS) + (at - start), next - at)
+                    at = next
+                    continue
                 }
             }
-            let _ = guest.Kernel.fill(to, 0, next - at)
-            at = next
         }
-    } }
+        let _ = guest.Kernel.fill(to, 0, next - at)
+        at = next
+    }
 }
+@target(os: "windows")
+@c_fn("bb_memory_read_backing")
+pub fn memory_read_backing_c(address: u64, data: u64, size: u64) { provide { std.Unsafe } { provide { guest.Os } { memory_read_backing(address, data, size) } } }
 
 /// Where this thread has kept the region of `address`, 0 if it has not. Its start, end and kind are at 8,
 /// 16 and 24. The graphics library asks for every draw, so this takes no lock.
@@ -1263,74 +1261,72 @@ priv fn keep_region(i: u64) needs { guest.Sys } {
 }
 
 /// How much is mapped from `address` on without a gap, up to `size`.
+@overflow(wrap)
+pub fn memory_clamp(address: u64, size: u64) -> u64 needs { guest.Sys } {
+    if kept_covers(address, size) { return size }
+    memory_share()
+    let i = vma_index(address)
+    let count = guest.r64(MEM_VMA_COUNT)
+    if i < count && guest.r64(vma_at(i) + VMA_START) <= address { keep_region(i) }
+    let length: u64 = 0
+    while i < count && length < size {
+        let v = vma_at(i)
+        if guest.r64(v + VMA_START) > address + length || guest.r32(v + VMA_KIND) == RESERVED { break }
+        length = guest.r64(v + VMA_END) - address
+        i += 1
+    }
+    memory_unshare()
+    std.num.min(length, size)
+}
 @target(os: "windows")
 @c_fn("bb_memory_clamp")
-@overflow(wrap)
-pub fn memory_clamp(address: u64, size: u64) -> u64 {
-    provide { std.Unsafe } { provide { guest.Os } {
-        if kept_covers(address, size) { return size }
-        memory_share()
-        let i = vma_index(address)
-        let count = guest.r64(MEM_VMA_COUNT)
-        if i < count && guest.r64(vma_at(i) + VMA_START) <= address { keep_region(i) }
-        let length: u64 = 0
-        while i < count && length < size {
-            let v = vma_at(i)
-            if guest.r64(v + VMA_START) > address + length || guest.r32(v + VMA_KIND) == RESERVED { break }
-            length = guest.r64(v + VMA_END) - address
-            i += 1
-        }
-        memory_unshare()
-        std.num.min(length, size)
-    } }
+pub fn memory_clamp_c(address: u64, size: u64) -> u64 { provide { std.Unsafe } { provide { guest.Os } { memory_clamp(address, size) } } }
+
+/// The mapping or gap around an address; `there` is false after the last mapping.
+@derive(Copy) pub struct MemoryRegion { pub start: u64, pub end: u64, pub mapped: bool, pub there: bool }
+
+pub fn memory_region(address: u64) -> MemoryRegion needs { guest.Sys } {
+    let c = kept_region(address)
+    if c != 0 { return MemoryRegion { start: guest.r64(c + 8), end: guest.r64(c + 16), mapped: guest.r64(c + 24) != RESERVED.to_u64(), there: true } }
+    memory_share()
+    defer memory_unshare()
+    let i = vma_index(address)
+    if i == guest.r64(MEM_VMA_COUNT) { return MemoryRegion { start: 0, end: 0, mapped: false, there: false } }
+    let v = vma_at(i)
+    let from = guest.r64(v + VMA_START)
+    if from <= address {
+        keep_region(i)
+        return MemoryRegion { start: from, end: guest.r64(v + VMA_END), mapped: guest.r32(v + VMA_KIND) != RESERVED, there: true }
+    }
+    MemoryRegion { start: if i > 0 { guest.r64(vma_at(i - 1) + VMA_END) } else { 0 }, end: from, mapped: false, there: true }
 }
 
-/// The mapping or gap around `address`. 0 after the last mapping.
 @target(os: "windows")
 @c_fn("bb_memory_region")
-pub fn memory_region(address: u64, start: u64, end: u64, mapped: u64) -> i32 {
+pub fn memory_region_c(address: u64, start: u64, end: u64, mapped: u64) -> i32 {
     provide { std.Unsafe } { provide { guest.Os } {
-        let c = kept_region(address)
-        if c != 0 {
-            guest.w64(start, guest.r64(c + 8))
-            guest.w64(end, guest.r64(c + 16))
-            guest.w32(mapped, if guest.r64(c + 24) != RESERVED.to_u64() { 1 } else { 0 })
-            return 1
-        }
-        memory_share()
-        defer memory_unshare()
-        let i = vma_index(address)
-        if i == guest.r64(MEM_VMA_COUNT) { return 0 }
-        let v = vma_at(i)
-        let from = guest.r64(v + VMA_START)
-        if from <= address {
-            keep_region(i)
-            guest.w64(start, from)
-            guest.w64(end, guest.r64(v + VMA_END))
-            guest.w32(mapped, if guest.r32(v + VMA_KIND) != RESERVED { 1 } else { 0 })
-        } else {
-            guest.w64(start, if i > 0 { guest.r64(vma_at(i - 1) + VMA_END) } else { 0 })
-            guest.w64(end, from)
-            guest.w32(mapped, 0)
-        }
+        let r = memory_region(address)
+        if !r.there { return 0 }
+        guest.w64(start, r.start)
+        guest.w64(end, r.end)
+        guest.w32(mapped, if r.mapped { 1 } else { 0 })
         1
     } }
 }
 
+@overflow(wrap)
+pub fn memory_is_mapped(address: u64, size: u64) -> i32 needs { guest.Sys } {
+    if kept_covers(address, size) { return 1 }
+    memory_share()
+    let i = vma_index(address)
+    if i < guest.r64(MEM_VMA_COUNT) && guest.r64(vma_at(i) + VMA_START) <= address { keep_region(i) }
+    let ok = vma_covered(address, address + size)
+    memory_unshare()
+    if ok { 1 } else { 0 }
+}
 @target(os: "windows")
 @c_fn("bb_memory_is_mapped")
-@overflow(wrap)
-pub fn memory_is_mapped(address: u64, size: u64) -> i32 {
-    provide { std.Unsafe } { provide { guest.Os } {
-        if kept_covers(address, size) { return 1 }
-        memory_share()
-        let i = vma_index(address)
-        if i < guest.r64(MEM_VMA_COUNT) && guest.r64(vma_at(i) + VMA_START) <= address { keep_region(i) }
-        let ok = vma_covered(address, address + size)
-        memory_unshare()
-        if ok { 1 } else { 0 }
-    } }
-}
+pub fn memory_is_mapped_c(address: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { guest.Os } { memory_is_mapped(address, size) } } }
 
 /// The GPU's watch on pages: takes access away, or gives back what the game's own protection allows.
 /// Also called while a fault is handled, on the thread that faulted.

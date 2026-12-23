@@ -1,6 +1,7 @@
-// What gpu/swapchain.blood, gpu/passes.blood and gpu/presenter.blood call: a table, so that gpu_tests can put a made-up
-// world in its place and run the original in the same one. The order is that of the PW_ constants in
-// gpu/present_world.blood. Everything is 8 bytes wide.
+// What gpu/swapchain.blood, gpu/passes.blood and gpu/presenter.blood know and call: a table, so that gpu_tests can put a
+// made-up world in its place and run the original in the same one. The order is that of the PW_ constants in
+// gpu/present_world.blood. Everything is 8 bytes wide. In the game vk_presenter.cpp fills only the shaders, the schedulers,
+// frame generation and the last part; the other facts and functions are Blood's.
 #pragma once
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -60,6 +61,10 @@ struct PresentWorld {
     u64 (*now)();
     void (*sleep)(u64 ns);
     void (*yield)();
+    // In the game only.
+    const void *instance, *window_object, *rasterizer;
+    /// `later` with `at_once`.
+    void (*later_at_once)(void *scheduler, void (*function)(const u64 *words), const u64 *words);
 };
 struct PresentGenerate {
     VkCommandBuffer commands; // may be another one afterwards

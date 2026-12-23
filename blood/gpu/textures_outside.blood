@@ -1,0 +1,327 @@
+/// What the texture cache asks of the rest of the renderer: images and their views, commands, uploads and downloads,
+/// memory, the overlay. gpu_tests/textures.blood has no graphics card and gives a table of its own functions instead
+/// (gpu_tests/glue/texture_cache.cpp); in the game the table is empty and the calls below go to the pieces directly.
+///
+/// Also the surfaces that describe others (CMASK, FMASK, HTILE): by address, with a bit for each slice that is cleared.
+namespace gpu
+
+/// Whether the test has a function of its own for this.
+@inline priv fn tex_mock(door: u64) -> bool needs { std.Unsafe } { guest.r64(door) != 0 }
+
+@target(os: "windows")
+pub shareable extern service TexFns {
+    @c_symbol("bb_gpu_tex_erase") fn erase() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_tex_end_sampler") fn end_sampler() -> std.ffi.CFn<u64>;
+}
+
+@inline pub fn tex_now() -> u64 needs { TexSys } { if tex_mock(TEXO_NOW) { tex_out0(TEXO_NOW) } else { sched_now() } }
+@inline priv fn tex_tick(c: u64) -> u64 needs { TexSys } {
+    let s = guest.r64(c + TEXTURES_SCHEDULER)
+    if tex_mock(TEXO_TICK) { tex_out1(TEXO_TICK, s) } else { sched_tick(s) }
+}
+@inline priv fn tex_hash(at: u64, bytes: u64) -> u64 needs { TexSys } { if tex_mock(TEXO_HASH) { tex_out2(TEXO_HASH, at, bytes) } else { CountersC.hash(at, bytes, 0) } }
+/// How much of the game's memory from `at` on is there.
+@inline priv fn tex_mapped(at: u64, bytes: u64) -> u64 needs { TexSys } { if tex_mock(TEXO_MAPPED) { tex_out2(TEXO_MAPPED, at, bytes) } else { game_clamp(at, bytes) } }
+
+// ---- images ----
+
+/// The number of a new image for the description at `info`.
+priv fn tex_new_image(c: u64, info: u64) -> u32 needs { TexSys } {
+    if tex_mock(TEXO_NEW_IMAGE) { return tex_out2(TEXO_NEW_IMAGE, c, info).to_u32() }
+    let id = slot_take(c + TEXTURES_SLOT_IMAGES, IMAGE_BYTES)
+    image_new(tex_image(c, id), guest.r64(c + TEXTURES_INSTANCE), guest.r64(c + TEXTURES_RUNTIME), c + TEXTURES_SLOT_IMAGE_VIEWS, info)
+    id
+}
+/// Whether the image got the memory now that it did not get before.
+priv fn tex_retry(image: u64) -> bool needs { TexSys } { if tex_mock(TEXO_RETRY) { tex_out1(TEXO_RETRY, image) != 0 } else { image_retry(image) } }
+/// The image and its views go, `now` or when the GPU has done what is recorded.
+priv fn tex_erase(c: u64, id: u32, now: bool) needs { TexSys } {
+    if tex_mock(TEXO_ERASE) { let _ = tex_out3(TEXO_ERASE, c, id.to_u64(), if now { 1 } else { 0 }) }
+    else if now { tex_erase_now(c, id) }
+    else { sched_defer(guest.r64(c + TEXTURES_SCHEDULER), TexFns.erase().raw(), [c, id.to_u64()]) }
+}
+priv fn tex_erase_now(c: u64, id: u32) needs { AllSys } {
+    image_free(tex_image(c, id))
+    slot_give(c + TEXTURES_SLOT_IMAGES, id)
+}
+@target(os: "windows")
+@c_fn("bb_gpu_tex_erase")
+pub fn tex_erase_c(words: u64) { provide { std.Unsafe } { provide { AllOs } { tex_erase_now(guest.r64(words), guest.r32(words + 8)) } } }
+
+/// The address of the image's view `want`, which is made if there is none.
+priv fn tex_make_view(image: u64, want: u64, samples: bool) -> u64 needs { TexSys } {
+    if tex_mock(TEXO_FIND_VIEW) { return tex_out3(TEXO_FIND_VIEW, image, want, if samples { 1 } else { 0 }) }
+    image_view_at(image, image_find_view(image, want, samples))
+}
+priv fn tex_copy_mip(c: u64, from: u64, to: u64, mip: u32, slice: u32) needs { TexSys } {
+    if tex_mock(TEXO_COPY) { let _ = tex_out6(TEXO_COPY, c, 2, from, to, mip.to_u64(), slice.to_u64()) }
+    else { runtime_copy_mip(guest.r64(c + TEXTURES_RUNTIME), from, to, mip, slice) }
+}
+priv fn tex_copy_image(c: u64, from: u64, to: u64) needs { TexSys } {
+    if tex_mock(TEXO_COPY) { let _ = tex_out6(TEXO_COPY, c, 1, from, to, 0, 0) }
+    else { runtime_copy_image(guest.r64(c + TEXTURES_RUNTIME), from, to) }
+}
+priv fn tex_copy_color_and_depth(c: u64, from: u64, to: u64) needs { TexSys } {
+    if tex_mock(TEXO_COPY) { let _ = tex_out6(TEXO_COPY, c, 0, from, to, 0, 0) }
+    else { runtime_copy_color_and_depth(guest.r64(c + TEXTURES_RUNTIME), from, to) }
+}
+
+// ---- commands ----
+
+@inline priv fn tex_end_rendering(s: u64) needs { TexSys } { if tex_mock(TEXO_END_RENDERING) { let _ = tex_out1(TEXO_END_RENDERING, s) } else { sched_end_rendering(s) } }
+@inline priv fn tex_front_uploads(s: u64) -> bool needs { TexSys } { if tex_mock(TEXO_FRONT_UPLOADS) { tex_out1(TEXO_FRONT_UPLOADS, s) != 0 } else { sched_front_uploads(s) } }
+priv fn tex_wait_submitted(s: u64) needs { TexSys } { if tex_mock(TEXO_WAIT_SUBMITTED) { let _ = tex_out1(TEXO_WAIT_SUBMITTED, s) } else { sched_wait_submitted(s, WAIT_RECLAIM) } }
+
+/// The buffer (a C++ one) with the image's rows from the game's memory; the place in it goes to `at`.
+priv fn tex_source(c: u64, info: u64, ahead: bool, at: u64) -> u64 needs { TexSys } {
+    if tex_mock(TEXO_SOURCE) { return tex_out4(TEXO_SOURCE, c, info, if ahead { 1 } else { 0 }, at) }
+    let offset: u64 = 0
+    let from = buffers_obtain_for_image(tex_guest(info), tex_bytes(info), mut offset)
+    if guest.r32(info + INFO_PROPS) & PROP_TILED == 0 { guest.w64(at, offset); return from }
+    // Two words: the buffer and the place.
+    tile_detile(c + TEXTURES_TILE_MANAGER, TilePart { buffer: buffer_handle(from), offset: offset }, info, ahead, TEXV_DETILED)
+    guest.w64(at, guest.r64(TEXV_DETILED + 8))
+    guest.r64(TEXV_DETILED)
+}
+priv fn tex_upload_from(c: u64, image: u64, buffer: u64, copies: u64, n: u64, ahead: bool) needs { TexSys } {
+    let r = guest.r64(c + TEXTURES_RUNTIME)
+    if tex_mock(TEXO_UPLOAD) { let _ = tex_out6(TEXO_UPLOAD, r, image, buffer, copies, n, if ahead { 1 } else { 0 }) }
+    else if ahead { runtime_upload_front(r, image, buffer, copies, n) }
+    else { runtime_upload(r, image, buffer, copies, n) }
+}
+/// Waits for the GPU and writes what `copy` (a VkBufferImageCopy) says into the game's memory.
+priv fn tex_bring_back(c: u64, image: u64, copy: u64, bytes: u64) needs { TexSys } {
+    if tex_mock(TEXO_DOWNLOAD) { let _ = tex_out4(TEXO_DOWNLOAD, c, image, copy, bytes); return }
+    let r = guest.r64(c + TEXTURES_RUNTIME)
+    let staging = staging_request(r + RUNTIME_STAGING_POOL, bytes, HOST_CACHED, 16, false)
+    guest.w64(copy, staging.offset)
+    runtime_download(r, image, staging.buffer, copy, 1)
+    sched_finish(guest.r64(c + TEXTURES_SCHEDULER), WAIT_IMAGE_DOWNLOAD)
+    staging_invalidate(staging)
+    let _ = game_write_backing(tex_guest(image + IMAGE_INFO), staging.mapped, bytes)
+}
+
+// ---- samplers ----
+
+/// A new sampler for the game's: its handle goes to `handle`. What it gives is for `tex_end_sampler`.
+priv fn tex_make_sampler(c: u64, sampler: u64, border: u64, depth: u64, bias: u64, handle: u64) -> u64 needs { TexSys } {
+    if tex_mock(TEXO_NEW_SAMPLER) { return tex_out6(TEXO_NEW_SAMPLER, c, sampler, border, depth, bias, handle) }
+    let instance = guest.r64(c + TEXTURES_INSTANCE)
+    let limits = vk.get<vk.PhysicalDeviceProperties>(instance + INST_PROPERTIES).limits
+    let made = image_sampler(sampler, border, depth != 0, std.f32.from_bits(bias.to_u32()), ImageSampling {
+        anisotropy: vk.get<vk.PhysicalDeviceFeatures>(instance + INST_FEATURES).sampler_anisotropy != 0, custom_border: guest.r8(instance + INST_CUSTOM_BORDER_COLOR) != 0
+        max_anisotropy: limits.max_sampler_anisotropy, max_lod_bias: limits.max_sampler_lod_bias
+    })
+    guest.w64(handle, made)
+    made
+}
+priv fn tex_end_sampler(c: u64, object: u64, now: bool) needs { TexSys } {
+    if tex_mock(TEXO_DROP_SAMPLER) { let _ = tex_out3(TEXO_DROP_SAMPLER, c, object, if now { 1 } else { 0 }) }
+    else if now { vk.destroy_sampler(device(), object, 0) }
+    else { sched_defer(guest.r64(c + TEXTURES_SCHEDULER), TexFns.end_sampler().raw(), [object]) }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_tex_end_sampler")
+pub fn tex_end_sampler_c(words: u64) { provide { std.Unsafe } { provide { vk.Os } { vk.destroy_sampler(device(), guest.r64(words), 0) } } }
+
+// ---- the card, the process and the player ----
+
+// What `tex_card` and `tex_arena` answer.
+const TEX_CARD_REPORTS: u64 = 0
+const TEX_CARD_INTEGRATED: u64 = 1
+const TEX_CARD_BUDGET: u64 = 2
+const TEX_CARD_BUDGET_NOW: u64 = 3
+const TEX_CARD_USAGE: u64 = 4
+const TEX_CARD_SAMPLERS: u64 = 5
+const TEX_ARENA_BACKED: u64 = 0
+const TEX_ARENA_USED: u64 = 1
+const TEX_ARENA_RESERVE: u64 = 2
+
+priv fn tex_card(c: u64, what: u64) -> u64 needs { TexSys } {
+    let instance = guest.r64(c + TEXTURES_INSTANCE)
+    if tex_mock(TEXO_CARD) { return tex_out2(TEXO_CARD, instance, what) }
+    match what {
+        TEX_CARD_REPORTS => guest.r8(instance + INST_SUPPORTS_MEMORY_BUDGET).to_u64(),
+        TEX_CARD_INTEGRATED => if vk.get<vk.PhysicalDeviceProperties>(instance + INST_PROPERTIES).device_type == vk.PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU { 1 } else { 0 },
+        TEX_CARD_BUDGET => guest.r64(instance + INST_TOTAL_MEMORY_BUDGET),
+        TEX_CARD_BUDGET_NOW => device_memory(instance).1,
+        TEX_CARD_USAGE => device_memory(instance).0,
+        // KosmicKrisp has a limit of its own below the one it reports.
+        _ => if guest.r32(instance + INST_DRIVER_ID) == vk.DRIVER_ID_MESA_KOSMICKRISP { 1024 }
+            else { vk.get<vk.PhysicalDeviceProperties>(instance + INST_PROPERTIES).limits.max_sampler_allocation_count.to_u64() },
+    }
+}
+/// What the card has in use and may have in use now.
+priv fn tex_memory(c: u64) -> (u64, u64) needs { TexSys } {
+    let instance = guest.r64(c + TEXTURES_INSTANCE)
+    if !tex_mock(TEXO_MEMORY_STATS) { return device_memory(instance) }
+    let _ = tex_out3(TEXO_MEMORY_STATS, instance, TEXC_ANSWER, TEXC_ANSWER + 8)
+    (guest.r64(TEXC_ANSWER), guest.r64(TEXC_ANSWER + 8))
+}
+priv fn tex_arena(c: u64, what: u64) -> u64 needs { TexSys } {
+    let b = guest.r64(c + TEXTURES_BUFFER_CACHE)
+    if tex_mock(TEXO_ARENA) { return tex_out2(TEXO_ARENA, b, what) }
+    guest.r64(b + (if what == TEX_ARENA_BACKED { BUFFER_CACHE_ARENA_BACKED } else if what == TEX_ARENA_USED { BUFFER_CACHE_RESERVE_USED } else { BUFFER_CACHE_RESERVE_SIZE }))
+}
+/// The game's pictures of buttons are found among the uploads.
+@inline priv fn tex_prompt(at: u64, bytes: u64, width: u32, height: u32, levels: u32, bits: u32) needs { TexSys } {
+    if tex_mock(TEXO_PROMPT) { let _ = tex_out6(TEXO_PROMPT, at, bytes, width.to_u64(), height.to_u64(), levels.to_u64(), bits.to_u64()) }
+    else { prompts_upload(at, bytes, width, height, levels, bits) }
+}
+priv fn tex_vram_usage(used: u64, limit: u64, pressure: u64, critical: u64, free: u64) needs { TexSys } {
+    if tex_mock(TEXO_VRAM_USAGE) { let _ = tex_out6(TEXO_VRAM_USAGE, used, limit, pressure, critical, free, 0) }
+    else { overlay_vram(used, limit, pressure, critical, free) }
+}
+priv fn tex_warn(share: f32, headline: str, detail: str) needs { TexSys } {
+    if tex_mock(TEXO_WARN) { let _ = tex_out_texts(TEXO_WARN, std.f32.to_bits(share).to_u64(), 0, headline, detail); return }
+    let a = guest.cstr(headline)
+    let b = guest.cstr(detail)
+    overlay_warn(clock_ns(), a, headline.len(), b, detail.len(), share)
+    guest.Kernel.free(a)
+    guest.Kernel.free(b)
+}
+/// What this process has committed and what it has in memory, to TEXC_ANSWER.
+priv fn tex_process() needs { TexSys } { if tex_mock(TEXO_PROCESS) { let _ = tex_out2(TEXO_PROCESS, TEXC_ANSWER, TEXC_ANSWER + 8) } else { process_memory(TEXC_ANSWER) } }
+/// Every allocation of the card's memory, as the allocator writes them, into a file.
+priv fn tex_allocator_dump(c: u64, path: str) needs { TexSys } {
+    if tex_mock(TEXO_ALLOCATOR_DUMP) { let _ = tex_out_texts(TEXO_ALLOCATOR_DUMP, c, 0, path, ""); return }
+    let text: u64 = 0
+    vk.Vma.build_stats(allocator(), mut text, 1)
+    let file = FilesWin.create(guest.wide(path), 0x4000_0000, 3, 0, 2, 0x80, 0)
+    if file != std.u64.MAX {
+        let done: u32 = 0
+        let _ = guest.Kernel.write_file(file, guest.bytes(text, guest.Kernel.strlen(text)), guest.Kernel.strlen(text).to_u32(), mut done, 0)
+        let _ = guest.Kernel.close(file)
+    }
+    vk.Vma.free_stats(allocator(), text)
+}
+pub fn tex_format_name(format: u32) -> str needs { TexSys } {
+    if tex_mock(TEXO_FORMAT_NAME) { guest.text(tex_out1(TEXO_FORMAT_NAME, format.to_u64())) } else { image_text(IMAGE_TEXT_FORMAT, format.to_u64()) }
+}
+
+// ---- lines ----
+
+/// A line on C's stdout, in the order of C++'s own. Ends with a line feed.
+pub fn tex_print(line: str) needs { TexSys } {
+    if tex_mock(TEXO_PRINT) { let _ = tex_out_texts(TEXO_PRINT, 0, 0, line, "") } else { guest.say(line.trim_end()) }
+}
+/// `level` is 3 for a warning and 4 for an error; line and function are the original's.
+priv fn tex_log(level: u64, line: u64, function: str, text: str) needs { TexSys } {
+    if tex_mock(TEXO_LOG) { let _ = tex_out_texts(TEXO_LOG, level, line, function, text) } else { log(level.to_u32(), "Render.Vulkan", tex_where(line, function), text) }
+}
+priv fn tex_where(line: u64, function: str) -> str { "texture_cache.cpp:$line $function" }
+/// The original's failed ASSERT; ends the game.
+@cold priv fn tex_assert(line: u64, function: str, why: str) needs { TexSys } {
+    if tex_mock(TEXO_STOP) { let _ = tex_out_texts(TEXO_STOP, 0, line, function, why) } else { assert_failed(tex_where(line, function), why) }
+}
+/// The original's UNREACHABLE_MSG.
+@cold priv fn tex_unreachable(line: u64, function: str, why: str) needs { TexSys } {
+    if tex_mock(TEXO_STOP) { let _ = tex_out_texts(TEXO_STOP, 1, line, function, why) } else { unreachable(tex_where(line, function), why) }
+}
+
+// ---- surfaces that describe others ----
+
+// 16 bytes each: the address (0 for a free place), the type (MetaType), the slices that are cleared. A surface lies at the
+// first free place from its hash on.
+const TEXM_TABLE: u64 = V_TEXTURES + 0xfd0
+/// How many places: 0 or a power of two.
+const TEXM_ROOM: u64 = V_TEXTURES + 0xfd8
+const TEXM_COUNT: u64 = V_TEXTURES + 0xfe0
+
+@inline @overflow(wrap) priv fn meta_home(address: u64) -> u64 needs { std.Unsafe } { (address * 0x9e37_79b9_7f4a_7c15 >> 32) & (guest.r64(TEXM_ROOM) - 1) }
+@inline priv fn meta_at(i: u64) -> u64 needs { std.Unsafe } { guest.r64(TEXM_TABLE) + i * 16 }
+
+/// Where the surface at `address` is noted, or 0.
+@overflow(wrap) pub fn meta_find(address: u64) -> u64 needs { std.Unsafe } {
+    if guest.r64(TEXM_COUNT) == 0 || address == 0 { return 0 }
+    let i = meta_home(address)
+    loop {
+        let at = meta_at(i)
+        let here = guest.r64(at)
+        if here == address { return at }
+        if here == 0 { return 0 }
+        i = (i + 1) & (guest.r64(TEXM_ROOM) - 1)
+    }
+}
+@inline pub fn meta_type(at: u64) -> u32 needs { std.Unsafe } { guest.r32(at + 8) }
+/// Notes one that is not noted yet.
+@overflow(wrap) priv fn meta_add(address: u64, kind: u32, cleared: u32) needs { guest.Sys } {
+    if meta_find(address) != 0 { return }
+    if guest.r64(TEXM_COUNT) * 2 >= guest.r64(TEXM_ROOM) { meta_grow() }
+    meta_put(address, kind.to_u64() | cleared.to_u64() << 32)
+    guest.w64(TEXM_COUNT, guest.r64(TEXM_COUNT) + 1)
+}
+@overflow(wrap) priv fn meta_put(address: u64, rest: u64) needs { std.Unsafe } {
+    let i = meta_home(address)
+    while guest.r64(meta_at(i)) != 0 { i = (i + 1) & (guest.r64(TEXM_ROOM) - 1) }
+    guest.w64(meta_at(i), address)
+    guest.w64(meta_at(i) + 8, rest)
+}
+priv fn meta_grow() needs { guest.Sys } {
+    let old = guest.r64(TEXM_TABLE)
+    let had = guest.r64(TEXM_ROOM)
+    let room = std.num.max(had * 2, 256)
+    let new = guest.Kernel.calloc(room, 16)
+    if new == 0 { guest.halt("out of memory for $room surfaces") }
+    guest.w64(TEXM_TABLE, new)
+    guest.w64(TEXM_ROOM, room)
+    for i in 0..had { if guest.r64(old + i * 16) != 0 { meta_put(guest.r64(old + i * 16), guest.r64(old + i * 16 + 8)) } }
+    guest.Kernel.free(old)
+}
+@overflow(wrap) priv fn meta_drop(address: u64) needs { std.Unsafe } {
+    let at = meta_find(address)
+    if at == 0 { return }
+    guest.w64(TEXM_COUNT, guest.r64(TEXM_COUNT) - 1)
+    let last = guest.r64(TEXM_ROOM) - 1
+    let hole = (at - guest.r64(TEXM_TABLE)) / 16
+    let i = hole
+    // What comes behind and belongs at the hole or before it moves up.
+    loop {
+        i = (i + 1) & last
+        let next = guest.r64(meta_at(i))
+        if next == 0 { break }
+        if (i - meta_home(next)) & last < (i - hole) & last { continue }
+        guest.w64(meta_at(hole), next)
+        guest.w64(meta_at(hole) + 8, guest.r64(meta_at(i) + 8))
+        hole = i
+    }
+    guest.w64(meta_at(hole), 0)
+}
+priv fn meta_clear_all() needs { guest.Sys } {
+    if guest.r64(TEXM_ROOM) != 0 { let _ = guest.Kernel.fill(guest.r64(TEXM_TABLE), 0, guest.r64(TEXM_ROOM) * 16) }
+    guest.w64(TEXM_COUNT, 0)
+}
+
+@inline pub fn meta_is(address: u64) -> bool needs { std.Unsafe } { meta_find(address) != 0 }
+/// Whether the slice is cleared.
+@inline pub fn meta_cleared(address: u64, slice: u32) -> bool needs { std.Unsafe } {
+    let at = meta_find(address)
+    at != 0 && guest.r32(at + 12) >> (slice & 31) & 1 != 0
+}
+/// All its slices are cleared from now on. Whether there is such a surface.
+pub fn meta_clear(address: u64) -> bool needs { std.Unsafe } {
+    let at = meta_find(address)
+    if at != 0 { guest.w32(at + 12, 0xffff_ffff) }
+    at != 0
+}
+/// The slice is not cleared any more.
+pub fn meta_use(address: u64, slice: u32) needs { std.Unsafe } {
+    let at = meta_find(address)
+    if at != 0 { guest.w32(at + 12, guest.r32(at + 12) & ~(1u32 << (slice & 31))) }
+}
+/// For the tests: 0 notes a surface, 1 makes all slices of every one not cleared, 2 forgets all, 3 is how many there are, 4 which slices of one
+/// are cleared (and 1 << 32 if it is noted).
+@target(os: "windows")
+@c_fn("bb_gpu_textures_meta")
+pub fn textures_meta_c(what: u32, address: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        match what {
+            0 => meta_add(address, 0, 0xffff_ffff),
+            1 => for i in 0..guest.r64(TEXM_ROOM) { guest.w32(meta_at(i) + 12, 0) },
+            2 => meta_clear_all(),
+            4 => { let at = meta_find(address); return if at == 0 { 0 } else { guest.r32(at + 12).to_u64() | 1 << 32 } }
+            _ => {},
+        }
+        guest.r64(TEXM_COUNT)
+    } }
+}

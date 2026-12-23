@@ -14,7 +14,7 @@
 #include "core/emulator_settings.h"
 #include "core/signals.h"
 #include "port_gpu.h"
-#include "command_world.h"
+#include "../glue/command_world.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/cache_storage.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"

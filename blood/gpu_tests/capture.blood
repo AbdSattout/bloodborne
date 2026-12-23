@@ -1,0 +1,97 @@
+/// The frame capture: random passes, draws and dispatches, and what is written of a frame.
+namespace gpu_tests
+
+const CAPTURE_INFOS: u64 = 24
+const CAPTURE_FORMATS: [u32; 6] = [vk.FORMAT_R8G8B8A8_UNORM, vk.FORMAT_B10G11R11_UFLOAT_PACK32, vk.FORMAT_D32_SFLOAT_S8_UINT, vk.FORMAT_R16G16B16A16_SFLOAT, vk.FORMAT_BC1_RGBA_UNORM_BLOCK, vk.FORMAT_UNDEFINED]
+
+pub fn capture(mut t: Test) needs { Os, std.Unsafe } {
+    let f = t.original("ref_frame_capture")
+    let _ = gpu.files_make_dirs(std.utf16.utf8_to_utf16("test-capture"))
+    st_env(t, "BB_CAPTURE_TRIGGER", "test-capture.now")
+    gpu.capture_open()
+    let infos = room(CAPTURE_INFOS * gpu.INFO_BYTES)
+    let list = room(64)
+    let numbers = room(4096)
+    let r = Random.new(5)
+    for i in 0..CAPTURE_INFOS {
+        let at = infos + i * gpu.INFO_BYTES
+        guest.w64(at + gpu.INFO_GUEST_ADDRESS, if i == 7 { 0 } else { 0x10_0000_0000 + i * 0x1_0000 })
+        guest.w32(at + gpu.INFO_PIXEL_FORMAT, CAPTURE_FORMATS[i % 6])
+        guest.w32(at + gpu.INFO_SIZE_WIDTH, 64 * (i.to_u32() + 1))
+        guest.w32(at + gpu.INFO_SIZE_HEIGHT, 3 * i.to_u32())
+    }
+    for i in 0u64..1024 { guest.wf32(numbers + i * 4, (r.next().to_f32() - 2_000_000_000.0) / (r.below(1_000_000) + 1).to_f32()) }
+    guest.wf32(numbers, 0.0)
+    guest.w32(numbers + 4, 0x7fc0_0000)
+    guest.w32(numbers + 8, 0xffc0_0000)
+    guest.w32(numbers + 12, 0xff80_0000)
+    // More than the list that is read without a lock has room for in C++.
+    for i in 0u64..20 {
+        let address = 0x10_0000_0000 + (if i < 2 { i } else { i + 100 }) * 0x1_0000
+        for _ in 0..2 { gpu.capture_add_display(address); let _ = Ref.call(f, 1, address, 0, 0, 0) }
+    }
+    for i in 0u64..130 {
+        let address = 0x10_0000_0000 + i * 0x1_0000
+        t.same("display $i", if gpu.capture_is_display(address) { 1 } else { 0 }, Ref.call(f, 2, address, 0, 0, 0) & 0xff)
+    }
+    let files: u64 = 0
+    let none: [u8; 0] = []
+    for step in 0u64..60_000 {
+        let what = r.below(100)
+        if what == 0 {
+            // Both see the trigger; the one that comes first removes it.
+            let trigger = r.below(3) == 0
+            if trigger { st_write("test-capture.now", none) }
+            else { let _ = gpu.FilesWin.delete(guest.wide("test-capture.now")) }
+            gpu.capture_flip(step)
+            if trigger { st_write("test-capture.now", none) }
+            else { let _ = gpu.FilesWin.delete(guest.wide("test-capture.now")) }
+            let _ = Ref.call(f, 0, step, 0, 0, 0)
+        } else if what < 30 {
+            let n = r.below(9).to_u64()
+            let colors: [u64; 8] = [0u64; 8]
+            // Seldom a display buffer: the first two.
+            let display = false
+            for i in 0..n {
+                colors[i] = if r.below(4) == 0 { 0 } else { infos + (if r.below(60) == 0 { 0 } else { 2 + r.below(3).to_u64() }) * gpu.INFO_BYTES }
+                guest.w64(list + i * 8, colors[i])
+                if colors[i] == infos { display = true }
+            }
+            let depth = if r.below(3) == 0 { 0 } else { infos + (4 + r.below(4).to_u64()) * gpu.INFO_BYTES }
+            let was = gpu.capture_active()
+            let text = if was && display { gpu.capture_text() } else { "" }
+            st_env(t, "BB_CAPTURE_DIR", "test-capture")
+            gpu.capture_pass(colors[0..n], depth)
+            st_env(t, "BB_CAPTURE_DIR", ".")
+            let _ = Ref.call(f, 4, list, n, depth, 0)
+            if was && !gpu.capture_active() {
+                files += 1
+                let original = st_read("frame_7.txt", false)
+                t.same("the file's length", text.len(), std.text.replace(original, "\r\n", "\n").len())
+                t.same("the file", if std.text.replace(original, "\r\n", "\n") == text { 1 } else { 0 }, 1)
+            }
+        } else if what < 55 {
+            let (v, p, n, m) = (r.below(5).to_u64() * 0x1234_5678_9abc, r.below(4).to_u64(), r.below(3000), r.below(3))
+            gpu.capture_draw(v, p, n, m)
+            let _ = Ref.call(f, 5, v, p, n.to_u64(), m.to_u64())
+        } else if what < 62 {
+            let (h, x) = (r.below(3).to_u64() + 0xffff_0000_0000_0000, r.below(100))
+            gpu.capture_dispatch(h, x, 2, 1)
+            let _ = Ref.call(f, 6, h, x.to_u64(), 2, 1)
+        } else if what < 90 {
+            let info = infos + r.below(CAPTURE_INFOS.to_u32()).to_u64() * gpu.INFO_BYTES
+            let storage = r.below(2) == 0
+            gpu.capture_sampled(info, storage)
+            let _ = Ref.call(f, 7, info, if storage { 1 } else { 0 }, 0, 0)
+        } else if what < 97 {
+            let (at, n, slot) = (numbers + r.below(64).to_u64() * 4, r.below(2000).to_u64(), r.below(9))
+            gpu.capture_buffer(step, slot, at, at, n)
+            let _ = Ref.call(f, 8, step, slot.to_u64(), at, n)
+        } else {
+            gpu.capture_note("\n  note $step")
+            let _ = Ref.call(f, 9, guest.cstr("\n  note $step"), 0, 0, 0)
+        }
+        t.same("active", if gpu.capture_active() { 1 } else { 0 }, Ref.call(f, 3, 0, 0, 0, 0) & 0xff)
+    }
+    t.same("several files", if files > 5 { 1 } else { 0 }, 1)
+}

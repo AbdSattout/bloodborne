@@ -5,7 +5,6 @@
 #define AddressSpace PagesAddressSpace
 #define DrawPreparation PagesDrawPreparation
 #include "video_core/page_manager.cpp"
-#include "common/recursive_lock.h"
 #define REF extern "C" __declspec(dllexport)
 
 static u64 pages_base, pages_mirror, pages_unmapped, pages_side;
@@ -60,13 +59,6 @@ REF void ref_pages_counters(u64 *out) {
     std::atomic<u64> *all[] = {&BbStats::gpu_signal_faults, &BbStats::write_faults, &BbStats::t_write_faults, &BbStats::read_faults,
         &BbStats::t_read_faults, &BbStats::t_protect, &BbStats::protect_calls, &BbStats::protect_pages, &BbStats::protect_revoke_calls, &BbStats::protect_revoke_pages};
     for (auto *c : all) *out++ = c->load();
-}
-REF void ref_pages_spin(Common::SpinLock *lock, u64 times) { while (times--) { lock->lock(); lock->unlock(); } }
-REF void ref_pages_hold(void *lock, u64 times) {
-    while (times--) {
-        Common::Detail::IncrementRecursiveLock(lock, Common::Detail::RecursiveLockType::Shared);
-        Common::Detail::DecrementRecursiveLock(lock, Common::Detail::RecursiveLockType::Shared);
-    }
 }
 REF u64 ref_pages_context(void *info, u32 what, u64 value) {
     switch (what) {

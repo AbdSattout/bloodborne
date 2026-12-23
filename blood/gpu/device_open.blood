@@ -108,9 +108,9 @@ priv fn device_choose(mut s: vk.Scratch, all: u64, n: u64) -> u64 needs { vk.Sys
 priv fn device_read_formats(mut s: vk.Scratch, object: u64, physical: u64) needs { DeviceSys } {
     if guest.r64(object + INST_PROFILER_CONTEXT) == 0 { guest.w64(object + INST_PROFILER_CONTEXT, guest.Kernel.calloc(1, FORMATS_BYTES)) }
     let formats: Vec<u32> = []
-    for depth in 0u32..2 {
-        let list = s.room(256 * 24)
-        for i in 0u64..DeviceCpp.formats(depth, list, 256).to_u64() { formats.push(guest.r32(list + i * 24 + 8)) }
+    for depth in [false, true] {
+        let (list, n) = formats_list(depth)
+        for i in 0..n { formats.push(guest.r32(list + i * 24 + 8)) }
     }
     for f in [vk.FORMAT_A2R10G10B10_UNORM_PACK32, vk.FORMAT_B8G8R8A8_UNORM, vk.FORMAT_B8G8R8A8_SRGB, vk.FORMAT_D24_UNORM_S8_UINT] { formats.push(f) }
     let three = s.put(vk.FormatProperties3 {})
@@ -249,9 +249,7 @@ priv fn device_rx9000(vendor: u32, name: str) -> bool {
 /// AMD's FSR 4 through DX12, beside Vulkan: whether it can share memory and fences, and its state for the menu.
 /// Returns whether the settings ask for it.
 priv fn DeviceOpen.fsr_dx12(mut d: DeviceOpen, vendor: u32) -> bool needs { DeviceSys } {
-    let native = DeviceCpp.env(b"BB_FSR411_NATIVE\0")
-    let backend = DeviceCpp.env(b"BB_FSR411_BACKEND\0")
-    let requested = (native != 0 && guest.r8(native) == '1') || (backend != 0 && guest.text(backend) == "dx12")
+    let requested = device_env_starts("BB_FSR411_NATIVE", "1") || (guest.env("BB_FSR411_BACKEND") ?? "") == "dx12"
     let detail: [u8; 4096] = [0u8; 4096]
     let length: u32 = 0
     let interop = DeviceCpp.probe_dx12(d.physical, 0, mut detail[0..4096], 4096, mut length)
@@ -436,7 +434,7 @@ priv fn DeviceOpen.create(mut d: DeviceOpen, window: bool) needs { DeviceSys } {
     }
     let v12 = vk.get<vk.PhysicalDeviceVulkan12Features>(v12_at)
     // Low latency when it is chosen: NVIDIA's Reflex, else AMD's Anti-Lag 2.
-    if window && DeviceCpp.low_latency(vendor) != 0 {
+    if window && ll_wanted(vendor) {
         let present = vk.get<vk.PhysicalDevicePresentIdFeaturesKHR>(present_at).present_id != 0 && d.add("VK_KHR_present_id")
         d.flag(INST_PRESENT_ID, present)
         let reflex = present && v12.timeline_semaphore != 0 && d.add("VK_NV_low_latency2")
@@ -468,9 +466,8 @@ priv fn DeviceOpen.create(mut d: DeviceOpen, window: bool) needs { DeviceSys } {
     let detached = d.is(INST_FG401_INTEROP) && most >= 2
     d.flag(INST_FG401_INTEROP, detached)
     let queues: u32 = if detached { 2 } else { 1 }
-    let readback_setting = DeviceCpp.env(b"BB_READBACK_QUEUE\0")
     let readback: u32 = 0
-    if !(readback_setting != 0 && guest.r8(readback_setting) == '0') && most > queues {
+    if !device_env_starts("BB_READBACK_QUEUE", "0") && most > queues {
         readback = queues
         queues += 1
         d.int(INST_READBACK_QUEUE_INDEX, readback)
@@ -510,8 +507,7 @@ priv fn DeviceOpen.create(mut d: DeviceOpen, window: bool) needs { DeviceSys } {
     let files = DeviceCpp.wanted(6) != 0
     let fsr4vk = files && missing.is_empty()
     d.flag(INST_FSR4VK, fsr4vk)
-    let setting = DeviceCpp.env(b"BB_FSR4VK\0")
-    let disabled = setting != 0 && guest.r8(setting) == '0'
+    let disabled = device_env_starts("BB_FSR4VK", "0")
     let query_failed = missing == "Vulkan extension query"
     d.int(INST_FSR4VK_STATUS, if fsr4vk { 0 } else if disabled { 6 } else if !missing.is_empty() && !query_failed { 2 } else if !files { 4 } else { 5 })
     if !native_requested && !fsr4vk {
@@ -524,7 +520,7 @@ priv fn DeviceOpen.create(mut d: DeviceOpen, window: bool) needs { DeviceSys } {
         let _ = d.add("VK_EXT_mutable_descriptor_type")
         let _ = d.add("VK_EXT_descriptor_buffer")
         let path: [u8; 4096] = [0u8; 4096]
-        let n = DeviceCpp.path(1, mut path[0..4096], 4096).to_u64()
+        let n = DeviceCpp.fsr4vk_path(mut path[0..4096], 4096).to_u64()
         device_info("vk_instance.cpp:649 CreateDevice", "fsr4vk: ${std.text.from_utf8_lossy(path[0..n])} found, its device features are enabled")
     }
 
@@ -649,6 +645,16 @@ priv fn DeviceOpen.create(mut d: DeviceOpen, window: bool) needs { DeviceSys } {
     }
     let dev = guest.r64(made)
     let instance = guest.r64(object + INST_INSTANCE + 16)
+    let facts = d.s.room(40)
+    guest.w64(facts + FACT_DEVICE, dev)
+    guest.w64(facts + FACT_CREATE_SEMAPHORE, vk.get_device_proc_addr(dev, device_text(mut d.s, "vkCreateSemaphore")))
+    guest.w32(facts + FACT_VENDOR, vendor)
+    guest.w32(facts + FACT_REFLEX, guest.r8(object + INST_NV_LOW_LATENCY).to_u32())
+    guest.w32(facts + FACT_ANTI_LAG, guest.r8(object + INST_AMD_ANTI_LAG).to_u32())
+    guest.w32(facts + FACT_VRR, if emu_on(EMU_VRR) { 1 } else { 0 })
+    guest.w32(facts + FACT_LIMIT, emu_frame_limit())
+    guest.w32(facts + FACT_VBLANK_HZ, emu_vblank_hz())
+    ll_init(facts)
     DeviceCpp.cpp_device(object, object + INST_DEVICE, instance, d.physical, dev)
     vk.with_device(dev)
 
@@ -716,16 +722,16 @@ priv fn device_format_info(mut s: vk.Scratch, object: u64, physical: u64) needs 
     let views = vk.get_physical_device_image_format_properties2(physical, info, out) == vk.SUCCESS
     guest.w8(object + INST_SUPPORTS_BLOCK_TEXEL_VIEW, if views { 1 } else { 0 })
     device_info("vk_instance.cpp:1122 CollectImageFormatInfo", "Block Texel View support: ${if views { "Yes" } else { "No" }}")
-    for depth in 0u32..2 {
-        let list = s.room(256 * 24)
-        for i in 0u64..DeviceCpp.formats(depth, list, 256).to_u64() {
+    for depth in [false, true] {
+        let (list, n) = formats_list(depth)
+        for i in 0..n {
             let at = list + i * 24
             let format = guest.r32(at + 8)
             let flags = guest.r64(at + 16)
             if device_supports(object, format, flags) { continue }
             let missing = device_name(NAME_FEATURES, flags & (device_format_features(object, format) ^ 0xffff_ffff_ffff_ffff))
             let end = "is not fully supported (vk_format=${device_name(NAME_FORMAT, format.to_u64())}, missing features=$missing)"
-            if depth == 0 { log_warning("Render.Vulkan", "vk_instance.cpp:1132 CollectImageFormatInfo", "Surface format data_format=${guest.r32(at)}, number_format=${guest.r32(at + 4)} $end") }
+            if !depth { log_warning("Render.Vulkan", "vk_instance.cpp:1132 CollectImageFormatInfo", "Surface format data_format=${guest.r32(at)}, number_format=${guest.r32(at + 4)} $end") }
             else { log_warning("Render.Vulkan", "vk_instance.cpp:1142 CollectImageFormatInfo", "Depth format z_format=${guest.r32(at)}, stencil_format=${guest.r32(at + 4)} $end") }
         }
     }

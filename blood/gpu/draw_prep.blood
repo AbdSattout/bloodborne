@@ -8,8 +8,8 @@
 /// draw only when the checksums of the registers are equal and the user data it computes itself equals the worker's;
 /// else it does the work itself. Workers never create or compile anything.
 ///
-/// The threads, and choosing the pipeline, are C++ (host/ported_gpu/vk_draw_prep.cpp), which has what this needs in
-/// the table PrepWorld.
+/// The pipeline cache chooses the pipeline (`pcache_prepare`). The tests give a table of functions instead
+/// (gpu_tests/glue/command_world.h) and make the threads themselves.
 namespace gpu
 
 const DPV: u64 = V_DRAW_PREP
@@ -47,16 +47,25 @@ const DPV_DRAW: u64 = DPV + 0x1c8
 /// The scanner's `RegDirty`.
 const DPV_DIRTY: u64 = DPV + 0x200
 
-// The table (`struct PrepWorld` in host/ported_gpu/command_world.h), by place.
+// The tests' table (`struct PrepWorld`), by place.
 const DPX_PREPARE: u64 = 0
 const DPX_KEEP: u64 = 1
 const DPX_DROP: u64 = 2
 const DPX_READ: u64 = 3
 const DPX_HASH: u64 = 4
 const DPX_ALL: u64 = 5
+/// The pipeline cache, and the numbers of the workers' threads.
+const DPV_CACHE: u64 = DPV + 0x400
+const DPV_IDS: u64 = DPV + 0x408
+const PREP_WORKERS_MOST: u64 = 16
+
+@target(os: "windows")
+pub shareable extern service PrepCpp {
+    fn priority(thread: u64, priority: i32) -> i32 = "SetThreadPriority";
+}
 @inline priv fn dpx(i: u64) -> u64 needs { std.Unsafe } { guest.r64(DPV_WORLD + i * 8) }
 
-// What C++ found for a draw (`struct PrepHand`, there too).
+// What the pipeline cache found for a draw (`struct PrepHand` in C++).
 const HAND_KEY: u64 = 0
 const HAND_STAGES: u64 = 8
 /// The vertex shader's `Info`, or 0 when it reads no buffers, and the attributes.
@@ -211,7 +220,7 @@ const SCAN_LAG: u64 = 64
 @inline priv fn blocks_front() -> u64 needs { std.Unsafe } { guest.r64(ring_at(DPV_BLOCKS, 0, 8)) }
 
 /// The command thread starts submission `seq` with these registers.
-@overflow(wrap) pub fn prep_begin(seq: u64, regs: u64, checksum: u64) needs { guest.Sys, CpOs } {
+@overflow(wrap) pub fn prep_begin(seq: u64, regs: u64, checksum: u64) needs { CpSys } {
     guest.w64(DPV_DRAW, 0)
     prep_drop()
     if guest.r64(DPV_PREP) == 0 { return }
@@ -239,7 +248,7 @@ const SCAN_LAG: u64 = 64
         let first = guest.r64(blocks_front() + PB_SEQ)
         if seq >= first && seq - first < ring_count(DPV_BLOCKS) {
             b = guest.r64(ring_at(DPV_BLOCKS, seq - first, 8))
-            // For the C++ pointer, which gives it back itself.
+            // Given back by `prep_drop`.
             prep_keep(b)
         }
     }
@@ -250,7 +259,7 @@ const SCAN_LAG: u64 = 64
     }
     if b != 0 {
         guest.w64(DPV_CURRENT, b)
-        let _ = CpOs.c2(dpx(DPX_KEEP), guest.r64(DPV_PREP), b)
+        if dpx(DPX_KEEP) != 0 { let _ = CpOs.c2(dpx(DPX_KEEP), guest.r64(DPV_PREP), b) }
     }
 }
 
@@ -264,10 +273,11 @@ priv fn blocks_pop() needs { guest.Sys } {
     ring_pop(DPV_BLOCKS)
     prep_release(b)
 }
-priv fn prep_drop() needs { std.Unsafe, CpOs } {
-    if guest.r64(DPV_CURRENT) == 0 { return }
+priv fn prep_drop() needs { CpSys } {
+    let b = guest.r64(DPV_CURRENT)
+    if b == 0 { return }
     guest.w64(DPV_CURRENT, 0)
-    let _ = CpOs.c1(dpx(DPX_DROP), guest.r64(DPV_PREP))
+    if dpx(DPX_DROP) == 0 { prep_release(b) } else { let _ = CpOs.c1(dpx(DPX_DROP), guest.r64(DPV_PREP)) }
 }
 
 /// The `PreparedDraw` for the next direct draw of the current submission, or 0.
@@ -283,7 +293,7 @@ priv fn prep_drop() needs { std.Unsafe, CpOs } {
 const OFF_DRAW_PREPARATION: u64 = 0x2000
 
 /// The command thread is done with its submission.
-pub fn prep_end() needs { guest.Sys, CpOs } {
+pub fn prep_end() needs { CpSys } {
     if guest.r64(DPV_CURRENT) != 0 {
         guest.store32(guest.r64(DPV_CURRENT) + PB_GPU_DONE, 1)
         prep_drop()
@@ -404,7 +414,7 @@ priv fn block_claimable() -> u64 needs { guest.Sys } {
 }
 
 /// A worker's thread. `hand` is where C++ puts what it finds, `regs` a register file for this thread.
-@overflow(wrap) pub fn prep_work(hand: u64, regs: u64) needs { guest.Sys, CpOs } {
+@overflow(wrap) pub fn prep_work(hand: u64, regs: u64) needs { CpSys } {
     let w = prep_malloc(DPW_BYTES)
     let _ = guest.Kernel.fill(w, 0, DPW_BYTES)
     let path = w + DPW_PATH
@@ -454,7 +464,7 @@ priv fn block_claimable() -> u64 needs { guest.Sys } {
 }
 
 /// Prepares the draws of one block.
-@overflow(wrap) priv fn prep_block(w: u64, b: u64, hand: u64, regs: u64) needs { guest.Sys, CpOs } {
+@overflow(wrap) priv fn prep_block(w: u64, b: u64, hand: u64, regs: u64) needs { CpSys } {
     guest.w64(w + DPW_BLOCK, b)
     guest.w64(w + DPW_CHUNK, 0)
     let checksum = guest.r64(b + PB_START_SUM)
@@ -480,8 +490,8 @@ priv fn block_claimable() -> u64 needs { guest.Sys } {
     }
 }
 
-@overflow(wrap) priv fn prep_draw(w: u64, draw: u64, hand: u64, regs: u64, checksum: u64) needs { guest.Sys, CpOs } {
-    let stages = CpOs.c1(dpx(DPX_PREPARE), hand)
+@overflow(wrap) priv fn prep_draw(w: u64, draw: u64, hand: u64, regs: u64, checksum: u64) needs { CpSys } {
+    let stages = if dpx(DPX_PREPARE) == 0 { pcache_prepare(hand) } else { CpOs.c1(dpx(DPX_PREPARE), hand) }
     if stages > PREP_STAGES {
         guest.store32(draw + PREPARED_STATE, DRAW_UNAVAILABLE)
         return
@@ -700,7 +710,7 @@ const R_STEP_RATE_0: u64 = 0xa2a8
 const VERTEX_DESC_BYTES: u64 = 32
 
 /// `VertexAttribute::GetSharp`.
-@overflow(wrap) priv fn attribute_sharp(a: u64, info: u64, to: u64) needs { std.Unsafe, CpOs } {
+@overflow(wrap) priv fn attribute_sharp(a: u64, info: u64, to: u64) needs { CpSys } {
     let user = guest.r64(info + SHADER_USER_DATA)
     let sgpr = guest.r8(a + FETCH_SGPR_BASE)
     let offset = guest.r8(a + FETCH_DWORD_OFFSET).to_u64() * 4
@@ -712,7 +722,7 @@ const VERTEX_DESC_BYTES: u64 = 32
         guest.w64(to, 0)
         guest.w64(to + 8, 0)
         // Some draws leave the pointer null, and one that is not can point nowhere: both read as an empty descriptor.
-        if table >= 0x1_0000 { let _ = CpOs.c3(dpx(DPX_READ), to, table + offset, 16) }
+        if table >= 0x1_0000 { let _ = CountersC.guest_read(to, table + offset, 16) }
     }
     sharp_base_add(to, guest.r8(a + FETCH_INST_OFFSET).to_u64())
     let format = guest.r8(a + FETCH_DATA_FORMAT).to_u32()
@@ -727,7 +737,7 @@ const VERTEX_DESC_BYTES: u64 = 32
 }
 
 /// The vertex buffers of a draw: descriptions for Vulkan, descriptors, and their memory put together to ranges.
-@overflow(wrap) priv fn prep_vertex(w: u64, out: u64, hand: u64, regs: u64) needs { guest.Sys, CpOs } {
+@overflow(wrap) priv fn prep_vertex(w: u64, out: u64, hand: u64, regs: u64) needs { CpSys } {
     let info = guest.r64(hand + HAND_VERTEX)
     let first = guest.r64(hand + HAND_ATTRIBUTES)
     let n = (guest.r64(hand + HAND_ATTRIBUTES_END) - first) / FETCH_BYTES
@@ -805,25 +815,22 @@ const VERTEX_DESC_BYTES: u64 = 32
     guest.w64(out + PREP_INPUTS_RANGES, ranges)
     guest.w32(out + PREP_INPUTS_COUNT, n.to_u32())
     guest.w32(out + PREP_INPUTS_NUM_RANGES, merged.to_u32())
-    guest.w64(out + PREP_INPUTS_BUFFERS_HASH, if n == 0 { 0 } else { CpOs.c2(dpx(DPX_HASH), buffers, n * 16) })
+    guest.w64(out + PREP_INPUTS_BUFFERS_HASH, if n == 0 { 0 } else { CountersC.hash(buffers, n * 16, 0) })
     guest.w8(out + PREP_INPUTS_VALID, 1)
 }
 
 // ---- start, end and statistics ----
 
 /// Before the threads start: how many workers there are to be, besides the scanner; with 0 there is no scanner either.
-/// `world` is copied. Workers only take idle time and whole buffers, so more of them only use more idle processors: half
+/// `world` is copied; the emulator has none. Workers only take idle time and whole buffers, so more of them only use more idle processors: half
 /// of those the program may use.
 pub fn prep_open(prep: u64, world: u64) -> u32 needs { guest.Sys, CopyOs } {
-    let mine: u64 = 0
-    let system: u64 = 0
-    let _ = CopyOs.affinity(COPY_THIS_PROCESS, mut mine, mut system)
-    let threads = std.num.max(mine.popcount(), 1)
+    let threads = copy_cpus()
     let n = match guest.env("BB_PREP_WORKERS") {
-        .Some(v) => std.num.clamp(copy_atoi(v), 0, 16).to_u64(),
+        .Some(v) => std.num.clamp(copy_atoi(v), 0, PREP_WORKERS_MOST.to_i64()).to_u64(),
         .None => std.num.clamp(threads / 2, 1, 8),
     }
-    for i in 0..DPX_ALL { guest.w64(DPV_WORLD + i * 8, guest.r64(world + i * 8)) }
+    for i in 0..DPX_ALL { guest.w64(DPV_WORLD + i * 8, if world == 0 { 0 } else { guest.r64(world + i * 8) }) }
     guest.w64(DPV_STOP, 0)
     guest.w64(DPV_READY, 0)
     guest.w64(DPV_CURRENT, 0)
@@ -835,6 +842,46 @@ pub fn prep_open(prep: u64, world: u64) -> u32 needs { guest.Sys, CopyOs } {
     n.to_u32()
 }
 
+/// `DrawPreparation`'s constructor.
+pub fn prep_new(cache: u64) -> u64 needs { AllSys } {
+    let prep = guest.Kernel.calloc(1, PREP_BYTES)
+    if prep == 0 { guest.halt("no memory for the draw preparation") }
+    let n = prep_open(prep, 0)
+    guest.w32(prep + PREP_WORKER_COUNT, n)
+    if n == 0 { return prep }
+    guest.w64(DPV_CACHE, cache)
+    // They only run when a processor is idle.
+    let _ = PrepCpp.priority(sched_thread(PrepOwn.scanner().raw(), 0, "bb:DrawScan"), THREAD_IDLE)
+    for i in 0..n.to_u64() { let _ = PrepCpp.priority(sched_thread(PrepOwn.worker().raw(), i, "bb:DrawPrep$i"), THREAD_IDLE) }
+    prep
+}
+const THREAD_IDLE: i32 = -15
+
+priv fn prep_registers() -> u64 needs { guest.Sys } {
+    let regs = prep_malloc(REGS_BYTES)
+    regs_defaults(regs)
+    regs
+}
+@target(os: "windows")
+@c_fn("bb_gpu_prep_scanner")
+pub fn prep_scanner_c(_: u64) -> u32 { provide { std.Unsafe } { provide { AllOs } { prep_scan(prep_registers()) } }; 0 }
+@target(os: "windows")
+@c_fn("bb_gpu_prep_worker_thread")
+pub fn prep_worker_c(i: u64) -> u32 {
+    provide { std.Unsafe } { provide { AllOs } {
+        guest.w32(DPV_IDS + i * 4, guest.Kernel.thread_id())
+        let regs = prep_registers()
+        prep_work(selection_new(regs, true), regs)
+    } }
+    0
+}
+/// Whether this is a worker: what it reads of the game may be gone.
+pub fn prep_is_worker() -> bool needs { guest.Sys } {
+    let me = guest.Kernel.thread_id()
+    for i in 0..PREP_WORKERS_MOST { if guest.r32(DPV_IDS + i * 4) == me { return true } }
+    false
+}
+
 /// The threads are to end.
 pub fn prep_stop() needs { guest.Sys } {
     guest.Kernel.lock(DPV_LOCK)
@@ -844,7 +891,7 @@ pub fn prep_stop() needs { guest.Sys } {
     guest.Kernel.wake_all(DPV_WORK)
 }
 /// They have.
-pub fn prep_close() needs { guest.Sys, CpOs } {
+pub fn prep_close() needs { CpSys } {
     prep_drop()
     guest.store64(DPV_PREP, 0)
     while ring_count(DPV_BLOCKS) != 0 { blocks_pop() }
@@ -866,20 +913,23 @@ pub fn prep_close() needs { guest.Sys, CpOs } {
 }
 
 @target(os: "windows")
+@c_fn("bb_gpu_prep_new")
+pub fn prep_new_c(cache: u64) -> u64 { provide { std.Unsafe } { provide { AllOs } { prep_new(cache) } } }
+@target(os: "windows")
 @c_fn("bb_gpu_prep_open")
-pub fn prep_open_c(prep: u64, world: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os, CopyOs } { prep_open(prep, world) } } }
+pub fn prep_open_c(prep: u64, world: u64) -> u32 { provide { std.Unsafe } { provide { AllOs } { prep_open(prep, world) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_prep_stop")
 pub fn prep_stop_c() { provide { std.Unsafe } { provide { guest.Os } { prep_stop() } } }
 @target(os: "windows")
 @c_fn("bb_gpu_prep_close")
-pub fn prep_close_c() { provide { std.Unsafe } { provide { guest.Os, CpOs } { prep_close() } } }
+pub fn prep_close_c() { provide { std.Unsafe } { provide { AllOs } { prep_close() } } }
 @target(os: "windows")
 @c_fn("bb_gpu_prep_scan")
 pub fn prep_scan_c(regs: u64) { provide { std.Unsafe } { provide { guest.Os } { prep_scan(regs) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_prep_work")
-pub fn prep_work_c(hand: u64, regs: u64) { provide { std.Unsafe } { provide { guest.Os, CpOs } { prep_work(hand, regs) } } }
+pub fn prep_work_c(hand: u64, regs: u64) { provide { std.Unsafe } { provide { AllOs } { prep_work(hand, regs) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_prep_release")
 pub fn prep_release_c(b: u64) { provide { std.Unsafe } { provide { guest.Os } { prep_release(b) } } }
@@ -896,10 +946,14 @@ pub shareable extern service PrepOwn {
     @c_symbol("bb_gpu_prep_work") fn work() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_prep_release") fn release() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_prep_count") fn count() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_prep_scanner") fn scanner() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_prep_worker_thread") fn worker() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_prep_new") fn new() -> std.ffi.CFn<u64>;
 }
 
 pub fn prep_ports() -> Vec<guest.Port> needs { PrepOwn } {
     [
+        guest.Port { name: "gpu_prep_new", at: PrepOwn.new().raw() }
         guest.Port { name: "gpu_prep_open", at: PrepOwn.open().raw() }
         guest.Port { name: "gpu_prep_stop", at: PrepOwn.stop().raw() }
         guest.Port { name: "gpu_prep_close", at: PrepOwn.close().raw() }

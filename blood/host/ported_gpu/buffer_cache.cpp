@@ -41,66 +41,13 @@ BLOOD(void, gpu_faults_process, ())
 
 namespace VideoCore {
 class MemoryTracker {};
-namespace {
-template <typename T> T &At(void *p) { return *static_cast<T *>(p); }
-auto &Scheduler(void *p) { return At<Vulkan::Scheduler>(p); }
-auto &Textures(void *p) { return At<TextureCache>(p); }
-
-// The rest of the table is null: Blood's own pieces.
-const BuffersOutside functions{
-    .wait = [](void *s, u64 tick, u32 then_run) {
-        Scheduler(s).Wait(tick);
-        if (then_run) Scheduler(s).PopPendingOperations();
-    },
-    .finish = [](void *s) { Scheduler(s).Finish(); },
-    .commands = [](void *s) -> void * {
-        Scheduler(s).EndRendering();
-        return static_cast<VkCommandBuffer>(Scheduler(s).CommandBuffer());
-    },
-    .later = [](void *s, void (*run)(u64), u64 a) { Scheduler(s).DeferOperation([run, a] { run(a); }); },
-    .queue_copy = [](void *s, const u64 *words) {
-        const auto &item = *reinterpret_cast<const BbCopy::Item *>(words);
-        // Small copies run on the recording thread: it spins for work, so they cost no wakeup.
-        if (Scheduler(s).IsRecordingDeferred() && !BbToggle::Disabled(BbToggle::PoolSmallCopies)) Scheduler(s).RecordHostCopy(item);
-        else BbCopy::QueueCopy(item);
-    },
-    .copy = [](void *runtime, void *from, void *to, const void *copies, u64 n) {
-        At<Vulkan::Runtime>(runtime).CopyBuffer(static_cast<Buffer *>(from), static_cast<Buffer *>(to), {static_cast<const vk::BufferCopy *>(copies), n});
-    },
-    .fill = [](void *runtime, void *buffer, u64 offset, u64 size, u32 value) { At<Vulkan::Runtime>(runtime).FillBuffer(static_cast<Buffer *>(buffer), offset, size, value); },
-    .read_game = [](void *memory, u64 address, void *to, u64 size) { At<Core::MemoryManager>(memory).CopySparseMemory(address, static_cast<u8 *>(to), size); },
-    .write_game = [](void *memory, u64 address, const void *from, u64 size) { At<Core::MemoryManager>(memory).TryWriteBacking(reinterpret_cast<u8 *>(address), from, size); },
-    .on_gpu_thread = [](void *liverpool, void (*run)(u64, u64, u64), u64 a, u64 b, u64 c) { At<AmdGpu::Liverpool>(liverpool).SendCommand<true>([=] { run(a, b, c); }); },
-    .is_meta = [](void *textures, u64 address) -> u32 {
-        const auto type = Textures(textures).IsMeta(address);
-        return type ? 1 + u32(*type) : 0;
-    },
-    .images_at = [](void *textures) -> u64 { return Textures(textures).RegistryGeneration(); },
-    .image = [](void *textures, void *runtime, u32 image) -> void * {
-        // What reads images on another thread finishes first.
-        At<Vulkan::Runtime>(runtime).BeforeImageAccess();
-        return &Textures(textures).GetImage(ImageId{image});
-    },
-    .tile = [](void *textures, void *image, void *copies, u64 n, void *buffer, u64 offset) {
-        Textures(textures).GetTileManager().TileImage(At<Image>(image), {static_cast<vk::BufferImageCopy *>(copies), n}, static_cast<Buffer *>(buffer), offset);
-    },
-    .memory_use = [](void *p, u64 *out) -> u32 {
-        const auto &instance = At<const Vulkan::Instance>(p);
-        if (!instance.CanReportMemoryUsage()) return 0;
-        out[1] = instance.GetDeviceMemoryBudgetNow();
-        out[0] = instance.GetDeviceMemoryUsage();
-        return 1;
-    },
-};
-} // namespace
-
 BufferCache::BufferCache(const Vulkan::Instance &instance_, Vulkan::Scheduler &scheduler_, Vulkan::Runtime &runtime_,
                          AmdGpu::Liverpool *liverpool_, TextureCache &texture_cache_, PageManager &tracker)
     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, staging_pool{runtime_.GetStagingPool()},
       liverpool{liverpool_}, memory{Core::Memory::Instance()}, texture_cache{texture_cache_},
       stream_buffer{instance, scheduler, MemoryType::Stream, 128_MB},
       gds_buffer{instance, 0, 64_KB, MemoryType::Stream, "GDS Buffer"}, memory_semaphore{instance} {
-    BuffersOutside table = functions;
+    BuffersOutside table{}; // no functions: Blood's own
     table.pages = &tracker;
     table.scheduler = &scheduler;
     table.runtime = &runtime;

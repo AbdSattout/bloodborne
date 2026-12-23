@@ -8,8 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
-#include "common/path_util.h"
-#include "core/emulator_settings.h"
+#include "common/types.h"
 #include "fg401_support.h"
 #include "fsr411_support.h"
 #include "imgui/renderer/imgui_core.h"
@@ -17,11 +16,9 @@
 #include "native_fsr411.h"
 #include "sdk24_upscaling.h"
 #include "sdl_window.h"
-#include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_fsr4vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
-#include "video_core/renderer_vulkan/vk_low_latency.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
 namespace Vulkan {
@@ -112,11 +109,10 @@ void *bb_device_loader() {
     return (void *)VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr;
 }
 void bb_device_cpp_instance(VkInstance instance) { VULKAN_HPP_DEFAULT_DISPATCHER.init(vk::Instance(instance)); }
-// The device is new: C++'s functions for it, its owner (the object's member), low latency, and DLSS.
+// The device is new: C++'s functions for it, its owner (the object's member), and DLSS.
 void bb_device_cpp_device(Instance *self, vk::UniqueDevice *owner, VkInstance instance, VkPhysicalDevice physical, VkDevice device) {
     VULKAN_HPP_DEFAULT_DISPATCHER.init(vk::Device(device));
     *owner = vk::UniqueDevice{vk::Device(device), {nullptr, VULKAN_HPP_DEFAULT_DISPATCHER}};
-    LowLatency::Init(*self);
     if (Dlss *dlss = Dlss::Get()) dlss->Initialize(instance, physical, device);
 }
 // NVIDIA's DLSS adds to a list of `n` names with room for `room`: the instance's (no physical device) or the
@@ -136,26 +132,17 @@ void bb_device_dlss_off(s32 result) {
         dlss->Disable(fmt::format("the Vulkan device failed with its extensions: {} (update or reinstall the NVIDIA "
                                   "driver)", vk::to_string(vk::Result(result))));
 }
-// Settings and files: bit 0 HDR, 1..3 validation (core, sync, GPU), 4 reflection shading rate, 5 SDK 2.4's Vulkan
-// runtime, 6 fsr4vk's files; 7 frame generation 4.0.1 can run.
+// 4 reflection shading rate, 5 SDK 2.4's Vulkan runtime, 6 fsr4vk's files; 7 frame generation 4.0.1 can run.
 u32 bb_device_wanted(u32 bit) {
     switch (bit) {
-    case 0: return EmulatorSettings.IsHdrAllowed();
-    case 1: return EmulatorSettings.IsVkValidationCoreEnabled();
-    case 2: return EmulatorSettings.IsVkValidationSyncEnabled();
-    case 3: return EmulatorSettings.IsVkValidationGpuEnabled();
     case 4: return ReflectionShadingRateWanted();
     case 5: return FsrSdk24::VulkanRuntimePresent();
     case 6: return Fsr4Vk::FilesPresent();
     default: return Fg401WindowsSupported() && NativeFg401::Available();
     }
 }
-u32 bb_device_low_latency(u32 vendor) { return LowLatency::Wanted(vendor); }
-// 0 the folder of the logs, 1 fsr4vk's DLL.
-u32 bb_device_path(u32 which, char *out, u32 size) {
-    return text_out(which ? Fsr4Vk::LibraryPathUtf8() : Common::FS::GetUserPathString(Common::FS::PathType::LogDir), out,
-                    size);
-}
+// fsr4vk's DLL.
+u32 bb_device_path(char *out, u32 size) { return text_out(Fsr4Vk::LibraryPathUtf8(), out, size); }
 // AMD's FSR through DX12: whether Vulkan can share with it (`luid` null), or whether 4.1.1 runs on that adapter.
 // Bit 0 supported, bits 8-15 the code, 16-23 the kind (1 files, 2 runtime, 0 other).
 u32 bb_device_probe_dx12(VkPhysicalDevice physical, const u8 *luid, char *detail, u32 size, u32 *length) {
@@ -163,18 +150,5 @@ u32 bb_device_probe_dx12(VkPhysicalDevice physical, const u8 *luid, char *detail
     const std::string_view reason = s.reason ? s.reason : "";
     *length = text_out(s.detail, detail, size);
     return u32(s.supported) | u32(FsrSupportCode(s)) << 8 | (reason == "files" ? 1u : reason == "runtime" ? 2u : 0u) << 16;
-}
-// The formats the game can use: 24 bytes each (two numbers of the game's, Vulkan's format, the features wanted).
-u32 bb_device_formats(u32 depth, u32 *out, u32 room) {
-    u32 n = 0;
-    const auto add = [&](u32 a, u32 b, vk::Format format, vk::FormatFeatureFlags2 flags) {
-        if (n == room) return;
-        const u64 bits = VkFormatFeatureFlags2(flags);
-        const u32 one[6] = {a, b, u32(format), 0, u32(bits), u32(bits >> 32)};
-        std::memcpy(out + 6 * n++, one, sizeof(one));
-    };
-    if (depth) for (const auto &f : LiverpoolToVK::DepthFormats()) add(u32(f.z_format), u32(f.stencil_format), f.vk_format, f.flags);
-    else for (const auto &f : LiverpoolToVK::SurfaceFormats()) add(u32(f.data_format), u32(f.number_format), f.vk_format, f.flags);
-    return n;
 }
 }

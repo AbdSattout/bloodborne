@@ -37,6 +37,9 @@ const DYNAMIC_STENCIL_WRITE_MASK: u32 = 7
 const DYNAMIC_STENCIL_REFERENCE: u32 = 8
 const TOGGLE_HALF_RESOLUTION: u64 = 1 << 50
 const SCENE_STENCIL_EXPORT: u64 = V_CAMERA + 0x60
+/// The texture cache; 0 when a test looks the images up itself, with the function that stands behind.
+const SCENE_TEXTURES: u64 = V_CAMERA + 0x68
+const SCENE_LOOKED_UP: u64 = V_CAMERA + 0x70
 /// Room for views and pipelines, apart from that of the commands.
 const SCENE_ROOM_2: u64 = MOTION_SCENE_ROOM + 0x800
 
@@ -181,6 +184,24 @@ fn scene_proxy_size(this: u64, image: u64, level: u32) -> SceneSize needs { std.
     SceneSize { width: scene_halved(guest.r32(this + SCENE_SIZE_WIDTH) >> half, level), height: scene_halved(guest.r32(this + SCENE_SIZE_HEIGHT) >> half, level) }
 }
 
+/// The image of the texture cache with this number if it is still the one of `uid`; else 0.
+fn scene_lookup(this: u64, id: u32, uid: u64) -> u64 needs { MotionSys } {
+    let c = guest.r64(SCENE_TEXTURES)
+    if c == 0 { return MotionHost.lookup(guest.r64(SCENE_LOOKED_UP), this, id, uid) }
+    if (guest.r64(guest.r64(c + TEXTURES_SLOT_IMAGES_STORED_BITSET) + (id >> 6).to_u64() * 8) >> (id & 63)) & 1 == 0 { return 0 }
+    let image = tex_image(c, id)
+    if uid == 0 || guest.r64(image + IMAGE_IMAGE_UID) == uid { image } else { 0 }
+}
+/// Frees up to `bytes` of unused textures; returns how much that was.
+priv fn scene_reclaim(bytes: u64) -> u64 needs { MotionSys } {
+    let c = guest.r64(SCENE_TEXTURES)
+    if c == 0 { return 0 }
+    tex_lock(c)
+    let freed = textures_reclaim(c, 0, 0, bytes)
+    tex_unlock(c)
+    freed
+}
+
 /// Destroys all proxies and their views. No command may still use them.
 priv fn scene_clear(this: u64) needs { MotionSys } {
     let slots = guest.r64(this + PROXIES)
@@ -190,7 +211,7 @@ priv fn scene_clear(this: u64) needs { MotionSys } {
         let views = proxy + PROXY_VIEWS
         for v in 0..guest.r64(views + LIST_COUNT) { motion_drop_view(guest.r64(views) + v * PROXY_VIEW_BYTES + VIEW_BYTES) }
         guest.Kernel.free(guest.r64(views))
-        MotionHost.image_destroy(proxy + PROXY_IMAGE)
+        motion_image_destroy(proxy + PROXY_IMAGE)
         guest.Kernel.free(proxy)
     }
     scene_forget(this + PROXIES)
@@ -202,7 +223,7 @@ fn scene_resolve_all(this: u64) needs { MotionSys } {
     for i in 0..guest.r64(this + PROXIES + LIST_ROOM) {
         let proxy = guest.r64(slots + i * 16 + 8)
         if proxy == 0 || !scene_proxy_dirty(proxy + PROXY_STATE) { continue }
-        let image = MotionHost.lookup(this, guest.r32(proxy + PROXY_SOURCE), guest.r64(proxy + PROXY_UID))
+        let image = scene_lookup(this, guest.r32(proxy + PROXY_SOURCE), guest.r64(proxy + PROXY_UID))
         if image != 0 { scene_copy(this, proxy, image, true) }
     }
 }
@@ -210,9 +231,8 @@ fn scene_resolve_all(this: u64) needs { MotionSys } {
 fn scene_set_size(this: u64, width: u32, height: u32) -> bool needs { MotionSys } {
     if width == guest.r32(this + SCENE_SIZE_WIDTH) && height == guest.r32(this + SCENE_SIZE_HEIGHT) { return false }
     scene_resolve_all(this)
-    MotionHost.finish(guest.r64(this + SCENE_SCHEDULER), MOTION_SITE_SCENE_SIZE)
+    motion_finish(guest.r64(this + SCENE_SCHEDULER), MOTION_SITE_SCENE_SIZE)
     scene_clear(this)
-    MotionHost.track(this, 0)
     guest.w64(this + SCENE_GENERATION, guest.r64(this + SCENE_GENERATION) + 1)
     guest.w32(this + SCENE_SIZE_WIDTH, width)
     guest.w32(this + SCENE_SIZE_HEIGHT, height)
@@ -237,7 +257,7 @@ fn scene_native(this: u64, image: u64, access: u64) needs { MotionSys } {
 
 @cold priv fn scene_transition(this: u64, proxy: u64, aspect: u32, layout: u32, stages: u64, access: u64) needs { MotionSys } {
     let scheduler = guest.r64(this + SCENE_SCHEDULER)
-    MotionHost.end_rendering(scheduler)
+    sched_end_rendering(scheduler)
     motion_record_barrier(scheduler, vk.ImageMemoryBarrier2 {
         src_stage_mask: vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT
         src_access_mask: vk.ACCESS_2_MEMORY_READ_BIT | vk.ACCESS_2_MEMORY_WRITE_BIT
@@ -256,7 +276,7 @@ fn scene_native(this: u64, image: u64, access: u64) needs { MotionSys } {
 struct SceneBlit { src: u64, dst: u64, r#region: vk.ImageBlit }
 @target(os: "windows")
 @c_fn("bb_gpu_scene_blit")
-pub fn scene_blit_c(cmd: u64, data: u64) {
+pub fn scene_blit_c(data: u64, cmd: u64) {
     // Nearest keeps depth and stencil as they are and needs no linear filter for integer formats. The upscaler makes
     // the colours whole again where the scene ends.
     provide { std.Unsafe } { provide { vk.Os } {
@@ -278,7 +298,7 @@ struct SceneUse { layout: u32, stages: u64, access: u64 }
     let width = guest.r32(info + INFO_SIZE_WIDTH)
     let height = guest.r32(info + INFO_SIZE_HEIGHT)
     guest.w8(this + SCENE_COPYING, 1)
-    MotionHost.end_rendering(scheduler)
+    sched_end_rendering(scheduler)
     let mark = MOTION_SCENE_ROOM + 0xff0
     MotionHost.mark(runtime, mark, original, if to_native { 1 } else { 0 })
     if guest.r8(this + SCENE_DEBUG) != 0 {
@@ -302,8 +322,8 @@ struct SceneUse { layout: u32, stages: u64, access: u64 }
     } else { SceneUse { layout: vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, stages: transfer, access: vk.ACCESS_2_TRANSFER_WRITE_BIT } }
     let outer = if to_native { writes } else { reads }
     let inner = if to_native { reads } else { writes }
-    MotionHost.transit(runtime, original, outer.layout, outer.stages, outer.access, if draws { -1 } else { level.to_i32() })
-    MotionHost.flush_barriers(runtime)
+    motion_transit(runtime, original, outer.layout, outer.stages, outer.access, if draws { -1 } else { level.to_i32() })
+    runtime_flush_barriers(runtime)
     scene_transition(this, proxy, aspects, inner.layout, inner.stages, inner.access)
     if draws {
         if to_native { scene_resample(this, src, dst, original, width, height) } else { scene_resample(this, src, dst, original, extent.width, extent.height) }
@@ -319,7 +339,7 @@ struct SceneUse { layout: u32, stages: u64, access: u64 }
                 dst_subresource: vk.ImageSubresourceLayers { aspect_mask: aspect, mip_level: if to_native { level } else { 0 }, layer_count: 1 }
                 dst_offsets: [vk.Offset3D {}, if to_native { large } else { reduced }]
             } })
-            MotionHost.record(scheduler, MotionOwn.blit().raw(), blit, std.mem.size_of<SceneBlit>())
+            motion_record(scheduler, MotionOwn.blit(), blit, std.mem.size_of<SceneBlit>())
         }
     }
     if to_native { scene_proxy_resolved(proxy + PROXY_STATE) } else { scene_proxy_filled(proxy + PROXY_STATE) }
@@ -346,7 +366,7 @@ priv fn scene_aspect_view(image: u64, format: u32, aspect: u32, usage: u32) -> u
     let depth_view = scene_aspect_view(src, format, vk.IMAGE_ASPECT_DEPTH_BIT, vk.IMAGE_USAGE_SAMPLED_BIT)
     let stencil_view = if stencil { scene_aspect_view(src, format, vk.IMAGE_ASPECT_STENCIL_BIT, vk.IMAGE_USAGE_SAMPLED_BIT) } else { 0 }
     let target_view = scene_aspect_view(dst, format, aspects, vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
-    MotionHost.defer(scheduler, MotionOwn.drop_views().raw(), depth_view, stencil_view, target_view)
+    motion_drop_later(scheduler, depth_view, stencil_view, target_view)
     let pipeline = scene_resampler(this, format, stencil)
     let r = MotionRoom { at: MOTION_SCENE_ROOM }
     let draw = r.put(SceneDraw {
@@ -354,14 +374,14 @@ priv fn scene_aspect_view(image: u64, format: u32, aspect: u32, usage: u32) -> u
         layout: guest.r64(this + SCENE_RESAMPLE_LAYOUT + HANDLE_AT), width: width, height: height
         bits: if stencil && guest.r64(this + SCENE_DEPTH_STENCIL_FRAG + HANDLE_AT) == 0 { 1 } else { 0 }
     })
-    MotionHost.record(scheduler, MotionOwn.resample().raw(), draw, SCENE_DRAW_BYTES)
+    motion_record(scheduler, MotionOwn.resample(), draw, SCENE_DRAW_BYTES)
     // The game's pipelines need their dynamic state again after this one.
-    MotionHost.dynamic_state_changed(scheduler)
+    dyn_invalidate(scheduler + SCHED_DYNAMIC_STATE)
 }
 
 @target(os: "windows")
 @c_fn("bb_gpu_scene_resample")
-pub fn scene_resample_c(cmd: u64, data: u64) {
+pub fn scene_resample_c(data: u64, cmd: u64) {
     provide { std.Unsafe } { provide { vk.Os } {
         let d = vk.get<SceneDraw>(data)
         let r = MotionRoom { at: data + std.mem.size_of<SceneDraw>() }
@@ -446,8 +466,11 @@ priv fn scene_module(this: u64, code: u64, at: u64) needs { MotionSys } {
 
 /// `code`: the SPIR-V of the fullscreen triangle, of the depth's resampler, of the one with stencil export and of the
 /// one without, as address and bytes each.
-fn scene_open(this: u64, code: u64, stencil_export: bool) needs { MotionSys } {
+/// `textures` and `lookup`: SCENE_TEXTURES and SCENE_LOOKED_UP.
+fn scene_open(this: u64, code: u64, stencil_export: bool, textures: u64, lookup: u64) needs { MotionSys } {
     motion_open()
+    guest.w64(SCENE_TEXTURES, textures)
+    guest.w64(SCENE_LOOKED_UP, lookup)
     let forced = (guest.env("BB_SCENE_STENCIL_BITS") ?? "").starts_with("1")
     guest.w8(this + SCENE_FORCE_STENCIL_BITS, if forced { 1 } else { 0 })
     guest.w8(SCENE_STENCIL_EXPORT, if stencil_export { 1 } else { 0 })
@@ -461,7 +484,7 @@ fn scene_open(this: u64, code: u64, stencil_export: bool) needs { MotionSys } {
 }
 
 fn scene_close(this: u64) needs { MotionSys } {
-    MotionHost.finish(guest.r64(this + SCENE_SCHEDULER), MOTION_SITE_SCENE_CLOSE)
+    motion_finish(guest.r64(this + SCENE_SCHEDULER), MOTION_SITE_SCENE_CLOSE)
     for i in 0..guest.r64(this + RESAMPLERS + LIST_COUNT) { motion_drop_pipeline(guest.r64(this + RESAMPLERS) + i * 16 + 8) }
     scene_forget(this + RESAMPLERS)
     scene_forget(this + OTHER_FORMATS)
@@ -488,19 +511,18 @@ fn scene_close(this: u64) needs { MotionSys } {
     info.mip_levels = 1
     let r = MotionRoom { at: SCENE_ROOM_2 }
     let at = r.put(info)
-    if MotionHost.image_create(proxy + PROXY_IMAGE, at, 0) == 0 {
+    if !motion_image_create(proxy + PROXY_IMAGE, at, false) {
         let freed: u64 = 0
         let created = false
         for want in [64u64 << 20, 256 << 20, 1024 << 20] {
-            freed += MotionHost.reclaim(this, want)
-            created = MotionHost.image_create(proxy + PROXY_IMAGE, at, 0) != 0
+            freed += scene_reclaim(want)
+            created = motion_image_create(proxy + PROXY_IMAGE, at, false)
             if created { break }
         }
         guest.say("GPU: video memory full: ${freed >> 20} MiB of unused textures freed for a ${size.width}x${size.height} scene target${if created { "" } else { ", not enough" }}")
         if !created { guest.halt("Failed allocating image with error ErrorOutOfDeviceMemory") }
     }
     scene_insert(this, scene_key(uid, level), proxy)
-    MotionHost.track(this, uid)
     proxy
 }
 
@@ -614,6 +636,16 @@ fn scene_current(this: u64, image: u64, level: u32, levels: u32) -> u64 needs { 
     if proxy == 0 || !scene_proxy_valid(proxy + PROXY_STATE) { 0 } else { proxy }
 }
 
+/// Whether an image has a proxy, for `scene_native`.
+fn scene_tracks(this: u64, uid: u64) -> bool needs { std.Unsafe } {
+    if guest.r8(this + SCENE_COPYING) != 0 { return false }
+    for level in 0u32..16 { if scene_find(this, scene_key(uid, level)) != 0 { return true } }
+    false
+}
+@target(os: "windows")
+@c_fn("bb_gpu_scene_tracks")
+pub fn scene_tracks_c(this: u64, uid: u64) -> u32 { provide { std.Unsafe } { if scene_tracks(this, uid) { 1 } else { 0 } } }
+
 /// `scene_sample`: 0 for the native image, 1 for a proxy that is ready, 2 when that is to be asked.
 fn scene_sampled(this: u64, image: u64, info: u64, out: u64) -> u32 needs { std.Unsafe } {
     let proxy = scene_current(this, image, guest.r32(info + VIEW_RANGE_BASE_LEVEL), guest.r32(info + VIEW_RANGE_EXTENT_LEVELS))
@@ -641,10 +673,10 @@ fn scene_sample(this: u64, image: u64, info: u64, out: u64) -> bool needs { Moti
 
 @target(os: "windows")
 @c_fn("bb_gpu_scene_open")
-pub fn scene_open_c(this: u64, code: u64, stencil_export: u32) { provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { scene_open(this, code, stencil_export != 0) } } }
+pub fn scene_open_c(this: u64, code: u64, stencil_export: u32, textures: u64, lookup: u64) { provide { std.Unsafe } { provide { MotionOs } { scene_open(this, code, stencil_export != 0, textures, lookup) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_scene_close")
-pub fn scene_close_c(this: u64) { provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { scene_close(this) } } }
+pub fn scene_close_c(this: u64) { provide { std.Unsafe } { provide { MotionOs } { scene_close(this) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_scene_eligible")
 pub fn scene_eligible_c(this: u64, image: u64) -> u32 { provide { std.Unsafe } { provide { vk.Os } { if scene_eligible(this, image) { 1 } else { 0 } } } }
@@ -657,18 +689,18 @@ pub fn scene_proxy_size_c(this: u64, image: u64, level: u32) -> u64 {
 @target(os: "windows")
 @c_fn("bb_gpu_scene_set_size")
 pub fn scene_set_size_c(this: u64, width: u32, height: u32) -> u32 {
-    provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { if scene_set_size(this, width, height) { 1 } else { 0 } } }
+    provide { std.Unsafe } { provide { MotionOs } { if scene_set_size(this, width, height) { 1 } else { 0 } } }
 }
 @target(os: "windows")
 @c_fn("bb_gpu_scene_resolve_all")
-pub fn scene_resolve_all_c(this: u64) { provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { scene_resolve_all(this) } } }
+pub fn scene_resolve_all_c(this: u64) { provide { std.Unsafe } { provide { MotionOs } { scene_resolve_all(this) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_scene_native")
-pub fn scene_native_c(this: u64, image: u64, access: u64) { provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { scene_native(this, image, access) } } }
+pub fn scene_native_c(this: u64, image: u64, access: u64) { provide { std.Unsafe } { provide { MotionOs } { scene_native(this, image, access) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_scene_attachment")
 pub fn scene_attachment_c(this: u64, id: u32, original: u64, info: u64, out: u64) {
-    provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { scene_attachment(this, id, original, info, out) } }
+    provide { std.Unsafe } { provide { MotionOs } { scene_attachment(this, id, original, info, out) } }
 }
 @target(os: "windows")
 @c_fn("bb_gpu_scene_attached")
@@ -679,7 +711,7 @@ pub fn scene_sampled_c(this: u64, image: u64, info: u64, out: u64) -> u32 { prov
 @target(os: "windows")
 @c_fn("bb_gpu_scene_read")
 pub fn scene_read_c(this: u64, id: u32, original: u64, info: u64, stages: u64, access: u64, out: u64) {
-    provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { scene_read(this, id, original, info, stages, access, out) } }
+    provide { std.Unsafe } { provide { MotionOs } { scene_read(this, id, original, info, stages, access, out) } }
 }
 @target(os: "windows")
 @c_fn("bb_gpu_scene_current")
@@ -688,7 +720,7 @@ pub fn scene_current_c(this: u64, image: u64, level: u32, levels: u32) -> u32 { 
 @target(os: "windows")
 @c_fn("bb_gpu_scene_prepare")
 pub fn scene_prepare_c(this: u64, image: u64, level: u32) -> u32 {
-    provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } {
+    provide { std.Unsafe } { provide { MotionOs } {
         let proxy = scene_find(this, scene_key(guest.r64(image + IMAGE_IMAGE_UID), level))
         if proxy != 0 { scene_to_sample(this, proxy, image) }
         vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
@@ -697,5 +729,5 @@ pub fn scene_prepare_c(this: u64, image: u64, level: u32) -> u32 {
 @target(os: "windows")
 @c_fn("bb_gpu_scene_sample")
 pub fn scene_sample_c(this: u64, image: u64, info: u64, out: u64) -> u32 {
-    provide { std.Unsafe } { provide { vk.Os, MotionHost, MotionOwn } { if scene_sample(this, image, info, out) { 1 } else { 0 } } }
+    provide { std.Unsafe } { provide { MotionOs } { if scene_sample(this, image, info, out) { 1 } else { 0 } } }
 }

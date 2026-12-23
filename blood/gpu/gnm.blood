@@ -12,7 +12,8 @@ const GNM_BUSY: u64 = V_GNM + 24
 /// The game's SDK version, which decides the state that starts a frame, and whether this frame has had it.
 const GNM_SDK: u64 = V_GNM + 28
 const GNM_STARTED: u64 = V_GNM + 32
-/// The functions still in C++ (GnmDoors), as a table of addresses.
+/// gpu_tests' functions in place of the command processor's, video out's and so on (GnmDoors), as a table of
+/// addresses; 0 in the game.
 const GNM_DOORS: u64 = V_GNM + 40
 /// One compute ring at a time. Never waited for with GNM_SUBMIT, which is held while the GPU is awaited.
 const GNM_RING_LOCK: u64 = V_GNM + 48
@@ -97,8 +98,7 @@ const GNM_WORDS_350: [u32; 126] = [
     0xc003_6900, 0x295, 0x100, 0x100, 4, 0xc001_7900, 0x200, 0xe000_0000, 0xc001_6900, 0x2aa, 0xff,
 ]
 
-/// The command processor, the video output and the interrupts, in C++. `fp` is from the table at GNM_DOORS, in
-/// this order.
+/// gpu_tests' command processor, video output and interrupts. `fp` is from the table at GNM_DOORS, in this order.
 pub shareable extern service GnmDoors {
     @indirect fn gnm_submit(fp: u64, draw: u64, draw_words: u64, constant: u64, constant_words: u64);
     @indirect fn gnm_submit_ring(fp: u64, ring: u32, at: u64, words: u64);
@@ -116,7 +116,56 @@ pub shareable extern service GnmDoors {
     @indirect fn gnm_interrupt(fp: u64, id: u64, equeue: u64, on: u32);
 }
 
-@inline priv fn gnm_door(n: u64) -> u64 needs { std.Unsafe } { guest.r64(guest.r64(GNM_DOORS) + n * 8) }
+pub bundle GnmAll = { AllOs }
+pub bundle GnmSys = { GnmAll, std.Unsafe }
+
+/// The test's function for one of these, or 0 in the game, where each is Blood's.
+@inline priv fn gnm_door(n: u64) -> u64 needs { std.Unsafe } {
+    let doors = guest.r64(GNM_DOORS)
+    if doors != 0 { guest.r64(doors + n * 8) } else { 0 }
+}
+@inline priv fn gnm_gpu() -> u64 needs { guest.Sys } { guest.load64(CPV_CP) }
+
+@inline priv fn gnm_hand_over(draw: u64, draw_words: u64, constant: u64, constant_words: u64) needs { GnmSys } {
+    let fp = gnm_door(0)
+    if fp != 0 { GnmDoors.gnm_submit(fp, draw, draw_words, constant, constant_words) } else { submit_graphics(gnm_gpu(), draw, draw_words, constant, constant_words) }
+}
+priv fn gnm_hand_over_ring(ring: u32, at: u64, words: u64) needs { GnmSys } {
+    let fp = gnm_door(1)
+    if fp != 0 { GnmDoors.gnm_submit_ring(fp, ring, at, words) } else { submit_compute(gnm_gpu(), ring, at, words) }
+}
+priv fn gnm_frame_done() needs { GnmSys } {
+    let fp = gnm_door(2)
+    if fp != 0 { GnmDoors.gnm_submit_done(fp) } else { commands_frame_done(gnm_gpu()) }
+}
+priv fn gnm_gpu_idle() -> bool needs { GnmSys } {
+    let fp = gnm_door(3)
+    if fp != 0 { GnmDoors.gnm_is_idle(fp) != 0 } else { commands_idle(gnm_gpu()) }
+}
+priv fn gnm_new_queue(ring: u64, read_ptr: u64, words: u32, pipe: u32) -> u32 needs { GnmSys } {
+    let fp = gnm_door(4)
+    if fp != 0 { GnmDoors.gnm_queue_new(fp, ring, read_ptr, words, pipe) } else { compute_queue_new(gnm_gpu(), ring, read_ptr, words, pipe) }
+}
+priv fn gnm_free_queue(queue: u32) needs { GnmSys } {
+    let fp = gnm_door(5)
+    if fp != 0 { GnmDoors.gnm_queue_free(fp, queue) } else { compute_queue_free(gnm_gpu(), queue) }
+}
+priv fn gnm_queue(queue: u32) -> u64 needs { GnmSys } {
+    let fp = gnm_door(6)
+    if fp != 0 { GnmDoors.gnm_queue_at(fp, queue) } else { compute_queue_at(gnm_gpu(), queue) }
+}
+priv fn gnm_ask_flip(video_out: u32, buffer: u32, mode: u32, argument: u64) -> u32 needs { GnmSys } {
+    let fp = gnm_door(7)
+    if fp != 0 { GnmDoors.gnm_flip(fp, video_out, buffer, mode, argument) } else { vo_submit_eop(video_out.to_i32(), buffer, argument) }
+}
+priv fn gnm_note_frame(what: u32) needs { GnmSys } {
+    let fp = gnm_door(9)
+    if fp != 0 { GnmDoors.gnm_frame(fp, what) } else if what == 0 { ll_submitting() } else { ll_submitted() }
+}
+priv fn gnm_event_on(id: u64, equeue: u64, on: bool) needs { GnmSys } {
+    let fp = gnm_door(10)
+    if fp != 0 { GnmDoors.gnm_interrupt(fp, id, equeue, if on { 1 } else { 0 }) } else { irq_queue(id, equeue, on) }
+}
 
 @cold priv fn gnm_error(at: str, what: str) -> u32 needs { guest.Sys } { log_error(GNM_CLASS, "gnmdriver.cpp:$at", what); GNM_FAILED }
 @cold priv fn gnm_trace(at: str, what: str) needs { guest.Sys } { log(LOG_TRACE, GNM_CLASS, "gnmdriver.cpp:$at", what) }
@@ -126,30 +175,28 @@ pub shareable extern service GnmDoors {
 }
 priv fn gnm_stub(at: str) -> u32 needs { guest.Sys } { let _ = gnm_error(at, "(STUBBED) called"); 0 }
 
-/// `sdk` is the game's SDK version, `doors` the table of GnmDoors.
+/// `sdk` is the game's SDK version, `doors` the table of GnmDoors or 0.
+pub fn gnm_open(sdk: i32, doors: u64) needs { guest.Sys } {
+    guest.wi32(GNM_SDK, sdk)
+    guest.w64(GNM_DOORS, doors)
+    for i in 0u64..117 { guest.w32(GNM_START + i * 4, GNM_WORDS[i]) }
+    for i in 0u64..120 { guest.w32(GNM_START_200 + i * 4, GNM_WORDS_200[i]) }
+    for i in 0u64..126 { guest.w32(GNM_START_350 + i * 4, GNM_WORDS_350[i]) }
+}
 @target(os: "windows")
 @c_fn("bb_gpu_gnm_open")
-pub fn gnm_open(sdk: i32, doors: u64) {
-    provide { std.Unsafe } { provide { guest.Os } {
-        guest.wi32(GNM_SDK, sdk)
-        guest.w64(GNM_DOORS, doors)
-        for i in 0u64..117 { guest.w32(GNM_START + i * 4, GNM_WORDS[i]) }
-        for i in 0u64..120 { guest.w32(GNM_START_200 + i * 4, GNM_WORDS_200[i]) }
-        for i in 0u64..126 { guest.w32(GNM_START_350 + i * 4, GNM_WORDS_350[i]) }
-    } }
-}
+pub fn gnm_open_c(sdk: i32, doors: u64) { provide { std.Unsafe } { provide { guest.Os } { gnm_open(sdk, doors) } } }
 
 /// The interrupt that the GPU is idle: submissions go on.
+pub fn gnm_idle() needs { guest.Sys } {
+    guest.Kernel.lock(GNM_IDLE_LOCK)
+    guest.store32(GNM_BUSY, 0)
+    guest.Kernel.wake_all(GNM_IDLE)
+    guest.Kernel.unlock(GNM_IDLE_LOCK)
+}
 @target(os: "windows")
 @c_fn("bb_gpu_gnm_idle")
-pub fn gnm_idle() {
-    provide { std.Unsafe } { provide { guest.Os } {
-        guest.Kernel.lock(GNM_IDLE_LOCK)
-        guest.store32(GNM_BUSY, 0)
-        guest.Kernel.wake_all(GNM_IDLE)
-        guest.Kernel.unlock(GNM_IDLE_LOCK)
-    } }
-}
+pub fn gnm_idle_c() { provide { std.Unsafe } { provide { guest.Os } { gnm_idle() } } }
 
 /// Whether the end of a frame holds graphics back until the GPU is idle.
 pub fn gnm_held() -> bool needs { guest.Sys } { guest.load32(GNM_BUSY) != 0 }
@@ -490,9 +537,10 @@ pub fn gnm_pop_marker(cmd: u64, size: u32) -> u32 {
 }
 
 /// Where the video output says for each buffer whether it is on the screen.
-priv fn gnm_label_at(video_out: u32, at: str) -> u64 needs { guest.Sys, GnmDoors } {
-    let found: u64 = 0
-    if GnmDoors.gnm_labels(gnm_door(8), video_out, mut found) != 16 {
+priv fn gnm_label_at(video_out: u32, at: str) -> u64 needs { GnmSys } {
+    let found = VO_LABELS
+    let fp = gnm_door(8)
+    if (if fp != 0 { GnmDoors.gnm_labels(fp, video_out, mut found) } else if vo_port(video_out.to_i32()) != 0 { 16 } else { VO_INVALID_HANDLE }) != 16 {
         assert_failed("gnmdriver.cpp:$at", "sceVideoOutGetBufferLabelAddress call failed")
     }
     found
@@ -502,7 +550,7 @@ priv fn gnm_label_at(video_out: u32, at: str) -> u64 needs { guest.Sys, GnmDoors
 @target(os: "windows")
 @c_fn("bb_gnm_wait_flip_done")
 pub fn gnm_wait_flip_done(cmd: u64, size: u32, video_out: u32, buffer: u32) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os, GnmDoors } {
+    provide { std.Unsafe } { provide { GnmAll } {
         gnm_called("1154 sceGnmInsertWaitFlipDone")
         if size != 7 { return GNM_FAILED }
         let at = gnm_label_at(video_out, "1162 sceGnmInsertWaitFlipDone") + buffer.to_u64() * 8
@@ -519,7 +567,7 @@ pub fn gnm_wait_flip_done(cmd: u64, size: u32, video_out: u32, buffer: u32) -> u
 
 /// The last 64 words of a frame's commands are a place for the flip: orders it, and writes there that the buffer is
 /// on the screen, and the label or interrupt the game wants with it.
-@overflow(wrap) priv fn gnm_patch_flip(commands: u64, words: u32, video_out: u32, buffer: u32, mode: u32, argument: u64) -> u32 needs { guest.Sys, GnmDoors } {
+@overflow(wrap) priv fn gnm_patch_flip(commands: u64, words: u32, video_out: u32, buffer: u32, mode: u32, argument: u64) -> u32 needs { GnmSys } {
     let cmd = commands + (words - 64).to_u64() * 4
     if guest.r32(cmd) != 0xc03e_1000 { assert_failed("gnmdriver.cpp:2095 PatchFlipRequest", "Can't find `prepareFlip` packet") }
     let what = guest.r32(cmd + 4)
@@ -530,7 +578,7 @@ pub fn gnm_wait_flip_done(cmd: u64, size: u32, video_out: u32, buffer: u32) -> u
     let action = guest.r32(cmd + 24)
     if low & 3 != 0 && what == GNM_FLIP_LABEL { assert_failed("gnmdriver.cpp:2101 PatchFlipRequest", "Invalid flip packet") }
     if buffer == 0xffff_ffff { assert_failed("gnmdriver.cpp:2102 PatchFlipRequest", "Invalid VO buffer index") }
-    let result = GnmDoors.gnm_flip(gnm_door(7), video_out, buffer, mode, argument)
+    let result = gnm_ask_flip(video_out, buffer, mode, argument)
     if result == 0x8029_0012 {
         let _ = gnm_error("2108 PatchFlipRequest", "Flip queue is full")
         return GNM_QUEUE_FULL
@@ -574,19 +622,18 @@ pub fn gnm_wait_flip_done(cmd: u64, size: u32, video_out: u32, buffer: u32) -> u
 }
 
 /// Under GNM_SUBMIT.
-priv fn gnm_send(count: u32, draw: u64, draw_bytes: u64, constant: u64, constant_bytes: u64) needs { guest.Sys, GnmDoors } {
-    let fp = gnm_door(0)
+priv fn gnm_send(count: u32, draw: u64, draw_bytes: u64, constant: u64, constant_bytes: u64) needs { GnmSys } {
     if guest.r32(GNM_STARTED) == 0 {
         let sdk = guest.ri32(GNM_SDK)
-        if sdk < 0x200_0000 { GnmDoors.gnm_submit(fp, GNM_START, 117, 0, 0) }
-        else if sdk < 0x400_0000 { GnmDoors.gnm_submit(fp, GNM_START_200, 120, 0, 0) }
-        else { GnmDoors.gnm_submit(fp, GNM_START_350, 126, 0, 0) }
+        if sdk < 0x200_0000 { gnm_hand_over(GNM_START, 117, 0, 0) }
+        else if sdk < 0x400_0000 { gnm_hand_over(GNM_START_200, 120, 0, 0) }
+        else { gnm_hand_over(GNM_START_350, 126, 0, 0) }
         guest.w32(GNM_STARTED, 1)
     }
     for i in 0..count.to_u64() {
         let c = if constant == 0 { 0 } else { guest.r64(constant + i * 8) }
         let c_bytes: u32 = if constant_bytes == 0 { 0 } else { guest.r32(constant_bytes + i * 4) }
-        GnmDoors.gnm_submit(fp, guest.r64(draw + i * 8), (guest.r32(draw_bytes + i * 4) >> 2).to_u64(), c, (c_bytes >> 2).to_u64())
+        gnm_hand_over(guest.r64(draw + i * 8), (guest.r32(draw_bytes + i * 4) >> 2).to_u64(), c, (c_bytes >> 2).to_u64())
     }
 }
 
@@ -620,7 +667,7 @@ const GNM_SUBMIT_NAME: str = "sceGnmSubmitCommandBuffersForWorkload"
 @target(os: "windows")
 @c_fn("bb_gnm_submit_and_flip")
 @overflow(wrap) pub fn gnm_submit_and_flip(count: u32, draw: u64, draw_bytes: u64, constant: u64, constant_bytes: u64, video_out: u32, buffer: u32, mode: u32, argument: u64) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os, GnmDoors } {
+    provide { std.Unsafe } { provide { GnmAll } {
         if log_on(LOG_DEBUG) { log(LOG_DEBUG, GNM_CLASS, "gnmdriver.cpp:2262 $GNM_FLIP_NAME", "called [buf = $buffer]") }
         if count != 0 {
             if draw == 0 { let _ = gnm_error("2266 $GNM_FLIP_NAME", "dcbGpuAddrs must not be NULL"); return GNM_BAD_SUBMIT }
@@ -639,11 +686,11 @@ const GNM_SUBMIT_NAME: str = "sceGnmSubmitCommandBuffersForWorkload"
         let result = gnm_patch_flip(commands, words, video_out, buffer, mode, argument)
         if result != 0 { guest.Kernel.unlock(GNM_SUBMIT); return result }
         // The frame's number is in line before the GPU thread can reach its flip.
-        GnmDoors.gnm_frame(gnm_door(9), 0)
+        gnm_note_frame(0)
         gnm_send(count, draw, draw_bytes, constant, constant_bytes)
         guest.Kernel.unlock(GNM_SUBMIT)
         // Reflex and Anti-Lag 2 wait here, between the game's frames.
-        GnmDoors.gnm_frame(gnm_door(9), 1)
+        gnm_note_frame(1)
         0
     } }
 }
@@ -651,7 +698,7 @@ const GNM_SUBMIT_NAME: str = "sceGnmSubmitCommandBuffersForWorkload"
 @target(os: "windows")
 @c_fn("bb_gnm_submit")
 pub fn gnm_submit(count: u32, draw: u64, draw_bytes: u64, constant: u64, constant_bytes: u64) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os, GnmDoors } {
+    provide { std.Unsafe } { provide { GnmAll } {
         if log_on(LOG_DEBUG) { log(LOG_DEBUG, GNM_CLASS, "gnmdriver.cpp:2331 $GNM_SUBMIT_NAME", "called") }
         if draw == 0 || draw_bytes == 0 {
             let _ = gnm_error("2334 $GNM_SUBMIT_NAME", "dcbGpuAddrs and dcbSizesInBytes must not be NULL")
@@ -670,13 +717,13 @@ pub fn gnm_submit(count: u32, draw: u64, draw_bytes: u64, constant: u64, constan
 @target(os: "windows")
 @c_fn("bb_gnm_submit_done")
 pub fn gnm_submit_done() -> u32 {
-    provide { std.Unsafe } { provide { guest.Os, GnmDoors } {
+    provide { std.Unsafe } { provide { GnmAll } {
         if log_on(LOG_DEBUG) { log(LOG_DEBUG, GNM_CLASS, "gnmdriver.cpp:2371 sceGnmSubmitDone", "called") }
         guest.Kernel.lock(GNM_SUBMIT)
         defer guest.Kernel.unlock(GNM_SUBMIT)
         gnm_wait_idle()
-        if GnmDoors.gnm_is_idle(gnm_door(3)) == 0 { guest.store32(GNM_BUSY, 1) }
-        GnmDoors.gnm_submit_done(gnm_door(2))
+        if !gnm_gpu_idle() { guest.store32(GNM_BUSY, 1) }
+        gnm_frame_done()
         guest.w32(GNM_STARTED, 0)
         0
     } }
@@ -698,54 +745,54 @@ pub fn gnm_submits_allowed() -> u32 {
 @target(os: "windows")
 @c_fn("bb_gnm_ding_dong")
 @overflow(wrap) pub fn gnm_ding_dong(ring: u32, next: u32) {
-    provide { std.Unsafe } { provide { guest.Os, GnmDoors } {
+    provide { std.Unsafe } { provide { GnmAll } {
         if log_on(LOG_DEBUG) { log(LOG_DEBUG, GNM_CLASS, "gnmdriver.cpp:296 sceGnmDingDong", "vqid $ring, offset_dw $next") }
         if ring == 0 { return }
         guest.Kernel.lock(GNM_RING_LOCK)
         defer guest.Kernel.unlock(GNM_RING_LOCK)
         // Such a ring ends the game with the command processor's message.
-        if ring > GNM_COMPUTE_RINGS { GnmDoors.gnm_submit_ring(gnm_door(1), ring, 0, 0); return }
+        if ring > GNM_COMPUTE_RINGS { gnm_hand_over_ring(ring, 0, 0); return }
         let done = GNM_RINGS + (ring - 1).to_u64() * 4
         let from = guest.r32(done)
         if next == from { return }
-        let queue = GnmDoors.gnm_queue_at(gnm_door(6), ring - 1)
+        let queue = gnm_queue(ring - 1)
         let base = guest.r64(queue)
         let size = guest.r32(queue + 16)
         // Commands that go over the end of the ring: first those up to the end.
         if next < from && next != 0 {
-            GnmDoors.gnm_submit_ring(gnm_door(1), ring, base + from.to_u64() * 4, (size - from).to_u64())
+            gnm_hand_over_ring(ring, base + from.to_u64() * 4, (size - from).to_u64())
             from = 0
         }
         guest.w32(done, next)
-        GnmDoors.gnm_submit_ring(gnm_door(1), ring, base + from.to_u64() * 4, ((if next == 0 { size } else { next }) - from).to_u64())
+        gnm_hand_over_ring(ring, base + from.to_u64() * 4, ((if next == 0 { size } else { next }) - from).to_u64())
     } }
 }
 
-priv fn gnm_make_queue(pipe: u32, queue: u32, ring: u64, words: u32, read_ptr: u64) -> u32 needs { guest.Sys, GnmDoors } {
+priv fn gnm_make_queue(pipe: u32, queue: u32, ring: u64, words: u32, read_ptr: u64) -> u32 needs { GnmSys } {
     gnm_called("1204 sceGnmMapComputeQueue")
     if pipe >= GNM_COMPUTE_PIPES { return GNM_BAD_PIPE }
     if queue >= GNM_COMPUTE_QUEUES { return GNM_BAD_QUEUE }
     if ring % 256 != 0 { return GNM_BAD_RING }
     if words == 0 || words & (words - 1) != 0 { return GNM_BAD_RING_SIZE }
     if read_ptr % 4 != 0 { return GNM_BAD_READ_PTR }
-    let index = GnmDoors.gnm_queue_new(gnm_door(4), ring, read_ptr, words, pipe)
+    let index = gnm_new_queue(ring, read_ptr, words, pipe)
     if log_on(LOG_INFO) {
         log(LOG_INFO, GNM_CLASS, "gnmdriver.cpp:1231 sceGnmMapComputeQueue", "ASC pipe $pipe queue $queue mapped to vqueue ${index + 1}")
     }
-    guest.w32(guest.r64(GnmDoors.gnm_queue_at(gnm_door(6), index) + 8), 0)
+    guest.w32(guest.r64(gnm_queue(index) + 8), 0)
     index + 1
 }
 
 @target(os: "windows")
 @c_fn("bb_gnm_map_queue")
 pub fn gnm_map_queue(pipe: u32, queue: u32, ring: u64, words: u32, read_ptr: u64) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os, GnmDoors } { gnm_make_queue(pipe, queue, ring, words, read_ptr) } }
+    provide { std.Unsafe } { provide { GnmAll } { gnm_make_queue(pipe, queue, ring, words, read_ptr) } }
 }
 
 @target(os: "windows")
 @c_fn("bb_gnm_map_queue_priority")
 pub fn gnm_map_queue_priority(pipe: u32, queue: u32, ring: u64, words: u32, read_ptr: u64) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os, GnmDoors } {
+    provide { std.Unsafe } { provide { GnmAll } {
         gnm_called("1242 sceGnmMapComputeQueueWithPriority")
         gnm_make_queue(pipe, queue, ring, words, read_ptr)
     } }
@@ -754,19 +801,19 @@ pub fn gnm_map_queue_priority(pipe: u32, queue: u32, ring: u64, words: u32, read
 @target(os: "windows")
 @c_fn("bb_gnm_unmap_queue")
 @overflow(wrap) pub fn gnm_unmap_queue(ring: u32) -> u32 {
-    provide { std.Unsafe } { provide { GnmDoors } { GnmDoors.gnm_queue_free(gnm_door(5), ring - 1); 0 } }
+    provide { std.Unsafe } { provide { GnmAll } { gnm_free_queue(ring - 1); 0 } }
 }
 
 /// From now on the end of GPU work of kind `id` is an event in the game's queue.
 @target(os: "windows")
 @c_fn("bb_gnm_add_event")
 pub fn gnm_add_event(eq: u64, id: u64, udata: u64) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os, GnmDoors } {
+    provide { std.Unsafe } { provide { GnmAll } {
         gnm_called("129 sceGnmAddEqEvent")
         let q = equeue_find(eq)
         if q == 0 { return EQ_BAD_HANDLE }
         equeue_add(q, id, EVENTS_GRAPHICS, EVENT_ADD, 0, udata)
-        GnmDoors.gnm_interrupt(gnm_door(10), id, q, 1)
+        gnm_event_on(id, q, true)
         0
     } }
 }
@@ -774,12 +821,12 @@ pub fn gnm_add_event(eq: u64, id: u64, udata: u64) -> u32 {
 @target(os: "windows")
 @c_fn("bb_gnm_delete_event")
 pub fn gnm_delete_event(eq: u64, id: u64) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os, GnmDoors } {
+    provide { std.Unsafe } { provide { GnmAll } {
         gnm_called("276 sceGnmDeleteEqEvent")
         let q = equeue_find(eq)
         if q == 0 { return EQ_BAD_HANDLE }
         let _ = equeue_remove(q, id, EVENTS_GRAPHICS)
-        GnmDoors.gnm_interrupt(gnm_door(10), id, q, 0)
+        gnm_event_on(id, q, false)
         0
     } }
 }
@@ -966,12 +1013,5 @@ pub fn gnm_imports() -> Vec<guest.Import> needs { GnmOwn } {
         guest.Import { name: "+xuDhxlWRPg#B#C", sig: "", at: GnmOwn.mip_setup().raw() }
         guest.Import { name: "f85orjx7qts#B#C", sig: "", at: GnmOwn.mip_request().raw() }
         guest.Import { name: "HHo1BAljZO8#B#C", sig: "", at: GnmOwn.mip_stop().raw() }
-    ]
-}
-
-pub fn gnm_ports() -> Vec<guest.Port> needs { GnmOwn } {
-    [
-        guest.Port { name: "gpu_gnm_open", at: GnmOwn.open().raw() }
-        guest.Port { name: "gpu_gnm_idle", at: GnmOwn.idle().raw() }
     ]
 }
