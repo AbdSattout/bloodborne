@@ -52,4 +52,4 @@ REF s64 ref_clock() { return std::chrono::steady_clock::now().time_since_epoch()
 REF void ref_timer(u32 what, AccurateTimer *t) { what ? t->End() : t->Start(); }
 REF void ref_thread_name(const char *name) { SetCurrentThreadName(name); }
 REF void ref_thread_priority(u32 p) { SetCurrentThreadPriority(ThreadPriority(p)); }
-REF void ref_env(const char *name, const char *value) { _putenv_s(name, value); }
+REF void ref_set_env(const char *name, const char *value) { _putenv_s(name, value); }
