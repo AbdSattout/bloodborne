@@ -914,14 +914,17 @@ REF void ref_up_run(u64 n, u64 blood, u64 slot) {
     if (std::getenv("BB_TEST_TALK")) std::printf("%s", traces[slot].log.c_str());
 }
 
-// Values compared, those that differ, lines of commands, the validation layer's complaints (Blood's and all).
+// Values compared, those that differ, pictures, lines of commands, the validation layer's complaints (Blood's and C++'s),
+// and how many of those that differ are pictures.
 REF void ref_up_compare(u64 n, u64 *out) {
     const auto &a = traces[1], &b = traces[0];
-    u64 bad = 0, images = 0;
+    u64 bad = 0, images = 0, pictures = 0;
     if (a.values.size() != b.values.size()) { std::printf("  %zu and %zu values\n", a.values.size(), b.values.size()); ++bad; }
     for (u64 i = 0; i < std::min(a.values.size(), b.values.size()); ++i) {
         images += a.values[i].first.ends_with(" is flat");
         if (a.values[i] == b.values[i]) continue;
+        const auto flat = [&](u64 k) { return k < a.values.size() && a.values[k].first.ends_with(" is flat"); };
+        pictures += flat(i) || flat(i + 1);
         if (++bad <= 12) std::printf("  %s: Blood %llx, C++ (%s) %llx\n", a.values[i].first.c_str(), a.values[i].second, b.values[i].first == a.values[i].first ? "same" : b.values[i].first.c_str(), b.values[i].second);
     }
     for (const auto &[what, value] : a.values) if (value && what.ends_with(" is flat")) std::printf("  %s\n", what.c_str());
@@ -938,7 +941,7 @@ REF void ref_up_compare(u64 n, u64 *out) {
     bad += Differ("made", sorted(a.made), sorted(b.made));
     bad += Differ("log", a.log, b.log);
     const auto lines = [](const std::string &s, const std::string &what) { u64 k = 0; for (u64 at = 0; (at = s.find(what, at)) != std::string::npos; ++at) ++k; return k; };
-    out[0] = a.values.size(); out[1] = bad; out[2] = images; out[3] = lines(a.commands, "\n") + lines(a.made, "\n"); out[4] = lines(a.log, "validation: "); out[5] = lines(b.log, "validation: ");
+    out[0] = a.values.size(); out[1] = bad; out[2] = images; out[3] = lines(a.commands, "\n") + lines(a.made, "\n"); out[4] = lines(a.log, "validation: "); out[5] = lines(b.log, "validation: "); out[6] = pictures;
     if (out[4]) { const auto at = a.log.find("validation: "); std::printf("  %s\n", a.log.substr(at, 700).c_str()); }
     std::fflush(stdout);
 }
