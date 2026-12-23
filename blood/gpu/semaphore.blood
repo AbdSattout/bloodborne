@@ -1,0 +1,150 @@
+/// The timeline semaphore that says how far the GPU is. Every submission gets the next number, a tick, and the GPU
+/// sets the semaphore to it when it is done. The whole of vk_semaphore.cpp.
+///
+/// For other pieces: `s` is the address of a `Vulkan::Semaphore` (SEMAPHORE_BYTES), C++'s or one's own.
+///
+///     gpu.semaphore_new(s, instance)            // `instance`: C++'s `Vulkan::Instance`, for the report of a lost device
+///     let tick = gpu.semaphore_next_tick(s)     // this submission's; signal semaphore_handle(s) with it
+///     gpu.semaphore_is_free(s, tick)            // from what is known, without asking the driver
+///     gpu.semaphore_refresh(s)                  // asks the driver
+///     gpu.semaphore_wait(s, tick)               // the tick must have been submitted
+///     gpu.semaphore_free(s)
+///
+/// All but `new` and `free` may be called from any thread.
+namespace gpu
+
+/// Where a `vk::UniqueHandle` has its handle, after its deleter.
+const GROUND_UNIQUE_HANDLE: u64 = 24
+
+// What C++ lends this piece, once, with the first semaphore (host/ported_gpu/vk_semaphore.cpp).
+/// Where a scheduler has its semaphore.
+const GROUND_SEMAPHORE_AT: u64 = V_GROUND + 0
+const GROUND_WAIT: u64 = V_GROUND + 8
+const GROUND_LOST: u64 = V_GROUND + 16
+const GROUND_OVER_BUDGET: u64 = V_GROUND + 24
+
+@target(os: "windows")
+pub shareable extern service Ground {
+    @indirect fn ground_counter(fp: u64, device: u64, semaphore: u64, @ptr mut value: [u64]) -> i32;
+    /// `Scheduler::Wait`
+    @indirect fn ground_wait(fp: u64, scheduler: u64, tick: u64);
+    /// `Instance::ReportDeviceLost`
+    @indirect fn ground_lost(fp: u64, instance: u64, @ptr where_: [u8]);
+    /// `NoteOverBudget`
+    @indirect fn ground_over_budget(fp: u64, @ptr what: [u8]);
+    fn ground_number(@ptr text: [u8], end: u64, base: i32) -> u64 = "strtoull";
+}
+/// What the functions of this piece that reach Vulkan need.
+pub bundle GroundSys = { vk.Sys, Ground }
+
+/// `doors`: the four words above.
+pub fn ground_open(doors: u64) needs { std.Unsafe } { for i in 0u64..4 { guest.w64(V_GROUND + i * 8, guest.r64(doors + i * 8)) } }
+
+/// Structures for calls that are rare; give it back with `ground_done`.
+priv fn ground_scratch(bytes: u64) -> vk.Scratch needs { guest.Sys } { vk.Scratch.new(bytes) }
+priv fn ground_done(mut s: vk.Scratch) needs { guest.Sys } {
+    s.reset()
+    guest.Kernel.free(s.room(0))
+}
+
+/// The name a Vulkan object has in captures and validation messages. `kind`: `vk.OBJECT_TYPE_...`
+pub fn name_object(kind: u32, handle: u64, name: str) needs { GroundSys } {
+    if !vk.has(vk.AT_SET_DEBUG_UTILS_OBJECT_NAME_EXT) { return }
+    let s = ground_scratch(name.len() + 64)
+    let text = s.room(name.len() + 1)
+    guest.put_bytes(text, std.bytes.of_str(name))
+    // It can only fail for want of memory, and a missing name harms nothing.
+    let _ = vk.set_debug_utils_object_name_ext(device(), s.put(vk.DebugUtilsObjectNameInfoEXT { object_type: kind, object_handle: handle, p_object_name: text }))
+    ground_done(mut s)
+}
+
+pub fn semaphore_new(s: u64, instance: u64) needs { GroundSys } {
+    let _ = guest.Kernel.fill(s, 0, SEMAPHORE_BYTES)
+    guest.w64(s + SEMAPHORE_INSTANCE, instance)
+    let c = ground_scratch(128)
+    let kind = c.put(vk.SemaphoreTypeCreateInfo { semaphore_type: vk.SEMAPHORE_TYPE_TIMELINE })
+    vk.check(vk.create_semaphore(device(), c.put(vk.SemaphoreCreateInfo { p_next: kind }), 0, s + SEMAPHORE_SEMAPHORE + GROUND_UNIQUE_HANDLE), "create master semaphore")
+    ground_done(mut c)
+    guest.w64(s + SEMAPHORE_CURRENT_TICK, 1)
+}
+
+pub fn semaphore_free(s: u64) needs { GroundSys } {
+    vk.destroy_semaphore(device(), semaphore_handle(s), 0)
+    guest.w64(s + SEMAPHORE_SEMAPHORE + GROUND_UNIQUE_HANDLE, 0)
+}
+
+@inline pub fn semaphore_handle(s: u64) -> u64 needs { std.Unsafe } { guest.r64(s + SEMAPHORE_SEMAPHORE + GROUND_UNIQUE_HANDLE) }
+/// The tick of what is being recorded now.
+@inline pub fn semaphore_tick(s: u64) -> u64 needs { guest.Atom } { guest.load64(s + SEMAPHORE_CURRENT_TICK) }
+/// The same, and the next one is current from now on.
+@inline pub fn semaphore_next_tick(s: u64) -> u64 needs { guest.Atom } { guest.add64(s + SEMAPHORE_CURRENT_TICK, 1) }
+/// The last tick the GPU is known to have reached.
+@inline pub fn semaphore_gpu_tick(s: u64) -> u64 needs { guest.Atom } { guest.load64(s + SEMAPHORE_GPU_TICK) }
+@inline pub fn semaphore_is_free(s: u64, tick: u64) -> bool needs { guest.Atom } { semaphore_gpu_tick(s) >= tick }
+
+pub fn semaphore_refresh(s: u64) needs { GroundSys } {
+    loop {
+        let known = semaphore_gpu_tick(s)
+        let counter: [u64; 1] = [0u64]
+        let result = Ground.ground_counter(guest.r64(vk.TABLE + vk.AT_GET_SEMAPHORE_COUNTER_VALUE * 8), device(), semaphore_handle(s), mut counter)
+        if result != vk.SUCCESS { semaphore_failed(s, result, b"reading the GPU tick\0", "get master semaphore value") }
+        if counter[0] < known || guest.cas64(s + SEMAPHORE_GPU_TICK, known, counter[0]) == known { return }
+    }
+}
+
+pub fn semaphore_wait(s: u64, tick: u64) needs { GroundSys } {
+    if semaphore_is_free(s, tick) { return }
+    semaphore_refresh(s)
+    if semaphore_is_free(s, tick) { return }
+    let c = ground_scratch(128)
+    let info = c.put(vk.SemaphoreWaitInfo { semaphore_count: 1, p_semaphores: s + SEMAPHORE_SEMAPHORE + GROUND_UNIQUE_HANDLE, p_values: c.put(tick) })
+    // Only a timeout is retried: with a lost device the call returns at once, and retrying it would never end.
+    let result = vk.wait_semaphores(device(), info, std.u64.MAX)
+    while result == vk.TIMEOUT { result = vk.wait_semaphores(device(), info, std.u64.MAX) }
+    ground_done(mut c)
+    if result != vk.SUCCESS { semaphore_failed(s, result, b"waiting for the GPU\0", "wait for the GPU") }
+    semaphore_refresh(s)
+}
+
+@cold priv fn semaphore_failed(s: u64, result: i32, during: [u8], what: str) needs { GroundSys } {
+    if result == vk.ERROR_DEVICE_LOST { Ground.ground_lost(guest.r64(GROUND_LOST), guest.r64(s + SEMAPHORE_INSTANCE), during) }
+    vk.check(result, what)
+}
+
+// A scheduler, still C++'s. When it is Blood these become its own functions.
+@inline @overflow(wrap) priv fn ground_semaphore(scheduler: u64) -> u64 needs { std.Unsafe } { scheduler + guest.r64(GROUND_SEMAPHORE_AT) }
+@inline priv fn ground_tick(scheduler: u64) -> u64 needs { guest.Sys } { semaphore_tick(ground_semaphore(scheduler)) }
+@inline priv fn ground_is_free(scheduler: u64, tick: u64) -> bool needs { GroundSys } {
+    let s = ground_semaphore(scheduler)
+    if semaphore_is_free(s, tick) { return true }
+    semaphore_refresh(s)
+    semaphore_is_free(s, tick)
+}
+/// Submits first when `tick` is still being recorded.
+@inline priv fn ground_wait(scheduler: u64, tick: u64) needs { GroundSys } { Ground.ground_wait(guest.r64(GROUND_WAIT), scheduler, tick) }
+
+@target(os: "windows")
+@c_fn("bb_gpu_semaphore_new")
+pub fn semaphore_new_c(s: u64, instance: u64, doors: u64) {
+    provide { std.Unsafe } { provide { vk.Os, Ground } {
+        ground_open(doors)
+        semaphore_new(s, instance)
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_semaphore_free")
+pub fn semaphore_free_c(s: u64) { provide { std.Unsafe } { provide { vk.Os, Ground } { semaphore_free(s) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_semaphore_refresh")
+pub fn semaphore_refresh_c(s: u64) { provide { std.Unsafe } { provide { vk.Os, Ground } { semaphore_refresh(s) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_semaphore_wait")
+pub fn semaphore_wait_c(s: u64, tick: u64) { provide { std.Unsafe } { provide { vk.Os, Ground } { semaphore_wait(s, tick) } } }
+
+@target(os: "windows")
+pub shareable extern service SemaphoreOwn {
+    @c_symbol("bb_gpu_semaphore_new") fn new() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_semaphore_free") fn free() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_semaphore_refresh") fn refresh() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_semaphore_wait") fn wait() -> std.ffi.CFn<u64>;
+}

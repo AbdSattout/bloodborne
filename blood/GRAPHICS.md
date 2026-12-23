@@ -52,7 +52,7 @@ offsets, private fields too, come from the compiler: write the classes into `gpu
 `python tools/layout.py gpu/layouts/x.txt` for `gpu/layout_x.blood`. A class belongs in one list; look before adding.
 
 - Functions in headers are compiled into every C++ file that uses them and go on working. Blood writes its own version.
-- `std::vector` is begin, end, end of room, and can be read and written in place, but only C++ may make it grow.
+- `std::vector` is begin, end, end of room, and can be read and written in place. `gpu/vector.blood` makes it grow.
   Other containers (`unordered_map`, `robin_map`, `deque`, `small_vector`, `std::function`) are not touched from Blood:
   if only the moved code uses one, Blood keeps its own and leaves C++'s empty; otherwise a small C++ function in the glue
   does the lookup.
@@ -87,7 +87,7 @@ direct; whoever is second does it.
     # in blood/, after the exports of PORTING.md
     (cd .. && $MAIN/.local/toolchain/sh.sh "BB_BUILT=$BB bash blood/host/quick.sh")          # out/bin/bbhost.dll
     (cd .. && $MAIN/.local/toolchain/sh.sh "BB_BUILT=$BB bash blood/host/quick.sh gpuref")   # out/ref/bbgpuref.dll
-    blood build gpu_tests.main -o out/bin/gpu-tests.exe --release
+    blood build gpu_tests.main -o out/bin/gpu-tests.exe --release --lto full
     (cd out/bin && ./gpu-tests.exe ../ref/bbgpuref.dll x)
 
 ## Vulkan

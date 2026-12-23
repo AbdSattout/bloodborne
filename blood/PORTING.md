@@ -57,10 +57,10 @@ From `blood/`, in Git Bash. `MAIN` is `/s/dev/blood-borne`, which has the built 
     # C side in seconds, with the graphics libraries of the main checkout:
     BB="$(cygpath -m /s/dev/blood-borne/blood)"
     (cd .. && /s/dev/blood-borne/.local/toolchain/sh.sh "BB_BUILT=$BB bash blood/host/quick.sh")
-    blood build tests.main -o out/bin/bb-tests.exe --release
+    blood build tests.main -o out/bin/bb-tests.exe --release --lto full
     cp -u /s/dev/blood-borne/blood/out/ref/bbref.dll out/bin/
     (cd out/bin && ./bb-tests.exe bbref.dll x)
-    blood build loader.main -o out/bin/bb-blood.exe --release
+    blood build loader.main -o out/bin/bb-blood.exe --release --lto full
     # The real game, by script; one at a time on this PC, it waits for its turn (about 2 minutes each):
     bash /s/dev/blood-borne/.local/game.sh "$PWD" 40      # then look at out/game/sheet.png
 
