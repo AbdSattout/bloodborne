@@ -35,6 +35,7 @@ in the launcher, and before it a real evening of two people playing: no test her
 | `net/packet.blood`, `net/sock.blood` | shadNet's packet header; Windows' sockets with what a client needs |
 | `net/probe.blood` | the example, a whole file moved: `shadnet/server_probe.cpp`, with `host/ported_net/probe.cpp`, `net_tests/probe.blood`, `net_tests/ref/probe.cpp` |
 | `net/client.blood` | piece 10, the connection to the shadNet server, whole; `host/ported_net/client.cpp` keeps the class and its callbacks. Other pieces use `client_submit` and its like |
+| `net/score.blood` | piece 13, the game's 14 functions for score boards and their replies. `host/ported_net/score.cpp` is the way to `NpHandler` and back: piece 11 must call `score_fail` where it fails a user's requests, and give `SCORE_STATE` and the following three in Blood |
 | `net_tests/talk.blood` | the shadNet server of the tests: plays a script, notes what it hears, serves several at once. Its header says how to use it |
 | `net_tests/` | Blood and C++ on the same input in one process, with servers on 127.0.0.1 (`loopback.blood`); compares results and log lines |
 | `host/quick.sh netref`, `tools/cut.py`, `host/CMakeLists.txt` | know `host/ported_net/`, and give its files the compiler flags of `bbnet` |
@@ -262,6 +263,10 @@ IPv6, Linux and macOS branches go. UPnP: decide in piece 5; without it players u
 - `probe` answers at once when a server refuses the connection; the original waited out its 3 s.
 - The client answers at once too: it gives up on a server that refuses after 15 s instead of 47 s. It refuses a greeting of
   more than 8 MiB. A web API event with a length of 2 GB or more crashed the original; here the field is empty.
+- Scores: the original puts a request on its list after sending it; an answer that is faster is lost and the game waits
+  for ever (seen once in some thousand calls on loopback). Blood adds it first. An answer to a request that the game has
+  given up is no longer written to the game's memory; an answer to another question than the one asked is refused, where
+  the original wrote to address 0; and `sceNpScoreRecordGameData` refuses more than 256 MiB.
 - Blood's `proto` refuses a message with a number of more than 64 bits, a field number of more than 29, or a field of the
   wrong kind; protobuf drops the upper bits, or keeps the field as unknown. No encoder writes such.
 
