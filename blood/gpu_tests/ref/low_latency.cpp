@@ -107,16 +107,6 @@ u64 Differ(const std::string &a, const std::string &b, u64 *lines) {
 }
 } // namespace PresentSim
 
-namespace std::chrono {
-struct LowClock {
-    using duration = nanoseconds;
-    using rep = duration::rep;
-    using period = duration::period;
-    using time_point = std::chrono::time_point<LowClock>;
-    static constexpr bool is_steady = true;
-    static time_point now() { return time_point{duration{PresentSim::now}}; }
-};
-} // namespace std::chrono
 namespace std {
 struct LowStop {};
 struct LowCondition {
@@ -171,7 +161,6 @@ static struct Driver {
     PFN_vkSetLatencySleepModeNV vkSetLatencySleepModeNV;
     PFN_vkCreateSemaphore vkCreateSemaphore;
 } low_driver;
-namespace std { template <class... A> int LowPrintf(const char *f, A... a) { return PresentSim::Print(f, a...); } }
 
 #undef EmulatorSettings
 #undef VULKAN_HPP_DEFAULT_DISPATCHER
@@ -410,7 +399,7 @@ struct World {
     void **table;
     u64 slots[7];
 };
-REF u64 ref_ll_run(const Blood *functions, u32 which, u64 *lines, const World *w) {
+static void Prepare(u32 which, const World *w) {
     const Run &r = runs[which];
     using PresentSim::Env;
     Env("BB_LOW_LATENCY", r.low); Env("BB_REFLEX_CAP", r.cap); Env("BB_REFLEX_GPU_WAKE", r.wake); Env("BB_PRESENT_PACING", r.pacing);
@@ -422,25 +411,51 @@ REF u64 ref_ll_run(const Blood *functions, u32 which, u64 *lines, const World *w
     std::memset(w->variables, 0, 0x3000);
     *w->now = reinterpret_cast<void *>(BloodNow);
     *w->sleep = reinterpret_cast<void *>(BloodSleep);
+}
+static void Begin(const Blood *b, const World *w) {
+    if (!b) {
+        std::destroy_at(&L::state);
+        std::construct_at(&L::state);
+        L::resolved = {};
+    }
+    meanwhile = nullptr;
+    latency_mode = b ? w->mode : &LowSettings::Get().latency_mode;
+    latency_ms = b ? w->ms : &LowSettings::Get().latency_ms;
+    *latency_mode = 0; *latency_ms = 0;
+}
+REF u64 ref_ll_run(const Blood *functions, u32 which, u64 *lines, const World *w) {
+    Prepare(which, w);
     std::string texts[2];
     for (const Blood *b : {static_cast<const Blood *>(nullptr), functions}) {
         PresentSim::text.clear();
         PresentSim::randoms.seed(which + 1);
         PresentSim::now = 86'400'000'000'000 + which * 1'234'567;
-        if (!b) {
-            std::destroy_at(&L::state);
-            std::construct_at(&L::state);
-            L::resolved = {};
-        }
-        meanwhile = nullptr;
-        latency_mode = b ? w->mode : &LowSettings::Get().latency_mode;
-        latency_ms = b ? w->ms : &LowSettings::Get().latency_ms;
-        *latency_mode = 0; *latency_ms = 0;
-        Play({b}, r, which);
+        Begin(b, w);
+        Play({b}, runs[which], which);
         texts[b != nullptr] = std::move(PresentSim::text);
     }
     return PresentSim::Differ(texts[0], texts[1], lines);
 }
+
+namespace PresentSim {
+void LowStart(const void *functions, const void *world, bool reflex) {
+    const auto *b = static_cast<const Blood *>(functions);
+    const auto *w = static_cast<const World *>(world);
+    const u32 which = reflex ? 3 : 17;
+    Prepare(which, w);
+    Begin(b, w);
+    if (reflex && b) Note("the watcher starts"); // Blood starts none here
+    Side{b}.Init();
+}
+u64 LowFrame(const void *functions) {
+    Side side{static_cast<const Blood *>(functions)};
+    side.Submitting();
+    side.Submitted();
+    const u64 id = side.SubmitEnd();
+    side.GpuWork(id, 0x6000, id);
+    return id;
+}
+} // namespace PresentSim
 
 // Nanoseconds for `n` frames without a log, after a run.
 REF u64 ref_ll_time(const Blood *functions, u64 n) {

@@ -43,7 +43,8 @@ template <typename T> void Shader(T &out, const auto &code) { out = {std::data(c
 
 Swapchain::Swapchain(const Instance &instance_, const Frontend::WindowSDL &window_)
     : instance{instance_}, window{window_}, surface{CreateSurface(instance.GetInstance(), window)} {
-    static const std::string mode = EmulatorSettings.GetPresentMode();
+    static std::string mode;
+    mode = EmulatorSettings.GetPresentMode();
     shown_in = &window;
     world.surface = surface;
     world.graphics_family = instance.GetGraphicsQueueFamilyIndex();

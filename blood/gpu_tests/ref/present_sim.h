@@ -2,6 +2,7 @@
 // text of all that a side does. The same series of calls runs in the original and in Blood; the texts must be equal.
 #pragma once
 #include "common/types.h"
+#include <chrono>
 #include <random>
 #include <string>
 #include <windows.h>
@@ -26,4 +27,22 @@ struct Capture {
     ~Capture();
     void Take();
 };
+
+/// Low latency for the presenter's runs (low_latency.cpp): Reflex with its log, or nothing at all, from the start.
+/// `functions` are Blood's or null; `world` is what gpu_tests/low_latency.blood makes.
+void LowStart(const void *functions, const void *world, bool reflex);
+/// The game submits a frame, and the GPU thread flips it: its number.
+u64 LowFrame(const void *functions);
 } // namespace PresentSim
+
+namespace std::chrono {
+struct LowClock {
+    using duration = nanoseconds;
+    using rep = duration::rep;
+    using period = duration::period;
+    using time_point = std::chrono::time_point<LowClock>;
+    static constexpr bool is_steady = true;
+    static time_point now() { return time_point{duration{PresentSim::now}}; }
+};
+} // namespace std::chrono
+namespace std { template <class... A> int LowPrintf(const char *f, A... a) { return PresentSim::Print(f, a...); } }
