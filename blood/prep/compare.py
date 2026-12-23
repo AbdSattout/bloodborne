@@ -8,7 +8,7 @@ compares every file, the game view, the arguments and the environment the game g
 
 Needs BB_GAME (the game's folder) and BB_PORT (the unpacked original release), and out/bin/bb-prep.exe.
 Everything is written below out/prep. The game does not start: a small script stands in for it."""
-import hashlib, json, os, re, shutil, stat, subprocess, sys, time
+import hashlib, json, os, re, shutil, stat, struct, subprocess, sys, time
 from pathlib import Path
 
 BLOOD = Path(__file__).resolve().parent.parent
@@ -32,8 +32,27 @@ def game_files():
     return json.loads(cache.read_text())
 
 
+def restart(out):
+    """What the game does when its menu asks for a restart: starts the command it was given and ends. The settings
+    have changed by then."""
+    put(out.parent / 'bbport.ini', 'output_res=3840x2160\nupscaler=fsr4\npreset=0\nframe_cap=off\n')
+    subprocess.Popen([sys.executable, __file__, '--again'], creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+
+
+def again():
+    data = Path(os.environ['PREP_SNAPSHOT']).parent
+    with open(data / 'run.log', 'wb') as log:
+        subprocess.run(os.environ['BB_RESTART_COMMAND'], stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    (data / 'ended').write_text('')
+    return 0
+
+
 def snapshot(args):
     out = Path(os.environ['PREP_SNAPSHOT'])
+    if os.environ.get('PREP_RESTART') and not (out.parent / 'restarted').exists():
+        put(out.parent / 'restarted', '')
+        restart(out)
+        return 0
     ids = game_files()
     folder = Path(os.environ['BB_GAME_DIR'])
     view = Path(args[args.index('--app0') + 1])
@@ -119,6 +138,13 @@ def with_saves(data):
     put(save / 'userdata0000', bytes(range(256)) * 64)
     put(save / 'sce_sys/param.sfo', b'sfo')
     os.chmod(save / 'userdata0000', stat.S_IREAD)
+    # Items of the co-op mod, which a normal start turns back into the game's.
+    sys.path.insert(0, str(BLOOD.parent / 'scripts'))
+    import bbsc_items as items
+    entry = lambda item: struct.pack('<II', items.HANDLE | item, items.CODE | item)
+    kit = [item for item, (own, *_) in items.KIT.items() if own is not None]
+    put(save / 'userdata0001', b'x' * 76 + entry(kit[0]) + b'y' * 4 + entry(kit[1]) + struct.pack('<I', items.HANDLE | kit[0]) + b'z' * 50)
+    put(save / 'userdata0002', entry(kit[0]) + entry(items.KIT[kit[0]][0]))
     for n in range(12):
         put(data / f'user/save-backups/20200101-0000{n:02}/savedata/x', 'x')
 
@@ -127,6 +153,7 @@ def game(data, change):
     """A game folder of links to the real one, changed. Never the real one: `change` only removes and writes here."""
     root = WORK / 'game'
     remove(root)
+    remove(WORK / 'game-update')
     root.mkdir()
     for entry in os.scandir(GAME):
         if entry.is_dir() and entry.name not in ('sce_sys', 'sce_module'):
@@ -168,7 +195,6 @@ def eboot_changed(root, patch):
     xml = (PORT / 'patches/Bloodborne.xml').read_text(encoding='utf-8')
     part = xml[xml.index(f'Name="{patch}"'):]
     address = int(re.search(r'Address="0x(\w+)"', part).group(1), 16)
-    import struct
     base = 0
     # The code segment: the first one that is loaded, whose data the file keeps at its own offset in the SELF.
     elf = data.index(b'\x7fELF')
@@ -184,6 +210,17 @@ def eboot_changed(root, patch):
                     base = 1
     assert base, 'the segment was not found'
     replace(root / 'eboot.bin', data)
+
+
+def patched_with_backup(root):
+    eboot_changed(root, '60 FPS++')
+    os.link(GAME / 'eboot.bin', root / 'eboot.bin.bak')
+
+
+def cut_off_with_update(root):
+    replace(root / 'eboot.bin', (GAME / 'eboot.bin').read_bytes()[:5000000])
+    (WORK / 'game-update').mkdir()
+    os.link(GAME / 'eboot.bin', WORK / 'game-update' / 'eboot.bin')
 
 
 def sc0(root):
@@ -250,10 +287,13 @@ CASES = {
     # Unusual folders and errors.
     'twice': (dict(QHD, fov='60'), {}, with_mods),
     'upgrade': (dict(QHD, fov='60'), {}, with_mods),
+    'restarted': (dict(QHD, frame_cap='90'), {'PREP_RESTART': '1'}, no_files),
     'interrupted': (dict(QHD, fov='60'), {}, with_mods),
     'sc0': (dict(QHD), {}, lambda data: game(data, sc0)),
     'sc0-beside': (dict(QHD, quit_to_desktop='0', pc_menu='0', rebirth='0'), {}, lambda data: game(data, sc0_beside)),
     'one-patch-less': (dict(QHD), {}, lambda data: game(data, lambda root: eboot_changed(root, '60 FPS++'))),
+    'patched-with-backup': (dict(QHD), {}, lambda data: game(data, patched_with_backup)),
+    'cut-off-with-update': (dict(QHD), {}, lambda data: game(data, cut_off_with_update)),
     'other-version': (dict(QHD), {}, lambda data: game(data, other_version)),
     'broken-menu': (dict(QHD), {}, lambda data: game(data, broken_menu)),
     'broken-params': (dict(QHD, fov='60'), {}, lambda data: game(data, broken_params)),
@@ -273,7 +313,7 @@ LINKED = 'the original does not count replaced files when the game folder is mad
 ON_PURPOSE = {
     'interrupted': "the starts that were ended had already made the pictures and the field of view",
     'sc0': 'the trophies are found in Sc0 too; ' + LINKED, 'sc0-beside': 'the trophies are found in Sc0 too; ' + LINKED,
-    'one-patch-less': LINKED, 'other-version': LINKED,
+    'one-patch-less': LINKED, 'patched-with-backup': LINKED, 'cut-off-with-update': LINKED, 'other-version': LINKED,
     'broken-menu': "the original's script stops in a window; here the game starts without those menus",
     'broken-params': 'other words; ' + LINKED,
     'broken-trophies': 'the file is refused as a whole, with the reason; ' + LINKED,
@@ -336,6 +376,8 @@ def run(name, mode):
             game.wait()
         began = time.perf_counter()
     code = start(program, mode, 'run.log')
+    while name == 'restarted' and not (data / 'ended').exists():
+        time.sleep(0.05)
     if name == 'interrupted':
         # Views are only taken away while no game runs, not even another installation's.
         for view in (data / 'out').glob('mod-game-*'):
@@ -343,7 +385,12 @@ def run(name, mode):
     seconds = time.perf_counter() - began
     (data / 'result.json').write_text(json.dumps({'code': code, 'seconds': seconds}))
     kept.parent.mkdir(parents=True, exist_ok=True)
-    data.rename(kept)
+    for _ in range(50):
+        try:
+            data.rename(kept)
+            break
+        except PermissionError:
+            time.sleep(0.1)  # the last of its programs is ending
     return seconds
 
 
@@ -458,6 +505,8 @@ def main():
     args = sys.argv[1:]
     if args[:1] == ['--game']:
         return snapshot(args[1:])
+    if args == ['--again']:
+        return again()
     keep = '--keep' in args
     only_original = '--original' in args
     names = [a for a in args if not a.startswith('--')] or list(CASES)
