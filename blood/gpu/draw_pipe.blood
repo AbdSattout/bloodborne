@@ -20,8 +20,6 @@ pub shareable extern service PipeCpp {
     fn wait64(at: u64, seen: u64) = "bb_pipe_wait64";
     fn wake32(at: u64) = "bb_pipe_wake32";
     fn wake64(at: u64) = "bb_pipe_wake64";
-    fn stopping(stop: u64) -> u32 = "bb_pipe_stopping";
-    fn flush(buffer: u64, offset: u64, size: u64) = "bb_ring_flush";
     @indirect fn handle(fp: u64, context: u64, packet: u64, bytes: u32);
     @indirect fn task(fp: u64, context: u64);
 }
@@ -104,7 +102,10 @@ priv fn pipe_spin_ns() -> u64 needs { PipeSys } {
     us * 1000
 }
 
-/// Stage B, until `stop` (C++'s std::stop_token) says so.
+/// Whether the thread shall end: `stop` is a std::stop_token of the tests, whose state's first bit says so, or 0: never.
+@inline priv fn pipe_stopping(stop: u64) -> bool needs { std.Unsafe } { stop != 0 && guest.load32(guest.r64(stop)) & 1 != 0 }
+
+/// Stage B, until `stop` says so. Without a handler the packets are the rasterizer's, and `context` is that.
 @overflow(wrap) pub fn pipe_run(p: u64, stop: u64) needs { PipeSys } {
     sched_ready()
     let ring = guest.r64(p + PIPE_RING)
@@ -122,7 +123,7 @@ priv fn pipe_spin_ns() -> u64 needs { PipeSys } {
             continue
         }
         let start = guest.tsc()
-        PipeCpp.handle(handler, context, header + PIPE_HEADER, guest.r32(header + 4))
+        if handler == 0 { rast_packet(context, header + PIPE_HEADER, guest.r32(header + 4)) } else { PipeCpp.handle(handler, context, header + PIPE_HEADER, guest.r32(header + 4)) }
         let _ = guest.add64(p + PIPE_BUSY_CYCLES, guest.tsc() - start)
         at += bytes
         guest.store64(p + PIPE_CONSUMED, at)
@@ -133,13 +134,13 @@ priv fn pipe_spin_ns() -> u64 needs { PipeSys } {
     let until = sched_now() + spin
     let spins: u32 = 1
     while guest.load64(p + PIPE_PUBLISHED) == at {
-        if PipeCpp.stopping(stop) != 0 { return false }
+        if pipe_stopping(stop) { return false }
         guest.pause()
         if spins & 255 == 0 && sched_now() >= until {
             // Says that it sleeps, then looks once more: see pipe_commit.
             let seen = guest.load32(p + PIPE_WAKE)
             pipe_sleeping(p, 1)
-            if guest.load64(p + PIPE_PUBLISHED) == at && PipeCpp.stopping(stop) == 0 { PipeCpp.wait32(p + PIPE_WAKE, seen) }
+            if guest.load64(p + PIPE_PUBLISHED) == at && !pipe_stopping(stop) { PipeCpp.wait32(p + PIPE_WAKE, seen) }
             pipe_sleeping(p, 0)
         }
         spins += 1
@@ -175,7 +176,7 @@ pub fn helper_fork(h: u64, task: u64, context: u64) needs { PipeSys } {
 @overflow(wrap) pub fn helper_run(h: u64, stop: u64) needs { PipeSys } {
     sched_ready()
     let seen: u64 = 0
-    while PipeCpp.stopping(stop) == 0 {
+    while !pipe_stopping(stop) {
         // Draws come every few microseconds while a frame is recorded.
         let until = sched_now() + 100_000
         let spins: u32 = 1
@@ -190,7 +191,7 @@ pub fn helper_fork(h: u64, task: u64, context: u64) needs { PipeSys } {
             now = guest.load64(h + HELPER_POSTED)
             spins += 1
         }
-        if PipeCpp.stopping(stop) != 0 { return }
+        if pipe_stopping(stop) { return }
         seen = now
         let start = guest.tsc()
         PipeCpp.task(guest.r64(h + HELPER_TASK), guest.r64(h + HELPER_CONTEXT))
@@ -222,7 +223,7 @@ pub const RING_FULL: u64 = 0xffff_ffff_ffff_ffff
 @inline pub fn ring_handle(r: u64) -> u64 needs { std.Unsafe } { guest.r64(r + RING_BUFFER_BUFFER_BUFFER) }
 @inline pub fn ring_position(r: u64) -> u64 needs { std.Unsafe } { guest.r64(r + RING_POSITION) }
 /// Stage A, after writing: the GPU sees the bytes.
-@inline pub fn ring_flush(r: u64, offset: u64, size: u64) needs { PipeSys } { PipeCpp.flush(r + RING_BUFFER, offset, size) }
+@inline pub fn ring_flush(r: u64, offset: u64, size: u64) needs { PipeSys } { buffer_flush(r + RING_BUFFER, offset, size) }
 
 /// Stage B, after a packet whose constants end at `end`. Of one submission only the last end is noted.
 pub fn ring_stamp(r: u64, end: u64) needs { PipeSys } {

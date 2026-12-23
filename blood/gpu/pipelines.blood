@@ -1,6 +1,6 @@
 /// `vk_graphics_pipeline.cpp`, `vk_compute_pipeline.cpp` and `vk_pipeline_common.cpp`: the Vulkan pipeline of a key and
-/// its shaders, the vertex buffers a draw reads, and the binding of a draw's resources. The objects are C++'s; it gives
-/// this side a job (host/ported_gpu/pipelines.h) and keeps the handles it gets back.
+/// its shaders, the vertex buffers a draw reads, and the binding of a draw's resources. pipeline_objects.blood, which has
+/// the objects, gives a job (PIPE_JOB_…) and keeps the handles it gets back.
 namespace gpu
 
 // `PipelineJob`.
@@ -13,6 +13,7 @@ const PIPE_JOB_FLAT: u64 = 80
 const PIPE_JOB_MODULES: u64 = 128
 const PIPE_JOB_RUNTIMES: u64 = 176
 const PIPE_JOB_INSTANCE: u64 = 184
+// Functions of the tests, or 0: `device_format` and `device_supports`.
 const PIPE_JOB_SUPPORTED_FORMAT: u64 = 192
 const PIPE_JOB_FORMAT_SUPPORTED: u64 = 200
 const PIPE_JOB_MOTION_ADDRESSES: u64 = 208
@@ -27,6 +28,7 @@ const PIPE_JOB_DESC_LAYOUT: u64 = 256
 const PIPE_JOB_MOTION_LAYOUT: u64 = 264
 const PIPE_JOB_LAYOUT: u64 = 272
 const PIPE_JOB_PIPELINE: u64 = 280
+const PIPE_JOB_BYTES: u64 = 288
 
 // `FillInstance`'s list.
 const PIPE_CAP_DEPTH_CLIP_ENABLE: u32 = 0x1
@@ -91,12 +93,11 @@ const PIPE_REFLECTIONS_SAID: u64 = V_PIPELINES + 0
 pub shareable extern service PipelinesC {
     @indirect fn format(fp: u64, instance: u64, format: u32, flags: u64) -> u32;
     @indirect fn read(fp: u64, to: u64, from: u64, size: u64) -> u32;
-    @indirect fn yes(fp: u64) -> u32;
     @indirect fn room(fp: u64, scheduler: u64, bytes: u64) -> u64;
     @indirect fn record(fp: u64, scheduler: u64, run: u64, at: u64);
 }
 /// What the functions here need.
-pub bundle PipelineSys = { vk.Api, guest.Os, PipelinesC, std.Unsafe }
+pub bundle PipelineSys = { AllSys }
 
 /// `vk::to_string(vk::Result)`.
 pub fn vk_result_name(result: i32) -> str {
@@ -363,11 +364,19 @@ const PIPE_DYNAMIC_STATES: [u32; 18] = [1000267003, 1000267004, 4, 1000267006, 1
 /// "main", the shaders' entry point.
 priv fn pipeline_main(mut s: vk.Scratch) -> u64 needs { std.Unsafe } { s.put(0x6e69_616du64) }
 
+priv fn pipe_format(job: u64, format: u32, flags: u64) -> u32 needs { PipelineSys } {
+    let f = guest.r64(job + PIPE_JOB_SUPPORTED_FORMAT)
+    if f != 0 { PipelinesC.format(f, guest.r64(job + PIPE_JOB_INSTANCE), format, flags) } else { device_format(guest.r64(job + PIPE_JOB_INSTANCE), format, flags) }
+}
+priv fn pipe_supports(job: u64, format: u32, flags: u64) -> bool needs { PipelineSys } {
+    let f = guest.r64(job + PIPE_JOB_FORMAT_SUPPORTED)
+    if f != 0 { PipelinesC.format(f, guest.r64(job + PIPE_JOB_INSTANCE), format, flags) != 0 } else { device_supports(guest.r64(job + PIPE_JOB_INSTANCE), format, flags) }
+}
+
 /// `Build`, the driver's part, on any thread. A driver that cannot make the pipeline leaves the handle 0.
 pub fn pipeline_build(job: u64) needs { PipelineSys } {
     let key = guest.r64(job + PIPE_JOB_KEY)
     let sdata = guest.r64(job + PIPE_JOB_SDATA)
-    let instance = guest.r64(job + PIPE_JOB_INSTANCE)
     let flags = guest.r32(job + PIPE_JOB_FLAGS)
     let caps = guest.r32(job + PIPE_JOB_CAPS)
     let raster = guest.r32(key + KEY_RASTER_BITS)
@@ -442,16 +451,15 @@ pub fn pipeline_build(job: u64) needs { PipelineSys } {
     }
 
     // The formats of the attachments.
-    let supported = guest.r64(job + PIPE_JOB_SUPPORTED_FORMAT)
     let z = depth & 3
     let stencil = (depth >> 2) & 1
-    let depth_as = PipelinesC.format(supported, instance, depth_format(z, stencil), vk.FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)
+    let depth_as = pipe_format(job, depth_format(z, stencil), vk.FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)
     let count = std.num.min(guest.r32(key + KEY_NUM_COLOR_ATTACHMENTS), 8)
     let formats = s.room(8 * 4)
     for i in 0u64..count.to_u64() {
         let buffer = guest.r32(key + KEY_COLOR_BUFFERS + i * 8)
-        let f = PipelinesC.format(supported, instance, surface_format(buffer & 63, (buffer >> 6) & 15), vk.FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT)
-        if PipelinesC.format(guest.r64(job + PIPE_JOB_FORMAT_SUPPORTED), instance, f, vk.FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT) == 0 {
+        let f = pipe_format(job, surface_format(buffer & 63, (buffer >> 6) & 15), vk.FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT)
+        if !pipe_supports(job, f, vk.FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT) {
             log_warning("Render.Vulkan", "vk_graphics_pipeline.cpp:392 Build", "color buffer format ${vk_format_name(f)} does not support COLOR_ATTACHMENT_BIT")
         }
         guest.w32(formats + i * 4, f)
@@ -548,8 +556,12 @@ const PIPE_INPUTS_SECOND: u64 = 60
 const PIPE_INPUTS_RATE_0: u64 = 64
 const PIPE_INPUTS_RATE_1: u64 = 68
 const PIPE_INPUTS_TABLE: u64 = 72
+const PIPE_INPUTS_BYTES: u64 = 72 + 260 * 4
 /// `IR::NumScalarRegs`, which stands for no register.
 const PIPE_NUM_SCALAR_REGS: u32 = 104
+
+/// The game's memory: 0, and zeros, when it is not there. `f` is a function of the tests or 0.
+@inline priv fn pipe_read(f: u64, to: u64, from: u64, bytes: u64) -> u32 needs { PipelineSys } { if f != 0 { PipelinesC.read(f, to, from, bytes) } else { CountersC.guest_read(to, from, bytes) } }
 
 /// `GetVertexInputs`: the vertex buffers of the fetch shader's attributes, as Vulkan's descriptions of the first or the
 /// second kind, and the descriptors themselves. Returns how many divisors it wrote.
@@ -602,7 +614,7 @@ const PIPE_NUM_SCALAR_REGS: u32 = 104
                 let first = table_base + table_from * 4
                 let last = table_base + table_to * 4 - 1
                 if table_base < 0x1_0000 || k == i + 1 || first >> 12 != last >> 12
-                    || PipelinesC.read(read, job + PIPE_INPUTS_TABLE + table_from * 4, first, (table_to - table_from) * 4) & 0xff == 0 {
+                    || pipe_read(read, job + PIPE_INPUTS_TABLE + table_from * 4, first, (table_to - table_from) * 4) & 0xff == 0 {
                     table_from = 0
                     table_to = 0
                 }
@@ -611,7 +623,7 @@ const PIPE_NUM_SCALAR_REGS: u32 = 104
                 lo = guest.r64(job + PIPE_INPUTS_TABLE + offset * 4)
                 hi = guest.r64(job + PIPE_INPUTS_TABLE + offset * 4 + 8)
             } else if table_base >= 0x1_0000 {
-                let _ = PipelinesC.read(read, buffer, table_base + offset * 4, 16)
+                let _ = pipe_read(read, buffer, table_base + offset * 4, 16)
                 lo = guest.r64(buffer)
                 hi = guest.r64(buffer + 8)
             }
@@ -738,17 +750,23 @@ pub fn bound_run(at: u64, cmdbuf: u64) needs { vk.Vk } {
 
 // ---- The reflections' shading rate
 
+/// Whether the game was started with them.
+priv fn reflections_on() -> bool needs { guest.Sys } {
+    for e in 0..EFFECTS.len() { if EFFECTS[e] == "effect_ssr" { return set_b(SETTINGS_STARTUP_EFFECTS + e) } }
+    false
+}
+
 /// `ReflectionShadingRate`, width in the low half. The game's reflections march a fixed number of steps for each pixel of a
 /// target half the scene's size, so their time grows faster than the scene. With them on, their pass shades blocks of
 /// pixels once: 2x2 from 6 megapixels of scene (4K), 2x1 from 3 (1440p), every pixel below. BB_SSR_SHADING_RATE = 2x2,
 /// 2x1, 1x2 or 1x1 chooses instead.
-pub fn shading_rate(reflections_on: u64) -> u64 needs { guest.Sys, PipelinesC } {
+pub fn shading_rate() -> u64 needs { guest.Sys } {
     let every: u64 = 0x1_0000_0001
     let text = guest.env("BB_SSR_SHADING_RATE") ?? "auto"
     if text == "2x2" { return 0x2_0000_0002 }
     if text == "2x1" { return 0x1_0000_0002 }
     if text == "1x2" { return 0x2_0000_0001 }
-    if text != "auto" || PipelinesC.yes(reflections_on) & 0xff == 0 { return every }
+    if text != "auto" || !reflections_on() { return every }
     if two_numbers(guest.env("BB_RENDER_RES") ?? "") is .Some(size) {
         let pixels = size.0 * size.1
         if pixels < 3_000_000 { return every }
@@ -781,30 +799,30 @@ pub fn two_numbers(s: str) -> Option<(i64, i64)> {
     .Some((found[0], found[1]))
 }
 
-// ---- What C++ calls (host/ported_gpu/pipelines.cpp)
+// ---- What the tests call (gpu_tests/ref/pipelines.cpp, gpu_tests/glue/pipelines.cpp)
 
 @target(os: "windows")
-@c_fn("bb_gpu_pipelines_rate")
-pub fn pipelines_rate_c(reflections_on: u64) -> u64 { provide { std.Unsafe } { provide { guest.Os, PipelinesC } { shading_rate(reflections_on) } } }
-@target(os: "windows")
 @c_fn("bb_gpu_pipelines_open")
-pub fn pipelines_open_c(job: u64) { provide { std.Unsafe } { provide { vk.Api, guest.Os, PipelinesC } { pipeline_open(job) } } }
+pub fn pipelines_open_c(job: u64) { provide { std.Unsafe } { provide { AllOs } { pipeline_open(job) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_pipelines_rate")
+pub fn pipelines_rate_c() -> u64 { provide { std.Unsafe } { provide { AllOs } { pipeline_rate() } } }
 @target(os: "windows")
 @c_fn("bb_gpu_pipelines_prepare")
-pub fn pipelines_prepare_c(job: u64) -> u32 { provide { std.Unsafe } { provide { vk.Api, guest.Os, PipelinesC } { pipeline_prepare(job) } } }
+pub fn pipelines_prepare_c(job: u64) -> u32 { provide { std.Unsafe } { provide { AllOs } { pipeline_prepare(job) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_pipelines_build")
-pub fn pipelines_build_c(job: u64) { provide { std.Unsafe } { provide { vk.Api, guest.Os, PipelinesC } { pipeline_build(job) } } }
+pub fn pipelines_build_c(job: u64) { provide { std.Unsafe } { provide { AllOs } { pipeline_build(job) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_pipelines_compute")
-pub fn pipelines_compute_c(job: u64) { provide { std.Unsafe } { provide { vk.Api, guest.Os, PipelinesC } { pipeline_compute(job) } } }
+pub fn pipelines_compute_c(job: u64) { provide { std.Unsafe } { provide { AllOs } { pipeline_compute(job) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_pipelines_inputs")
-pub fn pipelines_inputs_c(job: u64) -> u32 { provide { std.Unsafe } { provide { vk.Api, guest.Os, PipelinesC } { vertex_inputs(job) } } }
+pub fn pipelines_inputs_c(job: u64) -> u32 { provide { std.Unsafe } { provide { AllOs } { vertex_inputs(job) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_pipelines_bind")
 pub fn pipelines_bind_c(head: [PipelineBound], mut out: [PipelineBound], mut writes: [vk.WriteDescriptorSet], mut slots: [vk.WriteDescriptorSet], mut infos: [[u64; 3]], infos_at: u64, writes_at: u64) -> u64 {
-    provide { std.Unsafe } { provide { vk.Api, guest.Os, PipelinesC } { bind_resources(head[0], mut out, mut writes, mut slots, mut infos, infos_at, writes_at) } }
+    provide { std.Unsafe } { provide { AllOs } { bind_resources(head[0], mut out, mut writes, mut slots, mut infos, infos_at, writes_at) } }
 }
 @target(os: "windows")
 @c_fn("bb_gpu_pipelines_bound")
@@ -812,8 +830,8 @@ pub fn pipelines_bound_c(at: u64, cmdbuf: u64) { provide { std.Unsafe } { provid
 
 @target(os: "windows")
 pub shareable extern service PipelinesOwn {
-    @c_symbol("bb_gpu_pipelines_rate") fn rate() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_pipelines_open") fn open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_pipelines_rate") fn rate() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_pipelines_prepare") fn prepare() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_pipelines_build") fn build() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_pipelines_compute") fn compute() -> std.ffi.CFn<u64>;
@@ -824,8 +842,8 @@ pub shareable extern service PipelinesOwn {
 
 pub fn pipelines_ports() -> Vec<guest.Port> needs { PipelinesOwn } {
     [
-        guest.Port { name: "gpu_pipelines_rate", at: PipelinesOwn.rate().raw() }
         guest.Port { name: "gpu_pipelines_open", at: PipelinesOwn.open().raw() }
+        guest.Port { name: "gpu_pipelines_rate", at: PipelinesOwn.rate().raw() }
         guest.Port { name: "gpu_pipelines_prepare", at: PipelinesOwn.prepare().raw() }
         guest.Port { name: "gpu_pipelines_build", at: PipelinesOwn.build().raw() }
         guest.Port { name: "gpu_pipelines_compute", at: PipelinesOwn.compute().raw() }

@@ -5,18 +5,18 @@
 /// On the GPU's thread only.
 namespace gpu
 
-// `CopyJob` (host/ported_gpu/shader_hle.h).
+// The dispatch: `CopyJob` of gpu_tests/glue/shader_hle.h.
 const HLE_INFO: u64 = 0
-const HLE_FLAT: u64 = 8
-const HLE_USER_DATA: u64 = 16
-const HLE_USER_COUNT: u64 = 24
-const HLE_PROGRAM_BASE: u64 = 32
+pub const HLE_FLAT: u64 = 8
+pub const HLE_USER_DATA: u64 = 16
+pub const HLE_USER_COUNT: u64 = 24
+pub const HLE_PROGRAM_BASE: u64 = 32
 const HLE_PROGRAM: u64 = 40
 const HLE_THREADS: u64 = 48
-const HLE_DIMS: u64 = 52
+pub const HLE_DIMS: u64 = 52
 const HLE_RASTERIZER: u64 = 64
 const HLE_DOORS: u64 = 72
-// `CopyDoors`.
+// What the tests give in place of the pieces around it: `CopyDoors`; 0 in the game.
 const HLE_DOOR_MAPPED: u64 = 0
 const HLE_DOOR_OBTAIN: u64 = 8
 const HLE_DOOR_COPY: u64 = 16
@@ -31,18 +31,11 @@ const HLE_DOOR_ACCESS: u64 = 80
 const HLE_DOOR_HANDLE: u64 = 88
 const HLE_DOOR_QUEUE: u64 = 96
 const HLE_DOOR_DEVICE: u64 = 104
-const HLE_DOOR_CODE: u64 = 112
-const HLE_DOOR_CODE_BYTES: u64 = 120
-const HLE_DOOR_SCHEDULER: u64 = 128
+const HLE_DOOR_SCHEDULER: u64 = 112
 // `RecordDoors`.
-const HLE_DOOR_ROOM: u64 = 136
-const HLE_DOOR_RECORD: u64 = 144
-const HLE_DOOR_RUN: u64 = 152
-// The four loops here, by way of C++.
-const HLE_DOOR_RANGES: u64 = 160
-const HLE_DOOR_BATCH: u64 = 168
-const HLE_DOOR_PLACE: u64 = 176
-const HLE_DOOR_REGIONS: u64 = 184
+const HLE_DOOR_ROOM: u64 = 120
+const HLE_DOOR_RECORD: u64 = 128
+const HLE_DOOR_RUN: u64 = 136
 
 pub shareable extern service HleC {
     @indirect fn mapped(fp: u64, address: u64, size: u64) -> u64;
@@ -62,6 +55,11 @@ pub shareable extern service HleC {
     @indirect fn batch(fp: u64, copies: u64, n: u64, merge: u64, bounds: u64, four: u64) -> u64;
     @indirect fn place(fp: u64, copies: u64, n: u64, src_move: u64, dst_move: u64) -> u64;
     @indirect fn regions(fp: u64, copies: u64, n: u64, to: u64, room: u64, src_from: u64, dst_from: u64) -> u64;
+    @c_symbol("bb_gpu_hle_ranges") fn ranges_at() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_hle_batch") fn batch_at() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_hle_place") fn place_at() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_hle_regions") fn regions_at() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_hle_dispatch") fn dispatch_at() -> std.ffi.CFn<u64>;
 }
 pub bundle HleSys = { PipelineSys, HleC }
 
@@ -83,6 +81,11 @@ const HLE_SOURCE: u64 = V_PIPELINES + 0x8a0
 const HLE_DESTINATION: u64 = V_PIPELINES + 0x8b0
 /// A batch's bounds: source from and to, destination from and to.
 const HLE_BOUNDS: u64 = V_PIPELINES + 0x8c0
+/// The game's dispatch.
+const HLE_JOB: u64 = V_PIPELINES + 0x8e0
+/// The addresses of the four loops. Named only where it is called, the linker leaves a function for C out (thin
+/// LTO), so they are kept here.
+const HLE_LOOPS: u64 = V_PIPELINES + 0x980
 
 const HLE_COPY_SHADER: u64 = 0xfefe_bf9f
 const HLE_COPY_BYTES: u64 = 24
@@ -147,16 +150,98 @@ priv fn hle_text(v: u64) -> str needs { std.Unsafe } { "0x${std.text.fmt_hex_u64
     if count > 8 && count & (count - 1) != 0 { return }
     let user = ""
     for i in 0u64..guest.r64(job + HLE_USER_COUNT) { user = "$user ${std.text.fmt_hex_u64(guest.r32(guest.r64(job + HLE_USER_DATA) + i * 4).to_u64(), 8)}" }
-    let queue = HleC.queue(guest.r64(guest.r64(job + HLE_DOORS) + HLE_DOOR_QUEUE), guest.r64(job + HLE_RASTERIZER))
+    let queue = hle_queue(guest.r64(job + HLE_DOORS), guest.r64(job + HLE_RASTERIZER))
     let dims = "${guest.r32(job + HLE_DIMS)}x${guest.r32(job + HLE_DIMS + 4)}x${guest.r32(job + HLE_DIMS + 8)}"
     log_warning("Render.Vulkan", "vk_shader_hle.cpp:185 ReportCopyShader",
         "Copy shader: ${HLE_COPY_PROBLEMS[problem]} (number $count of this run), $cut records cut; queue $queue, program 0x${std.text.fmt_hex_u64(guest.r64(job + HLE_PROGRAM), 1)}, ${guest.r32(job + HLE_THREADS)} threads, $dims groups; control at ${hle_text(HLE_CONTROL)}, source at ${hle_text(HLE_SOURCE)}, destination at ${hle_text(HLE_DESTINATION)}; user data$user")
 }
 
-@inline priv fn hle_mapped(doors: u64, address: u64, size: u64) -> bool needs { HleSys } { HleC.mapped(guest.r64(doors + HLE_DOOR_MAPPED), address, size) == size }
+/// Does this dispatch when it is the copy shader's (`info`). On the recording thread `info` has the user data of a later
+/// dispatch by now, and that of this one came with its packet.
+fn hle_run(x: Ras, info: u64) -> bool needs { HleSys } {
+    hle_fill(x, info)
+    hle_execute(HLE_JOB)
+}
+/// The job of the dispatch that this thread records, for the tests.
+pub fn hle_job(r: u64, info: u64) -> u64 needs { HleSys } {
+    hle_fill(ras_here_compute(r), info)
+    HLE_JOB
+}
+priv fn hle_fill(x: Ras, info: u64) needs { HleSys } {
+    let r = x.r
+    let cs = x.cs
+    let s = ras_snapshot(x, info)
+    guest.w64(HLE_JOB + HLE_INFO, info)
+    guest.w64(HLE_JOB + HLE_FLAT, guest.r64(if s != 0 { s + RAS_SNAPSHOT_FLAT } else { info + SHADER_FLATTENED_UD_BUF }))
+    guest.w64(HLE_JOB + HLE_USER_DATA, guest.r64(if s != 0 { s + RAS_SNAPSHOT_USER } else { info + SHADER_USER_DATA }))
+    guest.w64(HLE_JOB + HLE_USER_COUNT, if s != 0 { guest.r32(s + RAS_SNAPSHOT_USER_SIZE).to_u64() } else { guest.r64(info + SHADER_USER_DATA + 8) })
+    guest.w64(HLE_JOB + HLE_PROGRAM_BASE, guest.r64(if s != 0 { s + RAS_SNAPSHOT_BASE } else { info + SHADER_PGM_BASE }))
+    guest.w64(HLE_JOB + HLE_PROGRAM, (guest.r64(cs + 48) & 0xff_ffff_ffff) << 8)
+    guest.w32(HLE_JOB + HLE_THREADS, guest.r32(cs + 28) & 0xffff)
+    for i in 0u64..3 { guest.w32(HLE_JOB + HLE_DIMS + i * 4, guest.r32(cs + 4 + i * 4)) }
+    guest.w64(HLE_JOB + HLE_RASTERIZER, r)
+    guest.w64(HLE_JOB + HLE_DOORS, 0)
+}
+
+@inline priv fn hle_mapped(doors: u64, address: u64, size: u64) -> bool needs { HleSys } { (if doors != 0 { HleC.mapped(guest.r64(doors + HLE_DOOR_MAPPED), address, size) } else { game_clamp(address, size) }) == size }
+@inline priv fn hle_runtime(r: u64) -> u64 needs { std.Unsafe } { guest.r64(r + RAS_RUNTIME) }
+/// A buffer with this memory; where it is there goes to HLE_OUT.
+@inline priv fn hle_obtain(doors: u64, r: u64, address: u64, size: u64, written: bool) -> u64 needs { HleSys } {
+    if doors != 0 { return HleC.obtain(guest.r64(doors + HLE_DOOR_OBTAIN), r, address, size.to_u32(), if written { 1 } else { 0 }, HLE_OUT) }
+    let at: u64 = 0
+    let buffer = buffers_obtain(address, size.to_u32(), written, false, mut at)
+    guest.w64(HLE_OUT, at)
+    buffer
+}
+@inline priv fn hle_copy(doors: u64, r: u64, src: u64, dst: u64, copies: u64, n: u64) needs { HleSys } {
+    if doors != 0 { HleC.copy(guest.r64(doors + HLE_DOOR_COPY), r, src, dst, copies, n) } else { runtime_copy_buffer(hle_runtime(r), src, dst, copies, n) }
+}
+const HLE_TOGGLE_MULTI_COPY: u64 = 1 << 43
+@inline priv fn hle_enabled(doors: u64) -> bool needs { HleSys } { if doors != 0 { HleC.enabled(guest.r64(doors + HLE_DOOR_ENABLED)) != 0 } else { !switched_off(HLE_TOGGLE_MULTI_COPY) } }
+/// The shader's table: where it is, and its buffer in HLE_OUT.
+@inline priv fn hle_table(doors: u64, r: u64, data: u64, size: u64, align: u64) -> u64 needs { HleSys } {
+    if doors != 0 { return HleC.table(guest.r64(doors + HLE_DOOR_TABLE), r, data, size, align, HLE_OUT) }
+    let stream = ras_stream()
+    guest.w64(HLE_OUT, buffer_handle(stream))
+    let at = stream_map(stream, size, align, true)
+    let _ = guest.Kernel.copy(guest.r64(stream + BUFFER_MAPPED_DATA) + at, data, size)
+    stream_commit(stream)
+    at
+}
+/// Before the dispatch, no render pass, and barriers for what is copied.
+@inline priv fn hle_ready(doors: u64, r: u64, src: u64, src_from: u64, src_size: u64, dst: u64, dst_from: u64, dst_size: u64) needs { HleSys } {
+    if doors != 0 {
+        HleC.ask(guest.r64(doors + HLE_DOOR_MARK), r)
+        HleC.ask(guest.r64(doors + HLE_DOOR_END_RENDERING), r)
+        let accessed = guest.r64(doors + HLE_DOOR_ACCESSED)
+        if HleC.accessed(accessed, r, src, src_from, src_size, 0) != 0 || HleC.accessed(accessed, r, dst, dst_from, dst_size, 1) != 0 { HleC.ask(guest.r64(doors + HLE_DOOR_FLUSH), r) }
+        return
+    }
+    let runtime = hle_runtime(r)
+    let p = guest.r64(PROF_OBJECT)
+    if p != 0 { prof_mark(p, 0xc0b1, "copy shader HLE: barrier + dispatch") }
+    sched_end_rendering(guest.r64(r + RAS_SCHEDULER))
+    if runtime_is_accessed(runtime, src, src_from, src_size, false) || runtime_is_accessed(runtime, dst, dst_from, dst_size, true) { runtime_flush_barriers(runtime) }
+}
+@inline priv fn hle_access(doors: u64, r: u64, buffer: u64, offset: u64, size: u64, access: u64) needs { HleSys } {
+    if doors != 0 { HleC.access(guest.r64(doors + HLE_DOOR_ACCESS), r, buffer, offset, size, vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, access) }
+    else { runtime_access(hle_runtime(r), buffer, offset, size, vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, access) }
+}
+@inline priv fn hle_handle(doors: u64, buffer: u64) -> u64 needs { HleSys } { if doors != 0 { HleC.handle(guest.r64(doors + HLE_DOOR_HANDLE), buffer) } else { buffer_handle(buffer) } }
+/// `Rasterizer::CsQueue`
+priv fn hle_queue(doors: u64, r: u64) -> i32 needs { HleSys } {
+    if doors != 0 { return HleC.queue(guest.r64(doors + HLE_DOOR_QUEUE), r) }
+    if guest.Kernel.thread_id() == guest.r32(REST_B_TID) && guest.r64(REST_B_CS) != 0 { guest.r32(REST_B_QUEUE).to_i32() } else { guest.r32(guest.r64(r + RAS_LIVERPOOL) + CP_CURR_QID).to_i32() }
+}
 
 /// `ExecuteShaderHLE`: whether the dispatch is done, which it also is when it was dropped.
 @overflow(wrap) pub fn hle_execute(job: u64) -> bool needs { HleSys } {
+    if guest.r64(HLE_LOOPS) == 0 {
+        guest.w64(HLE_LOOPS + 8, HleC.batch_at().raw())
+        guest.w64(HLE_LOOPS + 16, HleC.place_at().raw())
+        guest.w64(HLE_LOOPS + 24, HleC.regions_at().raw())
+        guest.w64(HLE_LOOPS, HleC.ranges_at().raw())
+    }
     let info = guest.r64(job + HLE_INFO)
     if guest.r64(info + SHADER_PGM_HASH) != HLE_COPY_SHADER { return false }
     let doors = guest.r64(job + HLE_DOORS)
@@ -183,7 +268,7 @@ priv fn hle_text(v: u64) -> str needs { std.Unsafe } { "0x${std.text.fmt_hex_u64
     }
     let copies = hle_list(HLE_COPIES, records.to_u64(), HLE_COPY_BYTES)
     let cut: u32 = 0
-    let n = HleC.ranges(guest.r64(doors + HLE_DOOR_RANGES), control, records.to_u64(), copies, records.to_u64(), stride.to_u64(), hle_records(HLE_SOURCE).to_u64(), hle_records(HLE_DESTINATION).to_u64(), mut cut)
+    let n = HleC.ranges(guest.r64(HLE_LOOPS), control, records.to_u64(), copies, records.to_u64(), stride.to_u64(), hle_records(HLE_SOURCE).to_u64(), hle_records(HLE_DESTINATION).to_u64(), mut cut)
     cut += dim_x - records
     if cut != 0 { hle_report(job, HLE_COPY_CUT, cut) }
 
@@ -195,7 +280,7 @@ priv fn hle_text(v: u64) -> str needs { std.Unsafe } { "0x${std.text.fmt_hex_u64
     let done: u64 = 0
     while done < n {
         let first = copies + done * HLE_COPY_BYTES
-        let count = HleC.batch(guest.r64(doors + HLE_DOOR_BATCH), first, n - done, merge, HLE_BOUNDS, 4)
+        let count = HleC.batch(guest.r64(HLE_LOOPS + 8), first, n - done, merge, HLE_BOUNDS, 4)
         done += count
         let b = std.ffi.Ptr.from_raw<[u64; 4]>(HLE_BOUNDS).read()
         let src_size = b[1] - b[0]
@@ -205,14 +290,13 @@ priv fn hle_text(v: u64) -> str needs { std.Unsafe } { "0x${std.text.fmt_hex_u64
             hle_report(job, HLE_COPY_NOT_MAPPED, 0)
             continue
         }
-        let obtain = guest.r64(doors + HLE_DOOR_OBTAIN)
-        let src = HleC.obtain(obtain, r, source + b[0], src_size.to_u32(), 0, HLE_OUT)
+        let src = hle_obtain(doors, r, source + b[0], src_size, false)
         let src_at = guest.r64(HLE_OUT)
-        let dst = HleC.obtain(obtain, r, destination + b[2], dst_size.to_u32(), 1, HLE_OUT)
+        let dst = hle_obtain(doors, r, destination + b[2], dst_size, true)
         let dst_at = guest.r64(HLE_OUT)
-        let bits = HleC.place(guest.r64(doors + HLE_DOOR_PLACE), first, count, src_at - b[0], dst_at - b[2])
+        let bits = HleC.place(guest.r64(HLE_LOOPS + 16), first, count, src_at - b[0], dst_at - b[2])
         // One dispatch for all, but not for few of them, nor for ones that are not of whole words.
-        if count < 8 || bits & 3 != 0 || HleC.enabled(guest.r64(doors + HLE_DOOR_ENABLED)) == 0 { HleC.copy(guest.r64(doors + HLE_DOOR_COPY), r, src, dst, first, count) }
+        if count < 8 || bits & 3 != 0 || !hle_enabled(doors) { hle_copy(doors, r, src, dst, first, count) }
         else { hle_multi_copy(doors, r, src, dst, first, count, src_at, src_at + src_size, dst_at, dst_at + dst_size) }
     }
     true
@@ -323,40 +407,35 @@ const HLE_DISPATCH_BYTES: u64 = HLE_DISPATCH_BUFFERS + 3 * 24
 /// `MultiCopy`: `n` copies between two buffers, inside these bounds, in one dispatch. As a vkCmdCopyBuffer with that many
 /// regions they took 37 ns of GPU time each.
 @overflow(wrap) priv fn hle_multi_copy(doors: u64, r: u64, src: u64, dst: u64, copies: u64, n: u64, src_at: u64, src_to: u64, dst_at: u64, dst_to: u64) needs { HleSys } {
-    let align = HleC.align(guest.r64(doors + HLE_DOOR_ALIGN), r)
+    let align = if doors != 0 { HleC.align(guest.r64(doors + HLE_DOOR_ALIGN), r) } else { guest.r64(RAS_STORAGE_ALIGN) }
     let src_from = src_at - src_at % align
     let dst_from = dst_at - dst_at % align
     if guest.r64(HLE_PIPELINE) == 0 { hle_make_pipeline(doors) }
     let regions = hle_list(HLE_REGIONS, n, HLE_REGION_BYTES)
-    let _ = HleC.regions(guest.r64(doors + HLE_DOOR_REGIONS), copies, n, regions, n, src_from, dst_from)
+    let _ = HleC.regions(guest.r64(HLE_LOOPS + 24), copies, n, regions, n, src_from, dst_from)
     let table_bytes = n * HLE_REGION_BYTES
-    let table_at = HleC.table(guest.r64(doors + HLE_DOOR_TABLE), r, regions, table_bytes, align, HLE_OUT)
+    let table_at = hle_table(doors, r, regions, table_bytes, align)
     let table = guest.r64(HLE_OUT)
 
-    HleC.ask(guest.r64(doors + HLE_DOOR_MARK), r)
-    HleC.ask(guest.r64(doors + HLE_DOOR_END_RENDERING), r)
     let src_size = src_to - src_from
     let dst_size = dst_to - dst_from
-    let accessed = guest.r64(doors + HLE_DOOR_ACCESSED)
-    if HleC.accessed(accessed, r, src, src_from, src_size, 0) != 0 || HleC.accessed(accessed, r, dst, dst_from, dst_size, 1) != 0 { HleC.ask(guest.r64(doors + HLE_DOOR_FLUSH), r) }
+    hle_ready(doors, r, src, src_from, src_size, dst, dst_from, dst_size)
 
-    let scheduler = guest.r64(doors + HLE_DOOR_SCHEDULER)
-    let handle = guest.r64(doors + HLE_DOOR_HANDLE)
-    let command = PipelinesC.room(guest.r64(doors + HLE_DOOR_ROOM), scheduler, HLE_DISPATCH_BYTES)
+    let scheduler = if doors != 0 { guest.r64(doors + HLE_DOOR_SCHEDULER) } else { guest.r64(r + RAS_SCHEDULER) }
+    let command = if doors != 0 { PipelinesC.room(guest.r64(doors + HLE_DOOR_ROOM), scheduler, HLE_DISPATCH_BYTES) } else { ras_later(scheduler, HleC.dispatch_at().raw(), HLE_DISPATCH_BYTES) }
     guest.w32(command + HLE_DISPATCH_COUNT, n.to_u32())
     let buffers = std.ffi.MutPtr.from_raw<vk.DescriptorBufferInfo>(command + HLE_DISPATCH_BUFFERS)
-    buffers.write_at(0, vk.DescriptorBufferInfo { buffer: HleC.handle(handle, src), offset: src_from, range: src_size })
-    buffers.write_at(1, vk.DescriptorBufferInfo { buffer: HleC.handle(handle, dst), offset: dst_from, range: dst_size })
+    buffers.write_at(0, vk.DescriptorBufferInfo { buffer: hle_handle(doors, src), offset: src_from, range: src_size })
+    buffers.write_at(1, vk.DescriptorBufferInfo { buffer: hle_handle(doors, dst), offset: dst_from, range: dst_size })
     buffers.write_at(2, vk.DescriptorBufferInfo { buffer: table, offset: table_at, range: table_bytes })
     for i in 0u32..3 {
         std.ffi.MutPtr.from_raw<vk.WriteDescriptorSet>(command + HLE_DISPATCH_WRITES).write_at(i.to_u64(), vk.WriteDescriptorSet {
             dst_binding: i, descriptor_count: 1, descriptor_type: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, p_buffer_info: command + HLE_DISPATCH_BUFFERS + i.to_u64() * 24,
         })
     }
-    PipelinesC.record(guest.r64(doors + HLE_DOOR_RECORD), scheduler, guest.r64(doors + HLE_DOOR_RUN), command)
-    let access = guest.r64(doors + HLE_DOOR_ACCESS)
-    HleC.access(access, r, src, src_from, src_size, vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, vk.ACCESS_2_SHADER_READ_BIT)
-    HleC.access(access, r, dst, dst_from, dst_size, vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, vk.ACCESS_2_SHADER_WRITE_BIT)
+    if doors != 0 { PipelinesC.record(guest.r64(doors + HLE_DOOR_RECORD), scheduler, guest.r64(doors + HLE_DOOR_RUN), command) } else { ras_now(scheduler, command) }
+    hle_access(doors, r, src, src_from, src_size, vk.ACCESS_2_SHADER_READ_BIT)
+    hle_access(doors, r, dst, dst_from, dst_size, vk.ACCESS_2_SHADER_WRITE_BIT)
 }
 
 /// The recorded command.
@@ -373,7 +452,9 @@ priv fn hle_check(result: i32) needs { guest.Sys } {
 }
 
 @cold priv fn hle_make_pipeline(doors: u64) needs { HleSys } {
-    let device = guest.r64(doors + HLE_DOOR_DEVICE)
+    let device = if doors != 0 { guest.r64(doors + HLE_DOOR_DEVICE) } else { device() }
+    let code_bytes: u64 = 0
+    let code = CountersC.shader_code(SHADER_COPIES, mut code_bytes)
     let s = vk.Scratch.new(1024)
     let bindings = s.room(3 * 24)
     for i in 0u32..3 {
@@ -389,7 +470,7 @@ priv fn hle_check(result: i32) needs { guest.Sys } {
         set_layout_count: 1, p_set_layouts: HLE_SET_LAYOUT, push_constant_range_count: 1, p_push_constant_ranges: range,
     }), 0, HLE_LAYOUT))
     let shader = s.put(0u64)
-    let result = vk.create_shader_module(device, s.put(vk.ShaderModuleCreateInfo { code_size: guest.r64(doors + HLE_DOOR_CODE_BYTES), p_code: guest.r64(doors + HLE_DOOR_CODE) }), 0, shader)
+    let result = vk.create_shader_module(device, s.put(vk.ShaderModuleCreateInfo { code_size: code_bytes, p_code: code }), 0, shader)
     if result != vk.SUCCESS { assert_failed("vk_shader_util.cpp:16 CompileSPV", "Failed to compile SPIR-V shader: ${vk_result_name(result)}") }
     let entry_point = pipeline_main(mut s)
     hle_check(vk.create_compute_pipelines(device, 0, 1, s.put(vk.ComputePipelineCreateInfo {
@@ -400,16 +481,16 @@ priv fn hle_check(result: i32) needs { guest.Sys } {
     pipeline_done(mut s)
 }
 
-// ---- What C++ calls (host/ported_gpu/shader_hle.cpp)
+// ---- For the tests
 
 @target(os: "windows")
 @c_fn("bb_gpu_hle_execute")
-pub fn hle_execute_c(job: u64) -> u32 { provide { std.Unsafe } { provide { vk.Api, guest.Os, PipelinesC, HleC } { pipeline_bool(hle_execute(job)) } } }
+pub fn hle_execute_c(job: u64) -> u32 { provide { std.Unsafe } { provide { AllOs } { pipeline_bool(hle_execute(job)) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_hle_dispatch")
 pub fn hle_dispatch_c(at: u64, cmdbuf: u64) { provide { std.Unsafe } { provide { vk.Api } { hle_dispatch(at, cmdbuf) } } }
 
-// What hle_execute calls this way (HleC).
+// The loops, called as C calls them.
 @target(os: "windows")
 @c_fn("bb_gpu_hle_ranges")
 pub fn hle_ranges_c(control: [[u32; 3]], mut copies: [[u64; 3]], stride: u64, src_records: u64, dst_records: u64, mut cut: u32) -> u64 { hle_ranges(control, mut copies, stride, src_records, dst_records, mut cut) }
@@ -425,10 +506,6 @@ pub fn hle_regions_c(copies: [[u64; 3]], mut to: [[u32; 4]], src_from: u64, dst_
 
 @target(os: "windows")
 pub shareable extern service HleOwn {
-    @c_symbol("bb_gpu_hle_ranges") fn ranges() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_hle_batch") fn batch() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_hle_place") fn place() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_hle_regions") fn regions() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_hle_execute") fn execute() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_hle_dispatch") fn dispatch() -> std.ffi.CFn<u64>;
 }
@@ -437,9 +514,5 @@ pub fn hle_ports() -> Vec<guest.Port> needs { HleOwn } {
     [
         guest.Port { name: "gpu_hle_execute", at: HleOwn.execute().raw() }
         guest.Port { name: "gpu_hle_dispatch", at: HleOwn.dispatch().raw() }
-        guest.Port { name: "gpu_hle_ranges", at: HleOwn.ranges().raw() }
-        guest.Port { name: "gpu_hle_batch", at: HleOwn.batch().raw() }
-        guest.Port { name: "gpu_hle_place", at: HleOwn.place().raw() }
-        guest.Port { name: "gpu_hle_regions", at: HleOwn.regions().raw() }
     ]
 }

@@ -1,5 +1,5 @@
 // video_core/renderer_vulkan/vk_scheduler.cpp is gpu/scheduler.blood and gpu/scheduler_submit.blood now. Left here:
-// the members' construction, what C++ still calls, and the lists of C++ callbacks (extern "C", SchedCpp).
+// what C++ still calls, and the lists of C++ callbacks (extern "C", SchedCpp).
 // gpu_tests/ref/scheduler_blood.cpp includes this file, too, with the class under another name; gpu_tests/glue/vk_scheduler.cpp
 // has the functions that only the tests call.
 #include "port_gpu.h"
@@ -15,7 +15,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
 namespace Vulkan {
-BLOOD(void, gpu_sched_open, (Scheduler * self, u32 threaded))
+BLOOD(void, gpu_scheduler_new, (Scheduler * self, const Instance *instance, u32 threaded, VkQueue queue))
 BLOOD(void, gpu_sched_close, (Scheduler * self))
 BLOOD(void, gpu_sched_set_queue, (Scheduler * self, VkQueue queue))
 BLOOD(void, gpu_sched_end_rendering, (Scheduler * self))
@@ -30,11 +30,14 @@ BLOOD(void, gpu_sched_wait, (Scheduler * self, u64 tick, const std::source_locat
 
 std::mutex Scheduler::submit_mutex;
 
-Scheduler::Scheduler(const Instance &instance, bool threaded_recording, vk::Queue queue)
-    : instance{instance}, execution_queue{queue ? queue : instance.GetGraphicsQueue()}, work_semaphore{instance},
-      command_pool{instance, &work_semaphore} {
-    gpu_sched_open(this, threaded_recording);
-}
+// The constructor by its name, so that C++ makes no members: Blood fills all of it.
+#ifdef BB_SCHED_MEMBERS_ONLY
+#define SCHEDULER_NAME "14BloodScheduler"
+#else
+#define SCHEDULER_NAME "9Scheduler"
+#endif
+extern "C" void SchedulerMake(Scheduler *self, const Instance &instance, bool threaded, vk::Queue queue) asm("_ZN6Vulkan" SCHEDULER_NAME "C1ERKNS_8InstanceEbN2vk5QueueE");
+extern "C" void SchedulerMake(Scheduler *self, const Instance &instance, bool threaded, vk::Queue queue) { gpu_scheduler_new(self, &instance, threaded, queue); }
 Scheduler::~Scheduler() { gpu_sched_close(this); }
 void Scheduler::SetExecutionQueue(vk::Queue queue) { gpu_sched_set_queue(this, queue); }
 // Most calls have nothing to do: the way into Blood would cost more than the question.
@@ -76,11 +79,13 @@ void bb_sched_priority_run(PendingOp *op, u32 wanted) {
     delete op;
 }
 void bb_sched_textures() { ImGui::Core::TextureManager::Submit(); }
-// Blood's function `f` with up to six words, when the GPU has done what is recorded now.
-void bb_sched_defer(Scheduler *self, void (*f)(const u64 *), const u64 *words, u64 n) {
-    std::array<u64, 6> all{};
+// Blood's function `f` with up to twelve words, when the GPU has done what is recorded now.
+void bb_sched_defer(Scheduler *self, void (*f)(const u64 *), const u64 *words, u64 n, u32 at_once) {
+    std::array<u64, 12> all{};
     std::copy_n(words, n, all.begin());
-    self->DeferOperation([f, all] { f(all.data()); });
+    auto run = [f, all] { f(all.data()); };
+    if (at_once) self->DeferPriorityOperation(std::move(run));
+    else self->DeferOperation(std::move(run));
 }
 }
 #endif

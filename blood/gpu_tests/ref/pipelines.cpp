@@ -242,7 +242,8 @@ static VKAPI_ATTR void VKAPI_CALL Gone(VkDevice, H, const VkAllocationCallbacks 
 
 // In the order of gpu_tests/pipelines.blood's PIPELINES_SLOTS.
 static void *const recorders[] = {(void *)NewSetLayout, (void *)Layout, (void *)Module, (void *)Graphics, (void *)Compute, (void *)Name, (void *)PushConstants, (void *)PushSet,
-                                  (void *)UpdateSets, (void *)BindSets, (void *)BindPipeline, (void *)Dispatch, (void *)Gone<VkShaderModule>};
+                                  (void *)UpdateSets, (void *)BindSets, (void *)BindPipeline, (void *)Dispatch, (void *)Gone<VkShaderModule>,
+                                  (void *)Gone<VkDescriptorSetLayout>, (void *)Gone<VkPipelineLayout>, (void *)Gone<VkPipeline>};
 REF void *ref_pipelines_recorder(u32 i) { return recorders[i]; }
 
 static void Record() {
