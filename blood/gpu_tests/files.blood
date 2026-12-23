@@ -1,0 +1,310 @@
+/// The cache's files, written by one side and read by the other; folders, streams, sleeping. Works in the folder
+/// `test-files` where it runs and removes it again.
+namespace gpu_tests
+
+@target(os: "windows")
+pub shareable extern service FilesTestWin {
+    fn set_env(@ptr name: [u16], @ptr value: [u16]) -> i32 = "SetEnvironmentVariableW";
+    fn unset_env(@ptr name: [u16], value: u64) -> i32 = "SetEnvironmentVariableW";
+    fn remove_dir(@ptr path: [u16]) -> i32 = "RemoveDirectoryW";
+    fn priority(thread: u64) -> i32 = "GetThreadPriority";
+    fn described(thread: u64, mut name: u64) -> i32 = "GetThreadDescription";
+}
+pub bundle FilesTest = { FilesTestWin, gpu.FilesSys, gpu.FilesFns, gpu.CacheFns, Ref }
+
+const FT_SERIAL: str = "CUSA00900"
+const FT_ROOM: u64 = 0x40_0000
+
+struct Blob { kind: u32, name: str, at: u64, bytes: u64 }
+
+priv fn ft_env(name: str, value: str) needs { FilesTest } { let _ = FilesTestWin.set_env(guest.wide(name), guest.wide(value)) }
+priv fn ft_open(dir: str) needs { FilesTest } { ft_env("BB_CACHE_DIR", dir); gpu.cache_open(FT_SERIAL) }
+
+/// The names of a folder's files, in order.
+priv fn ft_list(dir: str) -> Vec<str> needs { FilesTest } {
+    let out: Vec<str> = []
+    let data = guest.Kernel.calloc(1, 600)
+    let find = gpu.FilesWin.find_first(guest.wide("$dir\\$FT_SERIAL\\*"), 0, data, 0, 0, 0)
+    if find == std.u64.MAX { guest.Kernel.free(data); return out }
+    loop {
+        if guest.r32(data) & 0x10 == 0 { out.push(guest.narrow(gpu.files_at(data + 44))) }
+        if gpu.FilesWin.find_next(find, data) == 0 { break }
+    }
+    let _ = gpu.FilesWin.find_close(find)
+    guest.Kernel.free(data)
+    out
+}
+priv fn ft_put(dir: str, name: str, at: u64, bytes: u64) needs { FilesTest } {
+    let f = gpu.FilesWin.create(guest.wide("$dir\\$FT_SERIAL\\$name"), 0x4000_0000, 0, 0, 2, 0x80, 0)
+    let _ = gpu.files_write(f, at, bytes)
+    let _ = guest.Kernel.close(f)
+}
+priv fn ft_remove(dir: str) needs { FilesTest } {
+    for n in ft_list(dir) { let _ = gpu.FilesWin.delete(guest.wide("$dir\\$FT_SERIAL\\$n")) }
+    let _ = FilesTestWin.remove_dir(guest.wide("$dir\\$FT_SERIAL"))
+    let _ = FilesTestWin.remove_dir(guest.wide(dir))
+}
+
+/// Loads into `to` as C++ does: the size, or 0.
+priv fn ft_load(kind: u32, name: str, to: u64) -> u64 needs { FilesTest } {
+    let n: u64 = 0
+    let f = gpu.cache_find(kind, name, mut n)
+    if f != 0 && gpu.cache_take(kind, f, to, n) { n } else { 0 }
+}
+priv fn ft_same(a: u64, b: u64, n: u64) -> bool needs { std.Unsafe } {
+    for i in 0..n { if guest.r8(a + i) != guest.r8(b + i) { return false } }
+    true
+}
+priv fn ft_each(kind: u32, to: u64) -> u64 needs { FilesTest } {
+    let at: u64 = 0
+    let each = Ref.call(gpu.CacheFns.each().raw(), kind.to_u64(), 0, 0, 0, 0)
+    let size = guest.Kernel.calloc(1, 8)
+    loop {
+        let f = Ref.call(gpu.CacheFns.next().raw(), each, size, 0, 0, 0)
+        if f == 0 { break }
+        let n = guest.r64(size)
+        guest.w64(to + at, n)
+        if gpu.cache_take(kind, f, to + at + 8, n) { at += 8 + n }
+    }
+    let _ = Ref.call(gpu.CacheFns.each_end().raw(), each, 0, 0, 0, 0)
+    guest.Kernel.free(size)
+    at
+}
+priv fn ft_flag(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+pub fn files(mut t: Test) needs { Os, std.Unsafe } {
+    let cache = t.original("ref_cache")
+    let save = t.original("ref_cache_save")
+    let load = t.original("ref_cache_load")
+    let each = t.original("ref_cache_each")
+    gpu.files_open()
+    for i in 0u64..19 {
+        t.same("folder $i", ft_flag(guest.narrow(gpu.files_at(gpu.files_user(i))) == guest.narrow(gpu.files_at(Ref.call(t.original("ref_user_path"), i, 0, 0, 0, 0)))), 1)
+    }
+    let root = "test-files"
+    let _ = gpu.FilesWin.make_dir(guest.wide(root), 0)
+    let a = "$root\\Blut Köder 血源"
+    let b = "$root\\C++ Köder 血源"
+    ft_remove(a)
+    ft_remove(b)
+    ft_env("BB_CACHE_MAX_MB", "1")
+    let max = guest.cstr("1")
+    let _ = Ref.call(t.original("ref_env"), guest.cstr("BB_CACHE_MAX_MB"), max, 0, 0, 0)
+
+    // Written by both, read by the other.
+    let r = Random.new(77)
+    let blobs: Vec<Blob> = []
+    let x = room(FT_ROOM)
+    let y = room(FT_ROOM)
+    for i in 0u64..400 {
+        let kind = (i % 4).to_u32()
+        let bytes = if kind == 1 { (r.below(500).to_u64() + 6) * 4 } else { r.below(3000).to_u64() }
+        let at = guest.Kernel.calloc(1, bytes + 8)
+        for k in 0..bytes { guest.w8(at + k, (r.next() & 0xff).to_u8()) }
+        if kind == 1 { guest.w32(at, 0x0723_0203); guest.w32(at + bytes - 4, 0x0001_0038) }
+        let hash = std.text.fmt_hex_u64(r.next().to_u64() << 32 | r.next().to_u64(), 1)
+        let name = match i % 5 { 0 => "0x$hash", 1 => "0x${hash}_${i}_v16", 2 => "c_0x$hash", 3 => "g_0x$hash", _ => "0x$hash.old" }
+        if i == 3 { name = "profile" }
+        if i == 7 { name = "build" }
+        blobs.push(Blob { kind, name, at, bytes })
+    }
+    ft_open(a)
+    let _ = Ref.call(cache, 0, guest.cstr(b), 0, 0, 0)
+    let names: Vec<u64> = []
+    for k in blobs { names.push(guest.cstr(k.name)) }
+    let t0 = gpu.clock_ns()
+    for k in blobs { let _ = gpu.cache_save(k.kind, k.name, k.at, k.bytes) }
+    let t1 = gpu.clock_ns()
+    for i in 0..blobs.len() { let _ = Ref.call(save, blobs[i].kind.to_u64(), names[i], blobs[i].at, blobs[i].bytes, ft_flag(blobs[i].kind == 1)) }
+    let t2 = gpu.clock_ns()
+    gpu.cache_close()
+    let t3 = gpu.clock_ns()
+    // It forgets what still waits when it closes.
+    while ft_list(b).len() < blobs.len() { guest.Kernel.sleep(5) }
+    guest.Kernel.sleep(50)
+    let _ = Ref.call(cache, 1, 0, 0, 0, 0)
+    guest.say("  save: Blood ${tenths(t1 - t0, 400)} ns, C++ ${tenths(t2 - t1, 400)} ns; all written ${(t3 - t2) / 1000} us later")
+    let la = ft_list(a)
+    let lb = ft_list(b)
+    t.same("number of files", la.len(), lb.len())
+    for i in 0..std.num.min(la.len(), lb.len()) { t.same("name ${la[i]} ${lb[i]}", ft_flag(la[i] == lb[i]), 1) }
+
+    // Each reads what the other wrote.
+    ft_open(b)
+    let _ = Ref.call(cache, 0, guest.cstr(a), 0, 0, 0)
+    for turn in 0u64..2 {
+        let u0 = gpu.clock_ns()
+        for k in blobs { let _ = ft_load(k.kind, k.name, x) }
+        let u1 = gpu.clock_ns()
+        for i in 0..blobs.len() { let _ = Ref.call(load, blobs[i].kind.to_u64(), names[i], y, FT_ROOM, ft_flag(blobs[i].kind == 1)) }
+        let u2 = gpu.clock_ns()
+        if turn == 1 { guest.say("  load: Blood ${tenths(u1 - u0, 400_000)} us, C++ ${tenths(u2 - u1, 400_000)} us") }
+    }
+    for i in 0..blobs.len() {
+        let k = blobs[i]
+        let n = ft_load(k.kind, k.name, x)
+        let m = Ref.call(load, k.kind.to_u64(), names[i], y, FT_ROOM, ft_flag(k.kind == 1))
+        t.same("size of ${k.name}", n, k.bytes)
+        t.same("size of ${k.name} in C++", m, k.bytes)
+        t.same("bytes of ${k.name}", ft_flag(ft_same(x, k.at, n) && ft_same(y, k.at, m)), 1)
+    }
+    t.same("a miss", ft_load(0, "0x1", x), 0)
+    let driver = guest.narrow(gpu.files_at(Ref.call(gpu.CacheFns.driver().raw(), 0, 0, 0, 0, 0)))
+    t.same("the driver's file", ft_flag(driver == "$b\\$FT_SERIAL\\driver.vkcache"), 1)
+    t.same("the driver's file in C++", ft_flag(guest.narrow(gpu.files_at(Ref.call(t.original("ref_cache_driver"), 0, 0, 0, 0, 0))) == "$a\\$FT_SERIAL\\driver.vkcache"), 1)
+    gpu.cache_close()
+    ft_open(a)
+    for kind in 0u32..4 {
+        let n = ft_each(kind, x)
+        t.same("all of kind $kind", n, Ref.call(each, kind.to_u64(), y, FT_ROOM, 0, 0))
+        t.same("bytes of kind $kind", ft_flag(ft_same(x, y, n)), 1)
+    }
+
+    // A game that ended while writing, a PC that lost its power.
+    ft_put(a, "0x5.spv.tmp", x, 100)
+    for i in 0u64..64 { guest.w8(y + i, 0) }
+    ft_put(a, "0x5.spv", y, 64)
+    t.same("a file of zeros", ft_load(1, "0x5", x), 0)
+    let spv = blobs[1]
+    ft_put(a, "0x6.spv", spv.at, spv.bytes - 4)
+    t.same("a cut file", ft_load(1, "0x6", x), 0)
+    ft_put(a, "0x7.spv", x, 0)
+    t.same("an empty file", ft_load(1, "0x7", x), 0)
+    ft_put(a, "driver.vkcache", x, 10)
+    ft_put(b, "driver.vkcache", x, 10)
+
+    // Clearing with a file that cannot go: the marks stay and are not replaced.
+    let held = gpu.FilesWin.create(guest.wide("$a\\$FT_SERIAL\\${blobs[0].name}.meta"), 0x8000_0000, 1, 0, 3, 0, 0)
+    gpu.cache_clear(false)
+    t.same("files kept", ft_list(a).len(), 1 + 100 + 1)
+    let _ = gpu.cache_save(3, "profile", y, 5)
+    gpu.cache_close()
+    ft_open(a)
+    t.same("the old profile", ft_load(3, "profile", x), blobs[3].bytes)
+    let _ = guest.Kernel.close(held)
+    gpu.cache_clear(false)
+    t.same("files after clearing", ft_list(a).len(), 1)
+    let _ = gpu.cache_save(3, "profile", y, 5)
+    gpu.cache_close()
+    ft_open(a)
+    t.same("the new profile", ft_load(3, "profile", x), 5)
+    // Blobs whose profile is gone.
+    ft_put(a, "0x8.spv", spv.at, spv.bytes)
+    let _ = gpu.FilesWin.delete(guest.wide("$a\\$FT_SERIAL\\profile.bin"))
+    t.same("no profile", ft_load(3, "profile", x), 0)
+    t.same("nor its blobs", ft_load(1, "0x8", x), 0)
+    gpu.cache_close()
+    let _ = Ref.call(cache, 1, 0, 0, 0, 0)
+    let _ = Ref.call(cache, 0, guest.cstr(b), 0, 0, 0)
+    let _ = Ref.call(cache, 2, 0, 0, 0, 0)
+    let _ = Ref.call(cache, 1, 0, 0, 0, 0)
+    let lb = ft_list(b)
+    t.same("files after clearing in C++", lb.len(), 1)
+
+    // More than BB_CACHE_MAX_MB.
+    for i in 0u64..60 {
+        ft_put(a, "0x${100 + i * 7 % 60}.meta", x, 30_000 + i)
+        ft_put(b, "0x${100 + i * 7 % 60}.meta", x, 30_000 + i)
+        // Files get the time of the last tick; at the same time their order is anyone's.
+        guest.Kernel.sleep(20)
+    }
+    ft_open(a)
+    gpu.cache_close()
+    let _ = Ref.call(cache, 0, guest.cstr(b), 0, 0, 0)
+    let _ = Ref.call(cache, 1, 0, 0, 0, 0)
+    let la = ft_list(a)
+    let lb = ft_list(b)
+    t.same("pruned", la.len(), lb.len())
+    for i in 0..std.num.min(la.len(), lb.len()) { t.same("kept ${la[i]} ${lb[i]}", ft_flag(la[i] == lb[i]), 1) }
+    guest.say("  pruned to ${la.len()} files")
+
+    // Streams.
+    let s = guest.Kernel.calloc(4, 8)
+    let stream = t.original("ref_stream")
+    for name in ["$b\\new Ä.bin", "$b\\none\\x.bin", "$b"] {
+        let path = gpu.files_keep(std.utf16.utf8_to_utf16(name))
+        for mode in [1u64, 2, 3, 4, 5, 8] { for text in 0u64..2 { for share in 0u64..4 {
+            let _ = gpu.FilesWin.delete_at(path)
+            if mode < 4 && name == "$b\\new Ä.bin" { ft_put_at(path, x, 77) }
+            let m = Ref.call(stream, path, mode, text, share, s)
+            let _ = gpu.FilesWin.delete_at(path)
+            if mode < 4 && name == "$b\\new Ä.bin" { ft_put_at(path, x, 77) }
+            let f = Ref.call(gpu.FilesFns.stream_open().raw(), path, mode, text, share, s + 8)
+            let what = "stream $name mode $mode text $text share $share"
+            t.same(what, ft_flag(f != 0), m & 0xff)
+            if f != 0 {
+                t.same("size of $what", Ref.call(gpu.FilesFns.stream_size().raw(), f, path, 0, 0, 0), guest.r64(s))
+                let _ = Ref.call(gpu.FilesFns.stream_close().raw(), f, path, 0, 0, 0)
+            }
+        } } }
+        let _ = gpu.FilesWin.delete_at(path)
+    }
+    for i in 0u64..256 { guest.w8(x + i, i.to_u8()); guest.w8(y + i, i.to_u8()) }
+    let _ = Ref.call(gpu.FilesFns.text_lower().raw(), x, 256, 0, 0, 0)
+    let _ = Ref.call(t.original("ref_lower"), y, 256, 0, 0, 0)
+    t.same("small letters", ft_flag(ft_same(x, y, 256)), 1)
+
+    // Threads.
+    let me = gpu.FilesWin.this_thread()
+    for p in [0u64, 1, 2, 3, 4, 9, 1] {
+        let _ = Ref.call(t.original("ref_thread_priority"), p, 0, 0, 0, 0)
+        let was = FilesTestWin.priority(me)
+        let _ = Ref.call(gpu.FilesFns.thread_priority().raw(), p, 0, 0, 0, 0)
+        t.same("priority $p", ft_flag(FilesTestWin.priority(me) == was), 1)
+    }
+    let _ = Ref.call(gpu.FilesFns.thread_name().raw(), guest.cstr("bb:Fäden"), 0, 0, 0, 0)
+    let named: u64 = 0
+    let _ = FilesTestWin.described(me, mut named)
+    t.same("the thread's name", ft_flag(guest.narrow(gpu.files_at(named)) == "bb:Fäden"), 1)
+    t.same("the clock", ft_flag(ft_clock_agrees(t.original("ref_clock"))), 1)
+    let until = t.original("ref_sleep_until")
+    let worst_a: u64 = 0
+    let worst_b: u64 = 0
+    let sum_a: u64 = 0
+    let sum_b: u64 = 0
+    for i in 0u64..200 {
+        let ns = 3_000_000 + i * 7000
+        let at = gpu.clock_ns() + ns
+        gpu.sleep_until(at.to_i64())
+        let late = gpu.clock_ns() - at
+        worst_a = std.num.max(worst_a, late)
+        sum_a += late
+        let at = gpu.clock_ns() + ns
+        let _ = Ref.call(until, at, 0, 0, 0, 0)
+        let late = gpu.clock_ns() - at
+        worst_b = std.num.max(worst_b, late)
+        sum_b += late
+    }
+    guest.say("  sleep until: late by ${sum_a / 200} ns (worst $worst_a), C++ ${sum_b / 200} ns (worst $worst_b)")
+    let timer = guest.Kernel.calloc(2, 24)
+    guest.w64(timer, 5_000_000)
+    guest.w64(timer + 24, 5_000_000)
+    let took: [u64; 2] = [0u64; 2]
+    for side in 0u64..2 {
+        let from = gpu.clock_ns()
+        for _ in 0u64..100 {
+            if side == 0 { gpu.timer_start(timer); gpu.timer_end(timer) } else {
+                let _ = Ref.call(t.original("ref_timer"), 0, timer + 24, 0, 0, 0)
+                let _ = Ref.call(t.original("ref_timer"), 1, timer + 24, 0, 0, 0)
+            }
+        }
+        took[side] = gpu.clock_ns() - from
+    }
+    guest.say("  100 turns of 5 ms: ${took[0] / 1000} us, C++ ${took[1] / 1000} us")
+    t.same("the timer's pace", ft_flag(took[0] > 480_000_000 && took[0] < 530_000_000), ft_flag(took[1] > 480_000_000 && took[1] < 530_000_000))
+    ft_remove(a)
+    ft_remove(b)
+    let _ = FilesTestWin.remove_dir(guest.wide(root))
+}
+
+priv fn ft_put_at(path: u64, at: u64, bytes: u64) needs { FilesTest } {
+    let f = gpu.FilesWin.create_at(path, 0x4000_0000, 0, 0, 2, 0x80, 0)
+    let _ = gpu.files_write(f, at, bytes)
+    let _ = guest.Kernel.close(f)
+}
+priv fn ft_clock_agrees(clock: u64) -> bool needs { Os, std.Unsafe } {
+    let a = gpu.clock_ns()
+    let b = Ref.call(clock, 0, 0, 0, 0, 0)
+    let c = gpu.clock_ns()
+    a <= b && b <= c
+}

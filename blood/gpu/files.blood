@@ -1,0 +1,446 @@
+/// What the graphics side needs of the PC's files and threads: the user's folders, opened streams, names and exact
+/// sleeping of threads, and the log's lines. From common/path_util, io_file, error, string_util and thread, of which
+/// only this much is ever called.
+///
+/// Paths are UTF-16 from start to end: a folder's name may be any that Windows allows.
+namespace gpu
+
+const FILES: u64 = V_CACHE_STORAGE
+/// The performance counter's ticks in a second.
+const FILES_FREQUENCY: u64 = FILES
+/// The least level the log takes, plus one; 0 before the first question.
+const FILES_LOG_LEVEL: u64 = FILES + 8
+/// The thread local of `sleep_until`, plus one.
+const FILES_SLEEPER: u64 = FILES + 16
+/// The user's folders: addresses of their paths, by `PathType` (path_util.h).
+const FILES_USER: u64 = FILES + 0x100
+
+@target(os: "windows")
+pub shareable extern service FilesWin {
+    fn create(@ptr path: [u16], access: u32, share: u32, sec: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn create_at(path: u64, access: u32, share: u32, sec: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn read(file: u64, at: u64, n: u32, mut done: u32, overlapped: u64) -> i32 = "ReadFile";
+    fn write(file: u64, at: u64, n: u32, mut done: u32, overlapped: u64) -> i32 = "WriteFile";
+    fn length(file: u64, mut bytes: u64) -> i32 = "GetFileSizeEx";
+    fn end_here(file: u64) -> i32 = "SetEndOfFile";
+    fn move_at(from: u64, to: u64, flags: u32) -> i32 = "MoveFileExW";
+    fn delete(@ptr path: [u16]) -> i32 = "DeleteFileW";
+    fn delete_at(path: u64) -> i32 = "DeleteFileW";
+    fn make_dir(@ptr path: [u16], sec: u64) -> i32 = "CreateDirectoryW";
+    fn attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW";
+    fn attributes_ex(path: u64, level: i32, @ptr mut out: [u32]) -> i32 = "GetFileAttributesExW";
+    fn current_dir(n: u32, @ptr mut out: [u16]) -> u32 = "GetCurrentDirectoryW";
+    fn find_first(@ptr pattern: [u16], level: i32, found: u64, search: i32, filter: u64, flags: u32) -> u64 = "FindFirstFileExW";
+    fn find_next(find: u64, found: u64) -> i32 = "FindNextFileW";
+    fn find_close(find: u64) -> i32 = "FindClose";
+    fn thread(sec: u64, stack: u64, start: std.ffi.CFn<u64>, arg: u64, flags: u32, id: u64) -> u64 = "CreateThread";
+    fn this_thread() -> u64 = "GetCurrentThread";
+    fn name_thread(thread: u64, @ptr name: [u16]) -> i32 = "SetThreadDescription";
+    fn thread_priority(thread: u64, priority: i32) -> i32 = "SetThreadPriority";
+    fn timer(sec: u64, manual: i32, name: u64) -> u64 = "CreateWaitableTimerW";
+    fn timer_ex(sec: u64, name: u64, flags: u32, access: u32) -> u64 = "CreateWaitableTimerExW";
+    fn timer_set(timer: u64, @ptr due: [i64], period: i32, done: u64, argument: u64, resume: i32) -> i32 = "SetWaitableTimer";
+
+    // The C library's, the same one as C++'s: its streams go between the two.
+    fn stream_open(path: u64, @ptr mode: [u16], share: i32) -> u64 = "_wfsopen";
+    fn stream_open_secure(mut file: u64, path: u64, @ptr mode: [u16]) -> i32 = "_wfopen_s";
+    fn stream_close(file: u64) -> i32 = "fclose";
+    fn stream_flush(file: u64) -> i32 = "fflush";
+    fn error_at() -> u64 = "_errno";
+    fn error_text(error: i32) -> u64 = "strerror";
+    fn number(@ptr text: [u8], end: u64, base: i32) -> i32 = "strtol";
+    fn float(@ptr text: [u8]) -> f64 = "atof";
+}
+
+pub bundle FilesSys = { guest.Sys, FilesWin }
+
+// Paths.
+
+/// An environment variable as it is, without its end, or nothing when it is not set.
+pub fn files_env(name: str) -> Option<Vec<u16>> needs { guest.Sys } {
+    let wide = guest.wide(name)
+    let out: Vec<u16> = [0u16 for _ in 0..64]
+    guest.Kernel.set_last_error(0)
+    let n = guest.Kernel.get_env(wide, mut out, 64).to_u64()
+    if n == 0 && guest.Kernel.last_error() == 203 { return .None }
+    if n >= 64 {
+        // Too long: this was the room it needs.
+        out = [0u16 for _ in 0..n]
+        n = std.num.min(guest.Kernel.get_env(wide, mut out, n.to_u32()).to_u64(), n)
+    }
+    out.truncate(n)
+    .Some(out)
+}
+pub fn files_env_text(name: str) -> Option<str> needs { guest.Sys } {
+    let .Some(v) = files_env(name) else { return .None }
+    .Some(guest.narrow(v))
+}
+
+/// `dir\name`, without its end.
+pub fn files_join(dir: [u16], name: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(dir.len() + name.len() + 16)
+    for u in dir { out.push(u) }
+    let n = dir.len()
+    let drive = n == 2 && dir[1] == ':'
+    if n != 0 && dir[n - 1] != '\\' && dir[n - 1] != '/' && !drive { out.push('\\') }
+    for u in std.utf16.utf8_to_utf16(name) { out.push(u) }
+    out
+}
+
+/// The same with its end, for Windows.
+pub fn files_z(path: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(path.len() + 1)
+    for u in path { out.push(u) }
+    out.push(0)
+    out
+}
+
+/// A copy that lives as long as the program.
+pub fn files_keep(path: [u16]) -> u64 needs { guest.Sys } {
+    let at = guest.Kernel.calloc(path.len() + 1, 2)
+    files_put(at, path)
+    at
+}
+/// Writes the path and its end. Returns where it stops.
+pub fn files_put(at: u64, path: [u16]) -> u64 needs { std.Unsafe } {
+    let to = at
+    for u in path { guest.w16(to, u); to += 2 }
+    guest.w16(to, 0)
+    to + 2
+}
+/// The UTF-16 text at an address.
+pub fn files_at(path: u64) -> Vec<u16> needs { std.Unsafe } {
+    let out: Vec<u16> = []
+    let at = path
+    while guest.r16(at) != 0 { out.push(guest.r16(at)); at += 2 }
+    out
+}
+
+pub fn files_is_dir(path: [u16]) -> bool needs { FilesSys } {
+    let a = FilesWin.attributes(files_z(path))
+    a != 0xffff_ffff && a & 0x10 != 0
+}
+
+/// Makes a folder and those above it. False if it is not there afterwards.
+pub fn files_make_dirs(path: [u16]) -> bool needs { FilesSys } {
+    if path.len() == 0 { return false }
+    if FilesWin.make_dir(files_z(path), 0) != 0 || files_is_dir(path) { return true }
+    if guest.Kernel.last_error() != 3 { return false }
+    let n = path.len()
+    while n != 0 && (path[n - 1] == '\\' || path[n - 1] == '/') { n -= 1 }
+    while n != 0 && path[n - 1] != '\\' && path[n - 1] != '/' { n -= 1 }
+    if n < 2 || !files_make_dirs(path[0..n - 1]) { return false }
+    FilesWin.make_dir(files_z(path), 0) != 0 || files_is_dir(path)
+}
+
+/// Writes all `n` bytes.
+pub fn files_write(file: u64, at: u64, n: u64) -> bool needs { FilesSys } {
+    let from = at
+    let left = n
+    while left != 0 {
+        let done: u32 = 0
+        if FilesWin.write(file, from, std.num.min(left, 0x4000_0000).to_u32(), mut done, 0) == 0 || done == 0 { return false }
+        from += done.to_u64()
+        left -= done.to_u64()
+    }
+    true
+}
+
+/// Reads up to `n` bytes. Returns how many, or nothing after an error.
+pub fn files_read(file: u64, at: u64, n: u64) -> Option<u64> needs { FilesSys } {
+    let to: u64 = 0
+    while to < n {
+        let done: u32 = 0
+        if FilesWin.read(file, at + to, std.num.min(n - to, 0x4000_0000).to_u32(), mut done, 0) == 0 { return .None }
+        if done == 0 { break }
+        to += done.to_u64()
+    }
+    .Some(to)
+}
+
+/// The C library's text for an error of Windows, as the original's log has it.
+pub fn files_error(e: u32) -> str needs { FilesSys } {
+    let c: i32 = match e {
+        2 | 3 | 15 | 53 | 67 | 123 | 161 | 206 => 2
+        4 => 24
+        6 => 9
+        8 | 14 | 1455 => 12
+        5 | 19 | 32 | 33 | 65 | 108 => 13
+        80 | 183 => 17
+        112 => 28
+        _ => 22
+    }
+    guest.text(FilesWin.error_text(c))
+}
+
+// The user's folders.
+
+pub const USER_CACHE: u64 = 14
+const FILES_FOLDERS: [str; 19] = ["", "log", "screenshots", "shader", "temp", "data", "sys_modules", "download", "captures", "cheats",
+    "patches", "game_data", "custom_trophy", "custom_configs", "cache", "fonts", "trophy", "home", "custom_modules"]
+const FILES_TROPHY: u64 = 12
+const FILES_NOTICE: str = "++++++++++++++++++++++++++++++++\r\n+ Custom Trophy Images / Sound +\r\n++++++++++++++++++++++++++++++++\r\n\r\nYou can add custom images to the trophies.\r\n*We recommend a square resolution image, for example 200x200, 500x500, the same size as the height and width.\r\nIn this folder ('user\\custom_trophy'), add the files with the following names:\r\n\r\nbronze.png\r\nsilver.png\r\ngold.png\r\nplatinum.png\r\n\r\nYou can add a custom sound for trophy notifications.\r\n*By default, no audio is played unless it is in this folder and you are using the QT version.\r\nIn this folder ('user\\custom_trophy'), add the files with the following names:\r\n\r\ntrophy.mp3"
+
+/// Finds and makes the folders: below BB_GPU_USER_DIR, else "user" where the program runs. Before anything else
+/// here, and before bbgpu.cpp sets that variable itself. The original did it when its DLL was loaded.
+pub fn files_open() needs { FilesSys } {
+    if guest.r64(FILES_USER) != 0 { return }
+    guest.w32(FILES_SLEEPER, guest.Kernel.tls_new() + 1)
+    let root = files_env("BB_GPU_USER_DIR") ?? []
+    if root.len() == 0 {
+        let here: Vec<u16> = [0u16 for _ in 0..32_768]
+        let n = FilesWin.current_dir(32_768, mut here).to_u64()
+        root = files_join(here[0..n], "user")
+    }
+    if !files_is_dir(root) { let _ = files_make_dirs(root) }
+    for i in 0..FILES_FOLDERS.len() {
+        let path = if i == 0 { files_join(root, "") } else { files_join(root, FILES_FOLDERS[i]) }
+        if i == 0 { path.truncate(root.len()) }
+        if FilesWin.make_dir(files_z(path), 0) == 0 && !files_is_dir(path) {
+            guest.halt("cannot make the folder ${guest.narrow(path)}: ${files_error(guest.Kernel.last_error())}")
+        }
+        guest.w64(FILES_USER + i * 8, files_keep(path))
+    }
+    let file = FilesWin.create(files_z(files_join(files_at(files_user(FILES_TROPHY)), "Notice.txt")), 0x4000_0000, 3, 0, 2, 0x80, 0)
+    if file != std.u64.MAX {
+        let text = std.bytes.of_str(FILES_NOTICE)
+        let done: u32 = 0
+        let _ = guest.Kernel.write_file(file, text, text.len().to_u32(), mut done, 0)
+        let _ = guest.Kernel.close(file)
+    }
+}
+
+/// The address of a folder's path, 0 when there is no such.
+pub fn files_user(which: u64) -> u64 needs { std.Unsafe } { if which < FILES_FOLDERS.len() { guest.r64(FILES_USER + which * 8) } else { 0 } }
+
+// The log, as shim/common/logging/log.cpp writes it.
+
+pub const LOG_INFO: u64 = 2
+pub const LOG_WARNING: u64 = 3
+pub const LOG_ERROR: u64 = 4
+const FILES_LEVELS: [str; 6] = ["trace", "debug", "info", "warning", "error", "critical"]
+const FILES_LEVEL_NAMES: [str; 6] = ["Trace", "Debug", "Info", "Warning", "Error", "Critical"]
+
+/// Whether the log takes lines of this level: BB_GPU_LOG, else warnings and worse.
+pub fn files_logs(level: u64) -> bool needs { guest.Sys } {
+    if guest.r64(FILES_LOG_LEVEL) == 0 {
+        let least = LOG_WARNING
+        if files_env_text("BB_GPU_LOG") is .Some(v) { for i in 0..FILES_LEVELS.len() { if v == FILES_LEVELS[i] { least = i } } }
+        guest.w64(FILES_LOG_LEVEL, least + 1)
+    }
+    level + 1 >= guest.r64(FILES_LOG_LEVEL)
+}
+
+/// A line of the log. `place` is the original's, "file.cpp:12 Function".
+pub fn files_log(class: str, level: u64, place: str, message: str) needs { guest.Sys } {
+    if !files_logs(level) { return }
+    let line = std.bytes.of_str("GPU [$class] <${FILES_LEVEL_NAMES[level]}> $place: $message\r\n")
+    let done: u32 = 0
+    let _ = guest.Kernel.write_file(guest.Kernel.std_handle(0xffff_fff4), line, line.len().to_u32(), mut done, 0)
+}
+
+/// What the original says when a file does not open.
+pub fn files_log_open(path: [u16], why: str) needs { guest.Sys } {
+    files_log("Common.Filesystem", LOG_ERROR, "io_file.cpp:202 Open", "Failed to open the file at path=${guest.narrow(path)}, error_message=$why")
+}
+
+// Streams of the C library for the C++ that dumps shaders (IOFile).
+
+/// By FileAccessMode, then the same for text.
+const FILES_MODES: [str; 18] = ["", "rb", "r+b", "r+b", "ab", "a+b", "", "", "wb", "", "r", "r+", "r+", "a", "a+", "", "", "w"]
+
+/// Opens the stream; 0 when that fails. `result` gets the error's number.
+@target(os: "windows")
+@c_fn("bb_gpu_stream_open")
+pub fn stream_open_c(path: u64, mode: u32, text: u32, share: u32, result: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, FilesWin } {
+        let how = guest.wide(if mode < 9 { FILES_MODES[mode.to_u64() + if text != 0 { 9u64 } else { 0u64 }] } else { "" })
+        guest.wi32(FilesWin.error_at(), 0)
+        let file: u64 = 0
+        let error: i32 = 0
+        if share == 0 { error = FilesWin.stream_open_secure(mut file, path, how) } else {
+            file = FilesWin.stream_open(path, how, match share { 1 => 0x20, 2 => 0x30, 3 => 0x40, _ => 0x10 })
+            error = guest.ri32(FilesWin.error_at())
+        }
+        if file == 0 { files_log_open(files_at(path), guest.text(FilesWin.error_text(error))) }
+        guest.wi32(result, error)
+        file
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_stream_close")
+pub fn stream_close_c(file: u64, path: u64) {
+    provide { std.Unsafe } { provide { guest.Os, FilesWin } {
+        guest.wi32(FilesWin.error_at(), 0)
+        if FilesWin.stream_close(file) == 0 { return }
+        let why = guest.text(FilesWin.error_text(guest.ri32(FilesWin.error_at())))
+        files_log("Common.Filesystem", LOG_ERROR, "io_file.cpp:220 Close", "Failed to close the file at path=${guest.narrow(files_at(path))}, ec_message=$why")
+    } }
+}
+
+/// The size of the file, with what the stream still holds back.
+@target(os: "windows")
+@c_fn("bb_gpu_stream_size")
+pub fn stream_size_c(file: u64, path: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, FilesWin } {
+        let _ = FilesWin.stream_flush(file)
+        let a: [u32; 9] = [0u32; 9]
+        if FilesWin.attributes_ex(path, 0, mut a[0..9]) != 0 { return a[7].to_u64() << 32 | a[8].to_u64() }
+        let why = files_error(guest.Kernel.last_error())
+        files_log("Common.Filesystem", LOG_ERROR, "io_file.cpp:373 GetSize", "Failed to retrieve the file size of path=${guest.narrow(files_at(path))}, ec_message=$why")
+        0
+    } }
+}
+
+/// Letters of ASCII to small ones, in place.
+@target(os: "windows")
+@c_fn("bb_gpu_text_lower")
+pub fn text_lower_c(at: u64, n: u64) {
+    provide { std.Unsafe } {
+        for i in 0..n {
+            let c = guest.r8(at + i)
+            if c >= 'A' && c <= 'Z' { guest.w8(at + i, c + 32) }
+        }
+    }
+}
+
+// Threads and time.
+
+/// C++'s steady clock: nanoseconds of the performance counter.
+pub fn clock_ns() -> u64 needs { guest.Sys } {
+    let f = guest.r64(FILES_FREQUENCY)
+    if f == 0 {
+        let _ = guest.Kernel.frequency(mut f)
+        guest.w64(FILES_FREQUENCY, f)
+    }
+    let t: u64 = 0
+    let _ = guest.Kernel.counter(mut t)
+    if f == 10_000_000 { t * 100 } else { t / f * 1_000_000_000 + t % f * 1_000_000_000 / f }
+}
+
+/// The name debuggers show.
+pub fn thread_name(name: str) needs { FilesSys } { let _ = FilesWin.name_thread(FilesWin.this_thread(), guest.wide(name)) }
+
+@target(os: "windows")
+@c_fn("bb_gpu_thread_name")
+pub fn thread_name_c(name: u64) { provide { std.Unsafe } { provide { guest.Os, FilesWin } { thread_name(guest.text(name)) } } }
+
+/// By ThreadPriority: low, normal, high, very high, critical.
+@target(os: "windows")
+@c_fn("bb_gpu_thread_priority")
+pub fn thread_priority_c(priority: u32) {
+    provide { std.Unsafe } { provide { guest.Os, FilesWin } {
+        let _ = FilesWin.thread_priority(FilesWin.this_thread(), match priority { 0 => -1, 2 => 1, 3 => 2, 4 => 15, _ => 0 })
+    } }
+}
+
+/// Sleeps `ns`, as Windows' ordinary timer does it.
+pub fn sleep_ns(ns: i64) needs { FilesSys } {
+    let timer = FilesWin.timer(0, 1, 0)
+    // Units of 100 ns; a time from now on is negative.
+    let _ = FilesWin.timer_set(timer, [0 - ns / 100], 0, 0, 0, 0)
+    let _ = guest.Kernel.wait(timer, 0xffff_ffff)
+    let _ = guest.Kernel.close(timer)
+}
+
+// A thread's part of `sleep_until`: how late its timer woke at worst lately, in microseconds, and the timer.
+const SLEEPER_LATE: u64 = 0
+const SLEEPER_TIMER: u64 = 8
+
+priv fn sleeper() -> u64 needs { FilesSys } {
+    let slot = guest.Kernel.tls_get(guest.r32(FILES_SLEEPER) - 1)
+    if slot != 0 { return slot }
+    let at = guest.Kernel.calloc(1, 16)
+    std.ffi.MutPtr.from_raw<f64>(at + SLEEPER_LATE).write(400.0)
+    // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS; none before Windows 10 1803.
+    guest.w64(at + SLEEPER_TIMER, FilesWin.timer_ex(0, 0, 2, 0x1f_0003))
+    let _ = guest.Kernel.tls_set(guest.r32(FILES_SLEEPER) - 1, at)
+    at
+}
+
+/// Returns at `deadline` of `clock_ns`, within microseconds: sleeps until shortly before it, then spins. How long
+/// follows how late the timer wakes on this PC: the slowest recent time, fading by 0.5% a wait, plus 100 us, between
+/// 300 us and 1 ms. More than 2 ms late is a thread that did not get a processor, which spinning does not help.
+pub fn sleep_until(deadline: i64) needs { FilesSys } {
+    let mine = sleeper()
+    let late = std.ffi.MutPtr.from_raw<f64>(mine + SLEEPER_LATE)
+    let slowest = late.read()
+    let margin = std.f64.clamp(slowest + 100.0, 300.0, 1000.0).to_i64() * 1000
+    let now = clock_ns().to_i64()
+    if deadline - now > margin {
+        let timer = guest.r64(mine + SLEEPER_TIMER)
+        if timer != 0 && FilesWin.timer_set(timer, [0 - (deadline - margin - now) / 100], 0, 0, 0, 0) != 0 {
+            let _ = guest.Kernel.wait(timer, 0xffff_ffff)
+            let us = (clock_ns().to_i64() - (deadline - margin)).to_f64() / 1000.0
+            late.write(if us < 2000.0 { std.f64.max(us, slowest * 0.995) } else { slowest * 0.995 })
+        } else if deadline - 2_000_000 > now {
+            guest.Kernel.sleep(((deadline - 2_000_000 - now) / 1_000_000).to_u32())
+        }
+    }
+    while clock_ns().to_i64() < deadline { guest.pause() }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_sleep_until")
+pub fn sleep_until_c(deadline: i64) { provide { std.Unsafe } { provide { guest.Os, FilesWin } { sleep_until(deadline) } } }
+
+// Common::AccurateTimer: paces a loop. The interval wanted, what is still to be waited, and when this turn started.
+pub const TIMER_INTERVAL: u64 = 0
+pub const TIMER_WAIT: u64 = 8
+pub const TIMER_START: u64 = 16
+
+pub fn timer_start(at: u64) needs { FilesSys } {
+    let before = clock_ns().to_i64()
+    let wait = guest.ri64(at + TIMER_WAIT)
+    if wait > 0 { sleep_ns(wait) }
+    let now = clock_ns().to_i64()
+    guest.wi64(at + TIMER_START, now)
+    guest.wi64(at + TIMER_WAIT, wait - (now - before))
+}
+pub fn timer_end(at: u64) needs { guest.Sys } {
+    guest.wi64(at + TIMER_WAIT, guest.ri64(at + TIMER_WAIT) + guest.ri64(at + TIMER_INTERVAL) - (clock_ns().to_i64() - guest.ri64(at + TIMER_START)))
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_timer_start")
+pub fn timer_start_c(at: u64) { provide { std.Unsafe } { provide { guest.Os, FilesWin } { timer_start(at) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_timer_end")
+pub fn timer_end_c(at: u64) { provide { std.Unsafe } { provide { guest.Os } { timer_end(at) } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_user_path")
+pub fn user_path_c(which: u64) -> u64 { provide { std.Unsafe } { files_user(which) } }
+
+@target(os: "windows")
+pub shareable extern service FilesFns {
+    @c_symbol("bb_gpu_stream_open") fn stream_open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_stream_close") fn stream_close() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_stream_size") fn stream_size() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_text_lower") fn text_lower() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_thread_name") fn thread_name() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_thread_priority") fn thread_priority() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_sleep_until") fn sleep_until() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_timer_start") fn timer_start() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_timer_end") fn timer_end() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_user_path") fn user_path() -> std.ffi.CFn<u64>;
+}
+pub bundle FilesOwn = { FilesWin, FilesFns }
+
+/// Also makes the user's folders, which C++ may ask for as soon as it has these.
+pub fn files_ports() -> Vec<guest.Port> needs { FilesOwn, guest.Sys } {
+    files_open()
+    [
+        guest.Port { name: "gpu_stream_open", at: FilesFns.stream_open().raw() }
+        guest.Port { name: "gpu_stream_close", at: FilesFns.stream_close().raw() }
+        guest.Port { name: "gpu_stream_size", at: FilesFns.stream_size().raw() }
+        guest.Port { name: "gpu_text_lower", at: FilesFns.text_lower().raw() }
+        guest.Port { name: "gpu_thread_name", at: FilesFns.thread_name().raw() }
+        guest.Port { name: "gpu_thread_priority", at: FilesFns.thread_priority().raw() }
+        guest.Port { name: "gpu_sleep_until", at: FilesFns.sleep_until().raw() }
+        guest.Port { name: "gpu_timer_start", at: FilesFns.timer_start().raw() }
+        guest.Port { name: "gpu_timer_end", at: FilesFns.timer_end().raw() }
+        guest.Port { name: "gpu_user_path", at: FilesFns.user_path().raw() }
+    ]
+}
