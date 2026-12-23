@@ -1,6 +1,7 @@
 // Not AMD's: a made-up amd_fidelityfx_framegeneration_dx12.dll for gpu_tests/frame_gen.sh. It writes down every call
 // with all it is given and the commands of the lists it gets, and its "generated" frame is a copy of the one it was
 // given: what comes back to Vulkan shows that sharing works. $FAKE_FFX: what goes wrong (see `is`).
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -118,11 +119,17 @@ FAKE ffxReturnCode_t ffxDestroyContext(ffxContext *context, const ffxAllocationC
         if (SUCCEEDED(r.buffer->Map(0, nullptr, &data))) {
             uint64_t h = 1;
             bool flat = true;
+            double sums[2]{}; // of the motion, by place: the GPU does not round it the same way every time
             for (UINT y = 0; y < r.rows; ++y) {
                 const auto *at = static_cast<const uint8_t *>(data) + y * r.place.Footprint.RowPitch;
                 for (UINT64 x = 0; x < r.row; ++x) { h = (h ^ at[x]) * 0x100000001b3ull; if (x >= 8 && at[x] != at[x - 8]) flat = false; }
+                for (UINT64 x = 0; r.what == "motion" && x < r.row / 2; ++x) {
+                    const uint16_t v = reinterpret_cast<const uint16_t *>(at)[x];
+                    sums[x & 1] += std::ldexp((v & 1023) + (v >> 10 & 31 ? 1024 : 0), (v >> 10 & 31 ? v >> 10 & 31 : 1) - 25) * (v >> 15 ? -1 : 1) * (1 + 0.001 * double(x) + 0.003 * y);
+                }
             }
-            std::printf("  %s hash %016llx%s\n", r.what.c_str(), (unsigned long long)h, flat ? ", FLAT" : "");
+            if (r.what == "motion") std::printf("  motion sums %.4g %.4g%s\n", sums[0], sums[1], flat ? ", FLAT" : "");
+            else std::printf("  %s hash %016llx%s\n", r.what.c_str(), (unsigned long long)h, flat ? ", FLAT" : "");
             r.buffer->Unmap(0, nullptr);
         }
         r.buffer->Release();

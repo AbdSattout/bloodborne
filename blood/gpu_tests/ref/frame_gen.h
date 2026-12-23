@@ -1,5 +1,6 @@
 // Frame generation and DLSS for gpu_tests/frame_gen.blood: the last part of upscaler.cpp, whose small game, hooks and
 // traces it uses. Each case runs once with the original and once with Blood's, each with a scheduler of its own.
+#include <d3d12.h>
 #include <winternl.h>
 #include "ffx_vk_fsr3_3_1_5_bridge.h"
 #include "../../../gpu/fg401_dx12/fg401_support.h"
@@ -40,8 +41,9 @@ PFN_vkVoidFunction VKAPI_CALL DriverGet(VkInstance i, const char *name) {
     if (!std::strcmp(name, "vkCreateDevice")) { driver_instance = i; return PFN_vkVoidFunction(&OnDevice); }
     return driver_get(i, name);
 }
+decltype(&GetProcAddress) find; // the real one: this DLL's own import is OnProc then
 FARPROC WINAPI OnProc(HMODULE m, const char *name) {
-    const auto at = GetProcAddress(m, name);
+    const auto at = find(m, name);
     if (u64(name) < 0x10000 || std::strcmp(name, "vkGetInstanceProcAddr")) return at;
     driver_get = PFN_vkGetInstanceProcAddr(at);
     return FARPROC(&DriverGet);
@@ -330,6 +332,26 @@ void NoteProblems() {
 constexpr u64 SomePixels = 1920 * 1080 / 500;
 std::map<std::string, std::vector<u32>> between; // the first side's
 u64 most_pixels;
+// The motion is made by C++ on both sides, and the GPU does not round it the same way every time (upscaler.blood).
+bool SameMotion(const u32 *a, const u32 *b, u64 n) {
+    // Halves: in the order of their values some apart, or next to nothing.
+    const auto order = [](u32 h) { return h & 0x8000 ? -int(h & 0x7fff) : int(h); };
+    const auto pixels = [](u32 h) { const u32 e = h >> 10 & 31; return std::ldexp(float((h & 1023) + (e ? 1024 : 0)), int(e ? e : 1) - 25) * (h & 0x8000 ? -1 : 1); };
+    for (u64 i = 0; i < n; ++i)
+        for (const u32 by : {0, 16}) {
+            const u32 x = a[i] >> by & 0xffff, y = b[i] >> by & 0xffff;
+            if (std::abs(order(x) - order(y)) > 4 && std::abs(pixels(x) - pixels(y)) > 0.01f) return false;
+        }
+    return true;
+}
+void Near(World &w, const std::string &name, u32 width, u32 height) {
+    const auto *data = reinterpret_cast<const u32 *>(w.buffer->mapped_data.data());
+    const u64 n = u64(width) * height, at = trace->values.size() - 2;
+    if (trace == &traces[0]) { between[where + name].assign(data, data + n); return; }
+    const auto &first = between[where + name];
+    if (first.size() != n || at >= traces[0].values.size()) return;
+    if (SameMotion(data, first.data(), n)) trace->values[at].second = traces[0].values[at].second;
+}
 void Between(World &w, const std::string &name, vk::Image image, u32 width, u32 height, bool history) {
     Shot(w, name.c_str(), image, width, height, 4, vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eGeneral);
     if (!history) return;
@@ -423,6 +445,7 @@ void GenFrame(World &w, Maker &m, Pictures &full, Pictures &small, vk::ImageView
         if (kind != 'm' && inner[Maker::Depth]) {
             Shot(w, "depth", vk::Image(VkImage(inner[Maker::Depth])), u32(inner[Maker::Width]), u32(inner[Maker::Height]), 4, color, general);
             Shot(w, "motion", vk::Image(VkImage(inner[Maker::Motion])), u32(inner[Maker::Width]), u32(inner[Maker::Height]), 4, color, general);
+            Near(w, "motion", u32(inner[Maker::Width]), u32(inner[Maker::Height]));
         }
         // The picture before the UI is not made to be read back: what comes of it, is.
     }
@@ -558,6 +581,7 @@ REF void ref_fg_open(u64 *out, u64 (*blood)(u32, const u64 *), u64 *settings, u6
     fg_blood = blood;
     HMODULE self;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&ref_fg_open), &self);
+    find = reinterpret_cast<decltype(find)>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetProcAddress"));
     if (Set("BB_TEST_ML")) Import(self, "GetProcAddress", reinterpret_cast<void *>(&OnProc));
     const auto program = GetModuleHandleW(nullptr);
 #define THEIRS(name, f) Import(program, "ffxVkFsr3_3_1_6FrameGenerationContext" name, reinterpret_cast<void *>(&f))
@@ -578,6 +602,10 @@ REF void ref_fg_open(u64 *out, u64 (*blood)(u32, const u64 *), u64 *settings, u6
         instance->native_fsr411_async = true;
         instance->fg401_interop = true;
         instance->present_queue = instance->GetDevice().getQueue(instance->GetGraphicsQueueFamilyIndex(), 1);
+        // One device of DirectX 12 stays: each look at the PC makes one and lets it go, and NVIDIA's driver, unloaded and
+        // loaded that often, now and then dies in a thread of its own.
+        static ID3D12Device *stays;
+        if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&stays)))) std::printf("  no device of DirectX 12\n");
     }
     out[0] = u64(&FgInstanceProc);
     out[5] = gen_cases.size();
@@ -667,6 +695,9 @@ REF const char *ref_fg_name(u64 n) {
 
 REF void ref_fg_run(u64 n, u64 blood, u64 slot) {
     const GenCase &c = gen_cases[n];
+    // The made-up FidelityFX sees the commands of DirectX's lists only after its first call: that one does not count.
+    static bool seen[2];
+    if (const bool second = std::strstr(c.name, "4.0.2"); c.needs == 2 && !std::exchange(seen[second], true)) ref_fg_run(n, 0, slot);
     traces[slot] = {};
     {
         std::scoped_lock lock{log_mutex};
@@ -728,7 +759,8 @@ REF u64 ref_fg_files(u64 *count) {
         for (const auto &e : std::filesystem::directory_iterator{one}) {
             ++*count;
             const auto a = read(e.path()), b = read(std::filesystem::path{other} / e.path().filename());
-            if (a != b || a.empty()) { ++bad; std::printf("  %s differs\n", e.path().string().c_str()); }
+            const bool motion = e.path().filename().string().find("motion") != std::string::npos;
+            if (a.empty() || a.size() != b.size() || (a != b && !(motion && SameMotion(reinterpret_cast<const u32 *>(a.data()), reinterpret_cast<const u32 *>(b.data()), a.size() / 4)))) { ++bad; std::printf("  %s differs\n", e.path().string().c_str()); }
         }
     for (const char *d : {"fg_test_cpp", "fg_test_blood", "fg_test_dump", "up_test_cpp", "up_test_blood", "up_test_log"}) std::filesystem::remove_all(d);
     std::fflush(stdout);

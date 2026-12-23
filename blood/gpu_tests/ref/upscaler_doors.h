@@ -134,6 +134,9 @@ inline const u64 *All() {
     at = doors + 40;
     for (u64 door : {u64(&DlssGet), u64(&DlssAvailable), u64(&DlssProblem), u64(&DlssQuality), u64(&DlssHas), u64(&DlssCreate), u64(&DlssEvaluate),
              u64(&DlssRelease), u64(&GenWanted), u64(&GenBegin), u64(&GenEnd), u64(&GenHudless)}) *at++ = door;
+    // Blood's own but with BB_TEST_DLSS=c++. The frame generator in upscaler.cpp's world is C++'s.
+    static const bool original_dlss = [] { const char *v = std::getenv("BB_TEST_DLSS"); return v && !std::strcmp(v, "c++"); }();
+    if (!original_dlss) std::fill_n(doors + 40, 8, 0);
     return doors;
 }
 } // namespace UpscalerDoors
