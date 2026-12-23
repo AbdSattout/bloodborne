@@ -1,0 +1,123 @@
+/// Stages for what the graphics card does differently (ring_access_elimination.cpp, lower_fp64_to_fp32.cpp,
+/// lower_user_clip_planes.cpp, lower_hardware_intrinsics.cpp).
+namespace shader
+
+/// Outputs a vertex stage writes to memory for the next one become attributes, and what a geometry shader reads
+/// and writes there.
+pub fn pass_ring(mut u: Unit) fails { Missing } {
+    match u.info.hw_stage {
+        hw.Local => {
+            for k in 0..u.ir.order.len() {
+                let i = u.ir.blocks[u.ir.order[k]].first
+                while i != NIL {
+                    let o = u.ir.insts[i].op
+                    if o == op.WriteSharedU32 || o == op.WriteSharedU64 { ring_to_param(mut u.ir, i)? }
+                    i = u.ir.insts[i].next
+                }
+            }
+        }
+        hw.Export => {
+            for k in 0..u.ir.order.len() {
+                let i = u.ir.blocks[u.ir.order[k]].first
+                while i != NIL {
+                    if u.ir.insts[i].op == op.StoreBufferU32 { ring_to_attribute(mut u.ir, i) }
+                    i = u.ir.insts[i].next
+                }
+            }
+        }
+        hw.Geometry => { fail Missing { what: "pass: ring of a geometry shader" } }
+        _ => {}
+    }
+}
+priv fn ring_to_param(mut ir: Ir, i: u32) fails { Missing } {
+    if !ir.arg(i, 0).is_imm() { fail Missing { what: "ring: an unknown offset" } }
+    let offset = ir.arg(i, 0).u()
+    let pair = ir.insts[i].op == op.WriteSharedU64
+    ir.at_inst(i)
+    let data = if pair { ir.emit(op.UnpackUint2x32, [ir.arg(i, 1)]) } else { ir.arg(i, 1) }
+    for n in 0..if pair { 2u32 } else { 1u32 } {
+        let part = if pair { ir.extract(data, n) } else { data }
+        let v = ir.u_to_f(part)
+        ir.set_attribute(attr.Param0 + (offset / 16).to_u64(), v, offset / 4 % 4)
+        offset += 4
+    }
+    ir.invalidate(i)
+}
+priv fn ring_to_attribute(mut ir: Ir, i: u32) {
+    let flags = ir.insts[i].flags
+    if flag(flags, BUF_SYSTEM_COHERENT) == 0 || flag(flags, BUF_GLOBALLY_COHERENT) == 0 { return () }
+    let offset = flag(flags, BUF_OFFSET)
+    ir.at_inst(i)
+    let data = ir.u_to_f(ir.arg(i, 2))
+    ir.clear_args(i)
+    ir.set_op(i, op.SetAttribute)
+    ir.set_arg(i, 0, val_attr(if offset < 16 { attr.Position0 } else { attr.Param0 + (offset / 16 - 1).to_u64() }))
+    ir.set_arg(i, 1, data)
+    ir.set_arg(i, 2, imm(offset / 4 % 4))
+}
+
+/// Only for a card without 64-bit floats.
+pub fn pass_fp64(mut u: Unit) fails { Missing } {
+    if u.ir.uses_any(op.PackDouble2x32, op.PackDouble2x32) || u.ir.uses_any(op.UnpackDouble2x32, op.UnpackDouble2x32) { fail Missing { what: "pass: fp64" } }
+}
+
+/// The game's own clip planes as clip distances.
+pub fn pass_clip_planes(mut u: Unit) fails { Missing } {
+    if u.info.hw_stage != hw.Vertex { return () }
+    let binding = u.info.buffers.len().to_u32()
+    u.info.buffers.push(BufferResource { used_types: ty.F32, buffer_type: buffer_type.ClipPlanes })
+    if u.runtime.vs.user_clip_plane_mask != 0 { fail Missing { what: "pass: clip_planes (buffer $binding)" } }
+}
+
+/// What reads a special register part by part, and classes of floats.
+pub fn pass_intrinsics(mut u: Unit) fails { Missing } {
+    for k in 0..u.ir.order.len() {
+        let i = u.ir.blocks[u.ir.order[k]].first
+        while i != NIL {
+            match u.ir.insts[i].op {
+                op.FPCmpClass32 => { intrinsic_class(mut u.ir, i)? }
+                op.BitFieldUExtract => { intrinsic_ancillary(mut u.ir, i)? }
+                op.MaskedBitCount32 => {
+                    u.ir.at_inst(i)
+                    let mask = u.ir.get_attribute_u(attr.SubgroupLtMask, bit(u.ir.arg(i, 2).b()))
+                    let both = u.ir.band(u.ir.arg(i, 0), mask)
+                    let count = u.ir.bit_count(both)
+                    let sum = u.ir.iadd(count, u.ir.arg(i, 1))
+                    u.ir.replace_uses(i, sum)
+                }
+                _ => {}
+            }
+            i = u.ir.insts[i].next
+        }
+    }
+}
+priv fn intrinsic_class(mut ir: Ir, i: u32) fails { Missing } {
+    let mask = ir.arg(i, 1).u()
+    if !ir.arg(i, 1).is_imm() { fail Missing { what: "intrinsics: a class not known" } }
+    if mask & float_class.NaN == float_class.NaN { ir.set_op(i, op.FPIsNan32) }
+    else if mask & float_class.Infinity == float_class.Infinity { ir.set_op(i, op.FPIsInf32) }
+    else if mask & float_class.Finite == float_class.Finite {
+        let v = ir.arg(i, 0)
+        ir.at_inst(i)
+        let nan = ir.fis_nan(v)
+        let inf = ir.fis_inf(v)
+        let either = ir.or(nan, inf)
+        let neither = ir.not(either)
+        ir.replace_uses(i, neither)
+    } else { fail Missing { what: "intrinsics: this class" } }
+}
+priv fn intrinsic_ancillary(mut ir: Ir, i: u32) fails { Missing } {
+    let from = ir.arg(i, 0).inst()
+    if from == NIL || !ir.arg(i, 1).is_imm() || !ir.arg(i, 2).is_imm() { return () }
+    if ir.insts[from].op != op.GetAttributeU32 || ir.arg(from, 0).bits != attr.PackedAncillary { return () }
+    let offset = ir.arg(i, 1).u()
+    let count = ir.arg(i, 2).u()
+    let (a, start, all) = if offset >= 8 && offset + count <= 12 { (attr.SampleIndex, 8u32, 4u32) }
+        else if offset >= 16 && offset + count <= 27 { (attr.RenderTargetIndex, 16u32, 11u32) }
+        else { fail Missing { what: "intrinsics: this part of the ancillary register" } }
+    ir.at_inst(i)
+    let v = ir.get_attribute_u(a, 0)
+    let part = if offset == start && count == all { v } else { ir.bit_extract(v, imm(offset - start), imm(count), false) }
+    ir.replace_uses(i, part)
+    ir.replace_uses(from, imm(0))
+}

@@ -1,0 +1,326 @@
+/// Discord status against a pipe server of the test's own. The real Discord may run on this PC and must not hear
+/// of it: both sides' CreateFile is replaced in their import tables, so that Discord's pipe names become
+/// the test's. Sleep and the tick count run 40 times faster for the same price.
+namespace tests
+
+@target(os: "windows")
+pub shareable extern service PipeServer {
+    fn create(@ptr name: [u16], access: u32, mode: u32, instances: u32, out_room: u32, in_room: u32, ms: u32, sec: u64) -> u64 = "CreateNamedPipeW";
+    fn connect(pipe: u64, overlapped: u64) -> i32 = "ConnectNamedPipe";
+    fn module(name: u64) -> u64 = "GetModuleHandleW";
+    @indirect fn open(fp: u64, path: u64, access: u32, share: u32, sec: u64, how: u32, flags: u32, template: u64) -> u64;
+    @indirect fn sleep(fp: u64, ms: u32);
+    @indirect fn tick(fp: u64) -> u64;
+}
+
+/// Where the hooks find the functions they replaced: { CreateFile, Sleep, GetTickCount64 }.
+const HOOKED: u64 = guest.V_MISC + 0xff00
+const PIPE_A: u64 = HOOKED + 24
+const PIPE_W: u64 = HOOKED + 32
+
+@target(os: "windows")
+@c_fn("bb_test_create_file_a")
+pub fn hook_create_file_a(path: u64, access: u32, share: u32, sec: u64, how: u32, flags: u32, template: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, PipeServer } {
+        let to = path
+        let name = guest.text(path)
+        if name.contains("discord-ipc-") {
+            to = guest.r64(PIPE_A)
+            guest.w8(to + guest.Kernel.strlen(to) - 1, name.byte(name.len() - 1))
+        }
+        PipeServer.open(guest.r64(HOOKED), to, access, share, sec, how, flags, template)
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_test_create_file_w")
+pub fn hook_create_file_w(path: u64, access: u32, share: u32, sec: u64, how: u32, flags: u32, template: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, PipeServer } {
+        let to = path
+        let units: Vec<u16> = []
+        while guest.r16(path + units.len() * 2) != 0 { units.push(guest.r16(path + units.len() * 2)) }
+        if guest.narrow(units).contains("discord-ipc-") {
+            to = guest.r64(PIPE_W)
+            guest.w16(to + (TEST_PIPE.len() + 2) * 2, units[units.len() - 1])
+        }
+        PipeServer.open(guest.r64(HOOKED + 64), to, access, share, sec, how, flags, template)
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_test_sleep")
+pub fn hook_sleep(ms: u32) {
+    provide { std.Unsafe } { provide { PipeServer } { PipeServer.sleep(guest.r64(HOOKED + 8), if ms >= 1000 { ms / 40 } else { ms }) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_test_tick")
+pub fn hook_tick() -> u64 {
+    provide { std.Unsafe } { provide { PipeServer } { PipeServer.tick(guest.r64(HOOKED + 16)) * 40 } }
+}
+
+@target(os: "windows")
+pub shareable extern service HookOwn {
+    @c_symbol("bb_test_create_file_a") fn create_file_a() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_test_create_file_w") fn create_file_w() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_test_sleep") fn sleep() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_test_tick") fn tick() -> std.ffi.CFn<u64>;
+}
+
+const TEST_PIPE: str = "\\\\.\\pipe\\blood-borne-test-"
+
+/// Makes `module` call `to` for the function it imports as `name`. Returns the function's address.
+priv fn hook(module: u64, name: str, to: u64) -> u64 needs { Os, std.Unsafe } {
+    let headers = module + guest.r32(module + 0x3c).to_u64()
+    let library = module + guest.r32(headers + 24 + 112 + 8).to_u64()
+    while guest.r32(library + 12) != 0 {
+        let names = module + guest.r32(library).to_u64()
+        let slot = module + guest.r32(library + 16).to_u64()
+        while guest.r64(names) != 0 {
+            if guest.r64(names) < 0x8000_0000 && guest.text(module + guest.r64(names) + 2) == name {
+                let was = guest.r64(slot)
+                let old: u32 = 0
+                let _ = guest.Kernel.protect(slot, 8, 4, mut old)
+                guest.w64(slot, to)
+                let _ = guest.Kernel.protect(slot, 8, old, mut old)
+                return was
+            }
+            names += 8
+            slot += 8
+        }
+        library += 20
+    }
+    guest.halt("no import $name to replace: not testing, as the real Discord might be reached")
+    0
+}
+
+priv struct Server { name: str, pipe: u64, got: Vec<u8>, start: i64 }
+
+/// Opens the server's end and waits for the client, up to 10 s.
+priv fn Server.accept(mut v: Server) -> bool needs { Os, std.Unsafe } {
+    v.got.clear()
+    // Both ways, one at a time, not waiting.
+    v.pipe = PipeServer.create(guest.wide(v.name), 3, 1, 1, 0x1000, 0x1000, 0, 0)
+    if v.pipe == 0xffff_ffff_ffff_ffff { return false }
+    for _ in 0..2000 {
+        if PipeServer.connect(v.pipe, 0) != 0 || guest.Kernel.last_error() == 535 { return true }
+        guest.Kernel.sleep(5)
+    }
+    false
+}
+
+priv fn Server.drop(mut v: Server) needs { Os } { let _ = guest.Kernel.close(v.pipe) }
+
+priv fn Server.send(v: Server, bytes: [u8]) needs { Os, std.Unsafe } {
+    let done: u32 = 0
+    let _ = guest.Kernel.write_file(v.pipe, bytes, bytes.len().to_u32(), mut done, 0)
+}
+
+priv fn Server.answer(v: Server, opcode: u8, json: str) needs { Os, std.Unsafe } {
+    let frame: Vec<u8> = [opcode, 0, 0, 0, (json.len() & 255).to_u8(), (json.len() >> 8).to_u8(), 0, 0]
+    frame.append_move(std.bytes.of_str(json))
+    v.send(frame)
+}
+
+/// The client's next frame, or "none" when it sends nothing for `ms`.
+priv fn Server.frame(mut v: Server, ms: u64) -> str needs { Os, std.Unsafe } {
+    for _ in 0..ms / 5 {
+        let room: Vec<u8> = Vec.zeroed_u8(4096)
+        let n: u32 = 0
+        if runtime.TextFile.read(v.pipe, mut room, 4096, mut n, 0) != 0 { room.truncate(n.to_u64()); v.got.append_move(move room) }
+        if v.got.len() >= 8 {
+            let length = std.bytes.load_u32_le(v.got, 4).to_u64()
+            if v.got.len() == 8 + length { 
+                let text = "opcode ${std.bytes.load_u32_le(v.got, 0)} ${std.text.from_utf8_lossy(v.got.view_of()[8..8 + length])}"
+                v.got.clear()
+                return v.timeless(text)
+            }
+        }
+        guest.Kernel.sleep(5)
+    }
+    if v.got.len() == 0 { "none" } else { "half a frame" }
+}
+
+/// Takes the time out of an activity: "the first" is the time of the first activity.
+priv fn Server.timeless(mut v: Server, text: str) -> str {
+    let i = (text.find("\"start\":") catch { std.NotFound {} => { return text.clone() } }) + 8
+    let at = i
+    let start = runtime.textfile_number(std.bytes.of_str(text), mut at) ?? 0
+    if v.start == 0 { v.start = start }
+    "${text[0..i]}${if start == v.start { "the first" } else if start > v.start && start < v.start + 60 { "later" } else { "wrong" }}${text[at..text.len()]}"
+}
+
+pub fn discord(mut s: Side) needs { Os, std.Unsafe } {
+    let own = PipeServer.module(0)
+    if s.blood {
+        guest.w64(PIPE_W, guest.Kernel.calloc(128, 2))
+        let name = guest.wide("${TEST_PIPE}w-0")
+        for i in 0..name.len() { guest.w16(guest.r64(PIPE_W) + i * 2, name[i]) }
+        guest.w64(HOOKED + 64, hook(own, "CreateFileW", HookOwn.create_file_w().raw()))
+        guest.w64(HOOKED + 8, hook(own, "Sleep", HookOwn.sleep().raw()))
+        guest.w64(HOOKED + 16, hook(own, "GetTickCount64", HookOwn.tick().raw()))
+    } else {
+        guest.w64(PIPE_A, guest.cstr("${TEST_PIPE}a-0"))
+        guest.w64(HOOKED, hook(s.reference, "CreateFileA", HookOwn.create_file_a().raw()))
+        let _ = hook(s.reference, "Sleep", HookOwn.sleep().raw())
+        let _ = hook(s.reference, "GetTickCount64", HookOwn.tick().raw())
+    }
+
+    let long = ""
+    for _ in 0..12 { long.push("long \u{65e5}\u{672c} ") }
+    let names = "p 2410 Cathedral \"Ward\" \\ here\np 2400 Yharnam\np 2210\tno\np 3200 $long\nx 5 no\np x\nb 400 Father Gascoigne\nb -5 Minus\r\nb 7\n\nl Stufe\u{e4}\nb 401 \u{65e5}\u{672c}"
+    let _ = runtime.textfile_write("test-names.txt", std.bytes.of_str(names), false)
+    put_env("BB_DISCORD_NAMES", "test-names.txt")
+    put_env("BB_DISCORD_STATS", "")
+    put_env("BB_DISCORD_APP_ID", "")
+
+    let printed = capture()
+    let image = guest.Kernel.alloc(0, IMAGE_BYTES, 0x3000, 4)
+    let v = Server { name: "$TEST_PIPE${if s.blood { "w" } else { "a" }}-3", pipe: 0, got: [], start: 0 }
+    // Off, or without an application: nobody comes.
+    put_env("BB_DISCORD", "")
+    let _ = s.host("runtime_discord_start", [image])
+    put_env("BB_DISCORD_APP_ID", "1234567890123456789012345678901234567890")
+    put_env("BB_DISCORD", "0")
+    let _ = s.host("runtime_discord_start", [image])
+    guest.Kernel.sleep(200)
+    put_env("BB_DISCORD", "1")
+    let _ = s.host("runtime_discord_start", [image])
+    put_env("BB_DISCORD", "0")
+
+    // It looks for Discord before there is one, and finds it later.
+    guest.Kernel.sleep(300)
+    s.note("connects: ${v.accept()}")
+    s.note(v.frame(5000))
+    s.note("waits for the answer: ${v.frame(300)}")
+    v.answer(1, "{\"cmd\":\"DISPATCH\",\"evt\":\"READY\"}")
+    s.note(v.frame(5000))
+    s.note("nothing new: ${v.frame(500)}")
+    // The clock has whole seconds.
+    guest.Kernel.sleep(999)
+    guest.Kernel.sleep(200)
+
+    // The game: a list of 3 maps with the player in the second, a boss bar, a player.
+    let list = guest.Kernel.calloc(1, 0x40)
+    let maps = guest.Kernel.calloc(1, 0x40)
+    let entries = guest.Kernel.calloc(3, 0xa0)
+    let gauge = guest.Kernel.calloc(1, 0x2000)
+    let manager = guest.Kernel.calloc(1, 0x40)
+    let player = guest.Kernel.calloc(1, 0x400)
+    let map = entries + 0xa0 + 8
+    guest.w64(list + 0x10, maps)
+    guest.w32(list + 0x20, 1)
+    guest.w32(maps + 0x18, 3)
+    guest.w64(maps + 0x20, entries)
+    guest.w32(map, 0x1801_0000)
+    for i in 0..3 { guest.wi32(gauge + 0x165c + i * 0x14, -1) }
+    guest.w64(manager + 8, player)
+    for a in [0x40u64, 0x48, 0x58, 0x60, 0x68, 0x70] { guest.w32(player + a, 14) }
+    guest.w32(player + 0x90, 34)
+    guest.w32(player + 0x94, 12_345)
+    guest.w32(player + 0x84, 7)
+    guest.w64(image + 0x553_b130, manager)
+    guest.w64(image + 0x556_2878, gauge)
+    guest.w64(image + 0x553_b148, list)
+    s.note(v.frame(5000))
+    // Each change right after a frame, when the thread sleeps.
+    for echoes in [0u32, 999, 1000, 999_999_999] { guest.w32(player + 0x94, echoes); s.note(v.frame(5000)) }
+    guest.w32(player + 0x94, 1_000_000_000)
+    s.note("too many echoes: ${v.frame(5000)}")
+    guest.w32(player + 0x94, 5)
+    guest.w32(player + 0x40, 100)
+    s.note("attribute too high: ${v.frame(500)}")
+    guest.w32(player + 0x40, 14)
+    s.note(v.frame(5000))
+    guest.w32(player + 0x90, 35)
+    s.note("not the sum: ${v.frame(5000)}")
+    guest.w32(player + 0x90, 34)
+    s.note(v.frame(5000))
+    guest.w32(player + 0x84, 1000)
+    s.note("too much insight: ${v.frame(5000)}")
+    guest.w32(player + 0x84, 999)
+    s.note(v.frame(5000))
+    for m in [0x1802_0000u32, 0x1500_0000, 0x1d03_1122, 0x2000_0000, 0x1903_0000, 0xffff_ffff, 0x1801_0000] { guest.w32(map, m); s.note("map ${hex(m.to_u64())}: ${v.frame(5000)}") }
+    // Bosses: by name, without one, with a second bar.
+    guest.w32(gauge + 0x1658, 400)
+    guest.w32(gauge + 0x165c, 77)
+    s.note(v.frame(5000))
+    guest.w32(gauge + 0x1658, 402)
+    s.note(v.frame(5000))
+    guest.wi32(gauge + 0x1658, -5)
+    s.note(v.frame(5000))
+    guest.wi32(gauge + 0x165c, -1)
+    guest.w32(gauge + 0x1658 + 0x28, 401)
+    guest.w32(gauge + 0x165c + 0x28, 1)
+    s.note(v.frame(5000))
+    guest.wi32(gauge + 0x165c + 0x28, -1)
+    s.note(v.frame(5000))
+    // Wild pointers show the title.
+    for bad in [0u64, 0x100, 0xffff_ffff_ffff_fff0, 0x7fff_ffff_ffff_0000, 0x5a5a_5a5a_5a5a_5a5a] {
+        guest.w64(maps + 0x20, bad)
+        s.note("entries at ${hex(bad)}: ${v.frame(5000)}")
+        guest.w64(maps + 0x20, entries)
+        s.note(v.frame(5000))
+        guest.w64(manager + 8, bad)
+        s.note("player at ${hex(bad)}: ${v.frame(5000)}")
+        guest.w64(manager + 8, player)
+        s.note(v.frame(5000))
+        guest.w64(image + 0x553_b148, bad)
+        s.note("maps at ${hex(bad)}: ${v.frame(5000)}")
+        guest.w64(image + 0x553_b148, list)
+        s.note(v.frame(5000))
+    }
+    guest.w32(list + 0x20, 3)
+    s.note("no such map: ${v.frame(5000)}")
+    guest.wi32(list + 0x20, -2)
+    s.note("none either: ${v.frame(500)}")
+    guest.w32(list + 0x20, 1)
+    s.note(v.frame(5000))
+
+    // Discord talks; half a header; the rest of it.
+    for i in 0..30 { v.answer(1, "{\"n\":$i}") }
+    v.send([1, 0, 0, 0])
+    s.note("half a header: ${v.frame(400)}")
+    guest.w32(player + 0x84, 1)
+    s.note(v.frame(5000))
+    v.send([3, 0, 0, 0, 'a', 'b', 'c'])
+    guest.w32(player + 0x84, 2)
+    s.note(v.frame(5000))
+    // Discord closes: found again at once, and told everything anew.
+    v.answer(2, "{\"code\":4000,\"message\":\"Invalid Client ID\"}")
+    guest.Kernel.sleep(150)
+    s.note("after the end: ${v.frame(100)}")
+    v.drop()
+    s.note("connects: ${v.accept()}")
+    s.note(v.frame(5000))
+    v.answer(1, "{}")
+    s.note(v.frame(5000))
+    // Discord goes while there is nothing to say, in the middle of the handshake, and within a frame.
+    v.drop()
+    guest.Kernel.sleep(150)
+    s.note("connects: ${v.accept()}")
+    s.note(v.frame(5000))
+    v.drop()
+    s.note("connects: ${v.accept()}")
+    s.note(v.frame(5000))
+    v.send([1, 0, 0, 0, 200, 0, 0, 0, 'h', 'a', 'l', 'f'])
+    v.drop()
+    s.note("connects: ${v.accept()}")
+    s.note(v.frame(5000))
+    v.answer(1, "")
+    s.note(v.frame(5000))
+    if s.blood {
+        // A frame of 4 GiB: the original writes past its buffer.
+        for header in [[1u8, 0, 0, 0, 255, 255, 255, 255], [1, 0, 0, 0, 0, 0, 0, 128]] {
+            v.send(header)
+            guest.Kernel.sleep(150)
+            v.drop()
+            if !v.accept() || v.frame(5000).len() < 20 { s.note("did not come back after a bad frame") }
+            v.answer(1, "{}")
+            if v.frame(5000).len() < 20 { s.note("silent after a bad frame") }
+        }
+    }
+    v.drop()
+    guest.Kernel.sleep(200)
+    s.end_capture(printed)
+}

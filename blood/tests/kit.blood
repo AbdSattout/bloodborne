@@ -1,0 +1,81 @@
+/// What tests share: the lines a side prints, environment variables that C sees too, and a user folder.
+namespace tests
+
+@target(os: "windows")
+pub shareable extern service Crt {
+    fn open(@ptr path: [u16], flags: i32, mode: i32) -> i32 = "_wopen";
+    fn dup(file: i32) -> i32 = "_dup";
+    fn dup2(from: i32, to: i32) -> i32 = "_dup2";
+    fn close(file: i32) -> i32 = "_close";
+    fn handle(file: i32) -> u64 = "_get_osfhandle";
+    fn flush(file: u64) -> i32 = "fflush";
+    fn iob(which: u32) -> u64 = "__acrt_iob_func";
+    fn setvbuf(file: u64, buffer: u64, mode: i32, bytes: u64) -> i32 = "setvbuf";
+    /// Sets the C library's variable and Windows'. An empty value removes it.
+    fn put_env(@ptr name: [u16], @ptr value: [u16]) -> i32 = "_wputenv_s";
+    fn set_std(which: u32, handle: u64) -> i32 = "SetStdHandle";
+    fn delete(@ptr path: [u16]) -> i32 = "DeleteFileW";
+    fn make_dir(@ptr path: [u16], sec: u64) -> i32 = "CreateDirectoryW";
+    fn configure(app0: u64, user: u64) = "runtime_file_configure";
+}
+
+const PRINTED: str = "test-printed.txt"
+
+pub struct Capture { priv stdout: i32 }
+
+/// From here to `end_capture`, what both C and Blood print goes to a file.
+pub fn capture() -> Capture needs { Os, std.Unsafe } {
+    let _ = Crt.flush(0)
+    // Unbuffered as in the loader, so that C's lines and Blood's keep their order.
+    let _ = Crt.setvbuf(Crt.iob(1), 0, 4, 0)
+    let saved = Crt.dup(1)
+    let file = Crt.open(guest.wide(PRINTED), 0x8302, 0x180)
+    let _ = Crt.dup2(file, 1)
+    let _ = Crt.close(file)
+    let _ = Crt.set_std(0xffff_fff5, Crt.handle(1))
+    Capture { stdout: saved }
+}
+
+/// Notes each line that was printed.
+pub fn Side.end_capture(mut s: Side, c: Capture) needs { Os, std.Unsafe } {
+    let _ = Crt.flush(0)
+    let _ = Crt.dup2(c.stdout, 1)
+    let _ = Crt.close(c.stdout)
+    let _ = Crt.set_std(0xffff_fff5, Crt.handle(1))
+    for line in std.text.from_utf8_lossy((runtime.textfile_read(PRINTED) ?? []).view_of()).lines() { s.note("printed: $line") }
+}
+
+pub fn put_env(name: str, value: str) needs { Os, std.Unsafe } { let _ = Crt.put_env(guest.wide(name), guest.wide(value)) }
+
+/// The C side of the function of this name: the original's, or what is still C beside Blood.
+pub fn configure_files(s: Side, app0: str, user: str) needs { Os, std.Unsafe } {
+    if s.blood { Crt.configure(guest.cstr(app0), guest.cstr(user)) }
+    else { let _ = s.host("runtime_file_configure", [guest.cstr(app0), guest.cstr(user)]) }
+}
+
+/// Notes a file's bytes, with its line ends as they are.
+pub fn Side.note_file(mut s: Side, path: str) needs { Os, std.Unsafe } {
+    let .Some(data) = whole_file(path) else { s.note("$path: none"); return }
+    s.note("$path: ${std.text.from_utf8_lossy(data.view_of()).replace("\r", "<CR>").replace("\n", "<LF>")}")
+}
+
+pub fn whole_file(path: str) -> Option<Vec<u8>> needs { Os, std.Unsafe } {
+    let file = runtime.TextFile.open(guest.wide(path), 0x8000_0000, 7, 0, 3, 0, 0)
+    if file == 0xffff_ffff_ffff_ffff { return .None }
+    let size: u64 = 0
+    let _ = runtime.TextFile.size(file, mut size)
+    let data: Vec<u8> = Vec.zeroed_u8(size + 1)
+    let got: u32 = 0
+    let _ = runtime.TextFile.read(file, mut data, (size + 1).to_u32(), mut got, 0)
+    let _ = guest.Kernel.close(file)
+    data.truncate(got.to_u64())
+    .Some(move data)
+}
+
+/// The same numbers on both sides.
+pub struct Dice { priv state: u64 }
+pub fn Dice.new(seed: u64) -> Dice { Dice { state: seed } }
+pub fn Dice.below(mut d: Dice, n: u64) -> u64 {
+    d.state = d.state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    (d.state >> 33) % n
+}

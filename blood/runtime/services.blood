@@ -1,0 +1,886 @@
+/// System services for an offline console with one user:
+///   - user 1 is logged in, but not signed in to PSN;
+///   - the network cable is unplugged: NetCtl is disconnected, and there are no sockets;
+///   - common dialogs finish at once, except typing a name (ImeDialog), which the overlay shows;
+///   - the whole package is installed (PlayGo reports every chunk local).
+/// Co-op (BB_ONLINE=1): network and PSN calls go to the shadNet libraries in C++ where those have them.
+/// Trophies, voice and the store and profile dialogs stay here. The names are in service_names.blood.
+/// Replaces src/runtime_services.c.
+namespace runtime
+
+const SERVICES: u64 = guest.V_SERVICES
+/// The last id given out; they count up from 1.
+const LAST_ID: u64 = SERVICES
+/// 1 once the game has had the event of the user's login.
+const LOGIN_TOLD: u64 = SERVICES + 4
+const NET_ERRNO: u64 = SERVICES + 8
+// Quit to Desktop.
+const QUIT_LOCK: u64 = SERVICES + 16
+const QUIT_PENDING: u64 = SERVICES + 24
+const QUIT_WAITING: u64 = SERVICES + 28
+/// When it was armed, in seconds since 1970; 0 when it is not.
+const QUIT_ARMED: u64 = SERVICES + 32
+const TROPHY_LOCK: u64 = SERVICES + 40
+const PLAYGO_HANDLE: u64 = SERVICES + 48
+/// One more than there are chunks; 0 before `playgo_init`.
+const PLAYGO_CHUNKS: u64 = SERVICES + 52
+// The text dialog.
+const IME_RUNNING: u64 = SERVICES + 64
+const IME_FINISHED: u64 = SERVICES + 68
+const IME_END: u64 = SERVICES + 72
+const IME_MAX: u64 = SERVICES + 76
+const IME_BUFFER: u64 = SERVICES + 80
+/// The other dialogs: { initialized, status }, 32 bits each.
+const DIALOGS: u64 = SERVICES + 128
+
+const USER_INVALID_ARGUMENT: u32 = 0x8096_0005
+const USER_NO_EVENT: u32 = 0x8096_0007
+const USER_BUFFER_TOO_SHORT: u32 = 0x8096_000a
+const SYSTEM_PARAMETER: u32 = 0x80a1_0003
+const SYSTEM_NO_EVENT: u32 = 0x80a1_0004
+const NET_INVALID: u32 = 0x8041_0116
+const NET_UNREACHABLE: u32 = 0x8041_0133
+const NET_CTL_INVALID_ADDR: u32 = 0x8041_2107
+const NET_CTL_NOT_CONNECTED: u32 = 0x8041_2108
+const HTTP_NETWORK: u32 = 0x8043_1063
+const HTTP_INVALID_VALUE: u32 = 0x8043_1077
+const NP_INVALID_ARGUMENT: u32 = 0x8055_0003
+const NP_SIGNED_OUT: u32 = 0x8055_0006
+const NP_NOT_MATCH: u32 = 0x8055_0609
+const TROPHY_INVALID: u32 = 0x8055_1604
+const VOICE_INVALID: u32 = 0x8029_000b
+const AUDIO_IN_NOT_OPENED: u32 = 0x8026_0109
+const DIALOG_NOT_INITIALIZED: u32 = 0x80b8_0003
+const DIALOG_ALREADY_INITIALIZED: u32 = 0x80b8_0004
+const IME_BUSY: u32 = 0x80bc_0003
+const IME_INVALID_ADDRESS: u32 = 0x80bc_0004
+const IME_NOT_FINISHED: u32 = 0x80bc_0101
+const PLAYGO_BAD_HANDLE: u32 = 0x80b2_0009
+const PLAYGO_BAD_POINTER: u32 = 0x80b2_000a
+const PLAYGO_BAD_SIZE: u32 = 0x80b2_000b
+const PLAYGO_BAD_CHUNK: u32 = 0x80b2_000c
+const DISC_MAP_NO_BITMAP: u32 = 0x8110_0004
+const MOUSE_INVALID: u32 = 0x80df_0001
+
+@target(os: "windows")
+pub shareable extern service ServicesHost {
+    // Still C and C++.
+    fn online_function(nid: u64) -> u64 = "bbgpu_resolve";
+    fn menu_add_line(list: u64) -> i32 = "bbgpu_pc_menu_add_line";
+    fn menu_hide(movie: u64) -> i32 = "bbgpu_pc_menu_hide";
+    fn menu_button_text(page: u64) -> i32 = "bbgpu_pc_menu_button_text";
+    fn menu_question(page: u64) -> i32 = "bbgpu_pc_menu_question";
+    fn menu_yes(page: u64) -> i32 = "bbgpu_pc_menu_yes";
+    fn text_begin(@ptr initial: [u8], @ptr prompt: [u8]) -> i32 = "bbgpu_text_input_begin";
+    fn text_poll(@ptr mut out: [u8], bytes: u64) -> i32 = "bbgpu_text_input_poll";
+    fn text_cancel() = "bbgpu_text_input_cancel";
+    fn trophy_notice(id: i32) = "bbgpu_trophy_unlocked";
+    fn savedata_mounted() -> i32 = "runtime_savedata_mounted";
+    fn game_open(@ptr path: [u8], flags: i32, mode: i32) -> i64 = "runtime_file_open";
+    fn game_read(fd: i32, @ptr mut out: [u8], bytes: u64) -> i64 = "runtime_file_read";
+    fn game_close(fd: i32) -> i64 = "runtime_file_close";
+    // Windows.
+    fn pton(family: i32, text: u64, out: u64) -> i32 = "inet_pton";
+    fn ntop(family: i32, address: u64, out: u64, bytes: u64) -> u64 = "inet_ntop";
+    fn module(@ptr name: [u16]) -> u64 = "GetModuleHandleW";
+    fn proc(module: u64, @ptr name: [u8]) -> u64 = "GetProcAddress";
+    @indirect fn push_event(fp: u64, event: u64) -> u8;
+    fn timer(sec: u64, name: u64, flags: u32, access: u32) -> u64 = "CreateWaitableTimerExW";
+    fn set_timer(timer: u64, @ptr due: [i64], period: i32, done: u64, arg: u64, resume: i32) -> i32 = "SetWaitableTimer";
+}
+
+bundle ServicesOs = { guest.Sys, TextFile, RebirthHost, ServicesHost }
+
+priv fn new_id() -> u32 needs { guest.Atom } { guest.add32(LAST_ID, 1) + 1 }
+
+// ---- Answers that many functions share ----
+
+@c_fn("bb_services_ok")
+pub fn services_ok() -> u32 { 0 }
+
+@c_fn("bb_services_signed_out")
+pub fn services_signed_out() -> u32 { NP_SIGNED_OUT }
+
+@c_fn("bb_services_http_fail")
+pub fn services_http_fail() -> u32 { HTTP_NETWORK }
+
+@c_fn("bb_services_no_microphone")
+pub fn services_no_microphone() -> u32 { AUDIO_IN_NOT_OPENED }
+
+/// The game is all installed, so there is no map of what is still on the disc.
+@c_fn("bb_services_no_bitmap")
+pub fn services_no_bitmap() -> u32 { DISC_MAP_NO_BITMAP }
+
+/// An object, so that the game's setup goes on; what it is used for fails.
+@target(os: "windows")
+@c_fn("bb_services_new_id")
+pub fn services_new_id() -> u32 { provide { std.Unsafe } { provide { guest.Atom } { new_id() } } }
+
+// ---- UserService ----
+
+@target(os: "windows")
+@c_fn("bb_user_initialize")
+pub fn user_initialize() -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { guest.say("Runtime: UserService initialized (user 1 logged in)") } }
+    0
+}
+
+@c_fn("bb_user_initial")
+pub fn user_initial(id: u64) -> u32 {
+    provide { std.Unsafe } {
+        if id == 0 { return USER_INVALID_ARGUMENT }
+        guest.w32(id, 1)
+        0
+    }
+}
+
+@c_fn("bb_user_list")
+pub fn user_list(ids: u64) -> u32 {
+    provide { std.Unsafe } {
+        if ids == 0 { return USER_INVALID_ARGUMENT }
+        guest.w32(ids, 1)
+        for i in 1..4 { guest.wi32(ids + i * 4, -1) }
+        0
+    }
+}
+
+@target(os: "windows")
+@c_fn("bb_user_name")
+pub fn user_name(id: i32, name: u64, size: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if id != 1 || name == 0 { return USER_INVALID_ARGUMENT }
+        let value = std.bytes.of_str(guest.env("BB_USER_NAME") ?? "Hunter")
+        value.push(0)
+        if value.len() > size { return USER_BUFFER_TOO_SHORT }
+        guest.put_bytes(name, value)
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_user_event")
+pub fn user_event(event: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Atom } {
+        if event == 0 { return USER_INVALID_ARGUMENT }
+        if guest.swap32(LOGIN_TOLD, 1) != 0 { return USER_NO_EVENT }
+        guest.w32(event, 0)  // logged in
+        guest.w32(event + 4, 1)
+        0
+    } }
+}
+
+// ---- SystemService ----
+
+/// Minutes east of UTC, now.
+priv fn utc_offset() -> i32 needs { guest.Kernel } {
+    let utc: u64 = 0
+    guest.Kernel.system_time(mut utc)
+    // The calendar form has milliseconds only.
+    utc -= utc % 10_000_000
+    let parts: [u16; 8] = [0u16; 8]
+    let local: [u16; 8] = [0u16; 8]
+    let there: u64 = 0
+    if guest.Kernel.file_to_system([utc], mut parts[0..8]) == 0 { return 0 }
+    if guest.Kernel.utc_to_local(0, parts, mut local[0..8]) == 0 { return 0 }
+    if guest.Kernel.system_to_file(local, mut there) == 0 { return 0 }
+    ((there.to_i64() - utc.to_i64()) / 600_000_000).to_i32()
+}
+
+/// The language: 1 is English, 8 Russian.
+priv fn language() -> i32 needs { guest.Sys } {
+    let .Some(text) = guest.env("BB_LANGUAGE") else { return 1 }
+    let at: u64 = 0
+    std.num.clamp(textfile_number(std.bytes.of_str(text), mut at) ?? 0, -0x8000_0000, 0x7fff_ffff).to_i32()
+}
+
+@target(os: "windows")
+@c_fn("bb_system_param")
+pub fn system_param(id: i32, value: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if value == 0 { return SYSTEM_PARAMETER }
+        let v: i32 = match id {
+            1 => language(),
+            2 => 1,       // dates are DD/MM/YYYY
+            3 => 1,       // 24 hours
+            4 => utc_offset(),
+            5 | 7 => 0,   // no summer time (the offset has it), no parental control
+            1000 => 1,    // cross is Enter
+            _ => { guest.halt("unsupported system parameter $id"); 0 },
+        }
+        guest.wi32(value, v)
+        0
+    } }
+}
+
+/// No events, no overlay, in the foreground, normal CPU mode.
+@c_fn("bb_system_status")
+pub fn system_status(status: u64) -> u32 {
+    provide { std.Unsafe } {
+        if status == 0 { return SYSTEM_PARAMETER }
+        for i in 0..12 { guest.w8(status + i, 0) }
+        0
+    }
+}
+
+@c_fn("bb_system_event")
+pub fn system_event() -> u32 { SYSTEM_NO_EVENT }
+
+@target(os: "windows")
+@c_fn("bb_hide_splash")
+pub fn hide_splash() -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { guest.say("Runtime: SystemService: splash screen hidden") } }
+    0
+}
+
+// Quit to Desktop (scripts/quit_menu.py): the patched menus call the browser with these addresses. "bb:q" (title
+// menu) closes the game; "bb:p" (System menu, in the world) marks the Exit Game that follows, and "bb:d" (its
+// confirmation) answers 1 to show the Quit to Desktop text and arms the quit. The game then saves and leaves
+// the world, and closes as soon as it starts the intro logos with no save data mounted, or when the title
+// screen is built ("bb:t", with the intro skipped). An unanswered question disarms it after two minutes.
+
+priv fn quit_game() needs { ServicesOs } {
+    guest.say("Runtime: Quit to Desktop")
+    let push = ServicesHost.proc(ServicesHost.module(guest.wide("SDL3.dll")), b"SDL_PushEvent\0")
+    // An SDL_Event with only its type set, SDL_EVENT_QUIT. SDL copies it.
+    let event = guest.Kernel.calloc(1, 128)
+    if push != 0 && event != 0 {
+        guest.w32(event, 0x100)
+        let _ = ServicesHost.push_event(push, event)
+    }
+    guest.Kernel.free(event)
+}
+
+priv fn now_seconds() -> u64 needs { guest.Kernel } { unix_us() / 1_000_000 }
+
+priv fn quit_ready() -> bool needs { guest.Sys } {
+    let armed = guest.r64(QUIT_ARMED)
+    armed != 0 && now_seconds() < armed + 120
+}
+
+/// The game opens a file. Called for each, so it is quick while nothing is armed.
+@target(os: "windows")
+@c_fn("bb_quit_on_open")
+pub fn quit_on_open(path: u64) {
+    provide { std.Unsafe } { provide { guest.Os, TextFile, RebirthHost, ServicesHost } {
+        if guest.load64(QUIT_ARMED) == 0 || path == 0 || !guest.text(path).contains("/menu/logo_") { return }
+        guest.Kernel.lock(QUIT_LOCK)
+        defer guest.Kernel.unlock(QUIT_LOCK)
+        if !quit_ready() { return }
+        guest.store64(QUIT_ARMED, 0)
+        // A save still being written finishes first.
+        if ServicesHost.savedata_mounted() != 0 { guest.w32(QUIT_WAITING, 1) } else { quit_game() }
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_quit_on_save_done")
+pub fn quit_on_save_done() {
+    provide { std.Unsafe } { provide { guest.Os, TextFile, RebirthHost, ServicesHost } {
+        guest.Kernel.lock(QUIT_LOCK)
+        defer guest.Kernel.unlock(QUIT_LOCK)
+        if guest.r32(QUIT_WAITING) != 0 && ServicesHost.savedata_mounted() == 0 {
+            guest.w32(QUIT_WAITING, 0)
+            quit_game()
+        }
+    } }
+}
+
+/// The browser, by which the patched game calls the port. `argument` is a number for the port's messages.
+@target(os: "windows")
+@c_fn("bb_launch_browser")
+pub fn launch_browser(url: u64, argument: u64) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os, TextFile, RebirthHost, ServicesHost } {
+        match if url == 0 { "" } else { guest.text(url) } {
+            // Rebirth at the Doll (rebirth.blood).
+            "bb:b" => return rebirth(),
+            "bb:f" => return rebirth_free_level(low_i32(argument)),
+            "bb:e" => { rebirth_closed(); return 0 },
+            // PC Settings (bbport_pc_menu.cpp, scripts/pc_menu.py): the System menu asks for its line.
+            "bb:o" => return ServicesHost.menu_add_line(argument),
+            "bb:h" => return ServicesHost.menu_hide(argument),
+            "bb:l" => return ServicesHost.menu_button_text(argument),
+            "bb:r" => return ServicesHost.menu_question(argument),
+            "bb:y" => return ServicesHost.menu_yes(argument),
+            "bb:q" => { quit_game(); return 0 },
+            "bb:p" => { guest.store32(QUIT_PENDING, 1); return 0 },
+            "bb:d" => return quit_arm(),
+            "bb:t" => { quit_at_title(); return 0 },
+            _ => {},
+        }
+        guest.say("Runtime: SystemService: web browser request ignored (offline)")
+        0
+    } }
+}
+
+priv fn quit_arm() -> i32 needs { ServicesOs } {
+    guest.Kernel.lock(QUIT_LOCK)
+    defer guest.Kernel.unlock(QUIT_LOCK)
+    let armed = guest.swap32(QUIT_PENDING, 0)
+    guest.store64(QUIT_ARMED, if armed != 0 { now_seconds() } else { 0 })
+    armed.to_i32()
+}
+
+priv fn quit_at_title() needs { ServicesOs } {
+    guest.Kernel.lock(QUIT_LOCK)
+    defer guest.Kernel.unlock(QUIT_LOCK)
+    if quit_ready() || guest.r32(QUIT_WAITING) != 0 { quit_game() }
+    guest.store64(QUIT_ARMED, 0)
+    guest.w32(QUIT_WAITING, 0)
+}
+
+/// The low half as C's `int`.
+priv fn low_i32(v: u64) -> i32 {
+    let low = (v & 0xffff_ffff).to_i64()
+    (if low < 0x8000_0000 { low } else { low - 0x1_0000_0000 }).to_i32()
+}
+
+// ---- Net, NetCtl, Http: no network ----
+
+@c_fn("bb_net_errno")
+pub fn net_errno() -> u64 { NET_ERRNO }
+
+@c_fn("bb_net_unreachable")
+pub fn net_unreachable() -> u32 {
+    provide { std.Unsafe } { guest.w32(NET_ERRNO, 51) }
+    NET_UNREACHABLE
+}
+
+@c_fn("bb_net_swap16")
+pub fn net_swap16(v: u32) -> u32 { (v & 0xff) << 8 | (v >> 8 & 0xff) }
+
+@c_fn("bb_net_swap32")
+pub fn net_swap32(v: u32) -> u32 { (v & 0xff) << 24 | (v & 0xff00) << 8 | (v >> 8 & 0xff00) | v >> 24 }
+
+@target(os: "windows")
+@c_fn("bb_net_pton")
+pub fn net_pton(family: i32, text: u64, out: u64) -> u32 {
+    provide { std.Unsafe } { provide { ServicesHost } {
+        if family != 2 { guest.w32(NET_ERRNO, 47); return NET_INVALID }
+        let result = ServicesHost.pton(2, text, out)
+        if result < 0 { 0xffff_ffff } else { result.to_u32() }
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_net_ntop")
+pub fn net_ntop(family: i32, address: u64, out: u64, bytes: u32) -> u64 {
+    provide { std.Unsafe } { provide { ServicesHost } {
+        if family != 2 { guest.w32(NET_ERRNO, 47); return 0 }
+        ServicesHost.ntop(2, address, out, bytes.to_u64())
+    } }
+}
+
+@c_fn("bb_netctl_state")
+pub fn netctl_state(state: u64) -> u32 {
+    provide { std.Unsafe } {
+        if state == 0 { return NET_CTL_INVALID_ADDR }
+        guest.w32(state, 0)
+        0
+    }
+}
+
+@c_fn("bb_netctl_info")
+pub fn netctl_info() -> u32 { NET_CTL_NOT_CONNECTED }
+
+@target(os: "windows")
+@c_fn("bb_netctl_register")
+pub fn netctl_register(_callback: u64, _argument: u64, id: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Atom } {
+        if id == 0 { return NET_CTL_INVALID_ADDR }
+        guest.w32(id, new_id())
+        0
+    } }
+}
+
+/// STUN failed, NAT type 3, no mapped address.
+@c_fn("bb_netctl_nat")
+pub fn netctl_nat(info: u64) -> u32 {
+    provide { std.Unsafe } {
+        if info == 0 { return NET_CTL_INVALID_ADDR }
+        guest.w32(info + 4, 0)
+        guest.w32(info + 8, 3)
+        guest.w32(info + 12, 0)
+        0
+    }
+}
+
+@target(os: "windows")
+@c_fn("bb_http_epoll")
+pub fn http_epoll(_context: u32, handle: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Atom } {
+        if handle == 0 { return HTTP_INVALID_VALUE }
+        guest.w64(handle, 0x100 + new_id().to_u64())
+        0
+    } }
+}
+
+/// No events: nothing is under way. `timeout` is in microseconds, for which Sleep is too coarse.
+@target(os: "windows")
+@c_fn("bb_http_wait")
+pub fn http_wait(_handle: u64, _events: u64, _most: i32, timeout: i64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Kernel, ServicesHost } {
+        if timeout <= 0 { return 0 }
+        let us = std.num.min(timeout, 0xffff_ffff_ffff)
+        // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS
+        let timer = ServicesHost.timer(0, 0, 2, 0x1f_0003)
+        if timer != 0 && ServicesHost.set_timer(timer, [-(us * 10)], 0, 0, 0, 0) != 0 { let _ = guest.Kernel.wait(timer, 0xffff_ffff) }
+        else { guest.Kernel.sleep(std.num.min((us + 999) / 1000, 0xffff_fffe).to_u32()) }
+        if timer != 0 { let _ = guest.Kernel.close(timer) }
+        0
+    } }
+}
+
+// ---- PSN: signed out ----
+
+@c_fn("bb_np_state")
+pub fn np_state(_user: i32, state: u64) -> u32 {
+    provide { std.Unsafe } {
+        if state == 0 { return NP_INVALID_ARGUMENT }
+        guest.w32(state, 1)
+        0
+    }
+}
+
+@c_fn("bb_np_poll")
+pub fn np_poll(_request: i32, result: u64) -> u32 {
+    provide { std.Unsafe } { if result != 0 { guest.w32(result, NP_SIGNED_OUT) } }
+    0
+}
+
+@target(os: "windows")
+@c_fn("bb_np_compare")
+pub fn np_compare(a: u64, b: u64) -> u32 {
+    provide { guest.Kernel } {
+        if a == 0 || b == 0 { return NP_INVALID_ARGUMENT }
+        if guest.Kernel.compare(a, b, 16) != 0 { NP_NOT_MATCH } else { 0 }
+    }
+}
+
+// ---- Voice chat: ports exist and carry no sound ----
+
+@target(os: "windows")
+@c_fn("bb_voice_port")
+pub fn voice_port(_param: u64, port: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Atom } {
+        if port == 0 { return VOICE_INVALID }
+        guest.w32(port, new_id())
+        0
+    } }
+}
+
+@c_fn("bb_voice_read")
+pub fn voice_read(_port: u32, _data: u64, size: u64) -> u32 {
+    provide { std.Unsafe } { if size != 0 { guest.w32(size, 0) } }
+    0
+}
+
+/// Type and state "not connected", no bytes available.
+@target(os: "windows")
+@c_fn("bb_voice_info")
+pub fn voice_info(_port: u32, info: u64) -> u32 {
+    provide { guest.Kernel } {
+        if info == 0 { return VOICE_INVALID }
+        let _ = guest.Kernel.fill(info, 0, 40)
+        0
+    }
+}
+
+// ---- Common dialogs: nothing is shown, and an opened dialog is finished ----
+
+priv fn dialog_init(i: u64) -> u32 needs { std.Unsafe } {
+    if guest.r32(DIALOGS + i * 8) != 0 { return DIALOG_ALREADY_INITIALIZED }
+    guest.w32(DIALOGS + i * 8, 1)
+    guest.w32(DIALOGS + i * 8 + 4, 1)
+    0
+}
+
+priv fn dialog_open(i: u64, name: str) -> u32 needs { guest.Sys } {
+    if guest.r32(DIALOGS + i * 8) == 0 { return DIALOG_NOT_INITIALIZED }
+    guest.say("Runtime: $name opened; completed immediately (no dialog UI yet)")
+    guest.w32(DIALOGS + i * 8 + 4, 3)
+    0
+}
+
+priv fn dialog_status(i: u64) -> u32 needs { std.Unsafe } { guest.r32(DIALOGS + i * 8 + 4) }
+
+priv fn dialog_term(i: u64) -> u32 needs { std.Unsafe } {
+    if guest.r32(DIALOGS + i * 8) == 0 { return DIALOG_NOT_INITIALIZED }
+    guest.w64(DIALOGS + i * 8, 0)
+    0
+}
+
+@c_fn("bb_msg_init")
+pub fn msg_init() -> u32 { provide { std.Unsafe } { dialog_init(0) } }
+@target(os: "windows")
+@c_fn("bb_msg_open")
+pub fn msg_open() -> u32 { provide { std.Unsafe } { provide { guest.Os } { dialog_open(0, "MsgDialog") } } }
+@c_fn("bb_msg_status")
+pub fn msg_status() -> u32 { provide { std.Unsafe } { dialog_status(0) } }
+@c_fn("bb_msg_term")
+pub fn msg_term() -> u32 { provide { std.Unsafe } { dialog_term(0) } }
+
+@c_fn("bb_save_init")
+pub fn save_init() -> u32 { provide { std.Unsafe } { dialog_init(1) } }
+@target(os: "windows")
+@c_fn("bb_save_open")
+pub fn save_open() -> u32 { provide { std.Unsafe } { provide { guest.Os } { dialog_open(1, "SaveDataDialog") } } }
+@c_fn("bb_save_status")
+pub fn save_status() -> u32 { provide { std.Unsafe } { dialog_status(1) } }
+@c_fn("bb_save_term")
+pub fn save_term() -> u32 { provide { std.Unsafe } { dialog_term(1) } }
+
+@c_fn("bb_profile_init")
+pub fn profile_init() -> u32 { provide { std.Unsafe } { dialog_init(2) } }
+@target(os: "windows")
+@c_fn("bb_profile_open")
+pub fn profile_open() -> u32 { provide { std.Unsafe } { provide { guest.Os } { dialog_open(2, "NpProfileDialog") } } }
+@c_fn("bb_profile_status")
+pub fn profile_status() -> u32 { provide { std.Unsafe } { dialog_status(2) } }
+@c_fn("bb_profile_term")
+pub fn profile_term() -> u32 { provide { std.Unsafe } { dialog_term(2) } }
+
+@c_fn("bb_profile_result")
+pub fn profile_result(result: u64) -> u32 {
+    provide { std.Unsafe } { if result != 0 { guest.w32(result, 0) } }
+    0
+}
+
+@c_fn("bb_commerce_init")
+pub fn commerce_init() -> u32 { provide { std.Unsafe } { dialog_init(3) } }
+@target(os: "windows")
+@c_fn("bb_commerce_open")
+pub fn commerce_open() -> u32 { provide { std.Unsafe } { provide { guest.Os } { dialog_open(3, "NpCommerceDialog") } } }
+@c_fn("bb_commerce_status")
+pub fn commerce_status() -> u32 { provide { std.Unsafe } { dialog_status(3) } }
+@c_fn("bb_commerce_term")
+pub fn commerce_term() -> u32 { provide { std.Unsafe } { dialog_term(3) } }
+
+// ---- ImeDialog: text typed on the keyboard into the game's window ----
+
+// Of OrbisImeDialogParam.
+const IME_P_MAX: u64 = 36
+const IME_P_BUFFER: u64 = 40
+const IME_P_TITLE: u64 = 72
+
+/// UTF-16 of at most `limit` units as UTF-8, as much as fits `size` bytes with an end.
+priv fn utf16_to_utf8(at: u64, limit: u64, size: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while at != 0 && i < limit && out.len() + 4 < size {
+        let c = guest.r16(at + i * 2).to_u32()
+        if c == 0 { break }
+        i += 1
+        if c >= 0xd800 && c < 0xdc00 && i < limit {
+            let low = guest.r16(at + i * 2).to_u32()
+            if low >= 0xdc00 && low < 0xe000 {
+                c = 0x1_0000 + ((c - 0xd800) << 10) + (low - 0xdc00)
+                i += 1
+            }
+        }
+        if c < 0x80 { out.push(c.to_u8()); continue }
+        if c < 0x800 { out.push((0xc0 | c >> 6).to_u8()) }
+        else {
+            if c < 0x1_0000 { out.push((0xe0 | c >> 12).to_u8()) }
+            else {
+                out.push((0xf0 | c >> 18).to_u8())
+                out.push((0x80 | (c >> 12 & 63)).to_u8())
+            }
+            out.push((0x80 | (c >> 6 & 63)).to_u8())
+        }
+        out.push((0x80 | (c & 63)).to_u8())
+    }
+    out
+}
+
+/// UTF-8 to at most `most` units at `out`, and a 0 after them.
+priv fn utf8_to_utf16(text: [u8], out: u64, most: u64) needs { std.Unsafe } {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < text.len() && n < most {
+        let c = text[i].to_u32()
+        i += 1
+        let extra: u64 = 0
+        if c >= 0x80 {
+            if (c & 0xe0) == 0xc0 { c = c & 31; extra = 1 }
+            else if (c & 0xf0) == 0xe0 { c = c & 15; extra = 2 }
+            else { c = c & 7; extra = 3 }
+        }
+        for _ in 0..extra {
+            if i >= text.len() || (text[i] & 0xc0) != 0x80 { break }
+            c = c << 6 | (text[i] & 63).to_u32()
+            i += 1
+        }
+        if c >= 0x1_0000 {
+            if n + 2 > most { break }
+            c -= 0x1_0000
+            guest.w16(out + n * 2, ((0xd800 + (c >> 10)) & 0xffff).to_u16())
+            guest.w16(out + n * 2 + 2, (0xdc00 + (c & 1023)).to_u16())
+            n += 2
+        } else {
+            guest.w16(out + n * 2, c.to_u16())
+            n += 1
+        }
+    }
+    guest.w16(out + n * 2, 0)
+}
+
+priv fn ime_complete(cancelled: bool, text: [u8]) needs { guest.Sys } {
+    if !cancelled { utf8_to_utf16(text, guest.r64(IME_BUFFER), guest.r32(IME_MAX).to_u64()) }
+    guest.w32(IME_END, if cancelled { 1 } else { 0 })
+    guest.w32(IME_FINISHED, 1)
+    guest.w32(IME_RUNNING, 0)
+    guest.say(if cancelled { "Runtime: ImeDialog cancelled" } else { "Runtime: ImeDialog text: ${std.text.from_utf8_lossy(text)}" })
+}
+
+@target(os: "windows")
+@c_fn("bb_ime_init")
+pub fn ime_init(param: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, ServicesHost } {
+        if param == 0 || guest.r64(param + IME_P_BUFFER) == 0 || guest.r32(param + IME_P_MAX) == 0 { return IME_INVALID_ADDRESS }
+        if guest.r32(IME_RUNNING) != 0 { return IME_BUSY }
+        let buffer = guest.r64(param + IME_P_BUFFER)
+        let most = guest.r32(param + IME_P_MAX)
+        guest.w32(IME_FINISHED, 0)
+        guest.w32(IME_END, 0)
+        guest.w64(IME_BUFFER, buffer)
+        guest.w32(IME_MAX, most)
+        guest.w32(IME_RUNNING, 1)
+        if guest.env("BB_IME_TEXT") is .Some(preset) { ime_complete(false, std.bytes.of_str(preset)); return 0 }
+        // An empty field starts with the player's name (launcher) or "Hunter": a controller alone can
+        // accept it, as the port has no keyboard on the screen.
+        let start = utf16_to_utf8(buffer, most.to_u64(), 512)
+        if start.len() == 0 {
+            let name = guest.env("BB_USER_NAME") ?? ""
+            start = std.bytes.of_str(if name == "" { "Hunter" } else { name })
+        }
+        let prompt = utf16_to_utf8(guest.r64(param + IME_P_TITLE), 128, 256)
+        if prompt.len() == 0 { prompt = std.bytes.of_str("Text") }
+        prompt.push(0)
+        let initial = start.clone()
+        initial.push(0)
+        if ServicesHost.text_begin(initial, prompt) == 0 { ime_complete(false, start) }
+        else { guest.say("Runtime: ImeDialog opened: shown on screen; keyboard Enter or Cross accepts, Esc or Circle cancels") }
+        0
+    } }
+}
+
+/// 1 running, 2 finished, 0 none.
+@target(os: "windows")
+@c_fn("bb_ime_status")
+pub fn ime_status() -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, ServicesHost } {
+        if guest.r32(IME_RUNNING) != 0 {
+            let text: Vec<u8> = Vec.zeroed_u8(512)
+            let state = ServicesHost.text_poll(mut text, 512)
+            if state == 0 { return 1 }
+            let n: u64 = 0
+            while n < text.len() && text[n] != 0 { n += 1 }
+            ime_complete(state != 1, text.view_of()[0..n])
+        }
+        if guest.r32(IME_FINISHED) != 0 { 2 } else { 0 }
+    } }
+}
+
+@c_fn("bb_ime_result")
+pub fn ime_result(result: u64) -> u32 {
+    provide { std.Unsafe } {
+        if guest.r32(IME_FINISHED) == 0 { return IME_NOT_FINISHED }
+        if result != 0 { guest.w32(result, guest.r32(IME_END)) }
+        0
+    }
+}
+
+/// The dialog finishes as aborted (2) and the box closes; `ime_term` closes one still open.
+@target(os: "windows")
+@c_fn("bb_ime_abort")
+pub fn ime_abort() -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, ServicesHost } {
+        if guest.r32(IME_RUNNING) == 0 { return 0 }
+        ServicesHost.text_cancel()
+        guest.w32(IME_END, 2)
+        guest.w32(IME_FINISHED, 1)
+        guest.w32(IME_RUNNING, 0)
+        guest.say("Runtime: ImeDialog aborted by the game")
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_ime_term")
+pub fn ime_term() -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, ServicesHost } {
+        if guest.r32(IME_RUNNING) != 0 { ServicesHost.text_cancel() }
+        let _ = guest.Kernel.fill(IME_RUNNING, 0, 24)
+        0
+    } }
+}
+
+// ---- Trophies ----
+// <user>/trophies.log ("id unix-time" per line) is what the launcher's Trophies page reads. A trophy goes in once:
+// the game may ask again for one it has, and only a new one gets the notice on the screen.
+
+/// The platinum (0) is the console's to award, once every trophy of the base game (1-33) is there; the
+/// DLC's (34-39) don't count. bbport_trophies.PLATINUM_NEEDS is the same set.
+const TROPHY_PLATINUM: i32 = 0
+const TROPHIES_BASE: u64 = 0x3_ffff_fffe
+
+/// A context or a handle: a new id at `out`.
+@target(os: "windows")
+@c_fn("bb_trophy_new")
+pub fn trophy_new(out: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Atom } {
+        if out == 0 { return TROPHY_INVALID }
+        guest.w32(out, new_id())
+        0
+    } }
+}
+
+/// The trophies in the log, a bit for each id.
+priv fn trophies_seen(path: str) -> [u64; 2] needs { ServicesOs } {
+    let seen: [u64; 2] = [0u64; 2]
+    let data = textfile_read(path) ?? []
+    let at: u64 = 0
+    while at < data.len() {
+        let end = textfile_line(data, at, 64)
+        let line: Vec<u8> = data.slice(at, end)
+        at = end
+        let i: u64 = 0
+        let id = textfile_number(line, mut i) ?? -1
+        if id < 0 || id > 127 || textfile_number(line, mut i).is_none() { continue }
+        let slot = id.to_u64() / 64
+        seen[slot] = seen[slot] | 1u64 << (id.to_u64() % 64)
+    }
+    seen
+}
+
+/// Writes a new trophy into the log, and the platinum when it completes the set. Returns whether each
+/// is new.
+priv fn trophy_log(id: u64) -> (bool, bool) needs { ServicesOs } {
+    let path = "${guest.text(RebirthHost.user_dir())}/trophies.log"
+    guest.Kernel.lock(TROPHY_LOCK)
+    defer guest.Kernel.unlock(TROPHY_LOCK)
+    let seen = trophies_seen(path)
+    let bit = 1u64 << (id % 64)
+    if (seen[id / 64] & bit) != 0 { return (false, false) }
+    seen[id / 64] = seen[id / 64] | bit
+    let platinum = (seen[0] & 1) == 0 && (seen[0] & TROPHIES_BASE) == TROPHIES_BASE
+    let now = now_seconds()
+    let lines = if platinum { "$id $now\n$TROPHY_PLATINUM $now\n" } else { "$id $now\n" }
+    let written = textfile_write(path, std.bytes.of_str(lines), true)
+    (true, platinum && written)
+}
+
+@target(os: "windows")
+@c_fn("bb_trophy_unlock")
+pub fn trophy_unlock(_context: i32, _handle: i32, id: i32, platinum: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, TextFile, RebirthHost, ServicesHost } {
+        let new = if id >= 0 && id < 128 { trophy_log(id.to_u64()) } else { (false, false) }
+        guest.say("Runtime: trophy $id unlocked")
+        if new.0 { ServicesHost.trophy_notice(id) }
+        if new.1 {
+            guest.say("Runtime: trophy $TROPHY_PLATINUM unlocked")
+            ServicesHost.trophy_notice(TROPHY_PLATINUM)
+        }
+        if platinum != 0 { guest.wi32(platinum, if new.1 { TROPHY_PLATINUM } else { -1 }) }
+        0
+    } }
+}
+
+/// Empties a structure that starts with its own size.
+priv fn clear_sized(at: u64) needs { guest.Sys } {
+    if at == 0 { return }
+    let size = guest.r64(at)
+    if size > 8 && size < 4096 { let _ = guest.Kernel.fill(at + 8, 0, size - 8) }
+}
+
+@target(os: "windows")
+@c_fn("bb_trophy_game_info")
+pub fn trophy_game_info(_context: i32, _handle: i32, details: u64, data: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { clear_sized(details); clear_sized(data) } }
+    0
+}
+
+@target(os: "windows")
+@c_fn("bb_trophy_info")
+pub fn trophy_info(_context: i32, _handle: i32, _id: i32, details: u64, data: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { clear_sized(details); clear_sized(data) } }
+    0
+}
+
+// ---- PlayGo: a fully installed package ----
+
+@target(os: "windows")
+@c_fn("bb_playgo_init")
+pub fn playgo_init() -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, ServicesHost } {
+        let chunks: u32 = 1
+        // Errors are 0x8002xxxx: negative as an `int`, which is all of the result that counts.
+        let fd = ServicesHost.game_open(b"/app0/sce_sys/playgo-chunk.dat\0", 0, 0)
+        if fd >= 0 && fd < 0x8000_0000 {
+            let header: [u8; 12] = [0u8; 12]
+            if ServicesHost.game_read(fd.to_i32(), mut header[0..12], 12) == 12 { chunks = header[10].to_u32() | header[11].to_u32() << 8 }
+            let _ = ServicesHost.game_close(fd.to_i32())
+        }
+        guest.w32(PLAYGO_CHUNKS, chunks + 1)
+        guest.say("Runtime: PlayGo initialized; $chunks chunks, all installed locally")
+        0
+    } }
+}
+
+@c_fn("bb_playgo_open")
+pub fn playgo_open(handle: u64) -> u32 {
+    provide { std.Unsafe } {
+        if handle == 0 { return PLAYGO_BAD_POINTER }
+        guest.w32(PLAYGO_HANDLE, 1)
+        guest.w32(handle, 1)
+        0
+    }
+}
+
+priv fn playgo_is_open(handle: u32) -> bool needs { std.Unsafe } { handle != 0 && handle == guest.r32(PLAYGO_HANDLE) }
+
+@c_fn("bb_playgo_chunk_ids")
+pub fn playgo_chunk_ids(handle: u32, ids: u64, room: u32, count: u64) -> u32 {
+    provide { std.Unsafe } {
+        if !playgo_is_open(handle) { return PLAYGO_BAD_HANDLE }
+        if count == 0 { return PLAYGO_BAD_POINTER }
+        if ids != 0 && room == 0 { return PLAYGO_BAD_SIZE }
+        // -1 before `playgo_init`.
+        let chunks = guest.r32(PLAYGO_CHUNKS).wrapping_sub(1)
+        let n = if ids == 0 { chunks } else { std.num.min(room, chunks) }
+        if ids != 0 { for i in 0..n.to_u64() { guest.w16(ids + i * 2, (i & 0xffff).to_u16()) } }
+        guest.w32(count, n)
+        0
+    }
+}
+
+/// Where each chunk is: 3, on the fast local disk.
+@c_fn("bb_playgo_locus")
+pub fn playgo_locus(handle: u32, ids: u64, count: u32, loci: u64) -> u32 {
+    provide { std.Unsafe } {
+        if !playgo_is_open(handle) { return PLAYGO_BAD_HANDLE }
+        if ids == 0 || loci == 0 { return PLAYGO_BAD_POINTER }
+        if count == 0 { return PLAYGO_BAD_SIZE }
+        for i in 0..count.to_u64() {
+            if guest.r16(ids + i * 2).to_u32() + 1 >= guest.r32(PLAYGO_CHUNKS) { return PLAYGO_BAD_CHUNK }
+            guest.w8(loci + i, 3)
+        }
+        0
+    }
+}
+
+@c_fn("bb_playgo_speed")
+pub fn playgo_speed(handle: u32) -> u32 { provide { std.Unsafe } { if playgo_is_open(handle) { 0 } else { PLAYGO_BAD_HANDLE } } }
+
+// ---- Mouse: a port opens and never has a mouse ----
+
+@target(os: "windows")
+@c_fn("bb_mouse_read")
+pub fn mouse_read(_handle: i32, data: u64, count: i32) -> u32 {
+    provide { guest.Kernel } {
+        if data == 0 || count < 1 { return MOUSE_INVALID }
+        // Time 0, not connected.
+        let _ = guest.Kernel.fill(data, 0, 40)
+        1
+    }
+}
