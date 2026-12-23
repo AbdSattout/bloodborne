@@ -1,0 +1,95 @@
+/// Formats the PS4 has and Vulkan has not: what a shader does to the components on their way
+/// (ir/reinterpret.h, video_core/amdgpu/pixel_format.h).
+namespace shader
+
+/// number_conversion.* for a descriptor's raw formats.
+pub fn number_conversion_of(number: u32, data: u32) -> u32 {
+    match number {
+        number_format.Unorm => match data {
+            data_format.Format32 | data_format.Format32_32 | data_format.Format32_32_32 | data_format.Format32_32_32_32 => number_conversion.Uint32ToUnorm
+            _ => number_conversion.None
+        }
+        number_format.Srgb => if data == data_format.FormatBc6 { number_conversion.SrgbToNorm } else { number_conversion.None }
+        number_format.Uscaled => number_conversion.UintToUscaled
+        number_format.Sscaled => number_conversion.SintToSscaled
+        number_format.Ubnorm => number_conversion.UnormToUbnorm
+        number_format.SnormNz => match data {
+            data_format.Format8 | data_format.Format8_8 | data_format.Format8_8_8_8 => number_conversion.Sint8ToSnormNz
+            data_format.Format16 | data_format.Format16_16 | data_format.Format16_16_16_16 => number_conversion.Sint16ToSnormNz
+            _ => number_conversion.None
+        }
+        _ => number_conversion.None
+    }
+}
+/// Where each component comes from once the format is one Vulkan has.
+pub fn remap_swizzle(data: u32, s: [u32; 4]) -> [u32; 4] {
+    match data {
+        data_format.Format1_5_5_5 | data_format.Format11_11_10 | data_format.Format5_6_5 => [s[2], s[1], s[0], s[3]]
+        data_format.Format10_10_10_2 => [s[3], s[2], s[1], s[0]]
+        data_format.Format4_4_4_4 => [s[1], s[2], s[3], s[0]]
+        // One channel is red in Vulkan, red or alpha on the PS4.
+        data_format.Format8 | data_format.Format16 | data_format.Format32 => {
+            let r = s
+            for i in 0..4u32 { if r[i] == comp_swizzle.Alpha { r[i] = comp_swizzle.Red } }
+            r
+        }
+        _ => s
+    }
+}
+pub fn BufferSharp.swizzle(b: BufferSharp) -> [u32; 4] { remap_swizzle(b.raw_data(), [b.select(0), b.select(1), b.select(2), b.select(3)]) }
+pub fn ImageSharp.swizzle(i: ImageSharp) -> [u32; 4] { remap_swizzle(i.raw_data(), [i.select(0), i.select(1), i.select(2), i.select(3)]) }
+
+/// A vector of four floats with its components moved.
+pub fn Ir.swizzle(mut ir: Ir, vector: Value, s: [u32; 4]) -> Value {
+    let constants = ir.construct([immf(0.0), immf(1.0), immf(0.0), immf(0.0)])
+    ir.shuffle(constants, vector, s)
+}
+pub fn Ir.gamma_to_linear(mut ir: Ir, c: Value) -> Value {
+    let a = ir.emit(op.FPPow, [ir.fmul(ir.fadd(c, immf(0.055)), immf(1.0f32 / 1.055)), immf(2.4)])
+    let b = ir.fmul(c, immf(1.0f32 / 12.92))
+    ir.select(ir.fgt(c, immf(0.04045), true), a, b)
+}
+priv fn Ir.to_snorm_nz(mut ir: Ir, v: Value, max: f32) -> Value {
+    let odd = ir.iadd(ir.imul(ir.f_to_u(v), imm(2)), imm(1))
+    ir.fdiv(ir.i_to_f(32, 32, true, odd), immf(max))
+}
+/// What a load gives, as the number the game's format means.
+pub fn Ir.read_conversion(mut ir: Ir, v: Value, c: u32) -> Value {
+    match c {
+        number_conversion.None => v
+        number_conversion.UintToUscaled => ir.i_to_f(32, 32, false, ir.f_to_u(v))
+        number_conversion.SintToSscaled => ir.i_to_f(32, 32, true, ir.f_to_u(v))
+        number_conversion.UnormToUbnorm => ir.fsub(ir.fmul(v, immf(2.0)), immf(1.0))
+        number_conversion.Sint8ToSnormNz => ir.to_snorm_nz(v, 255.0)
+        number_conversion.Sint16ToSnormNz => ir.to_snorm_nz(v, 65535.0)
+        number_conversion.Uint32ToUnorm => ir.fdiv(ir.i_to_f(32, 32, false, ir.f_to_u(v)), immf(4294967296.0))
+        number_conversion.SrgbToNorm => ir.gamma_to_linear(v)
+        _ => { ir.miss("convert: a number on its way in"); NONE }
+    }
+}
+priv fn Ir.from_snorm_nz(mut ir: Ir, v: Value, max: f32) -> Value {
+    let scaled = ir.fmul(ir.fclamp(v, immf(-1.0), immf(1.0)), immf(max))
+    let left = ir.fsub(scaled, immf(1.0))
+    ir.u_to_f(ir.f_to_i(true, ir.fdiv(left, immf(2.0))))
+}
+/// What a store takes, so that it writes the number the game's format means. Integers stay floats by type.
+pub fn Ir.write_conversion(mut ir: Ir, v: Value, c: u32) -> Value {
+    match c {
+        number_conversion.None => v
+        number_conversion.UintToUscaled => ir.u_to_f(ir.f_to_i(false, v))
+        number_conversion.SintToSscaled => ir.u_to_f(ir.f_to_i(true, v))
+        number_conversion.UnormToUbnorm => ir.fdiv(ir.fadd(v, immf(1.0)), immf(2.0))
+        number_conversion.Sint8ToSnormNz => ir.from_snorm_nz(v, 255.0)
+        number_conversion.Sint16ToSnormNz => ir.from_snorm_nz(v, 65535.0)
+        number_conversion.Uint32ToUnorm => ir.u_to_f(ir.f_to_i(false, ir.fmul(ir.fclamp(v, immf(0.0), immf(1.0)), immf(4294967296.0))))
+        _ => { ir.miss("convert: a number on its way out"); NONE }
+    }
+}
+pub fn Ir.read_conversion_4(mut ir: Ir, v: Value, c: u32) -> Value {
+    if c == number_conversion.None { return v }
+    ir.construct([ir.read_conversion(ir.extract(v, 0), c), ir.read_conversion(ir.extract(v, 1), c), ir.read_conversion(ir.extract(v, 2), c), ir.read_conversion(ir.extract(v, 3), c)])
+}
+pub fn Ir.write_conversion_4(mut ir: Ir, v: Value, c: u32) -> Value {
+    if c == number_conversion.None { return v }
+    ir.construct([ir.write_conversion(ir.extract(v, 0), c), ir.write_conversion(ir.extract(v, 1), c), ir.write_conversion(ir.extract(v, 2), c), ir.write_conversion(ir.extract(v, 3), c)])
+}

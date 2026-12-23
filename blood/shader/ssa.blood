@@ -1,0 +1,309 @@
+/// Registers become values: every read of a register, flag or variable is replaced by what was last written,
+/// with phis where several ways meet (ir/passes/ssa_rewrite_pass.cpp, after Braun et al. 2013).
+namespace shader
+
+/// A register's value at the end of a block. An entry counts only when its stamp is the current run's, so
+/// that nothing has to be cleared.
+@derive(Copy) priv struct SsaDef { ty: u32 = 0, stamp: u32 = 0, bits: u64 = 0 }
+/// The same for variables there are any number of: a hash table with the block and variable as key.
+@derive(Copy) priv struct SsaVar { key: u64 = 0, bits: u64 = 0, ty: u32 = 0, stamp: u32 = 0 }
+pub struct SsaState {
+    priv defs: Vec<SsaDef> = []
+    priv vars: Vec<SsaVar> = []
+    priv var_count: u64 = 0
+    priv stamp: u32 = 0
+    priv phis: Vec<u32> = []
+    priv chain: Vec<u32> = []
+}
+/// A register: reg.* and its index (a virtual register's type is in the upper half).
+@derive(Copy) priv struct SsaTag { kind: u32, index: u64 = 0 }
+
+/// The table's place for a key: its entry, or the free one to put it in.
+priv fn ssa_place(s: SsaState, key: u64) -> u64 {
+    let mask = s.vars.len() - 1
+    let at = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 20) & mask
+    while s.vars[at].stamp == s.stamp && s.vars[at].key != key { at = (at + 1) & mask }
+    at
+}
+priv fn ssa_key(tag: SsaTag, block: u32) -> u64 {
+    (tag.index & 0x7fff_ffff) << 1 | block.to_u64() << 32 | bit64(tag.kind == reg.VirtualReg)
+}
+priv fn ssa_def(s: SsaState, tag: SsaTag, block: u32) -> Value {
+    if tag.kind < reg.IntrusiveEnd {
+        let d = s.defs[block.to_u64() * reg.IntrusiveEnd.to_u64() + tag.kind.to_u64() + tag.index]
+        return if d.stamp == s.stamp { Value { ty: d.ty, bits: d.bits } } else { NONE }
+    }
+    let v = s.vars[ssa_place(s, ssa_key(tag, block))]
+    if v.stamp == s.stamp { Value { ty: v.ty, bits: v.bits } } else { NONE }
+}
+priv fn ssa_write(mut s: SsaState, tag: SsaTag, block: u32, v: Value) {
+    if tag.kind < reg.IntrusiveEnd {
+        s.defs[block.to_u64() * reg.IntrusiveEnd.to_u64() + tag.kind.to_u64() + tag.index] = SsaDef { ty: v.ty, stamp: s.stamp, bits: v.bits }
+        return ()
+    }
+    let key = ssa_key(tag, block)
+    let at = ssa_place(s, key)
+    if s.vars[at].stamp != s.stamp {
+        s.var_count += 1
+        if s.var_count * 2 > s.vars.len() {
+            let old = std.mem.take(mut s.vars)
+            for _ in 0..old.len() * 2 { s.vars.push(SsaVar {}) }
+            for x in old { if x.stamp == s.stamp { s.vars[ssa_place(s, x.key)] = x } }
+            at = ssa_place(s, key)
+        }
+    }
+    s.vars[at] = SsaVar { key: key, bits: v.bits, ty: v.ty, stamp: s.stamp }
+}
+priv fn ssa_type(tag: SsaTag) -> u32 {
+    match tag.kind {
+        reg.Scc | reg.Exec | reg.GotoVariable => ty.U1
+        reg.VirtualReg => (tag.index >> 32).to_u32()
+        _ => ty.U32
+    }
+}
+priv fn ssa_undef(mut ir: Ir, tag: SsaTag) -> u32 {
+    match ssa_type(tag) {
+        ty.U64 => op.UndefU64
+        ty.U32 => op.UndefU32
+        ty.U32x2 => op.UndefU32x2
+        ty.U32x3 => op.UndefU32x3
+        ty.U32x4 => op.UndefU32x4
+        ty.F32 => op.UndefF32
+        ty.U1 => op.UndefU1
+        _ => { ir.miss("ssa: an undefined register of this type"); op.UndefU32 }
+    }
+}
+priv fn ssa_read(mut s: SsaState, mut ir: Ir, tag: SsaTag, from: u32) -> Value {
+    s.chain.clear()
+    let block = from
+    let result = NONE
+    while true {
+        result = ssa_def(s, tag, block)
+        if !result.is_none() { break }
+        let first = ir.blocks[block].first
+        if ir.blocks[block].pred_count == 1 {
+            // The common case: no phi needed.
+            s.chain.push(block)
+            block = ir.blocks[block].pred_first / 2
+            continue
+        }
+        if ir.blocks[block].pred_count == 0 {
+            let o = ssa_undef(mut ir, tag)
+            result = val(ir.insert(block, first, o, [], 0))
+            ssa_write(mut s, tag, block, result)
+            break
+        }
+        // The phi is the definition before its arguments are known, so that a cycle ends here.
+        let phi = ir.insert(block, first, op.Phi, [], ssa_type(tag).to_u64())
+        ir.insts[phi].tag = tag.kind
+        ir.insts[phi].tag_index = tag.index
+        result = val(phi)
+        ssa_write(mut s, tag, block, result)
+        s.phis.push(phi)
+        break
+    }
+    for k in 0..s.chain.len() { ssa_write(mut s, tag, s.chain[k], result) }
+    result
+}
+priv fn ssa_visit(mut s: SsaState, mut ir: Ir, block: u32, i: u32) {
+    let get = NONE
+    match ir.insts[i].op {
+        op.SetScalarRegister => { ssa_write(mut s, SsaTag { kind: reg.ScalarReg, index: ir.arg(i, 0).bits }, block, ir.arg(i, 1)); return () }
+        op.SetVectorRegister => { ssa_write(mut s, SsaTag { kind: reg.VectorReg, index: ir.arg(i, 0).bits }, block, ir.arg(i, 1)); return () }
+        op.SetVirtualRegister => { ssa_write(mut s, SsaTag { kind: reg.VirtualReg, index: ir.arg(i, 0).bits }, block, ir.arg(i, 1)); return () }
+        op.SetGotoVariable => { ssa_write(mut s, SsaTag { kind: reg.GotoVariable, index: ir.arg(i, 0).bits }, block, ir.arg(i, 1)); return () }
+        op.SetExec => { ssa_write(mut s, SsaTag { kind: reg.Exec }, block, ir.arg(i, 0)); return () }
+        op.SetScc => { ssa_write(mut s, SsaTag { kind: reg.Scc }, block, ir.arg(i, 0)); return () }
+        op.SetVccLo => { ssa_write(mut s, SsaTag { kind: reg.VccLo }, block, ir.arg(i, 0)); return () }
+        op.SetVccHi => { ssa_write(mut s, SsaTag { kind: reg.VccHi }, block, ir.arg(i, 0)); return () }
+        op.SetM0 => { ssa_write(mut s, SsaTag { kind: reg.M0 }, block, ir.arg(i, 0)); return () }
+        op.GetScalarRegister => { get = ssa_read(mut s, mut ir, SsaTag { kind: reg.ScalarReg, index: ir.arg(i, 0).bits }, block) }
+        op.GetVectorRegister => { get = ssa_read(mut s, mut ir, SsaTag { kind: reg.VectorReg, index: ir.arg(i, 0).bits }, block) }
+        op.GetVirtualRegister => { get = ssa_read(mut s, mut ir, SsaTag { kind: reg.VirtualReg, index: ir.arg(i, 0).bits }, block) }
+        op.GetGotoVariable => { get = ssa_read(mut s, mut ir, SsaTag { kind: reg.GotoVariable, index: ir.arg(i, 0).bits }, block) }
+        op.GetExec => { get = ssa_read(mut s, mut ir, SsaTag { kind: reg.Exec }, block) }
+        op.GetScc => { get = ssa_read(mut s, mut ir, SsaTag { kind: reg.Scc }, block) }
+        op.GetVccLo => { get = ssa_read(mut s, mut ir, SsaTag { kind: reg.VccLo }, block) }
+        op.GetVccHi => { get = ssa_read(mut s, mut ir, SsaTag { kind: reg.VccHi }, block) }
+        op.GetM0 => { get = ssa_read(mut s, mut ir, SsaTag { kind: reg.M0 }, block) }
+        _ => { return () }
+    }
+    ir.replace_uses(i, get)
+}
+/// Phis that merge only one value are that value, which may make others so.
+priv fn ssa_trivial_phis(mut s: SsaState, mut ir: Ir) {
+    while s.phis.len() > 0 {
+        let phi = s.phis[s.phis.len() - 1]
+        s.phis.truncate(s.phis.len() - 1)
+        if ir.insts[phi].op == op.Void { continue }
+        let same = NONE
+        let several = false
+        for n in 0..ir.insts[phi].count {
+            let v = ir.arg(phi, n)
+            if v == same || v == val(phi) { continue }
+            if !same.is_none() { several = true; break }
+            same = v
+        }
+        if several { continue }
+        let block = ir.insts[phi].block
+        if same.is_none() {
+            let o = ssa_undef(mut ir, SsaTag { kind: ir.insts[phi].tag, index: ir.insts[phi].tag_index })
+            same = val(ir.insert(block, ir.first_non_phi(block), o, [], 0))
+        }
+        let use = ir.insts[phi].uses
+        while use != NIL {
+            let user = ir.slots[use].user
+            if ir.insts[user].op == op.Phi && user != phi { s.phis.push(user) }
+            use = ir.slots[use].next
+        }
+        ir.replace_uses(phi, same)
+        ir.unlink(phi)
+    }
+}
+pub fn pass_ssa(mut u: Unit) fails { Missing } {
+    let need = u.ir.blocks.len() * reg.IntrusiveEnd.to_u64()
+    while u.ssa.defs.len() < need { u.ssa.defs.push(SsaDef {}) }
+    while u.ssa.vars.len() < 1024 { u.ssa.vars.push(SsaVar {}) }
+    u.ssa.var_count = 0
+    u.ssa.stamp += 1
+    u.ssa.phis.clear()
+    let k = u.ir.post_order.len()
+    while k > 0 {
+        k -= 1
+        let block = u.ir.post_order[k]
+        let i = u.ir.blocks[block].first
+        while i != NIL {
+            ssa_visit(mut u.ssa, mut u.ir, block, i)
+            i = u.ir.insts[i].next
+        }
+    }
+    // Reading for a phi's arguments may make more phis.
+    let at: u64 = 0
+    while at < u.ssa.phis.len() {
+        let phi = u.ssa.phis[at]
+        let tag = SsaTag { kind: u.ir.insts[phi].tag, index: u.ir.insts[phi].tag_index }
+        let e = u.ir.preds(u.ir.insts[phi].block)
+        while e != NIL {
+            let v = ssa_read(mut u.ssa, mut u.ir, tag, e / 2)
+            u.ir.add_phi_arg(phi, e / 2, v)
+            e = u.ir.next_pred(e)
+        }
+        at += 1
+    }
+    ssa_trivial_phis(mut u.ssa, mut u.ir)
+}
+
+/// Phis become registers again, before the control flow is structured (lower_phis_to_regs_pass.cpp). The graph's
+/// edges go here already, as in recompiler.cpp: the structured program makes its own.
+pub fn pass_lower_phis(mut u: Unit) fails { Missing } {
+    u.ir.clear_edges()
+    let k = u.ir.post_order.len()
+    while k > 0 {
+        k -= 1
+        let block = u.ir.post_order[k]
+        let i = u.ir.blocks[block].first
+        while i != NIL {
+            let x = u.ir.insts[i]
+            if x.op == op.Void { i = x.next; continue }
+            if x.op != op.Phi { break }
+            if x.tag != reg.None {
+                u.ir.at(block, i)
+                let v = ssa_load(mut u.ir, x.tag, x.tag_index)?
+                u.ir.replace_uses(i, v)
+                i = x.next
+                continue
+            }
+            let r = u.ir.new_virtual((x.flags & 0xffff_ffff).to_u32())
+            for n in 0..x.count {
+                u.ir.at(u.ir.phi_block(i, n), NIL)
+                let _ = u.ir.emit(op.SetVirtualRegister, [r, u.ir.arg(i, n)])
+            }
+            u.ir.at(block, i)
+            let v = u.ir.emit(op.GetVirtualRegister, [r])
+            u.ir.replace_uses(i, v)
+            i = x.next
+        }
+    }
+}
+priv fn ssa_load(mut ir: Ir, kind: u32, index: u64) -> Value fails { Missing } {
+    match kind {
+        reg.ScalarReg => ir.emit(op.GetScalarRegister, [val_sreg(index.to_u32())])
+        reg.VectorReg => ir.emit(op.GetVectorRegister, [val_vreg(index.to_u32())])
+        reg.Scc => ir.emit(op.GetScc, [])
+        reg.Exec => ir.emit(op.GetExec, [])
+        reg.VccLo => ir.emit(op.GetVccLo, [])
+        reg.VccHi => ir.emit(op.GetVccHi, [])
+        reg.M0 => ir.emit(op.GetM0, [])
+        reg.VirtualReg => ir.emit(op.GetVirtualRegister, [Value { ty: ty.VirtualReg, bits: index }])
+        _ => fail Missing { what: "ssa: a phi of an unknown register" }
+    }
+}
+
+priv fn ssa_find_dominators(mut ir: Ir) {
+    for i in 0..ir.blocks.len() { ir.blocks[i].idom = NIL }
+    let n = ir.post_order.len()
+    let entry = ir.post_order[n - 1]
+    ir.blocks[entry].idom = entry
+    let changed = true
+    while changed {
+        changed = false
+        let k = n - 1
+        while k > 0 {
+            k -= 1
+            let block = ir.post_order[k]
+            let idom = NIL
+            let e = ir.preds(block)
+            while e != NIL {
+                let p = e / 2
+                if ir.blocks[p].idom != NIL {
+                    if idom == NIL { idom = p } else {
+                        while idom != p {
+                            while ir.blocks[idom].po_index < ir.blocks[p].po_index { idom = ir.blocks[idom].idom }
+                            while ir.blocks[p].po_index < ir.blocks[idom].po_index { p = ir.blocks[p].idom }
+                        }
+                    }
+                }
+                e = ir.next_pred(e)
+            }
+            if ir.blocks[block].idom != idom { ir.blocks[block].idom = idom; changed = true }
+        }
+    }
+}
+priv fn ssa_dominates(ir: Ir, a: u32, b: u32) -> bool {
+    let k = b
+    while k != NIL {
+        if k == a { return true }
+        if ir.blocks[k].idom == k { return false }
+        k = ir.blocks[k].idom
+    }
+    false
+}
+/// A value used where the structured program may not have made it yet goes through a register (ssa_repair_pass.cpp).
+pub fn pass_ssa_repair(mut u: Unit) fails { Missing } {
+    ssa_find_dominators(mut u.ir)
+    for k in 0..u.ir.post_order.len() {
+        let block = u.ir.post_order[k]
+        let i = u.ir.blocks[block].first
+        while i != NIL {
+            let r = NONE
+            u.ir.stack.clear()
+            let use = u.ir.insts[i].uses
+            while use != NIL {
+                if !ssa_dominates(u.ir, block, u.ir.insts[u.ir.slots[use].user].block) { u.ir.stack.push(use) }
+                use = u.ir.slots[use].next
+            }
+            if u.ir.stack.len() > 0 {
+                r = u.ir.new_virtual(u.ir.inst_type(i))
+                u.ir.at(block, u.ir.insts[i].next)
+                let _ = u.ir.emit(op.SetVirtualRegister, [r, val(i)])
+                for n in 0..u.ir.stack.len() {
+                    let slot = u.ir.slots[u.ir.stack[n]]
+                    u.ir.at_inst(slot.user)
+                    let v = u.ir.emit(op.GetVirtualRegister, [r])
+                    u.ir.set_arg(slot.user, slot.operand, v)
+                }
+            }
+            i = u.ir.insts[i].next
+        }
+    }
+}
