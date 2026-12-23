@@ -20,7 +20,7 @@
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #undef private
-#include "../../host/ported_gpu/vk_gpu_profiler.cpp"
+#include "../glue/gpu_profiler.cpp"
 #include "../../host/ported_gpu/vk_scheduler.cpp"
 #include "../glue/vk_scheduler.cpp"
 #include <cstring>

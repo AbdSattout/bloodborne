@@ -3,8 +3,19 @@
 #include "bbport_guest_memory.h"
 #include "bbport_toggles.h"
 #include "common/signal_context.h"
+#include <csetjmp>
+#include "video_core/host_shaders/buffer_multi_copy_comp.h"
+#include "video_core/host_shaders/camera_motion_comp.h"
+#include "video_core/host_shaders/camera_motion_debug_comp.h"
 #include "video_core/host_shaders/color_to_ms_depth_frag.h"
+#include "video_core/host_shaders/depth_resample_frag.h"
+#include "video_core/host_shaders/depth_stencil_bits_frag.h"
+#include "video_core/host_shaders/depth_stencil_resample_frag.h"
+#include "video_core/host_shaders/fault_buffer_process_comp.h"
 #include "video_core/host_shaders/fs_tri_vert.h"
+#include "video_core/host_shaders/fsr_easu_comp.h"
+#include "video_core/host_shaders/fsr_rcas_comp.h"
+#include "video_core/host_shaders/post_process_frag.h"
 #include "video_core/host_shaders/indirect_dispatch_guard_comp.h"
 #include "video_core/host_shaders/ms_image_blit_frag.h"
 #include "video_core/host_shaders/ms_image_blit_msaa_frag.h"
@@ -21,11 +32,13 @@
 #include "video_core/host_shaders/tiling_micro_8_comp.h"
 #include "video_core/host_shaders/tiling_micro_96_comp.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/shader_build.h"
 #include <xxhash.h>
 
 namespace Vulkan {
-extern std::atomic<u64> g_bb_compile_ns;
-extern std::atomic<u32> g_bb_compiles;
+// How long compiling took on the GPU's thread, for BB_FRAME_STATS.
+std::atomic<u64> g_bb_compile_ns;
+std::atomic<u32> g_bb_compiles;
 } // namespace Vulkan
 
 // For the recompiler's walk of a shader's tables, which leaves out what faults.
@@ -59,11 +72,28 @@ const u32 *bb_gpu_shader_code(u32 which, u64 *bytes) noexcept {
         FS_TRI_VERT, COLOR_TO_MS_DEPTH_FRAG, MS_IMAGE_BLIT_MSAA_FRAG, MS_IMAGE_BLIT_FRAG,
         TILING_MICRO_8_COMP, TILING_MICRO_16_COMP, TILING_MICRO_32_COMP, TILING_MICRO_64_COMP, TILING_MICRO_96_COMP, TILING_MICRO_128_COMP,
         TILING_MACRO_8_COMP, TILING_MACRO_16_COMP, TILING_MACRO_32_COMP, TILING_MACRO_64_COMP, TILING_MACRO_96_COMP, TILING_MACRO_128_COMP,
-        INDIRECT_DISPATCH_GUARD_COMP};
+        INDIRECT_DISPATCH_GUARD_COMP, FAULT_BUFFER_PROCESS_COMP, BUFFER_MULTI_COPY_COMP, CAMERA_MOTION_COMP, CAMERA_MOTION_DEBUG_COMP,
+        DEPTH_RESAMPLE_FRAG, DEPTH_STENCIL_RESAMPLE_FRAG, DEPTH_STENCIL_BITS_FRAG, POST_PROCESS_FRAG, FSR_EASU_COMP, FSR_RCAS_COMP};
     *bytes = all[which].size_bytes();
     return all[which].data();
 }
 // Memory of the game that may not be there: 0 then, and `to` is empty.
 u32 bb_gpu_guest_read(void *to, u64 from, u64 bytes) noexcept { return BbGuest::Read(to, from, bytes); }
+const char *bb_gpu_shader_build() noexcept { return BB_SHADER_BUILD; }
+// Lets a shader's walker read its tables where they may be gone: a fault comes back here (src/probe.c), 0 then. A walker
+// keeps nothing that would have to be cleaned up.
+[[gnu::noinline]] u32 bb_gpu_walk(void (*walker)(const u32 *user, u32 *flat), const u32 *user, u32 *flat) noexcept {
+    sigjmp_buf recover;
+    if (sigsetjmp(recover, 0)) {
+        runtime_fault_recover = nullptr;
+        return 0;
+    }
+    runtime_fault_recover = &recover;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    walker(user, flat);
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    runtime_fault_recover = nullptr;
+    return 1;
+}
 u64 bb_gpu_hash(const void *at, u64 bytes, u64 seed) noexcept { return XXH3_64bits_withSeed(at, bytes, seed); }
 }

@@ -57,7 +57,7 @@
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/host_shaders/fault_buffer_process_comp.h"
 #include <vk_mem_alloc.h>
-#include "../../host/ported_gpu/buffers_outside.h"
+#include "../glue/buffers_outside.h"
 #define REF extern "C" __declspec(dllexport)
 
 // ---- the worlds ----
@@ -470,7 +470,7 @@ REF void *ref_buffers_make(u64 what, u64 bytes) {
 REF const void *ref_buffers_shader(u64 *bytes) { *bytes = std::size(FAULT_BUFFER_PROCESS_COMP) * 4; return std::data(FAULT_BUFFER_PROCESS_COMP); }
 
 static void Log(u32 line, u64 a, u64 b) {
-    switch (line) { // as host/ported_gpu/buffer_cache.cpp writes them
+    switch (line) { // as the original writes them
     case 0: Line("Buffer arenas of {} MiB (driver buffer limit {} MiB)", a, b); break;
     case 1: Line("Migrating arena"); break;
     case 2: Line("Making range start={}, end={} resident", a, b); break;

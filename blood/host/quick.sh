@@ -20,10 +20,12 @@ for f in ../src/runtime*.c; do [[ -z $ref && -f host/ported/$(basename "$f") ]] 
 # The four files of the chalice module are one: ported/local_chalice.c takes them all out.
 [[ -z $ref && -f host/ported/local_chalice.c ]] || files+=(../src/local_chalice.cpp ../src/lc_desc.cpp ../src/lc_platform.cpp ../src/offline_slot.cpp)
 for f in host/ported/*.c; do [[ -z $ref && -f $f ]] && files+=("$f"); done
-objects=(); jobs=()
+objects=(); jobs=(); old="|$(python tools/old.py "$obj" "${files[@]}" | tr -d '\r' | tr '\n' '|')"
+room() { while (($(jobs -rp | wc -l) >= 6)); do sleep .1; done; }
 for f in "${files[@]}"; do
     o=$obj/$(echo "$f" | tr '/.' '__').o; objects+=("$o")
-    if [[ ! $o -nt $f || ! $o -nt host/port.h || ! $o -nt ../src/runtime.h ]]; then
+    if [[ $old == *"|$f|"* ]]; then
+        room
         case $f in *.cpp) clang++ "${flags[@]}" -c "$f" -o "$o" & ;; *) clang -std=gnu11 "${flags[@]}" -c "$f" -o "$o" & ;; esac
         jobs+=($!)
     fi
@@ -34,12 +36,13 @@ gpu=(host/ported_gpu/*.cpp host/ported_net/*.cpp); python tools/cut.py "$tree" o
 [[ -z $ref ]] || gpu=(); [[ $ref != gpuref ]] || gpu=(gpu_tests/ref/*.cpp); [[ $ref != netref ]] || gpu=(net_tests/ref/*.cpp)
 # (not those that a door into the original includes itself)
 [[ -n $ref || -z ${BB_GPU_OBJECTS:-} ]] || for f in gpu_tests/glue/*.cpp; do grep -q "include \"../glue/$(basename "$f")\"" gpu_tests/ref/*.cpp || gpu+=("$f"); done
+[[ ${#gpu[@]} == 0 ]] || old="|$(python tools/old.py "$obj" "${gpu[@]}" | tr -d '\r' | tr '\n' '|')"
 for f in "${gpu[@]}"; do
     o=$obj/$(echo "$f" | tr '/.' '__').o; objects+=("$o")
-    old=; for i in $(grep -hoE '#include "(\.\./[^"]+|[a-z_]+\.cpp)"' "$f" | cut -d'"' -f2); do [[ $o -nt $(dirname "$f")/$i ]] || old=1; done
-    if [[ -n $old || ! $o -nt $f || ! $o -nt host/ported_gpu/port_gpu.h || $f == net_tests/* && ! $o -nt net_tests/ref/ref.h ]]; then
+    if [[ $old == *"|$f|"* ]]; then
         gpu_flags "$built" "$f" "$o.flags"
-        clang++ "@$o.flags" -w -Ihost/ported_gpu -Iout -c "$f" -o "$o" & jobs+=($!)
+        room
+        clang++ "@$o.flags" -w -Ihost/ported_gpu -Igpu_tests/glue -Iout -c "$f" -o "$o" & jobs+=($!)
     fi
 done
 for j in "${jobs[@]:-}"; do [[ -z $j ]] || wait "$j"; done

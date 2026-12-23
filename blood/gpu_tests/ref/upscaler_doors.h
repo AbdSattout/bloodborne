@@ -23,6 +23,18 @@ static_assert(sizeof(SceneTargets::Target) == 24 && offsetof(SceneTargets::Targe
 static_assert(sizeof(TemporalUpscaler::Target) == 24 && sizeof(TemporalUpscaler::Display) == 24);
 static_assert(sizeof(vk::UniqueImageView) == 32 && sizeof(vk::UniquePipeline) == 32 && sizeof(vk::UniqueSampler) == 32);
 
+// What a command recorded later brings with it.
+using Words = std::array<u64, 12>;
+inline Words Take(const u64 *words) {
+    Words all;
+    std::memcpy(all.data(), words, sizeof(all));
+    return all;
+}
+
+inline void DeferPriority(Scheduler *s, void (*f)(const u64 *), const u64 *words) {
+    s->DeferPriorityOperation([f, all = Take(words)] { f(all.data()); });
+}
+
 // ---- scheduler, runtime, textures
 inline u64 Commands(Scheduler *s) { return u64(VkCommandBuffer(s->CommandBuffer())); }
 inline void EndRendering(Scheduler *s) { s->EndRendering(); }
@@ -71,9 +83,17 @@ inline void Read(SceneTargets *t, u32 id, const u64 *ask, SceneTargets::Target *
 inline u32 IsDisplay(u64 address) { return FrameCapture::IsDisplayBuffer(address); }
 inline u32 CanvasWidth() { return UiComposition::Canvas()[0]; }
 inline float StageScale() { return UiComposition::StageScale(); }
+// `hashed`: one key for each label.
+inline void Mark(u64 key, const char *label, u32 hashed) {
+    if (auto *profiler = GpuProfiler::Get()) {
+        profiler->Mark(hashed ? key ^ std::hash<std::string_view>{}(label) : key, [label] { return std::string{label}; });
+    }
+}
 inline const u64 *All() {
     static u64 doors[75];
     Sdks(doors);
+    doors[7] = u64(&DeferPriority);
+    doors[33] = u64(&Mark);
     u64 *at = doors + 1;
     for (u64 door : {u64(&Commands), u64(&EndRendering), u64(&Finish), u64(&WaitSubmitted), u64(&Record), u64(&Defer)}) *at++ = door;
     at = doors + 8;

@@ -10,7 +10,7 @@
 
 namespace Vulkan {
 
-BLOOD(u64, gpu_pipelines_rate, (bool (*reflections_on)()))
+BLOOD(u64, gpu_pipelines_rate, ())
 BLOOD(void, gpu_pipelines_open, (PipelineJob * job))
 BLOOD(u32, gpu_pipelines_prepare, (PipelineJob * job))
 BLOOD(void, gpu_pipelines_build, (PipelineJob * job))
@@ -22,11 +22,7 @@ BLOOD(void, gpu_pipelines_bound, (void *at, VkCommandBuffer cmdbuf))
 BLOOD(void, gpu_pcache_auxiliary, (u32 kind, const Shader::RuntimeInfo *runtime, std::vector<u32> *out))
 
 vk::Extent2D ReflectionShadingRate() {
-    static const u64 rate = gpu_pipelines_rate([] {
-        for (int e = 0; e < BbSettings::EffectCount; ++e)
-            if (std::string_view{BbSettings::Effects[e].key} == "effect_ssr") return bool(BbSettings::Get().startup_effects[e]);
-        return false;
-    });
+    const u64 rate = gpu_pipelines_rate();
     return {u32(rate), u32(rate >> 32)};
 }
 
