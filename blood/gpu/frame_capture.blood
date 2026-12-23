@@ -1,0 +1,285 @@
+/// Frame analyzer. Creating the file named by BB_CAPTURE_TRIGGER records the next full frame: every render pass
+/// (targets, depth, draw count, shaders, sampled textures) and compute dispatch, in order, plus the buffer that was
+/// presented. Input for placing a temporal upscaler (scene color, depth, motion vectors, UI) in Bloodborne's frame.
+/// From vk_frame_capture.cpp.
+///
+/// It also knows the game's display buffers, which the rasterizer asks about for every draw.
+namespace gpu
+
+const CAPTURE: u64 = V_SHIM + 0x2000
+/// CAPTURE_IDLE and so on, 32 bits.
+const CAPTURE_STATE: u64 = CAPTURE
+const CAPTURE_PRESENTED: u64 = CAPTURE + 8
+/// The path of the file that starts it, UTF-16; 0 when nobody asked for one.
+const CAPTURE_TRIGGER: u64 = CAPTURE + 16
+/// The display buffers: the game registers a handful of them once. Their count is written last, so reading takes no
+/// lock.
+const CAPTURE_LOCK: u64 = CAPTURE + 24
+const CAPTURE_COUNT: u64 = CAPTURE + 32
+const CAPTURE_DISPLAYS: u64 = CAPTURE + 0x400
+const CAPTURE_DISPLAY_ROOM: u64 = 256
+// The rest is the GPU thread's only.
+const CAPTURE_ENTRIES: u64 = CAPTURE + 40
+/// What the next draw or dispatch reads: CT_BYTES each.
+const CAPTURE_SAMPLED: u64 = CAPTURE + 64
+/// And its constants, C strings.
+const CAPTURE_BUFFERS: u64 = CAPTURE + 88
+const CAPTURE_PASS_OPEN: u64 = CAPTURE + 112
+
+const CAPTURE_IDLE: u32 = 0
+const CAPTURE_ARMED: u32 = 1
+const CAPTURE_RECORDING: u32 = 2
+
+// A picture. As a texture `CT_WRITTEN` says whether it is a storage image.
+const CT_ADDRESS: u64 = 0
+const CT_FORMAT: u64 = 8
+const CT_WIDTH: u64 = 12
+const CT_HEIGHT: u64 = 16
+const CT_WRITTEN: u64 = 20
+const CT_BYTES: u64 = 24
+// A pass, or a dispatch and the same ones after it.
+const CE_COMPUTE: u64 = 0
+const CE_DRAWS: u64 = 4
+const CE_INDICES: u64 = 8
+const CE_COLOR_COUNT: u64 = 16
+const CE_SHADER_COUNT: u64 = 24
+/// The first few: pairs of vertex and pixel shader, or the compute shader.
+const CE_SHADERS: u64 = 32
+const CE_DEPTH: u64 = 96
+const CE_COLORS: u64 = 120
+/// vector.blood: pictures, text, C strings.
+const CE_SAMPLED: u64 = 312
+const CE_NOTE: u64 = 336
+const CE_BUFFERS: u64 = 360
+const CE_BYTES: u64 = 384
+
+pub bundle CaptureSys = { FilesSys, FormatOs }
+
+// ---- video out ----
+
+/// Video out starts.
+pub fn capture_open() needs { FilesSys } {
+    guest.w64(CAPTURE_TRIGGER, if files_env("BB_CAPTURE_TRIGGER") is .Some(path) { files_keep(path) } else { 0 })
+}
+
+/// A flip: this buffer is presented. Looks for the trigger file.
+pub fn capture_flip(presented: u64) needs { FilesSys } {
+    guest.store64(CAPTURE_PRESENTED, presented)
+    let trigger = guest.r64(CAPTURE_TRIGGER)
+    if trigger == 0 || guest.load32(CAPTURE_STATE) != CAPTURE_IDLE { return }
+    let path = files_z(files_at(trigger))
+    if FilesWin.attributes(path) == 0xffff_ffff { return }
+    let _ = FilesWin.delete(path)
+    guest.store32(CAPTURE_STATE, CAPTURE_ARMED)
+    guest.say("Frame capture: armed")
+}
+
+/// A display buffer the game registered. A pass drawing into one starts a frame in the GPU's commands (the flip itself
+/// runs a frame behind).
+pub fn capture_add_display(address: u64) needs { guest.Sys } {
+    guest.Kernel.lock(CAPTURE_LOCK)
+    defer guest.Kernel.unlock(CAPTURE_LOCK)
+    if capture_is_display(address) { return }
+    let n = guest.r64(CAPTURE_COUNT)
+    if n == CAPTURE_DISPLAY_ROOM { guest.halt("the game has more than $n display buffers") }
+    guest.w64(CAPTURE_DISPLAYS + n * 8, address)
+    guest.store64(CAPTURE_COUNT, n + 1)
+}
+
+@inline pub fn capture_is_display(address: u64) -> bool needs { std.Unsafe } {
+    for i in 0..guest.r64(CAPTURE_COUNT) { if guest.r64(CAPTURE_DISPLAYS + i * 8) == address { return true } }
+    false
+}
+
+// ---- the GPU thread ----
+
+/// Whether passes are being looked at.
+@inline pub fn capture_active() -> bool needs { std.Unsafe } { guest.r32(CAPTURE_STATE) != CAPTURE_IDLE }
+@inline priv fn capture_recording() -> bool needs { std.Unsafe } { guest.r32(CAPTURE_STATE) == CAPTURE_RECORDING }
+
+priv fn capture_last() -> u64 needs { std.Unsafe } {
+    if vector_bytes(CAPTURE_ENTRIES) == 0 { 0 } else { vector_end(CAPTURE_ENTRIES) - CE_BYTES }
+}
+
+/// `info` is an ImageInfo, or 0 for no picture.
+priv fn capture_target(at: u64, info: u64, written: bool) needs { std.Unsafe } {
+    for i in 0u64..3 { guest.w64(at + i * 8, 0) }
+    if info == 0 { return }
+    guest.w64(at + CT_ADDRESS, guest.r64(info + INFO_GUEST_ADDRESS))
+    guest.w32(at + CT_FORMAT, guest.r32(info + INFO_PIXEL_FORMAT))
+    guest.w32(at + CT_WIDTH, guest.r32(info + INFO_SIZE_WIDTH))
+    guest.w32(at + CT_HEIGHT, guest.r32(info + INFO_SIZE_HEIGHT))
+    guest.w32(at + CT_WRITTEN, if written { 1 } else { 0 })
+}
+
+/// A pass begins, whose colors and depth have these ImageInfos (0 for one that is not there). The one that writes a
+/// display buffer is where frames meet: there a recording starts or ends.
+pub fn capture_pass(colors: [u64], depth: u64) needs { CaptureSys } {
+    // As the entry it may become.
+    let new = guest.Kernel.calloc(1, CE_BYTES)
+    defer guest.Kernel.free(new)
+    let n = std.num.min(colors.len(), 8)
+    let display = false
+    guest.w64(new + CE_COLOR_COUNT, n)
+    for i in 0..n {
+        capture_target(new + CE_COLORS + i * CT_BYTES, colors[i], false)
+        if colors[i] != 0 && capture_is_display(guest.r64(colors[i] + INFO_GUEST_ADDRESS)) { display = true }
+    }
+    capture_target(new + CE_DEPTH, depth, false)
+    let last = capture_last()
+    let goes_on = guest.r64(CAPTURE_PASS_OPEN) != 0 && last != 0 && guest.r32(last + CE_COMPUTE) == 0
+        && guest.r64(last + CE_COLOR_COUNT) == n && guest.Kernel.compare(last + CE_COLORS, new + CE_COLORS, n * CT_BYTES) == 0
+    if display && !goes_on {
+        let done = capture_recording()
+        if done { capture_write() }
+        capture_forget()
+        if done { guest.store32(CAPTURE_STATE, CAPTURE_IDLE); return }
+        guest.w64(CAPTURE_PASS_OPEN, 0)
+        guest.store32(CAPTURE_STATE, CAPTURE_RECORDING)
+        goes_on = false
+    }
+    if !capture_recording() { capture_drop_pending(); return }
+    if goes_on && guest.Kernel.compare(last + CE_DEPTH, new + CE_DEPTH, CT_BYTES) == 0 { return }
+    let _ = guest.Kernel.copy(vector_push(CAPTURE_ENTRIES, CE_BYTES), new, CE_BYTES)
+    guest.w64(CAPTURE_PASS_OPEN, 1)
+}
+
+/// A draw with the hashes of its shaders, 0 for no pixel shader.
+pub fn capture_draw(vertex: u64, pixel: u64, indices: u32, instances: u32) needs { guest.Sys } {
+    let e = capture_last()
+    if !capture_recording() || e == 0 || guest.r32(e + CE_COMPUTE) != 0 { return }
+    guest.w32(e + CE_DRAWS, guest.r32(e + CE_DRAWS) + 1)
+    guest.w64(e + CE_INDICES, guest.r64(e + CE_INDICES) + indices.to_u64() * std.num.max(instances, 1).to_u64())
+    capture_shader(e, vertex)
+    capture_shader(e, pixel)
+    capture_take_pending(e)
+}
+
+pub fn capture_dispatch(shader: u64, x: u32, y: u32, z: u32) needs { guest.Sys } {
+    if !capture_recording() { capture_drop_pending(); return }
+    let e = capture_last()
+    if e != 0 && guest.r32(e + CE_COMPUTE) != 0 && guest.r64(e + CE_SHADERS) == shader {
+        guest.w32(e + CE_DRAWS, guest.r32(e + CE_DRAWS) + 1)
+    } else {
+        e = vector_push(CAPTURE_ENTRIES, CE_BYTES)
+        let _ = guest.Kernel.fill(e, 0, CE_BYTES)
+        guest.w32(e + CE_COMPUTE, 1)
+        guest.w32(e + CE_DRAWS, 1)
+        capture_shader(e, shader)
+        capture_note("groups ${x}x${y}x$z")
+    }
+    capture_take_pending(e)
+    guest.w64(CAPTURE_PASS_OPEN, 0)
+}
+
+/// A texture the next draw or dispatch reads, or writes.
+pub fn capture_sampled(info: u64, storage: bool) needs { guest.Sys } {
+    if vector_bytes(CAPTURE_SAMPLED) < 64 * CT_BYTES { capture_target(vector_push(CAPTURE_SAMPLED, CT_BYTES), info, storage) }
+}
+
+/// Contents of a bound buffer (first 1 KiB), kept for small passes and a pass's first draws.
+pub fn capture_buffer(shader: u64, slot: u32, address: u64, data: u64, size: u64) needs { guest.Sys, FormatOs } {
+    let out = "  buffer stage ${std.text.fmt_hex_u64(shader, 16)} slot $slot at 0x${std.text.fmt_hex_u64(address, 1)} size $size:"
+    for i in 0..std.num.min(size, 1024) / 4 {
+        if i % 8 == 0 { out.push(format("\n    [%3llu]", [i])) }
+        let v = guest.rf32(data + i * 4)
+        // Not a number: as C++ writes it, which knows no kinds of it.
+        out.push(if v == v { format(" %12.6g", [real(v.to_f64())]) } else if guest.r32(data + i * 4) >> 31 != 0 { "         -nan" } else { "          nan" })
+    }
+    guest.w64(vector_push(CAPTURE_BUFFERS, 8), guest.cstr(out))
+}
+
+/// More about the pass that is recorded last.
+pub fn capture_note(text: str) needs { guest.Sys } {
+    let e = capture_last()
+    if e == 0 || text.len() == 0 { return }
+    guest.put_bytes(vector_push(e + CE_NOTE, text.len()), std.bytes.of_str(text).view_of())
+}
+
+priv fn capture_shader(e: u64, hash: u64) needs { std.Unsafe } {
+    let n = guest.r64(e + CE_SHADER_COUNT)
+    if n >= 8 { return }
+    for i in 0..n { if guest.r64(e + CE_SHADERS + i * 8) == hash { return } }
+    guest.w64(e + CE_SHADERS + n * 8, hash)
+    guest.w64(e + CE_SHADER_COUNT, n + 1)
+}
+
+/// Textures and constants since the last draw go to this entry, each texture once. Constants only of full-screen passes
+/// (post-processing: camera matrices) and of the first draws of each geometry pass.
+priv fn capture_take_pending(e: u64) needs { guest.Sys } {
+    let all = e + CE_SAMPLED
+    let s = vector_begin(CAPTURE_SAMPLED)
+    while s < vector_end(CAPTURE_SAMPLED) {
+        let i = vector_begin(all)
+        while i < vector_end(all) && guest.Kernel.compare(i, s, CT_BYTES) != 0 { i += CT_BYTES }
+        if i == vector_end(all) && vector_bytes(all) < 32 * CT_BYTES { let _ = guest.Kernel.copy(vector_push(all, CT_BYTES), s, CT_BYTES) }
+        s += CT_BYTES
+    }
+    vector_clear(CAPTURE_SAMPLED)
+    if guest.r32(e + CE_DRAWS) <= 4 {
+        for i in 0..vector_bytes(CAPTURE_BUFFERS) / 8 { guest.w64(vector_push(e + CE_BUFFERS, 8), guest.r64(vector_begin(CAPTURE_BUFFERS) + i * 8)) }
+        vector_clear(CAPTURE_BUFFERS)
+    }
+    capture_drop_pending()
+}
+
+priv fn capture_drop_texts(all: u64) needs { guest.Sys } {
+    for i in 0..vector_bytes(all) / 8 { guest.Kernel.free(guest.r64(vector_begin(all) + i * 8)) }
+    vector_clear(all)
+}
+priv fn capture_drop_pending() needs { guest.Sys } { vector_clear(CAPTURE_SAMPLED); capture_drop_texts(CAPTURE_BUFFERS) }
+
+priv fn capture_forget() needs { guest.Sys } {
+    let e = vector_begin(CAPTURE_ENTRIES)
+    while e < vector_end(CAPTURE_ENTRIES) {
+        capture_drop_texts(e + CE_BUFFERS)
+        for list in [CE_SAMPLED, CE_NOTE, CE_BUFFERS] { vector_free(e + list) }
+        e += CE_BYTES
+    }
+    vector_clear(CAPTURE_ENTRIES)
+    capture_drop_pending()
+}
+
+// ---- the file ----
+
+priv fn capture_told(t: u64) -> str needs { std.Unsafe } {
+    if guest.r64(t + CT_ADDRESS) == 0 { return "-" }
+    "0x${std.text.fmt_hex_u64(guest.r64(t + CT_ADDRESS), 1)} ${vk_format_name(guest.r32(t + CT_FORMAT))} ${guest.r32(t + CT_WIDTH)}x${guest.r32(t + CT_HEIGHT)}"
+}
+
+/// Everything that is recorded, as text.
+pub fn capture_text() -> str needs { guest.Sys } {
+    let presented = guest.load64(CAPTURE_PRESENTED)
+    let out = "presented buffer ${if presented == 0 { "0" } else { "0x${std.text.fmt_hex_u64(presented, 1)}" }}\n"
+    for n in 0..vector_bytes(CAPTURE_ENTRIES) / CE_BYTES {
+        let e = vector_begin(CAPTURE_ENTRIES) + n * CE_BYTES
+        let compute = guest.r32(e + CE_COMPUTE) != 0
+        let draws = guest.r32(e + CE_DRAWS)
+        out.push(if compute { "\n#$n COMPUTE dispatches $draws, cs" } else { "\n#$n PASS draws $draws (indices ${guest.r64(e + CE_INDICES)}), vs/ps" })
+        for i in 0..guest.r64(e + CE_SHADER_COUNT) { out.push(" ${std.text.fmt_hex_u64(guest.r64(e + CE_SHADERS + i * 8), 16)}") }
+        out.push("\n")
+        for i in 0..guest.r64(e + CE_COLOR_COUNT) { out.push("  color$i ${capture_told(e + CE_COLORS + i * CT_BYTES)}\n") }
+        if !compute { out.push("  depth  ${capture_told(e + CE_DEPTH)}\n") }
+        let s = vector_begin(e + CE_SAMPLED)
+        while s < vector_end(e + CE_SAMPLED) {
+            out.push("  ${if guest.r32(s + CT_WRITTEN) != 0 { "writes " } else { "samples" }} ${capture_told(s)}\n")
+            s += CT_BYTES
+        }
+        let note = vector_bytes(e + CE_NOTE)
+        if note != 0 { out.push("  note: ${std.text.from_utf8_lossy(guest.bytes(vector_begin(e + CE_NOTE), note).view_of())}\n") }
+        for i in 0..vector_bytes(e + CE_BUFFERS) / 8 { out.push("${guest.text(guest.r64(vector_begin(e + CE_BUFFERS) + i * 8))}\n") }
+    }
+    out
+}
+
+priv fn capture_write() needs { FilesSys } {
+    let path = "${guest.env("BB_CAPTURE_DIR") ?? "."}/frame_${runtime.unix_us() / 1_000_000}.txt"
+    let file = FilesWin.create(guest.wide(path), 0x4000_0000, 3, 0, 2, 0x80, 0)
+    if file == std.u64.MAX { guest.say("Frame capture: cannot write $path"); return }
+    // Lines end as Windows' text files do.
+    let text = std.bytes.of_str(std.text.replace(capture_text(), "\n", "\r\n"))
+    let done: u32 = 0
+    let _ = guest.Kernel.write_file(file, text, text.len().to_u32(), mut done, 0)
+    let _ = guest.Kernel.close(file)
+    guest.say("Frame capture: ${vector_bytes(CAPTURE_ENTRIES) / CE_BYTES} passes written to $path")
+}

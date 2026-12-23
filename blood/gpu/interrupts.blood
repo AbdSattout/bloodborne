@@ -1,0 +1,71 @@
+/// The GPU's interrupts: the command processor signals, and event queues, the game's submissions and flips hear of it.
+/// From core/platform.h, whose handlers were functions; here are the three kinds there ever were.
+namespace gpu
+
+const IRQ: u64 = V_SHIM + 0x800
+// For each interrupt a lock, and the event queues that get its event (vector.blood).
+const IRQ_LOCK: u64 = 0
+const IRQ_QUEUES: u64 = 8
+const IRQ_BYTES: u64 = 32
+/// The highest number (`Platform::InterruptId`): the end of the graphics' pipe.
+const IRQ_MOST: u64 = 0x40
+/// Flips that wait for theirs, oldest first: buffer and argument, 16 bytes. Under that interrupt's lock.
+const IRQ_FLIPS: u64 = V_SHIM + 0x1100
+
+/// The kinds whose event the game's sceGnmGetEqEventType knows: seven compute pipes and the graphics' end of pipe.
+priv fn irq_is_event(id: u64) -> bool { id <= 6 || id == IRQ_EOP }
+
+priv fn irq_at(id: u64) -> u64 needs { guest.Sys } {
+    if id > IRQ_MOST { assert_failed("platform.h:47 Register", "Invalid IRQ number") }
+    IRQ + id * IRQ_BYTES
+}
+
+/// The event queue gets the interrupt's event from now on, or no more.
+pub fn irq_queue(id: u64, equeue: u64, on: bool) needs { guest.Sys } {
+    let irq = irq_at(id)
+    guest.Kernel.lock(irq + IRQ_LOCK)
+    defer guest.Kernel.unlock(irq + IRQ_LOCK)
+    let all = irq + IRQ_QUEUES
+    for i in 0..vector_bytes(all) / 8 {
+        let at = vector_begin(all) + i * 8
+        if guest.r64(at) != equeue { continue }
+        if on { assert_failed("platform.h:52 Register", "The handler is already registered!") }
+        vector_remove(all, at, 8)
+        return
+    }
+    if on { guest.w64(vector_push(all, 8), equeue) }
+}
+
+/// The next interrupt of a flip is for this buffer's.
+pub fn irq_flip(buffer: u32, arg: u64) needs { guest.Sys } {
+    let irq = irq_at(IRQ_FLIP)
+    guest.Kernel.lock(irq + IRQ_LOCK)
+    let f = vector_push(IRQ_FLIPS, 16)
+    guest.w64(f, buffer.to_u64())
+    guest.w64(f + 8, arg)
+    guest.Kernel.unlock(irq + IRQ_LOCK)
+}
+
+/// On the command thread.
+pub fn irq_signal(id: u64) needs { AllSys } {
+    let irq = irq_at(id)
+    guest.Kernel.lock(irq + IRQ_LOCK)
+    defer guest.Kernel.unlock(irq + IRQ_LOCK)
+    if log_on(LOG_TRACE) { log(LOG_TRACE, "Core", "platform.h:71 Signal", "IRQ signaled: ${irq_name(id)}") }
+    let all = irq + IRQ_QUEUES
+    if irq_is_event(id) {
+        for i in 0..vector_bytes(all) / 8 { let _ = equeue_trigger(guest.r64(vector_begin(all) + i * 8), id, EVENTS_GRAPHICS, id) }
+    }
+    if id == IRQ_IDLE { gnm_idle() }
+    if id == IRQ_FLIP && vector_bytes(IRQ_FLIPS) != 0 {
+        let f = vector_begin(IRQ_FLIPS)
+        let buffer = guest.r64(f).to_u32()
+        let arg = guest.r64(f + 8)
+        vo_irq(buffer, arg)
+        vector_remove(IRQ_FLIPS, vector_begin(IRQ_FLIPS), 16)
+    }
+}
+
+priv fn irq_name(id: u64) -> str {
+    if id <= 6 { "Compute${id}RelMem" } else if id == IRQ_EOP { "GfxEop" } else if id == IRQ_FLIP { "GfxFlip" } else if id == IRQ_IDLE { "GpuIdle" } else { "" }
+}
