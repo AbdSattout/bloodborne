@@ -1,0 +1,342 @@
+/// What a finished frame goes through on its way to the window: FSR 1 to the window's size (BB_FSR1), from
+/// host_passes/fsr_pass.cpp, and the post process, which fits its colours to the display, from pp_pass.cpp. Both run on
+/// the thread that draws.
+namespace gpu
+
+const PP_PIPELINE: u64 = PASSES
+const PP_LAYOUT: u64 = PASSES + 8
+const PP_BINDINGS: u64 = PASSES + 16
+const PP_SAMPLER: u64 = PASSES + 24
+/// What its shader is told: gamma (f32), then as numbers whether the output is HDR, whether the input is still in sRGB,
+/// and whether an SDR picture goes to a display that Windows runs in HDR.
+const PP_SETTINGS: u64 = PASSES + 32
+const PP_HDR: u64 = PP_SETTINGS + 4
+const PP_SRGB_INPUT: u64 = PP_SETTINGS + 8
+const PP_SDR_ON_HDR: u64 = PP_SETTINGS + 12
+const PP_SETTINGS_BYTES: u32 = 16
+
+const FSR_BINDINGS: u64 = PASSES + 0x40
+const FSR_SAMPLER: u64 = PASSES + 0x48
+const FSR_LAYOUT: u64 = PASSES + 0x50
+/// Edge adaptive upsampling, then sharpening.
+const FSR_EASU: u64 = PASSES + 0x58
+const FSR_RCAS: u64 = PASSES + 0x60
+const FSR_IMAGES: u64 = PASSES + 0x68
+const FSR_COUNT: u64 = PASSES + 0x70
+const FSR_NEXT: u64 = PASSES + 0x74
+const FSR_SIZE: u64 = PASSES + 0x78
+/// The sharpening as its shader wants it: a float, and twice the same as a half.
+const FSR_SHARPNESS: u64 = PASSES + 0x80
+
+/// One of FSR_IMAGES, used in turn: between the two steps and after them.
+const FSR_IMAGE_BYTES: u64 = 0x120
+const FSR_BETWEEN: u64 = 0
+const FSR_OUTPUT: u64 = UNIQUE_IMAGE_BYTES
+const FSR_BETWEEN_VIEW: u64 = 0x100
+const FSR_OUTPUT_VIEW: u64 = 0x108
+/// Made at FSR_SIZE.
+const FSR_FITS: u64 = 0x110
+/// The shaders' constants: four vectors, and one with what else they are told.
+const FSR_CONSTANTS_BYTES: u32 = 80
+const FSR_FORMAT: u32 = vk.FORMAT_R16G16B16A16_SFLOAT
+
+/// `which`: PW_TRIANGLE and the like.
+priv fn pass_shader(mut s: PresentRoom, which: u64, name: str) -> u64 needs { PrSys } {
+    let info = s.put(vk.ShaderModuleCreateInfo { code_size: pw(which + 8), p_code: pw(which) })
+    let out = s.room(8)
+    let result = vk.create_shader_module(device(), info, 0, out)
+    if result != vk.SUCCESS { image_failed("vk_shader_util.cpp:17 CompileSPV", "Failed to compile SPIR-V shader: ", result) }
+    image_name(vk.OBJECT_TYPE_SHADER_MODULE, guest.r64(out), name)
+    guest.r64(out)
+}
+
+priv fn pass_layout(mut s: PresentRoom, bindings: u64, stage: u32, bytes: u32, out: u64, what: str) needs { PrSys } {
+    let constants = s.put(vk.PushConstantRange { stage_flags: stage, size: bytes })
+    let info = s.put(vk.PipelineLayoutCreateInfo { set_layout_count: 1, p_set_layouts: bindings, push_constant_range_count: 1, p_push_constant_ranges: constants })
+    present_check(vk.create_pipeline_layout(device(), info, 0, out), what)
+}
+
+/// The post process, for images of this format.
+pub fn pp_open(mut s: PresentRoom, format: u32) needs { PrSys } {
+    guest.wf32(PP_SETTINGS, 1.0)
+    let dev = device()
+    let binding = s.put(vk.DescriptorSetLayoutBinding { descriptor_type: vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 1, stage_flags: vk.SHADER_STAGE_FRAGMENT_BIT })
+    let set = s.put(vk.DescriptorSetLayoutCreateInfo { flags: vk.DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT, binding_count: 1, p_bindings: binding })
+    present_check(vk.create_descriptor_set_layout(dev, set, 0, PP_BINDINGS), "create pp descriptor set layout")
+    let vertex = pass_shader(mut s, PW_TRIANGLE, "fs_tri.vert")
+    let fragment = pass_shader(mut s, PW_POST_PROCESS, "post_process.frag")
+    let stages = s.put(vk.PipelineShaderStageCreateInfo { stage: vk.SHADER_STAGE_VERTEX_BIT, r#module: vertex, p_name: PRESENT_MAIN })
+    let _ = s.put(vk.PipelineShaderStageCreateInfo { stage: vk.SHADER_STAGE_FRAGMENT_BIT, r#module: fragment, p_name: PRESENT_MAIN })
+    pass_layout(mut s, PP_BINDINGS, vk.SHADER_STAGE_FRAGMENT_BIT, PP_SETTINGS_BYTES, PP_LAYOUT, "create pp pipeline layout")
+    let formats = s.put(format)
+    let rendering = s.put(vk.PipelineRenderingCreateInfo { color_attachment_count: 1, p_color_attachment_formats: formats })
+    let vertices = s.put(vk.PipelineVertexInputStateCreateInfo {})
+    let assembly = s.put(vk.PipelineInputAssemblyStateCreateInfo { topology: vk.PRIMITIVE_TOPOLOGY_TRIANGLE_LIST })
+    let viewport = s.put(vk.Viewport { width: 1.0, height: 1.0, max_depth: 1.0 })
+    let scissor = s.put(vk.Rect2D { extent: vk.Extent2D { width: 1, height: 1 } })
+    let viewports = s.put(vk.PipelineViewportStateCreateInfo { viewport_count: 1, p_viewports: viewport, scissor_count: 1, p_scissors: scissor })
+    let raster = s.put(vk.PipelineRasterizationStateCreateInfo { polygon_mode: vk.POLYGON_MODE_FILL, cull_mode: vk.CULL_MODE_BACK_BIT, front_face: vk.FRONT_FACE_CLOCKWISE, line_width: 1.0 })
+    let samples = s.put(vk.PipelineMultisampleStateCreateInfo { rasterization_samples: vk.SAMPLE_COUNT_1_BIT })
+    let attachment = s.put(vk.PipelineColorBlendAttachmentState { color_write_mask: vk.COLOR_COMPONENT_R_BIT | vk.COLOR_COMPONENT_G_BIT | vk.COLOR_COMPONENT_B_BIT | vk.COLOR_COMPONENT_A_BIT })
+    let blending = s.put(vk.PipelineColorBlendStateCreateInfo { logic_op: vk.LOGIC_OP_COPY, attachment_count: 1, p_attachments: attachment, blend_constants: [1.0f32, 1.0, 1.0, 1.0] })
+    let states = s.put([0u32, 1]) // viewport and scissor
+    let dynamic = s.put(vk.PipelineDynamicStateCreateInfo { dynamic_state_count: 2, p_dynamic_states: states })
+    let info = s.put(vk.GraphicsPipelineCreateInfo {
+        p_next: rendering
+        stage_count: 2
+        p_stages: stages
+        p_vertex_input_state: vertices
+        p_input_assembly_state: assembly
+        p_viewport_state: viewports
+        p_rasterization_state: raster
+        p_multisample_state: samples
+        p_color_blend_state: blending
+        p_dynamic_state: dynamic
+        layout: guest.r64(PP_LAYOUT)
+    })
+    present_check(vk.create_graphics_pipelines(dev, 0, 1, info, 0, PP_PIPELINE), "create post process pipeline")
+    vk.destroy_shader_module(dev, vertex, 0)
+    vk.destroy_shader_module(dev, fragment, 0)
+    let sampler = s.put(vk.SamplerCreateInfo {
+        mag_filter: vk.FILTER_LINEAR
+        min_filter: vk.FILTER_LINEAR
+        address_mode_u: vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+        address_mode_v: vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+    })
+    present_check(vk.create_sampler(dev, sampler, 0, PP_SAMPLER), "create pp sampler")
+}
+
+/// To draw into the whole of `frame`, a FRAME, cleared to black first.
+priv fn pass_target(mut s: PresentRoom, frame: u64) -> u64 needs { guest.Sys } {
+    let attachment = s.put(vk.RenderingAttachmentInfo {
+        image_view: guest.r64(frame + FRAME_IMAGE_VIEW)
+        image_layout: vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        load_op: vk.ATTACHMENT_LOAD_OP_CLEAR
+        store_op: vk.ATTACHMENT_STORE_OP_STORE
+    })
+    let area = vk.Rect2D { extent: vk.Extent2D { width: guest.r32(frame + FRAME_WIDTH), height: guest.r32(frame + FRAME_HEIGHT) } }
+    s.put(vk.RenderingInfo { render_area: area, layer_count: 1, color_attachment_count: 1, p_color_attachments: attachment })
+}
+
+/// Draws `input` (to be read by shaders) over the whole of `frame`, a FRAME whose image is a colour attachment and in the
+/// General layout afterwards. Its settings are those in PP_SETTINGS.
+priv fn pp_draw(mut s: PresentRoom, commands: u64, input: u64, frame: u64) needs { PrSys } {
+    present_label(mut s, commands, PRESENT_LABEL_POST)
+    let size = vk.Extent2D { width: guest.r32(frame + FRAME_WIDTH), height: guest.r32(frame + FRAME_HEIGHT) }
+    let rendering = pass_target(mut s, frame)
+    let image = s.put(vk.DescriptorImageInfo { sampler: guest.r64(PP_SAMPLER), image_view: input, image_layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL })
+    let write = s.put(vk.WriteDescriptorSet { descriptor_count: 1, descriptor_type: vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, p_image_info: image })
+    let layout = guest.r64(PP_LAYOUT)
+    vk.cmd_bind_pipeline(commands, vk.PIPELINE_BIND_POINT_GRAPHICS, guest.r64(PP_PIPELINE))
+    vk.cmd_set_viewport(commands, 0, 1, s.put(vk.Viewport { width: size.width.to_f32(), height: size.height.to_f32(), max_depth: 1.0 }))
+    vk.cmd_set_scissor(commands, 0, 1, s.put(vk.Rect2D { extent: size }))
+    vk.cmd_push_descriptor_set(commands, vk.PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, write)
+    vk.cmd_push_constants(commands, layout, vk.SHADER_STAGE_FRAGMENT_BIT, 0, PP_SETTINGS_BYTES, PP_SETTINGS)
+    vk.cmd_begin_rendering(commands, rendering)
+    vk.cmd_draw(commands, 3, 1, 0, 0)
+    vk.cmd_end_rendering(commands)
+    present_wait_for(mut s, commands, PRESENT_DRAWN, PRESENT_DRAWN_READ, guest.r64(frame + FRAME_IMAGE), PRESENT_COLOR)
+    present_label_end(commands)
+}
+/// A frame's image after it was drawn, and as the presenter keeps it.
+const PRESENT_DRAWN: PresentUse = PresentUse { stage: vk.PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, access: vk.ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, layout: vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL }
+const PRESENT_DRAWN_READ: PresentUse = PresentUse { stage: vk.PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, access: vk.ACCESS_2_SHADER_READ_BIT, layout: vk.IMAGE_LAYOUT_GENERAL }
+
+pub fn pp_close() needs { PrSys } {
+    let dev = device()
+    vk.destroy_sampler(dev, guest.r64(PP_SAMPLER), 0)
+    vk.destroy_descriptor_set_layout(dev, guest.r64(PP_BINDINGS), 0)
+    vk.destroy_pipeline_layout(dev, guest.r64(PP_LAYOUT), 0)
+    vk.destroy_pipeline(dev, guest.r64(PP_PIPELINE), 0)
+}
+
+/// Rounds down to a half, as AMD's ffx_a.h does for its shaders. For numbers that are not negative.
+priv fn fsr_half(v: f32) -> u32 {
+    let bits = std.f32.to_bits(v)
+    let e = bits >> 23 & 0xff
+    let part = bits & 0x7f_ffff
+    if e < 103 { 0 } else if e < 113 { (1u32 << (e - 103)) + (part >> (126 - e)) } else if e < 143 { ((e - 112) << 10) + (part >> 13) } else { 0x7bff }
+}
+
+/// FSR 1, with one image for each frame that may be on its way.
+pub fn fsr_open(mut s: PresentRoom, count: u32) needs { PrSys } {
+    let dev = device()
+    let sampler = s.put(vk.SamplerCreateInfo {
+        mag_filter: vk.FILTER_LINEAR
+        min_filter: vk.FILTER_LINEAR
+        address_mode_u: vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+        address_mode_v: vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+        address_mode_w: vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+        max_anisotropy: 1.0
+        min_lod: -1000.0
+        max_lod: 1000.0
+    })
+    present_check(vk.create_sampler(dev, sampler, 0, FSR_SAMPLER), "create upscaling sampler")
+    let compute = vk.SHADER_STAGE_COMPUTE_BIT
+    let bindings = s.put([
+        vk.DescriptorSetLayoutBinding { descriptor_type: vk.DESCRIPTOR_TYPE_SAMPLED_IMAGE, descriptor_count: 1, stage_flags: compute }
+        vk.DescriptorSetLayoutBinding { binding: 1, descriptor_type: vk.DESCRIPTOR_TYPE_STORAGE_IMAGE, descriptor_count: 1, stage_flags: compute }
+        vk.DescriptorSetLayoutBinding { binding: 2, descriptor_type: vk.DESCRIPTOR_TYPE_SAMPLER, descriptor_count: 1, stage_flags: compute, p_immutable_samplers: FSR_SAMPLER }
+    ])
+    let set = s.put(vk.DescriptorSetLayoutCreateInfo { flags: vk.DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT, binding_count: 3, p_bindings: bindings })
+    present_check(vk.create_descriptor_set_layout(dev, set, 0, FSR_BINDINGS), "create fsr descriptor set layout")
+    let easu = pass_shader(mut s, PW_EASU, "fsr.comp [EASU]")
+    let rcas = pass_shader(mut s, PW_RCAS, "fsr.comp [RCAS]")
+    pass_layout(mut s, FSR_BINDINGS, compute, FSR_CONSTANTS_BYTES, FSR_LAYOUT, "fsp pipeline layout")
+    image_name(vk.OBJECT_TYPE_PIPELINE_LAYOUT, guest.r64(FSR_LAYOUT), "fsr pipeline layout")
+    fsr_pipeline(mut s, easu, FSR_EASU, "fsp easu compute pipelines")
+    image_name(vk.OBJECT_TYPE_PIPELINE, guest.r64(FSR_EASU), "fsr easu pipeline")
+    fsr_pipeline(mut s, rcas, FSR_RCAS, "fsp rcas compute pipelines")
+    image_name(vk.OBJECT_TYPE_PIPELINE, guest.r64(FSR_RCAS), "fsr rcas pipeline")
+    vk.destroy_shader_module(dev, easu, 0)
+    vk.destroy_shader_module(dev, rcas, 0)
+    let images = guest.Kernel.calloc(count.to_u64(), FSR_IMAGE_BYTES)
+    for i in 0u64..count.to_u64() {
+        for own in [FSR_BETWEEN, FSR_OUTPUT] {
+            guest.w64(images + i * FSR_IMAGE_BYTES + own + UNIQUE_IMAGE_DEVICE, dev)
+            guest.w64(images + i * FSR_IMAGE_BYTES + own + UNIQUE_IMAGE_ALLOCATOR, allocator())
+        }
+    }
+    guest.w64(FSR_IMAGES, images)
+    guest.w32(FSR_COUNT, count)
+    // From stops, halvings, to a factor.
+    let sharpness = PresentC.exp2(-std.f32.from_bits(pw(PW_RCAS_ATTENUATION).to_u32()))
+    guest.wf32(FSR_SHARPNESS, sharpness)
+    let half = fsr_half(sharpness)
+    guest.w32(FSR_SHARPNESS + 4, half | half << 16)
+}
+
+priv fn fsr_pipeline(mut s: PresentRoom, shader: u64, out: u64, what: str) needs { PrSys } {
+    let info = s.put(vk.ComputePipelineCreateInfo {
+        stage: vk.PipelineShaderStageCreateInfo { stage: vk.SHADER_STAGE_COMPUTE_BIT, r#module: shader, p_name: PRESENT_MAIN }
+        layout: guest.r64(FSR_LAYOUT)
+    })
+    present_check(vk.create_compute_pipelines(device(), 0, 1, info, 0, out), what)
+}
+
+/// Gives a view of `input` upscaled to `to`, or `input` itself where FSR 1 is off or nothing is to be upscaled.
+priv fn fsr_draw(mut s: PresentRoom, commands: u64, input: u64, from: PresentSize, to: PresentSize, hdr: bool) -> u64 needs { PrSys } {
+    if !pw_flag(PRESENT_WANT_FSR) || (from.width >= to.width && from.height >= to.height) { return input }
+    let sharpens = pw_flag(PRESENT_WANT_RCAS)
+    if guest.r32(FSR_SIZE) != to.width || guest.r32(FSR_SIZE + 4) != to.height {
+        guest.w32(FSR_SIZE, to.width)
+        guest.w32(FSR_SIZE + 4, to.height)
+        for i in 0u64..guest.r32(FSR_COUNT).to_u64() { guest.w32(guest.r64(FSR_IMAGES) + i * FSR_IMAGE_BYTES + FSR_FITS, 0) }
+    }
+    let number = guest.r32(FSR_NEXT)
+    let own = guest.r64(FSR_IMAGES) + number.to_u64() * FSR_IMAGE_BYTES
+    guest.w32(FSR_NEXT, if number + 1 >= guest.r32(FSR_COUNT) { 0 } else { number + 1 })
+    if guest.r32(own + FSR_FITS) == 0 { fsr_images(own, number) }
+    present_label(mut s, commands, PRESENT_LABEL_FSR)
+    let between = guest.r64(own + FSR_BETWEEN + UNIQUE_IMAGE_IMAGE)
+    let output = guest.r64(own + FSR_OUTPUT + UNIQUE_IMAGE_IMAGE)
+    let output_view = guest.r64(own + FSR_OUTPUT_VIEW)
+    present_wait_for(mut s, commands, FSR_READ_BEFORE, FSR_TO_WRITE, between, PRESENT_COLOR)
+    if sharpens {
+        let between_view = guest.r64(own + FSR_BETWEEN_VIEW)
+        fsr_step(mut s, commands, FSR_EASU, fsr_easu_constants(mut s, from, to, false), input, between_view, to)
+        let two = s.put([
+            present_barrier2(FSR_WRITTEN, PresentUse { stage: vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, access: vk.ACCESS_2_SHADER_READ_BIT, layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }, between, PRESENT_COLOR)
+            present_barrier2(PresentUse { stage: vk.PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, access: 0, layout: vk.IMAGE_LAYOUT_UNDEFINED },
+                PresentUse { stage: vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, access: vk.ACCESS_2_SHADER_STORAGE_WRITE_BIT, layout: vk.IMAGE_LAYOUT_GENERAL }, output, PRESENT_COLOR)
+        ])
+        vk.cmd_pipeline_barrier2(commands, s.put(vk.DependencyInfo { image_memory_barrier_count: 2, p_image_memory_barriers: two }))
+        let constants = s.put([0u32; 20])
+        guest.w64(constants, guest.r64(FSR_SHARPNESS))
+        guest.w32(constants + 64, if hdr { 1 } else { 0 })
+        fsr_step(mut s, commands, FSR_RCAS, constants, between_view, output_view, to)
+    } else {
+        fsr_step(mut s, commands, FSR_EASU, fsr_easu_constants(mut s, from, to, hdr), input, output_view, to)
+    }
+    present_wait_for(mut s, commands, FSR_WRITTEN, PresentUse { stage: vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT, access: vk.ACCESS_2_SHADER_READ_BIT, layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }, output, PRESENT_COLOR)
+    present_label_end(commands)
+    output_view
+}
+const FSR_READ_BEFORE: PresentUse = PresentUse { stage: vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, access: vk.ACCESS_2_SHADER_READ_BIT, layout: vk.IMAGE_LAYOUT_UNDEFINED }
+const FSR_TO_WRITE: PresentUse = PresentUse { stage: vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, access: vk.ACCESS_2_SHADER_WRITE_BIT, layout: vk.IMAGE_LAYOUT_GENERAL }
+const FSR_WRITTEN: PresentUse = PresentUse { stage: vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, access: vk.ACCESS_2_SHADER_STORAGE_WRITE_BIT, layout: vk.IMAGE_LAYOUT_GENERAL }
+
+/// FsrEasuCon of ffx_fsr1.h: from the output's pixels to the input's, and where the input's texels are.
+priv fn fsr_easu_constants(mut s: PresentRoom, from: PresentSize, to: PresentSize, hdr: bool) -> u64 needs { guest.Sys } {
+    let width = from.width.to_f32()
+    let height = from.height.to_f32()
+    let across = 1.0f32 / to.width.to_f32()
+    let down = 1.0f32 / to.height.to_f32()
+    let x = 1.0f32 / width
+    let y = 1.0f32 / height
+    let numbers: [f32; 16] = [width * across, height * down, 0.5f32 * width * across - 0.5f32, 0.5f32 * height * down - 0.5f32,
+        x, y, x, -y, -x, 2.0f32 * y, x, 2.0f32 * y, 0.0, 4.0f32 * y, 0.0, 0.0]
+    let at = s.put(numbers)
+    let _ = s.put([if hdr { 1u32 } else { 0 }, 0, 0, 0])
+    at
+}
+
+/// One of the two shaders, from an image that shaders read into one in the General layout; both are `size` large.
+priv fn fsr_step(mut s: PresentRoom, commands: u64, pipeline: u64, constants: u64, input: u64, output: u64, size: PresentSize) needs { PrSys } {
+    let images = s.put([
+        vk.DescriptorImageInfo { image_view: input, image_layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }
+        vk.DescriptorImageInfo { image_view: output, image_layout: vk.IMAGE_LAYOUT_GENERAL }
+        vk.DescriptorImageInfo { sampler: guest.r64(FSR_SAMPLER) }
+    ])
+    let writes = s.put([
+        vk.WriteDescriptorSet { descriptor_count: 1, descriptor_type: vk.DESCRIPTOR_TYPE_SAMPLED_IMAGE, p_image_info: images }
+        vk.WriteDescriptorSet { dst_binding: 1, descriptor_count: 1, descriptor_type: vk.DESCRIPTOR_TYPE_STORAGE_IMAGE, p_image_info: images + 24 }
+        vk.WriteDescriptorSet { dst_binding: 2, descriptor_count: 1, descriptor_type: vk.DESCRIPTOR_TYPE_SAMPLER, p_image_info: images + 48 }
+    ])
+    let layout = guest.r64(FSR_LAYOUT)
+    vk.cmd_bind_pipeline(commands, vk.PIPELINE_BIND_POINT_COMPUTE, guest.r64(pipeline))
+    vk.cmd_push_descriptor_set(commands, vk.PIPELINE_BIND_POINT_COMPUTE, layout, 0, 3, writes)
+    vk.cmd_push_constants(commands, layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, FSR_CONSTANTS_BYTES, constants)
+    // Groups of 16 by 16 pixels.
+    vk.cmd_dispatch(commands, (size.width + 15) / 16, (size.height + 15) / 16, 1)
+}
+
+/// Makes image `number` anew at FSR_SIZE. The views go before their images.
+priv fn fsr_images(own: u64, number: u32) needs { PrSys } {
+    guest.w32(own + FSR_FITS, 1)
+    fsr_no_images(own)
+    let s = vk.Scratch.new(256)
+    let usage = vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_STORAGE_BIT
+    let info = s.put(vk.ImageCreateInfo {
+        image_type: vk.IMAGE_TYPE_2D
+        format: FSR_FORMAT
+        extent: vk.Extent3D { width: guest.r32(FSR_SIZE), height: guest.r32(FSR_SIZE + 4), depth: 1 }
+        mip_levels: 1
+        array_layers: 1
+        samples: vk.SAMPLE_COUNT_1_BIT
+        usage: usage
+    })
+    fsr_image(own + FSR_BETWEEN, info, "FSR Intermediary Image #$number")
+    let _ = present_put(info, vk.ImageCreateInfo { usage: usage | vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT, ..vk.get<vk.ImageCreateInfo>(info) })
+    fsr_image(own + FSR_OUTPUT, info, "FSR Output Image #$number")
+    guest.Kernel.free(info)
+    let same = vk.COMPONENT_SWIZZLE_IDENTITY
+    let view = present_view(guest.r64(own + FSR_BETWEEN + UNIQUE_IMAGE_IMAGE), FSR_FORMAT, same, "vk_platform.h:69 Check", "Failed to create fsr intermediary image view: vk::Result=")
+    guest.w64(own + FSR_BETWEEN_VIEW, view)
+    image_name(vk.OBJECT_TYPE_IMAGE_VIEW, view, "FSR Intermediary ImageView #$number")
+    view = present_view(guest.r64(own + FSR_OUTPUT + UNIQUE_IMAGE_IMAGE), FSR_FORMAT, same, "vk_platform.h:69 Check", "Failed to create fsr output image view: vk::Result=")
+    guest.w64(own + FSR_OUTPUT_VIEW, view)
+    image_name(vk.OBJECT_TYPE_IMAGE_VIEW, view, "FSR Output ImageView #$number")
+}
+priv fn fsr_image(own: u64, info: u64, name: str) needs { PrSys } {
+    if !image_try(own, info) { image_failed("image.cpp:166 Create", "Failed allocating image with error ", vk.ERROR_OUT_OF_DEVICE_MEMORY) }
+    image_name(vk.OBJECT_TYPE_IMAGE, guest.r64(own + UNIQUE_IMAGE_IMAGE), name)
+}
+priv fn fsr_no_images(own: u64) needs { PrSys } {
+    for view in [FSR_BETWEEN_VIEW, FSR_OUTPUT_VIEW] {
+        if guest.r64(own + view) != 0 { vk.destroy_image_view(device(), guest.r64(own + view), 0) }
+        guest.w64(own + view, 0)
+    }
+    for image in [FSR_BETWEEN, FSR_OUTPUT] { if guest.r64(own + image + UNIQUE_IMAGE_IMAGE) != 0 { image_destroy(own + image) } }
+}
+
+pub fn fsr_close() needs { PrSys } {
+    let dev = device()
+    for i in 0u64..guest.r32(FSR_COUNT).to_u64() { fsr_no_images(guest.r64(FSR_IMAGES) + i * FSR_IMAGE_BYTES) }
+    guest.Kernel.free(guest.r64(FSR_IMAGES))
+    vk.destroy_pipeline(dev, guest.r64(FSR_RCAS), 0)
+    vk.destroy_pipeline(dev, guest.r64(FSR_EASU), 0)
+    vk.destroy_pipeline_layout(dev, guest.r64(FSR_LAYOUT), 0)
+    vk.destroy_sampler(dev, guest.r64(FSR_SAMPLER), 0)
+    vk.destroy_descriptor_set_layout(dev, guest.r64(FSR_BINDINGS), 0)
+}
