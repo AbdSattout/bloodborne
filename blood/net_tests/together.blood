@@ -1,0 +1,509 @@
+/// The whole of online play: two processes on this PC, each the online side of one game, with the server of
+/// players.blood. Both sign in and write a score; one opens a room, the other finds and joins it; they shake hands, send
+/// each other data, read the scores, and leave. Each calls what the game calls, through the same adapters, and is
+/// called back. Then both end as the game does.
+///
+/// Only Blood is asked here: the original's UDP socket would be open to other PCs. A player is
+/// `net-tests player NAME OTHER opens|joins stop|goes`; its log is out/net-test/NAME.log.
+namespace net_tests
+
+@target(os: "windows")
+pub shareable extern service TogetherOwn {
+    @c_symbol("bb_net_test_play_spawn") fn spawn() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_test_play_join") fn join() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_test_play_thread") fn thread() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_test_play_context") fn on_context() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_test_play_request") fn on_request() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_test_play_member") fn on_member() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_test_play_room") fn on_room() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_test_play_peer") fn on_peer() -> std.ffi.CFn<u64>;
+    @indirect fn call13(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64, j: u64, k: u64, l: u64, m: u64) -> u64;
+}
+
+// --- Threads of the game's, for bbhost.dll: the runtime's are not here ------------------------------------------------
+
+@target(os: "windows")
+@c_fn("bb_net_test_play_spawn")
+pub fn play_spawn(out: u64, entry: u64, argument: u64, _stack: u64, _name: u64) -> i32 {
+    provide { std.Unsafe } { provide { Os } {
+        let job = guest.Kernel.calloc(2, 8)
+        guest.w64(job, entry)
+        guest.w64(job + 8, argument)
+        let t = Ref.thread(0, 0, TogetherOwn.thread(), job, 0, 0)
+        guest.w64(out, t)
+        if t == 0 { 35 } else { 0 }
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_net_test_play_join")
+pub fn play_join(thread: u64, _result: u64) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os } { if guest.Kernel.wait(thread, 20_000) != 0 { guest.halt("a thread that calls the game does not end") } } }
+    0
+}
+@target(os: "windows")
+@c_fn("bb_net_test_play_thread")
+pub fn play_thread(job: u64) -> u32 {
+    provide { std.Unsafe } { provide { Os } { let _ = guest.enter(guest.r64(job), [guest.r64(job + 8)]) } }
+    0
+}
+
+// --- What the game's callbacks get ------------------------------------------------------------------------------------
+
+/// How many there were; then PE_MOST entries: who was called, the event, an error, two numbers, and whether it was seen.
+const PLAY: u64 = net.VARS + 0x16_0000
+const PLAY_EVENTS: u64 = PLAY + 64
+const PE_BYTES: u64 = 48
+const PE_MOST: u64 = 1000
+const PE_KIND: u64 = 0
+const PE_EVENT: u64 = 8
+const PE_ERROR: u64 = 16
+const PE_A: u64 = 24
+const PE_B: u64 = 32
+const PE_READY: u64 = 40
+
+const PLAY_CONTEXT: u64 = 1
+const PLAY_REQUEST: u64 = 2
+const PLAY_MEMBER: u64 = 3
+const PLAY_ROOM: u64 = 4
+const PLAY_PEER: u64 = 5
+const PLAY_KINDS: [str; 6] = ["", "context", "request", "signaling with a member", "room", "signaling with a player"]
+
+priv fn play_note(kind: u64, event: u64, error: u64, a: u64, b: u64) needs { Os, std.Unsafe } {
+    let i = guest.add64(PLAY, 1)
+    if i >= PE_MOST { guest.halt("too many callbacks") }
+    let at = PLAY_EVENTS + i * PE_BYTES
+    guest.w64(at + PE_KIND, kind)
+    guest.w64(at + PE_EVENT, event)
+    guest.w64(at + PE_ERROR, error & 0xffff_ffff)
+    guest.w64(at + PE_A, a)
+    guest.w64(at + PE_B, b)
+    guest.store64(at + PE_READY, 1)
+}
+@target(os: "windows")
+@c_fn("bb_net_test_play_context")
+pub fn play_on_context(_context: u64, event: u64, _cause: u64, error: u64, _arg: u64, _f: u64) -> u64 {
+    provide { std.Unsafe } { provide { Os } { play_note(PLAY_CONTEXT, event & 0xffff, error, 0, 0) } }
+    0
+}
+/// A room and who we are in it, or a room and how many were found.
+@target(os: "windows")
+@c_fn("bb_net_test_play_request")
+pub fn play_on_request(_context: u64, _number: u64, event: u64, error: u64, data: u64, _arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { Os } {
+        let what = (event & 0xffff).to_u32()
+        let a: u64 = 0
+        let b: u64 = 0
+        if data != 0 && (what == net.M2_CREATE_JOIN || what == net.M2_JOIN) {
+            a = guest.r64(guest.r64(data + net.M2_CREATE_JOIN_ROOM_RESPONSE_ROOM_DATA) + net.M2_ROOM_DATA_INTERNAL_ROOM_ID)
+            let members = data + net.M2_CREATE_JOIN_ROOM_RESPONSE_MEMBERS
+            let me = guest.r64(members + net.M2_ROOM_MEMBER_DATA_INTERNAL_LIST_ME)
+            b = guest.r16(me + net.M2_ROOM_MEMBER_DATA_INTERNAL_MEMBER_ID).to_u64() | (guest.r64(members + net.M2_ROOM_MEMBER_DATA_INTERNAL_LIST_MEMBERS_NUM) << 16)
+        }
+        if data != 0 && what == net.M2_SEARCH {
+            b = guest.r32(data + net.M2_SEARCH_ROOM_RESPONSE_RANGE + net.M2_RANGE_RESULTS).to_u64()
+            let first = guest.r64(data + net.M2_SEARCH_ROOM_RESPONSE_ROOM_DATA_EXT)
+            if first != 0 { a = guest.r64(first + net.M2_ROOM_DATA_EXTERNAL_ROOM_ID) }
+        }
+        if data != 0 && what == net.M2_LEAVE { a = guest.r64(data) }
+        play_note(PLAY_REQUEST, event & 0xffff, error, a, b)
+    } }
+    0
+}
+@target(os: "windows")
+@c_fn("bb_net_test_play_member")
+pub fn play_on_member(_context: u64, room: u64, member: u64, event: u64, error: u64, _arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { Os } { play_note(PLAY_MEMBER, event & 0xffff, error, room, member & 0xffff) } }
+    0
+}
+@target(os: "windows")
+@c_fn("bb_net_test_play_room")
+pub fn play_on_room(_context: u64, room: u64, event: u64, data: u64, _arg: u64, _f: u64) -> u64 {
+    provide { std.Unsafe } { provide { Os } {
+        let member = if data == 0 { 0 } else { guest.r64(data) }
+        play_note(PLAY_ROOM, event & 0xffff, 0, room, if member == 0 { 0 } else { guest.r16(member + net.M2_ROOM_MEMBER_DATA_INTERNAL_MEMBER_ID).to_u64() })
+    } }
+    0
+}
+@target(os: "windows")
+@c_fn("bb_net_test_play_peer")
+pub fn play_on_peer(_context: u64, connection: u64, event: u64, error: u64, _arg: u64, _f: u64) -> u64 {
+    provide { std.Unsafe } { provide { Os } { play_note(PLAY_PEER, event & 0xffff_ffff, error, connection & 0xffff_ffff, 0) } }
+    0
+}
+
+// --- A player ---------------------------------------------------------------------------------------------------------
+
+priv struct Hunter { name: str, other: str, table: guest.Table, score: u64, ranks: u64, calls: Vec<u64>, seen: Vec<u64> = [], bad: u32 = 0, paper: Paper }
+
+priv fn Hunter.say(p: Hunter, line: str) needs { Os, std.Unsafe } { if guest.env("BB_NET_TEST_SHOW") is .Some(_) { guest.say("  ${p.name}: $line") } }
+priv fn Hunter.want(mut p: Hunter, what: str, is: u64, should: u64) needs { Os, std.Unsafe } {
+    if is == should { p.say("$what: ok"); return }
+    p.bad += 1
+    guest.say("  ${p.name}: $what is 0x${std.text.fmt_hex_u64(is, 1)}, not 0x${std.text.fmt_hex_u64(should, 1)}")
+}
+priv fn Hunter.sure(mut p: Hunter, what: str, is: bool) needs { Os, std.Unsafe } { p.want(what, if is { 1 } else { 0 }, 1) }
+/// Calls it as the game does. With more than 6 arguments `guest.enter` does not get along: those are called directly.
+priv fn Hunter.go(p: Hunter, name: str, args: [u64]) -> u64 needs { Os, std.Unsafe } {
+    let n = guest.cstr(name)
+    let f = p.table.find(n)
+    guest.Kernel.free(n)
+    if f == 0 { guest.halt("the game gets no $name") }
+    guest.enter(f, args) & 0xffff_ffff
+}
+priv fn Hunter.good(mut p: Hunter, name: str, args: [u64]) needs { Os, std.Unsafe } { p.want(name, p.go(name, args), 0) }
+
+/// Waits for a callback that was not seen yet; its two numbers. Without one the player gives up: the rest would only wait too.
+priv fn Hunter.until(mut p: Hunter, kind: u64, event: u64) -> (u64, u64) needs { Os, std.Unsafe } {
+    for _ in 0..3000 {
+        for i in 0..std.num.min(guest.load64(PLAY), PE_MOST) {
+            let at = PLAY_EVENTS + i * PE_BYTES
+            if guest.load64(at + PE_READY) == 0 || guest.r64(at + PE_KIND) != kind || guest.r64(at + PE_EVENT) != event || p.seen.contains(i) { continue }
+            p.seen.push(i)
+            p.say("${PLAY_KINDS[kind]}: event 0x${std.text.fmt_hex_u64(event, 1)}, error 0x${std.text.fmt_hex_u64(guest.r64(at + PE_ERROR), 1)}, 0x${std.text.fmt_hex_u64(guest.r64(at + PE_A), 1)}, ${guest.r64(at + PE_B)}")
+            return (guest.r64(at + PE_A), guest.r64(at + PE_B))
+        }
+        guest.Kernel.sleep(10)
+    }
+    for i in 0..guest.load64(PLAY) {
+        let at = PLAY_EVENTS + i * PE_BYTES
+        guest.say("  ${p.name}: ${PLAY_KINDS[guest.r64(at)]}: event 0x${std.text.fmt_hex_u64(guest.r64(at + PE_EVENT), 1)}, error 0x${std.text.fmt_hex_u64(guest.r64(at + PE_ERROR), 1)}")
+    }
+    guest.halt("${p.name}: no callback for ${PLAY_KINDS[kind]}, event 0x${std.text.fmt_hex_u64(event, 1)}")
+    (0, 0)
+}
+
+const PLAY_LOCAL: u32 = 0x0100_007f
+const PLAY_BOARD: u64 = 7
+const PLAY_WORLD: u32 = 1
+/// The first of the numbers that a search can ask for.
+const PLAY_ATTRIBUTE: u16 = 0x4c
+const PLAY_LEVEL: u32 = 120
+const PLAY_STREAM: u64 = 300_000
+
+/// `net-tests player NAME OTHER opens|joins stop|goes`. Its settings are those of the process that started it, and are set
+/// again here where a slip would reach other PCs.
+pub fn player(args: [str]) needs { Os, std.Unsafe } {
+    for v in SAFE { if v[0] != "BB_ONLINE" && v[0] != "BB_SHADNET_SERVER" { let _ = bridge.Spawn.set_env_text(bridge.wide(v[0]), bridge.wide(v[1])) } }
+    if !(guest.env("BB_SHADNET_SERVER") ?? "").starts_with("127.0.0.1:") { guest.halt("a player needs the server of the tests") }
+    let log = ScoreTestOwn.file(bridge.wide("../net-test/${args[1]}.log"), 0x4000_0000, 3, 0, 2, 0x80, 0)
+    if log == 0xffff_ffff_ffff_ffff { guest.halt("cannot write out/net-test/${args[1]}.log") }
+    let _ = Ref.std_set(STDERR, log)
+    ManagerTestOwn.configure(guest.cstr("../net-test"), guest.cstr("CUSA03173"), guest.cstr("Bloodborne™"), guest.cstr("01.09"))
+    guest.give([guest.Port { name: "runtime_thread_spawn", at: TogetherOwn.spawn().raw() }, guest.Port { name: "runtime_thread_join_spawned", at: TogetherOwn.join().raw() }])
+    let table = guest.Table.new()
+    let score: u64 = 0
+    let ranks: u64 = 0
+    let imports = net.imports()
+    for i in imports {
+        if i.name == "sceNpScoreRecordScore" { score = i.at }
+        if i.name == "sceNpScoreGetRankingByRange" { ranks = i.at }
+    }
+    table.add(imports)
+    table.close()
+    let page = guest.Kernel.alloc(0, 0x1000, 0x3000, 4)
+    let next = page
+    let calls: Vec<u64> = [0]
+    for at in [TogetherOwn.on_context().raw(), TogetherOwn.on_request().raw(), TogetherOwn.on_member().raw(), TogetherOwn.on_room().raw(), TogetherOwn.on_peer().raw()] { calls.push(bridge.put(mut next, bridge.guest_to_host("iiiiii", at))) }
+    let old: u32 = 0
+    let _ = guest.Kernel.protect(page, 0x1000, 0x20, mut old)
+    let paper = guest.Kernel.calloc(1, PAPER_BYTES)
+    let p = Hunter { name: args[1].clone(), other: args[2].clone(), table: move table, score: score, ranks: ranks, calls: move calls, paper: Paper { at: paper, next: paper } }
+    let opens = args[3] == "opens"
+
+    net.start(0)
+    let me = p.paper.take(64)
+    let out = p.paper.take(16)
+    p.good("sceNpGetState", [1, out])
+    p.want("signed in", guest.r32(out).to_u64(), 2)
+    p.good("sceNpGetNpId", [1, me])
+    p.sure("our name", guest.text(me) == p.name)
+    p.score(me, if opens { 1000 } else { 2000 })
+    p.meet(me, opens)
+    if args[4] == "stop" { net.handler_stop() }
+    // As the loader and the runtime end: with the destructors of bbhost.dll, while Blood's threads run.
+    guest.Kernel.exit_now(p.bad.to_i32())
+}
+
+priv fn Hunter.request(mut p: Hunter, me: u64) -> (u64, u64) needs { Os, std.Unsafe } {
+    let context = p.go("sceNpScoreCreateNpTitleCtx", [0, me])
+    let request = p.go("sceNpScoreCreateRequest", [context])
+    p.sure("a context and a request for scores", context - 1 < 100 && request - 1 < 100)
+    (context, request)
+}
+priv fn Hunter.score(mut p: Hunter, me: u64, score: u64) needs { Os, std.Unsafe } {
+    let (context, request) = p.request(me)
+    let comment = p.paper.take(64)
+    guest.put_bytes(comment, std.bytes.of_str("${p.name} was here"))
+    let rank = p.paper.take(4)
+    p.want("sceNpScoreRecordScore", TogetherOwn.call13(p.score, request, PLAY_BOARD, score, comment, 0, rank, 0, 0, 0, 0, 0, 0, 0) & 0xffff_ffff, 0)
+    p.sure("a rank", guest.r32(rank) == 1 || guest.r32(rank) == 2)
+    p.good("sceNpScoreDeleteRequest", [request])
+    p.good("sceNpScoreDeleteNpTitleCtx", [context])
+}
+/// Both players' scores, the better one first.
+priv fn Hunter.read_scores(mut p: Hunter, me: u64, first: str, second: str) needs { Os, std.Unsafe } {
+    let (context, request) = p.request(me)
+    let ranks = p.paper.take(2 * net.SCORE_RANK_DATA_BYTES)
+    let comments = p.paper.take(2 * net.SCORE_COMMENT_BYTES)
+    let total = p.paper.take(4)
+    let date = p.paper.take(8)
+    let n = TogetherOwn.call13(p.ranks, request, PLAY_BOARD, 1, ranks, 2 * net.SCORE_RANK_DATA_BYTES, comments, 2 * net.SCORE_COMMENT_BYTES, 0, 0, 2, date, total, 0) & 0xffff_ffff
+    p.want("sceNpScoreGetRankingByRange", n, 2)
+    p.want("scores there", guest.r32(total).to_u64(), 2)
+    for (i, name, score) in [(0u64, first.clone(), 2000u64), (1, second.clone(), 1000)] {
+        let at = ranks + i * net.SCORE_RANK_DATA_BYTES
+        p.sure("${i + 1}. is $name", guest.text(at) == name && guest.text(comments + i * net.SCORE_COMMENT_BYTES) == "$name was here")
+        p.want("with", guest.r64(at + net.SCORE_RANK_DATA_SCORE_VALUE), score)
+        p.want("at", guest.r32(at + net.SCORE_RANK_DATA_RANK).to_u64(), i + 1)
+    }
+    p.good("sceNpScoreDeleteRequest", [request])
+    p.good("sceNpScoreDeleteNpTitleCtx", [context])
+}
+
+priv fn Hunter.meet(mut p: Hunter, me: u64, opens: bool) needs { Os, std.Unsafe } {
+    let out = p.paper.take(64)
+    // Signaling by itself: both ask the server where the other is, the first of them too early.
+    p.good("sceNpSignalingInitialize", [0, 0, 0, 0])
+    p.good("sceNpSignalingCreateContext", [me, p.calls[PLAY_PEER], 0, out])
+    let peers = guest.r32(out).to_u64()
+    let them = p.paper.take(64)
+    guest.put_bytes(them, std.bytes.of_str(p.other))
+    p.good("sceNpSignalingActivateConnection", [peers, them, out])
+    let connection = guest.r32(out).to_u64()
+    p.want("the connection that is up", p.until(PLAY_PEER, net.SIGNALING_ESTABLISHED.to_u64()).0, connection)
+    let _ = p.until(PLAY_PEER, net.SIGNALING_MUTUAL_ACTIVATED.to_u64())
+    p.good("sceNpSignalingGetConnectionStatus", [peers, connection, out, out + 8, out + 16])
+    p.want("its status", guest.r32(out).to_u64(), 2)
+    p.want("its address", guest.r32(out + 8).to_u64(), PLAY_LOCAL.to_u64())
+
+    // Rooms.
+    let q = p.paper.take(net.M2_INITIALIZE_PARAMETER_BYTES)
+    guest.w64(q + net.M2_INITIALIZE_PARAMETER_SIZE, net.M2_INITIALIZE_PARAMETER_BYTES)
+    p.good("sceNpMatching2Initialize", [q])
+    p.good("sceNpMatching2RegisterContextCallback", [p.calls[PLAY_CONTEXT], 0])
+    let c = p.paper.take(net.M2_CREATE_CONTEXT_PARAMETER_BYTES)
+    guest.w64(c + net.M2_CREATE_CONTEXT_PARAMETER_NP_ID, me)
+    guest.w64(c + net.M2_CREATE_CONTEXT_PARAMETER_SIZE, net.M2_CREATE_CONTEXT_PARAMETER_BYTES)
+    p.good("sceNpMatching2CreateContext", [c, out])
+    let id = guest.r16(out).to_u64()
+    p.good("sceNpMatching2RegisterRoomEventCallback", [id, p.calls[PLAY_ROOM], 0])
+    p.good("sceNpMatching2RegisterSignalingCallback", [id, p.calls[PLAY_MEMBER], 0])
+    let option = p.paper.take(net.M2_REQUEST_OPT_PARAM_BYTES)
+    guest.w64(option + net.M2_REQUEST_OPT_PARAM_CALLBACK, p.calls[PLAY_REQUEST])
+    p.good("sceNpMatching2SetDefaultRequestOptParam", [id, option])
+    p.good("sceNpMatching2ContextStart", [id, 0])
+    let _ = p.until(PLAY_CONTEXT, net.M2_CONTEXT_STARTED.to_u64())
+    let (room, them_there) = if opens { p.open_room(id, out) } else { p.join_room(id, out) }
+    let up = p.until(PLAY_MEMBER, net.M2_ESTABLISHED.to_u64())
+    p.want("the way to a member of", up.0, room)
+    p.want("who is", up.1, them_there)
+    p.good("sceNpMatching2SignalingGetConnectionStatus", [id, room, them_there, out, out + 8, out + 16])
+    p.want("its status", guest.r32(out).to_u64(), 2)
+    p.want("its address", guest.r32(out + 8).to_u64(), PLAY_LOCAL.to_u64())
+    let udp = net.swap16(guest.r16(out + 16)).to_u64()
+
+    if opens { p.serve_data() } else { p.send_data(udp) }
+    p.read_scores(me, if opens { p.other.clone() } else { p.name.clone() }, if opens { p.name.clone() } else { p.other.clone() })
+
+    // The end: who joined leaves first.
+    if opens {
+        p.want("who left", p.until(PLAY_ROOM, net.M2_MEMBER_LEFT.to_u64()).1, them_there)
+        p.want("whose way is closed", p.until(PLAY_MEMBER, net.M2_DEAD.to_u64()).1, them_there)
+        let _ = p.until(PLAY_PEER, net.SIGNALING_DEAD.to_u64())
+    }
+    let leave = p.paper.take(net.M2_LEAVE_ROOM_REQUEST_BYTES)
+    guest.w64(leave, room)
+    p.good("sceNpMatching2LeaveRoom", [id, leave, 0, out])
+    p.want("the room that is left", p.until(PLAY_REQUEST, net.M2_LEAVE.to_u64()).0, room)
+    p.good("sceNpMatching2ContextStop", [id])
+    let _ = p.until(PLAY_CONTEXT, net.M2_CONTEXT_STOPPED.to_u64())
+    p.good("sceNpMatching2DestroyContext", [id])
+    p.good("sceNpMatching2Terminate", [])
+    p.good("sceNpSignalingDeleteContext", [peers])
+    p.good("sceNpSignalingTerminate", [])
+}
+
+/// The room, and the number that the other gets in it.
+priv fn Hunter.open_room(mut p: Hunter, id: u64, out: u64) -> (u64, u64) needs { Os, std.Unsafe } {
+    let q = p.paper.take(net.M2_CREATE_JOIN_ROOM_REQUEST_BYTES)
+    guest.w16(q + net.M2_CREATE_JOIN_ROOM_REQUEST_MAX_SLOT, 4)
+    guest.w32(q + net.M2_CREATE_JOIN_ROOM_REQUEST_WORLD_ID, PLAY_WORLD)
+    let a = p.paper.take(net.M2_INT_ATTR_BYTES)
+    guest.w16(a + net.M2_INT_ATTR_ID, PLAY_ATTRIBUTE)
+    guest.w32(a + net.M2_INT_ATTR_NUM, PLAY_LEVEL)
+    guest.w64(q + net.M2_CREATE_JOIN_ROOM_REQUEST_EXTERNAL_SEARCH_INT_ATTR, a)
+    guest.w64(q + net.M2_CREATE_JOIN_ROOM_REQUEST_EXTERNAL_SEARCH_INT_ATTRS, 1)
+    p.good("sceNpMatching2CreateJoinRoom", [id, q, 0, out])
+    let made = p.until(PLAY_REQUEST, net.M2_CREATE_JOIN.to_u64())
+    p.want("we and how many are in it", made.1, 1 | (1 << 16))
+    let came = p.until(PLAY_ROOM, net.M2_MEMBER_JOINED.to_u64())
+    p.want("somebody came to", came.0, made.0)
+    p.want("who is", came.1, 2)
+    (made.0, came.1)
+}
+priv fn Hunter.join_room(mut p: Hunter, id: u64, out: u64) -> (u64, u64) needs { Os, std.Unsafe } {
+    let q = p.paper.take(net.M2_SEARCH_ROOM_REQUEST_BYTES)
+    guest.w32(q + net.M2_SEARCH_ROOM_REQUEST_WORLD_ID, PLAY_WORLD)
+    guest.w32(q + net.M2_SEARCH_ROOM_REQUEST_RANGE_FILTER + net.M2_RANGE_FILTER_START, 1)
+    guest.w32(q + net.M2_SEARCH_ROOM_REQUEST_RANGE_FILTER + net.M2_RANGE_FILTER_MAX, 20)
+    let f = p.paper.take(net.M2_INT_SEARCH_FILTER_BYTES)
+    // Of at least this level: first of one nobody has.
+    guest.w8(f, 6)
+    guest.w16(f + net.M2_INT_SEARCH_FILTER_ATTR + net.M2_INT_ATTR_ID, PLAY_ATTRIBUTE)
+    guest.w32(f + net.M2_INT_SEARCH_FILTER_ATTR + net.M2_INT_ATTR_NUM, PLAY_LEVEL + 1)
+    guest.w64(q + net.M2_SEARCH_ROOM_REQUEST_INT_FILTER, f)
+    guest.w64(q + net.M2_SEARCH_ROOM_REQUEST_INT_FILTERS, 1)
+    p.good("sceNpMatching2SearchRoom", [id, q, 0, out])
+    p.want("rooms of a higher level", p.until(PLAY_REQUEST, net.M2_SEARCH.to_u64()).1, 0)
+    guest.w32(f + net.M2_INT_SEARCH_FILTER_ATTR + net.M2_INT_ATTR_NUM, PLAY_LEVEL)
+    let found = (0u64, 0u64)
+    for _ in 0..100 {
+        p.good("sceNpMatching2SearchRoom", [id, q, 0, out])
+        found = p.until(PLAY_REQUEST, net.M2_SEARCH.to_u64())
+        if found.1 != 0 { break }
+        guest.Kernel.sleep(100)
+    }
+    p.want("rooms found", found.1, 1)
+    let j = p.paper.take(net.M2_JOIN_ROOM_REQUEST_BYTES)
+    guest.w64(j + net.M2_JOIN_ROOM_REQUEST_ROOM_ID, found.0)
+    p.good("sceNpMatching2JoinRoom", [id, j, 0, out])
+    let there = p.until(PLAY_REQUEST, net.M2_JOIN.to_u64())
+    p.want("the room", there.0, found.0)
+    p.want("we and how many are in it", there.1, 2 | (2 << 16))
+    (found.0, 1)
+}
+
+// --- Data ------------------------------------------------------------------------------------------------------------
+
+const PLAY_DATAGRAMS: u64 = 1000
+const PLAY_STREAMS: u64 = 2000
+
+/// An address as the game has it.
+priv fn Hunter.address(mut p: Hunter, port: u64, vport: u64) -> u64 needs { Os, std.Unsafe } {
+    let at = p.paper.take(16)
+    guest.w8(at, 16)
+    guest.w8(at + 1, 2)
+    guest.w16(at + 2, net.swap16(port.to_u16()))
+    guest.w32(at + 4, PLAY_LOCAL)
+    guest.w16(at + 8, net.swap16(vport.to_u16()))
+    at
+}
+/// Of datagrams (6) or a stream (10) between players. A stream has the two ports the other way round. It waits for at
+/// most 10 s.
+priv fn Hunter.socket(mut p: Hunter, kind: u64, vport: u64) -> u64 needs { Os, std.Unsafe } {
+    let name = guest.cstr("play")
+    let s = p.go("sceNetSocket", [name, 2, kind, 0])
+    p.sure("a socket", s - 1 < 0x7fff_ffff)
+    if vport != 0 { p.good("sceNetBind", [s, if kind == 10 { p.address(vport, 0) } else { p.address(0, vport) }, 16]) }
+    let us = p.paper.take(4)
+    guest.w32(us, 10_000_000)
+    p.good("sceNetSetsockopt", [s, 0xffff, 0x1106, us, 4])
+    s
+}
+priv fn play_byte(i: u64) -> u8 { ((i * 31 + (i >> 8) * 7) & 255).to_u8() }
+/// Reads `n` bytes of a stream; whether they are those that were sent.
+priv fn Hunter.take(p: Hunter, s: u64, n: u64) -> bool needs { Os, std.Unsafe } {
+    let at = guest.Kernel.malloc(0x1_0000)
+    defer guest.Kernel.free(at)
+    let got: u64 = 0
+    while got < n {
+        let r = p.go("sceNetRecv", [s, at, std.num.min(0x1_0000, n - got), 0])
+        if r == 0 || r >= 0x8000_0000 { guest.say("  ${p.name}: the stream ends after $got bytes: $r"); return false }
+        for i in 0..r { if guest.r8(at + i) != play_byte(got + i) { guest.say("  ${p.name}: byte ${got + i} is wrong"); return false } }
+        got += r
+    }
+    true
+}
+priv fn Hunter.give(p: Hunter, s: u64, n: u64) -> bool needs { Os, std.Unsafe } {
+    let at = guest.Kernel.malloc(n)
+    defer guest.Kernel.free(at)
+    for i in 0..n { guest.w8(at + i, play_byte(i)) }
+    let sent: u64 = 0
+    while sent < n {
+        let r = p.go("sceNetSend", [s, at + sent, n - sent, 0])
+        if r == 0 || r >= 0x8000_0000 { guest.say("  ${p.name}: the stream takes no more after $sent bytes: $r"); return false }
+        sent += r
+    }
+    true
+}
+
+/// Gives a datagram back, and as much of a stream as it got.
+priv fn Hunter.serve_data(mut p: Hunter) needs { Os, std.Unsafe } {
+    let l = p.socket(10, PLAY_STREAMS)
+    p.good("sceNetListen", [l, 1])
+    let d = p.socket(6, PLAY_DATAGRAMS)
+    let text = p.paper.take(100)
+    let from = p.paper.take(16)
+    let n = p.paper.take(4)
+    guest.w32(n, 16)
+    p.want("a datagram", p.go("sceNetRecvfrom", [d, text, 100, 0, from, n]), 5)
+    p.sure("that says hello", guest.text(text) == "hello")
+    p.want("from port", net.swap16(guest.r16(from + 8)).to_u64(), PLAY_DATAGRAMS + 1)
+    p.want("our answer", p.go("sceNetSendto", [d, text, 5, 0, from, 16]), 5)
+    let s = p.go("sceNetAccept", [l, 0, 0])
+    p.sure("a stream", s - 1 < 0x7fff_ffff)
+    p.sure("all that came", p.take(s, PLAY_STREAM))
+    p.sure("and went back", p.give(s, PLAY_STREAM))
+    p.want("until the other has it", p.go("sceNetRecv", [s, text, 100, 0]), 0)
+    for x in [s, l, d] { p.good("sceNetSocketClose", [x]) }
+}
+priv fn Hunter.send_data(mut p: Hunter, udp: u64) needs { Os, std.Unsafe } {
+    let d = p.socket(6, PLAY_DATAGRAMS + 1)
+    let to = p.address(udp, PLAY_DATAGRAMS)
+    let text = guest.cstr("hello")
+    let into = p.paper.take(100)
+    let got: u64 = 0
+    // Until the other has its socket.
+    for _ in 0..200 {
+        p.want("a datagram on its way", p.go("sceNetSendto", [d, text, 5, 0, to, 16]), 5)
+        guest.Kernel.sleep(50)
+        got = p.go("sceNetRecv", [d, into, 100, 0x80])
+        if got == 5 { break }
+    }
+    p.sure("comes back", got == 5 && guest.text(into) == "hello")
+    let s = p.socket(10, 0)
+    p.good("sceNetConnect", [s, p.address(PLAY_STREAMS, udp), 16])
+    p.sure("a stream goes", p.give(s, PLAY_STREAM))
+    p.sure("and comes back", p.take(s, PLAY_STREAM))
+    for x in [s, d] { p.good("sceNetSocketClose", [x]) }
+}
+
+// --- Both ------------------------------------------------------------------------------------------------------------
+
+/// Its process.
+priv fn together_player(t: Test, line: str, name: str) -> u64 needs { Os, std.Unsafe } {
+    pc_setting(t, "BB_SHADNET_NPID", name)
+    let exe: Vec<u8> = Vec.zeroed_u8(1024)
+    let n = bridge.Win.module_file(0, mut exe, 1024).to_u64()
+    let units = bridge.wide("\"${std.text.from_utf8_lossy(exe[0..n])}\" player $line")
+    let at = guest.Kernel.calloc(units.len(), 2)
+    for i in 0..units.len() { guest.w16(at + i * 2, units[i]) }
+    for which in [0xffff_fff5u32, STDERR] { let _ = bridge.Spawn.inheritable(bridge.Spawn.std_handle(which), 1, 1) }
+    let info: [u64; 3] = [0u64; 3]
+    if !bridge.start(at, true, 0x20007, [0u64], 0, mut info[0..3]) { guest.halt("cannot start a player: ${guest.Kernel.last_error()}") }
+    let _ = guest.Kernel.close(info[1])
+    info[0]
+}
+priv fn together_code(process: u64) -> u64 needs { Os, std.Unsafe } {
+    if guest.Kernel.wait(process, 120_000) != 0 { let _ = Ref.end(process, 99) }
+    let _ = guest.Kernel.wait(process, 5000)
+    let code: u32 = 77
+    let _ = bridge.Spawn.process_code(process, mut code)
+    let _ = guest.Kernel.close(process)
+    code.to_u64()
+}
+
+pub fn together(mut t: Test) needs { Os, std.Unsafe } {
+    score_ids(t, "NPWR05818_00")
+    for (first, second) in [("stop", "goes"), ("goes", "stop")] {
+        let s = players()
+        for v in [("BB_ONLINE", "1"), ("BB_UPNP", "0"), ("BB_P2P_ADDRESS", "127.0.0.1"), ("BB_SHADNET_SERVER", "127.0.0.1:${s.port}"), ("BB_SHADNET_PASSWORD", "a password")] { pc_setting(t, v.0, v.1) }
+        let a = together_player(t, "Gehrman Hunter-2 opens $first", "Gehrman")
+        let b = together_player(t, "Hunter-2 Gehrman joins $second", "Hunter-2")
+        pc_setting(t, "BB_ONLINE", "0")
+        t.same("who opens ($first) ends well", together_code(a), 0)
+        t.same("who joins ($second) ends well", together_code(b), 0)
+        t.same_text("what is left", s.end(), "0 still here, 0 rooms left of 1, 2 scores, 0 requests without an answer, 0 packets through the server, asked for a player: true")
+    }
+    pc_setting(t, "BB_SHADNET_SERVER", "127.0.0.1:1")
+}

@@ -1,0 +1,354 @@
+/// A shadNet server for several players at once, for whole evenings of play on this PC: anybody signs in; rooms, their
+/// members and scores are kept in memory; and it tells each player where the others are, by the UDP packets they send to
+/// the port after its TCP port. It proves that both players understand it, not that the real server would answer so.
+///
+/// Everything happens on one thread, which waits for all sockets, so nothing here is locked. It listens on 127.0.0.1 only.
+namespace net_tests
+
+@target(os: "windows")
+pub shareable extern service PlayersOwn {
+    @c_symbol("bb_net_test_players") fn serve() -> std.ffi.CFn<u64>;
+}
+
+const PL_TCP: u64 = 0
+const PL_UDP: u64 = 8
+const PL_STOP: u64 = 16
+const PL_THREAD: u64 = 24
+/// What `end` gives: a text and its length.
+const PL_SAID: u64 = 32
+const PL_BYTES: u64 = 48
+
+pub struct Players { priv job: u64, pub port: u16 }
+
+priv struct PlayersGuest {
+    socket: u64,
+    name: str = "",
+    account: u64 = 0,
+    /// The matching context; 0 while it has none that is started.
+    context: u32 = 0,
+    /// As others reach them, once they have sent a packet.
+    ip: str = "",
+    port: u32 = 0,
+    gone: bool = false,
+}
+priv struct PlayersSeat { who: u64, id: u32, team: u32, bins: Vec<net.MatchingBinAttr> }
+priv struct PlayersRoom { id: u64, asked: net.CreateRoomRequest, seats: Vec<PlayersSeat>, last: u32 }
+priv struct PlayersRecord { board: u32, who: u64, score: i64, comment: str, info: Vec<u8> }
+priv struct PlayersWorld {
+    guests: Vec<PlayersGuest> = [],
+    rooms: Vec<PlayersRoom> = [],
+    records: Vec<PlayersRecord> = [],
+    rooms_made: u64 = 0,
+    /// How often somebody asked where a player is, and for which commands there was no answer.
+    asked: u64 = 0,
+    unknown: Vec<u16> = [],
+    /// Packets that a player sent through this server.
+    relayed: u64 = 0,
+}
+
+const SERVER_NOT_FOUND: u8 = 26
+const SERVER_INVALID: u8 = 2
+
+pub fn players() -> Players needs { Os, std.Unsafe } {
+    net.sock_start()
+    // Two in a row: what Windows picks lies among those it keeps for itself.
+    for i in 0u16..1000 {
+        let port = 21_000 + i * 2
+        let s = net.Sock.socket(net.AF_INET, net.SOCK_STREAM, 0)
+        let u = net.Sock.socket(net.AF_INET, net.SOCK_DGRAM, 0)
+        let a = net.address([127, 0, 0, 1], port)
+        let b = net.address([127, 0, 0, 1], port + 1)
+        if net.Sock.bind(s, a[0..16], 16) != 0 || net.Sock.bind(u, b[0..16], 16) != 0 || net.Sock.listen(s, 8) != 0 {
+            let _ = net.Sock.close(s)
+            let _ = net.Sock.close(u)
+            continue
+        }
+        let job = guest.Kernel.calloc(1, PL_BYTES)
+        guest.w64(job + PL_TCP, s)
+        guest.w64(job + PL_UDP, u)
+        guest.w64(job + PL_THREAD, Ref.thread(0, 0, PlayersOwn.serve(), job, 0, 0))
+        return Players { job: job, port: port }
+    }
+    guest.halt("no two ports in a row on 127.0.0.1")
+    Players { job: 0, port: 0 }
+}
+
+/// Stops it. What is left of the evening, a line each.
+pub fn Players.end(p: Players) -> str needs { Os, std.Unsafe } {
+    guest.store32(p.job + PL_STOP, 1)
+    if guest.Kernel.wait(guest.r64(p.job + PL_THREAD), 20_000) != 0 { guest.halt("the players' server does not end") }
+    let _ = guest.Kernel.close(guest.r64(p.job + PL_THREAD))
+    let said = std.text.from_utf8_lossy(guest.bytes(guest.r64(p.job + PL_SAID), guest.r64(p.job + PL_SAID + 8)))
+    guest.Kernel.free(guest.r64(p.job + PL_SAID))
+    guest.Kernel.free(p.job)
+    said
+}
+
+@target(os: "windows")
+@c_fn("bb_net_test_players")
+pub fn players_thread(job: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, net.Sock, net.HostSock } {
+        let w = PlayersWorld {}
+        while guest.load32(job + PL_STOP) == 0 { players_round(mut w, guest.r64(job + PL_TCP), guest.r64(job + PL_UDP)) }
+        for g in w.guests { if !g.gone { let _ = net.Sock.close(g.socket) } }
+        let _ = net.Sock.close(guest.r64(job + PL_TCP))
+        let _ = net.Sock.close(guest.r64(job + PL_UDP))
+        let here: u64 = 0
+        for g in w.guests { if !g.gone { here += 1 } }
+        let said = std.bytes.of_str("$here still here, ${w.rooms.len()} rooms left of ${w.rooms_made}, ${w.records.len()} scores, ${w.unknown.len()} requests without an answer, ${w.relayed} packets through the server, asked for a player: ${w.asked != 0}")
+        let at = guest.Kernel.calloc(1, said.len() + 1)
+        guest.put_bytes(at, said)
+        guest.w64(job + PL_SAID, at)
+        guest.w64(job + PL_SAID + 8, said.len())
+        0
+    } }
+}
+
+const PL_READ: u64 = 0x100
+
+/// Waits a little and does what has come.
+priv fn players_round(mut w: PlayersWorld, tcp: u64, udp: u64) needs { guest.Os, net.Sock, net.HostSock, std.Unsafe } {
+    let list: Vec<u64> = [tcp, PL_READ, udp, PL_READ]
+    let who: Vec<u64> = []
+    for i in 0..w.guests.len() {
+        if w.guests[i].gone { continue }
+        who.push(i)
+        list.push(w.guests[i].socket)
+        list.push(PL_READ)
+    }
+    let n = (list.len() / 2).to_u32()
+    if net.Sock.poll(mut list, n, 100) <= 0 { return }
+    if list[3] >> 16 != 0 { players_datagram(mut w, udp) }
+    for i in 0..who.len() {
+        if list[5 + i * 2] >> 16 == 0 || players_packet(mut w, who[i]) { continue }
+        players_leave_all(mut w, who[i])
+        let _ = net.Sock.close(w.guests[who[i]].socket)
+        w.guests[who[i]].gone = true
+    }
+    if list[1] >> 16 == 0 { return }
+    let c = net.Sock.accept(tcp, 0, 0)
+    if c == net.NO_SOCKET { return }
+    let _ = net.Sock.set_option(c, 6, 1, [1u32], 4)
+    let _ = net.sock_write(c, hello())
+    w.guests.push(PlayersGuest { socket: c })
+}
+
+/// All packets of the players' signaling come and go in this frame: from and to port 65535.
+const PL_FRAME: str = "ff83ffffffff"
+/// In it: 1, a name of 16 bytes and an address. The sender is told how it looks from here, and others are told that too.
+priv fn players_datagram(mut w: PlayersWorld, udp: u64) needs { guest.Os, net.Sock, net.HostSock, std.Unsafe } {
+    let at = guest.Kernel.calloc(1, 0x1_0000)
+    defer guest.Kernel.free(at)
+    let from = at + 0xf000
+    let room: i32 = 16
+    let n = net.HostSock.recv_from(udp, at, 0xf000, 0, from, mut room)
+    if n != 27 || hex(guest.bytes(at, 6)) != PL_FRAME || guest.r8(at + 6) != 1 { w.relayed += 1; return }
+    let name = guest.text(at + 7)
+    for i in 0..w.guests.len() {
+        if w.guests[i].name != name { continue }
+        w.guests[i].ip = "${guest.r8(from + 4)}.${guest.r8(from + 5)}.${guest.r8(from + 6)}.${guest.r8(from + 7)}"
+        w.guests[i].port = net.swap16(guest.r16(from + 2)).to_u32()
+    }
+    let _ = guest.Kernel.copy(at + 6, from + 4, 4)
+    let _ = guest.Kernel.copy(at + 10, from + 2, 2)
+    let _ = net.HostSock.send_to(udp, at, 12, 0, from, 16)
+}
+
+priv fn players_send(g: PlayersGuest, kind: u8, command: u16, number: u64, body: [u8]) needs { guest.Os, net.Sock, std.Unsafe } { let _ = net.sock_write(g.socket, net.packet(kind, command, number, body)) }
+
+/// Reads one packet and answers it; false when the player has left.
+priv fn players_packet(mut w: PlayersWorld, who: u64) -> bool needs { guest.Os, net.Sock, std.Unsafe } {
+    let s = w.guests[who].socket
+    let head = match net.sock_read(s, net.PACKET_HEADER) { .Some(b) => b, .None => { return false } }
+    let p = net.Packet.read(head)
+    if !p.sound() { return false }
+    let body = match net.sock_read(s, p.size.to_u64() - net.PACKET_HEADER) { .Some(b) => b, .None => { return false } }
+    // Scores have the 12 bytes of the communication id first.
+    let start: u64 = if p.command >= 30 && p.command < 39 { 12 } else { 0 }
+    let m: Vec<u8> = []
+    if body.len() >= start + 4 { m.push_bytes(body[start + 4..std.num.min(body.len(), start + 4 + std.bytes.load_u32_le(body, start).to_u64())]) }
+    let (error, answer) = try { players_answer(mut w, who, p.command, m)? } catch { proto.Error { .. } => { let none: Vec<u8> = []; (SERVER_INVALID, none) } }
+    let b: Vec<u8> = [error]
+    b.push_bytes(answer)
+    players_send(w.guests[who], net.PACKET_REPLY, p.command, p.number, b)
+    // Whoever joined or left hears it before the others do.
+    if error == 0 && p.command == 102 { players_joined(mut w, who) }
+    true
+}
+
+priv fn players_answer(mut w: PlayersWorld, who: u64, command: u16, m: [u8]) -> (u8, Vec<u8>) needs { guest.Os, net.Sock, std.Unsafe } fails { proto.Error } {
+    let l = net.MESSAGE_LIMITS
+    let none: Vec<u8> = []
+    match command {
+        0 => {
+            let r = net.LoginRequest.decode(m, l)?
+            w.guests[who].name = r.npid.clone()
+            w.guests[who].account = 1000 + who
+            (0u8, blob(net.LoginReply { user_id: 1000 + who }.encode()))
+        },
+        12 => (0, blob(net.ServerFeaturesReply { matching2_enabled: true, trophies_enabled: false }.encode())),
+        13 => (0, none),
+        30 => (0, blob(net.BoardInfo { rankLimit: 100, updateMode: 0, sortMode: 0, uploadNumLimit: 10, uploadSizeLimit: 1000 }.encode())),
+        31 => (0, players_score(mut w, who, net.RecordScoreRequest.decode(m, l)?)),
+        34 => (0, blob(players_ranks(w, net.GetScoreRangeRequest.decode(m, l)?).encode())),
+        39 => (0, blob(net.GetTokenReply { token: "a token", user_id: w.guests[who].account, npid: w.guests[who].name.clone() }.encode())),
+        41 => {
+            let r = net.LookupOnlineIdRequest.decode(m, l)?
+            if players_find(w, r.npid) is .Some(i) { (0, blob(net.LookupOnlineIdReply { account_id: w.guests[i].account, npid: r.npid.clone() }.encode())) } else { (SERVER_NOT_FOUND, none) }
+        },
+        100 => { w.guests[who].context = net.ContextStartRequest.decode(m, l)?.ctx_id; (0, none) },
+        106 => { w.guests[who].context = 0; (0, none) },
+        101 => (0, blob(players_create(mut w, who, net.CreateRoomRequest.decode(m, l)?).encode())),
+        102 => {
+            let r = net.JoinRoomRequest.decode(m, l)?
+            if players_room(w, r.room_id) is .Some(i) { (0, blob(players_join(mut w, who, i, r).encode())) } else { (SERVER_NOT_FOUND, none) }
+        },
+        103 => {
+            let id = net.LeaveRoomRequest.decode(m, l)?.room_id
+            players_leave(mut w, who, id)
+            (0, blob(net.LeaveRoomReply { room_id: id }.encode()))
+        },
+        104 => (0, blob(players_search(w, net.SearchRoomRequest.decode(m, l)?).encode())),
+        105 => players_where(mut w, who, net.RequestSignalingInfosRequest.decode(m, l)?.target_npid),
+        111 => (0, blob(net.GetWorldInfoListReply { worlds: [net.MatchingWorld { world_id: 1, rooms_num: w.rooms.len().to_u32() }] }.encode())),
+        _ => { w.unknown.push(command); (SERVER_INVALID, none) },
+    }
+}
+
+priv fn players_find(w: PlayersWorld, name: str) -> Option<u64> {
+    for i in 0..w.guests.len() { if !w.guests[i].gone && w.guests[i].name == name { return .Some(i) } }
+    .None
+}
+priv fn players_room(w: PlayersWorld, id: u64) -> Option<u64> {
+    for i in 0..w.rooms.len() { if w.rooms[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Tells who asks where the player is, and the player that somebody is about to come.
+priv fn players_where(mut w: PlayersWorld, who: u64, name: str) -> (u8, Vec<u8>) needs { guest.Os, net.Sock, std.Unsafe } {
+    w.asked += 1
+    let none: Vec<u8> = []
+    let i = players_find(w, name) ?? who
+    if i == who || w.guests[i].port == 0 { return (SERVER_NOT_FOUND, none) }
+    let me = w.guests[who]
+    if me.port != 0 { players_send(w.guests[i], net.PACKET_NOTIFICATION, 100, 0, blob(net.RequestSignalingInfosReply { target_npid: me.name.clone(), target_ip: me.ip.clone(), target_port: me.port }.encode())) }
+    (0, blob(net.RequestSignalingInfosReply { target_npid: name.clone(), target_ip: w.guests[i].ip.clone(), target_port: w.guests[i].port }.encode()))
+}
+
+// --- Rooms -----------------------------------------------------------------------------------------------------------
+
+priv fn players_member(w: PlayersWorld, r: PlayersRoom, s: PlayersSeat) -> net.MatchingRoomMemberData {
+    let g = w.guests[s.who]
+    net.MatchingRoomMemberData {
+        npid: g.name.clone(), member_id: s.id, team_id: s.team, is_owner: s.id == r.seats[0].id, bin_attrs_internal: s.bins.clone(), join_date: 1, nat_type: 2, addr: g.ip.clone(), port: g.port,
+        account_id: g.account, platform: 1,
+    }
+}
+/// The room as its members see it; `me` is the newest.
+priv fn players_details(w: PlayersWorld, r: PlayersRoom) -> net.CreateJoinRoomResponse {
+    let most = r.asked.max_slots
+    let d = net.CreateJoinRoomResponse {
+        room_data: .Some(net.MatchingRoomDataInternal {
+            public_slots: most, open_public_slots: most - r.seats.len().to_u32(), max_slot: most, server_id: 1, world_id: r.asked.world_id, lobby_id: r.asked.lobby_id, room_id: r.id, flags: r.asked.flags,
+            bin_attrs_internal: r.asked.internal_bin_attrs.clone(),
+        }),
+        me_member_id: r.seats[r.seats.len() - 1].id, owner_member_id: r.seats[0].id,
+    }
+    for s in r.seats { d.members.push(players_member(w, r, s)) }
+    d
+}
+priv fn players_create(mut w: PlayersWorld, who: u64, asked: net.CreateRoomRequest) -> net.CreateRoomReply {
+    w.rooms_made += 1
+    let r = PlayersRoom { id: 0x7000_0000_0000 + w.rooms_made, asked: asked.clone(), seats: [PlayersSeat { who: who, id: 1, team: asked.team_id, bins: asked.member_bin_attrs.clone() }], last: 1 }
+    let reply = net.CreateRoomReply { room_id: r.id, server_id: 1, world_id: asked.world_id, member_id: 1, max_slots: asked.max_slots, cur_members: 1, details: .Some(players_details(w, r)) }
+    w.rooms.push(move r)
+    reply
+}
+priv fn players_join(mut w: PlayersWorld, who: u64, i: u64, asked: net.JoinRoomRequest) -> net.JoinRoomReply {
+    w.rooms[i].last += 1
+    let id = w.rooms[i].last
+    w.rooms[i].seats.push(PlayersSeat { who: who, id: id, team: asked.team_id, bins: asked.member_bin_attrs.clone() })
+    let r = w.rooms[i]
+    net.JoinRoomReply { room_id: r.id, member_id: id, max_slots: r.asked.max_slots, cur_members: r.seats.len().to_u32(), details: .Some(players_details(w, r)) }
+}
+priv fn players_tell(w: PlayersWorld, r: PlayersRoom, but: u64, event: u32, about: net.MatchingRoomMemberData) needs { guest.Os, net.Sock, std.Unsafe } {
+    for s in r.seats {
+        if s.who == but || w.guests[s.who].context == 0 { continue }
+        let m = net.NotifyRoomEvent { ctx_id: w.guests[s.who].context, room_id: r.id, event: event, event_cause: 1, member: .Some(about.clone()) }
+        players_send(w.guests[s.who], net.PACKET_NOTIFICATION, 10, 0, blob(m.encode()))
+    }
+}
+/// The newest member of its room has joined.
+priv fn players_joined(mut w: PlayersWorld, who: u64) needs { guest.Os, net.Sock, std.Unsafe } {
+    for r in w.rooms {
+        let s = r.seats[r.seats.len() - 1]
+        if s.who == who { players_tell(w, r, who, net.M2_MEMBER_JOINED, players_member(w, r, s)) }
+    }
+}
+/// A room that is empty then is gone.
+priv fn players_leave(mut w: PlayersWorld, who: u64, id: u64) needs { guest.Os, net.Sock, std.Unsafe } {
+    let i = match players_room(w, id) { .Some(i) => i, .None => { return } }
+    for k in 0..w.rooms[i].seats.len() {
+        if w.rooms[i].seats[k].who != who { continue }
+        let about = players_member(w, w.rooms[i], w.rooms[i].seats[k])
+        try { let _ = w.rooms[i].seats.remove(k)? } catch { _ => {} }
+        players_tell(w, w.rooms[i], who, net.M2_MEMBER_LEFT, about)
+        break
+    }
+    if w.rooms[i].seats.is_empty() { try { let _ = w.rooms.remove(i)? } catch { _ => {} } }
+}
+priv fn players_leave_all(mut w: PlayersWorld, who: u64) needs { guest.Os, net.Sock, std.Unsafe } {
+    let all = [r.id for r in w.rooms]
+    for id in all { players_leave(mut w, who, id) }
+}
+
+/// `ORBIS_NP_MATCHING2_OPERATOR_...`: equal, not equal, less, at most, more, at least.
+priv fn players_fits(op: u32, a: u32, b: u32) -> bool { match op { 1 => a == b, 2 => a != b, 3 => a < b, 4 => a <= b, 5 => a > b, 6 => a >= b, _ => false } }
+priv fn players_search(w: PlayersWorld, q: net.SearchRoomRequest) -> net.SearchRoomReply {
+    let reply = net.SearchRoomReply { range_start: 1 }
+    for r in w.rooms {
+        let fits = q.world_id == 0 || q.world_id == r.asked.world_id
+        for f in q.int_filters {
+            let one = false
+            for a in r.asked.external_search_int_attrs { if a.attr_id == f.attr_id && players_fits(f.op, a.attr_value, f.attr_value) { one = true } }
+            if !one { fits = false }
+        }
+        if !fits { continue }
+        let most = r.asked.max_slots
+        reply.rooms.push(net.MatchingRoomDataExternal {
+            max_slot: most, cur_members: r.seats.len().to_u32(), flags: r.asked.flags, server_id: 1, world_id: r.asked.world_id, room_id: r.id, public_slots: most, open_public_slots: most - r.seats.len().to_u32(),
+            external_search_int_attrs: r.asked.external_search_int_attrs.clone(), external_bin_attrs: r.asked.external_bin_attrs.clone(), owner_npid: w.guests[r.seats[0].who].name.clone(),
+            owner_account_id: w.guests[r.seats[0].who].account, owner_platform: 1,
+        })
+    }
+    reply.range_total = reply.rooms.len().to_u32()
+    reply.range_result = reply.range_total
+    reply
+}
+
+// --- Scores ----------------------------------------------------------------------------------------------------------
+
+/// Keeps a player's best, the highest first. The rank.
+priv fn players_score(mut w: PlayersWorld, who: u64, r: net.RecordScoreRequest) -> Vec<u8> {
+    let i: u64 = 0
+    while i < w.records.len() && w.records[i].score >= r.score { i += 1 }
+    try { w.records.insert(i, PlayersRecord { board: r.boardId, who: who, score: r.score, comment: r.comment.clone(), info: r.data.clone() })? } catch { _ => {} }
+    let rank: u32 = 0
+    for k in 0..i + 1 { if w.records[k].board == r.boardId { rank += 1 } }
+    let b: Vec<u8> = []
+    b.push_u32_le(rank)
+    b
+}
+priv fn players_ranks(w: PlayersWorld, q: net.GetScoreRangeRequest) -> net.GetScoreResponse {
+    let reply = net.GetScoreResponse { lastSortDate: 1 }
+    for r in w.records {
+        if r.board != q.boardId { continue }
+        reply.totalRecord += 1
+        let rank = reply.totalRecord
+        if rank < q.startRank || rank - q.startRank >= q.numRanks { continue }
+        reply.rankArray.push(net.ScoreRankData { npId: w.guests[r.who].name.clone(), rank: rank, score: r.score, recordDate: 1, accountId: w.guests[r.who].account.to_i64() })
+        if q.withComment { reply.commentArray.push(r.comment.clone()) }
+        if q.withGameInfo { reply.infoArray.push(net.ScoreInfo { data: r.info.clone() }) }
+    }
+    reply
+}
