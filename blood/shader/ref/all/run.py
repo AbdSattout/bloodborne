@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """All shaders of the game through both recompilers, with made-up inputs:
   python run.py GAME OUT [--mixed N] [--seed N] [--only TEXT] [--broken N] [--jobs N] [--no-plain] [--alone]
+                [--validate]
 GAME is the game's folder, OUT one outside the repository: it gets the cases that differ (nothing else of the game stays)
 and results.json. Each shader gets one plain input and N mixed ones; --broken adds N with damaged code, tables or copy shader each.
 --alone runs only Blood: whatever it is given must end in words or a refusal, never in a trap (the C++ hangs on much of it).
+--validate runs spirv-val on what is equal in both.
 Needs out/bin/bb-shader-ref.exe (ref/build.sh) and out/bin/shader-test.exe (test.sh)."""
 import argparse
 import array
@@ -11,6 +13,8 @@ import collections
 import json
 import os
 import random
+import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -28,12 +32,12 @@ FIELDS = ('words', 'spirv', 'info', 'runtime', 'binding', 'walker', 'flat')
 PATIENCE = 3  # seconds for one case
 
 
-def through(program, pack, count):
+def through(program, pack, count, keep=None):
     """One result for each case: ['ok', ...], ['no', text], or what ended the program there. It is started again behind that."""
     results = []
     env = dict(os.environ, PATH=str(BLOOD / 'out/bin') + os.pathsep + CLANG + os.pathsep + os.environ['PATH'])
     while len(results) < count:
-        p = subprocess.Popen([str(BLOOD / 'out/bin' / program), '--cases', str(pack), '--from', str(len(results))],
+        p = subprocess.Popen([str(BLOOD / 'out/bin' / program), '--cases', str(pack), '--from', str(len(results)), *([str(keep)] if keep else [])],
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=True, errors='replace')
         last, hung, over = [time.monotonic()], [False], threading.Event()
 
@@ -62,6 +66,17 @@ def through(program, pack, count):
 
 
 CLANG = str(Path(os.environ.get('BB_TOOLCHAIN', 'S:/dev/blood-borne/.local/toolchain')) / 'msys64/clang64/bin')
+
+
+def validate(folder, which):
+    """What spirv-val says of each: nothing when it is content."""
+    def one(k):
+        p = subprocess.run([CLANG + '/spirv-val.exe', '--target-env', 'vulkan1.3', str(folder / f'{k}.spv')], capture_output=True, text=True, errors='replace')
+        return p.stderr.split('\n')[0] or p.stdout.split('\n')[0] or 'failed' if p.returncode else ''
+    with ThreadPoolExecutor(3) as pool:
+        said = dict(zip(which, pool.map(one, which)))
+    shutil.rmtree(folder)
+    return said
 
 
 def sections(w):
@@ -143,6 +158,7 @@ def main():
     a.add_argument('--jobs', type=int, default=3)
     a.add_argument('--no-plain', action='store_true')
     a.add_argument('--alone', action='store_true')
+    a.add_argument('--validate', action='store_true')
     o = a.parse_args()
     if BLOOD.parent in o.out.resolve().parents:
         sys.exit('OUT is inside the repository: nothing of the game may get there')
@@ -156,6 +172,8 @@ def main():
     totals = collections.defaultdict(collections.Counter)
     reasons, differ, slow, kinds = collections.Counter(), [], [], collections.defaultdict(set)
     examples = {}
+    plain, equal = collections.defaultdict(collections.Counter), set()
+    valid, invalid = collections.Counter(), collections.defaultdict(list)
     lock = threading.Lock()
 
     def one(first):
@@ -169,7 +187,10 @@ def main():
                 case, how = broken(case, rng)
             cases.append((case, how))
         pack.write_bytes(b''.join(c for c, _ in cases))
-        mine = through('shader-test.exe', pack, len(some))
+        keep = o.out / f'spv{first}' if o.validate else None
+        if keep:
+            keep.mkdir(exist_ok=True)
+        mine = through('shader-test.exe', pack, len(some), keep)
         theirs = [m if o.alone else ['no', 'not run'] for m in mine]
         # Code that never ends keeps the C++ busy for ever; Blood has said so.
         run = [] if o.alone else [k for k, m in enumerate(mine) if m[0] != 'no' or not m[1].startswith(ENDLESS)]
@@ -183,7 +204,12 @@ def main():
                     pack.write_bytes(cases[k][0])
                     theirs[k] = through('bb-shader-ref.exe', pack, 1)[0]
         pack.unlink()
+        said = validate(keep, [k for k, m in enumerate(mine) if m[0] == 'ok' and m[1:8] == theirs[k][1:8]]) if keep else {}
         with lock:
+            for k, text in said.items():
+                valid['valid' if not text else 'not valid'] += 1
+                if text:
+                    invalid[re.sub(r"'?\d+(\[%[^\]]*\])?'?", '#', text)[:140]].append(f'{some[k][0].hash:08x}_{o.seed}_{some[k][1]}')
             for (s, v), (case, how), m, t in zip(some, cases, mine, theirs):
                 kind = 'domain' if s.domain else NAMES[s.type]
                 kinds[kind].add(s.key())
@@ -207,6 +233,12 @@ def main():
                     verdict = 'Blood ends'
                     why = f'Blood ends: {" ".join(m)[-300:]}'
                 totals[kind][verdict] += 1
+                if v < 0:
+                    plain[kind][verdict] += 1
+                    if verdict != 'equal':
+                        print(f'plain: {s.hash:08x} {s.name}: {why}')
+                if verdict == 'equal':
+                    equal.add(s.key())
                 if verdict != 'equal':
                     reasons[why] += 1
                     name = f'{s.hash:08x}_{o.seed}_{v}'
@@ -225,6 +257,12 @@ def main():
     print('shaders:', {k: len(v) for k, v in kinds.items()})
     for kind, c in totals.items():
         print(f'{kind:18}', dict(c))
+    print('with plain inputs:', {k: dict(c) for k, c in plain.items()})
+    print('equal at least once:', len(equal), 'of', len(chosen))
+    if o.validate:
+        print('spirv-val:', dict(valid))
+        for text, names in sorted(invalid.items(), key=lambda x: -len(x[1])):
+            print(f'{len(names):7}  {text}  {names[:3]}')
     for why, n in reasons.most_common(60):
         print(f'{n:7}  {why}  {examples[why]}')
     slow.sort(reverse=True)
