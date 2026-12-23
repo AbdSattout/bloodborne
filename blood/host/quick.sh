@@ -29,7 +29,7 @@ for j in "${jobs[@]:-}"; do [[ -z $j ]] || wait "$j"; done
 libs=$(sed -E "s#^gpu/#$built/out/host/gpu/#" "$built/out/host/libs.txt")
 if [[ -n $ref ]]; then
     # Everything the header declares, so that tests can call it.
-    { cat host/bbhost.def; grep -ohE '\bruntime_[a-z0-9_]+ ?\(' ../src/runtime.h | tr -d ' (' | sort -u | grep -vxFf <(awk '{print $1}' host/bbhost.def) | sed 's/^/    /'; } |
+    { cat host/bbhost.def; echo '    runtime_thread_tcb_offset'; grep -ohE '\bruntime_[a-z0-9_]+ ?\(' ../src/runtime.h | tr -d ' (' | sort -u | grep -vxFf <(awk '{print $1}' host/bbhost.def) | sed 's/^/    /'; } |
         sed 's/^LIBRARY.*/LIBRARY bbref.dll/' > "$obj/bbref.def"
     clang++ -O2 -g -shared -mwindows "$obj/bbref.def" -o out/ref/bbref.dll "${objects[@]}" $libs
     echo "Built out/ref/bbref.dll"; exit

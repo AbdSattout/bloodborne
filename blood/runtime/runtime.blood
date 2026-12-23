@@ -1,0 +1,310 @@
+/// What the game's C library and start-up code ask of the system: exit handlers, guards of local statics, the
+/// linked modules' TLS, the stack canary, and copying memory.
+/// Replaces src/runtime.c. What finds the functions of the modules that are still C is in
+/// host/ported/runtime.c, the import names are in guest/names.blood.
+namespace runtime
+
+const RUNTIME: u64 = guest.V_RUNTIME
+const EXIT_LOCK: u64 = RUNTIME
+/// Exit handlers, `EXIT_COUNT` of them with room for `EXIT_ROOM`.
+const EXIT_AT: u64 = RUNTIME + 8
+const EXIT_COUNT: u64 = RUNTIME + 16
+const EXIT_ROOM: u64 = RUNTIME + 24
+const CALLS_INIT: u64 = RUNTIME + 32
+const CALLS_ATEXIT: u64 = RUNTIME + 40
+const CALLS_CXA: u64 = RUNTIME + 48
+const GUARDS_ACQUIRED: u64 = RUNTIME + 56
+const GUARDS_RELEASED: u64 = RUNTIME + 64
+/// The game's code compares it on every return from a function with a buffer.
+const STACK_CANARY: u64 = RUNTIME + 72
+/// An SDK marker that Fios2 refers to: 1.
+const NEED_LIBC: u64 = RUNTIME + 80
+const PROCPARAM: u64 = RUNTIME + 88
+/// By module id: where the TLS segment is, its bytes in the file and in memory. 1 is the eboot, whose TLS is
+/// static (thread.blood); linked modules are 2 to 7.
+const TLS_TABLE: u64 = RUNTIME + 128
+const TLS_MODULES: u64 = 8
+
+// An exit handler.
+const E_FUNCTION: u64 = 0
+const E_ARGUMENT: u64 = 8
+const E_DSO: u64 = 16
+const E_ACTIVE: u64 = 24
+const E_BYTES: u64 = 32
+
+@target(os: "windows")
+pub shareable extern service RuntimeOs {
+    fn random(mut out: u32) -> i32 = "rand_s";
+    fn report_rest() = "host_report";
+    @c_symbol("memmove") fn memmove() -> std.ffi.CFn<u64>;
+    @c_symbol("memset") fn memset() -> std.ffi.CFn<u64>;
+    @c_symbol("memcmp") fn memcmp() -> std.ffi.CFn<u64>;
+    @c_symbol("strlen") fn strlen() -> std.ffi.CFn<u64>;
+}
+
+/// Prepares the modules. Once, before anything else of them.
+pub fn open() needs { guest.Sys, Own } {
+    let low: u32 = 0
+    let high: u32 = 0
+    if RuntimeOs.random(mut low) != 0 || RuntimeOs.random(mut high) != 0 { guest.halt("cannot initialize stack canary") }
+    // The zero byte stops a string that runs over it.
+    guest.w64(STACK_CANARY, (low.to_u64() | (high.to_u64() << 32)) & 0xffff_ffff_ffff_ff00)
+    guest.w32(NEED_LIBC, 1)
+    thread_open()
+}
+
+pub fn set_procparam(at: u64) needs { std.Unsafe } { guest.w64(PROCPARAM, at) }
+
+pub fn set_module_tls(module: u64, data: u64, filesz: u64, memsz: u64) needs { guest.Sys } {
+    if module < 2 || module >= TLS_MODULES { guest.halt("unsupported TLS module id"); return }
+    let m = TLS_TABLE + module * 24
+    guest.w64(m, data)
+    guest.w64(m + 8, filesz)
+    guest.w64(m + 16, memsz)
+}
+
+/// What the import is called, for messages.
+pub fn import_name(nid: u64) -> str needs { guest.Sys } {
+    let known = guest.symbol(nid)
+    if known == 0 { "name not resolved; see analysis.json import_name_hints" } else { guest.text(known) }
+}
+
+@target(os: "windows")
+@c_fn("bb_runtime_symbol")
+pub fn runtime_symbol(nid: u64) -> u64 { provide { std.Unsafe } { provide { guest.Os } { guest.symbol(nid) } } }
+
+/// Finds an import by its symbol in a C module's table of `count` names and functions: a symbol means the
+/// same whichever library it is imported from.
+@target(os: "windows")
+@c_fn("bb_runtime_lookup")
+pub fn runtime_lookup(table: u64, count: u64, nid: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let known = guest.symbol(nid)
+        if known == 0 { return 0 }
+        for i in 0..count {
+            if guest.Kernel.strcmp(known, guest.r64(table + i * 16)) == 0 { return guest.r64(table + i * 16 + 8) }
+        }
+        0
+    } }
+}
+
+pub fn report() needs { guest.Sys, RuntimeOs } {
+    guest.say("Runtime: _init_env=${guest.r64(CALLS_INIT)}, atexit=${guest.r64(CALLS_ATEXIT)}, __cxa_atexit=${guest.r64(CALLS_CXA)}, registered handlers=${guest.r64(EXIT_COUNT)}")
+    guest.say("Runtime: static guards acquired=${guest.r64(GUARDS_ACQUIRED)}, released=${guest.r64(GUARDS_RELEASED)}")
+    thread_report()
+    RuntimeOs.report_rest()
+}
+
+@target(os: "windows")
+@c_fn("bb_runtime_report")
+pub fn runtime_report() { provide { std.Unsafe } { provide { guest.Os, RuntimeOs } { report() } } }
+
+@target(os: "windows")
+@c_fn("bb_init_env")
+pub fn init_env() {
+    provide { std.Unsafe } { provide { guest.Os } {
+        // prepare.py has checked that the game's own libc does nothing here either.
+        bump(CALLS_INIT)
+        guest.say("Runtime: _init_env returned (verified libc implementation: RET)")
+    } }
+}
+
+/// Returns 0, or -1 when there is no room.
+priv fn exit_add(function: u64, argument: u64, dso: u64, calls: u64) -> i32 needs { guest.Sys } {
+    if function == 0 { return -1 }
+    guest.Kernel.lock(EXIT_LOCK)
+    defer guest.Kernel.unlock(EXIT_LOCK)
+    bump(calls)
+    let count = guest.r64(EXIT_COUNT)
+    if count == guest.r64(EXIT_ROOM) {
+        let room = if count == 0 { 64 } else { count * 2 }
+        let grown = if room > 0x10_0000 { 0 } else { guest.Kernel.calloc(room, E_BYTES) }
+        if grown == 0 { return -1 }
+        let _ = guest.Kernel.copy(grown, guest.r64(EXIT_AT), count * E_BYTES)
+        guest.Kernel.free(guest.r64(EXIT_AT))
+        guest.w64(EXIT_AT, grown)
+        guest.w64(EXIT_ROOM, room)
+    }
+    let e = guest.r64(EXIT_AT) + count * E_BYTES
+    guest.w64(e + E_FUNCTION, function)
+    guest.w64(e + E_ARGUMENT, argument)
+    guest.w64(e + E_DSO, dso)
+    guest.w64(e + E_ACTIVE, 1)
+    guest.w64(EXIT_COUNT, count + 1)
+    0
+}
+
+@target(os: "windows")
+@c_fn("bb_atexit")
+pub fn atexit(function: u64) -> i32 { provide { std.Unsafe } { provide { guest.Os } { exit_add(function, 0, 0, CALLS_ATEXIT) } } }
+
+@target(os: "windows")
+@c_fn("bb_cxa_atexit")
+pub fn cxa_atexit(function: u64, argument: u64, dso: u64) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os } { exit_add(function, argument, dso, CALLS_CXA) } }
+}
+
+/// Takes the newest handler of `dso`, or of all when 0, that has not run. Taking it before it runs means that
+/// none runs twice, and starting at the end each time finds those that a handler adds.
+priv fn exit_take(dso: u64) -> (u64, u64) needs { guest.Sys } {
+    guest.Kernel.lock(EXIT_LOCK)
+    defer guest.Kernel.unlock(EXIT_LOCK)
+    let i = guest.r64(EXIT_COUNT)
+    while i > 0 {
+        i -= 1
+        let e = guest.r64(EXIT_AT) + i * E_BYTES
+        if guest.r64(e + E_ACTIVE) == 0 || (dso != 0 && guest.r64(e + E_DSO) != dso) { continue }
+        guest.w64(e + E_ACTIVE, 0)
+        return (guest.r64(e + E_FUNCTION), guest.r64(e + E_ARGUMENT))
+    }
+    (0, 0)
+}
+
+priv fn exit_run(dso: u64) needs { guest.Sys } {
+    while true {
+        let (function, argument) = exit_take(dso)
+        if function == 0 { return }
+        let _ = guest.enter(function, [argument])
+    }
+}
+
+@target(os: "windows")
+@c_fn("bb_cxa_finalize")
+pub fn cxa_finalize(dso: u64) { provide { std.Unsafe } { provide { guest.Os } { exit_run(dso) } } }
+
+@target(os: "windows")
+@c_fn("bb_exit")
+pub fn libc_exit(status: i32) {
+    provide { std.Unsafe } { provide { guest.Os, RuntimeOs } {
+        guest.say("Runtime: guest requested exit($status)")
+        exit_run(0)
+        report()
+        guest.Kernel.exit(status)
+    } }
+}
+
+/// A guard is 1 once its static is made, and has the thread that makes it in its upper half until then.
+@target(os: "windows")
+@c_fn("bb_guard_acquire")
+pub fn guard_acquire(guard: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if (guest.load64(guard) & 1) != 0 { return 0 }
+        let mine = guest.Kernel.thread_id().to_u64()
+        while true {
+            let was = guest.cas64(guard, 0, mine << 32)
+            if was == 0 { break }
+            if (was & 1) != 0 { return 0 }
+            if was >> 32 == mine { guest.halt("recursive/concurrent static initialization is not supported yet") }
+            guest.Kernel.sleep(0)
+        }
+        let _ = guest.add64(GUARDS_ACQUIRED, 1)
+        1
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_guard_release")
+pub fn guard_release(guard: u64) {
+    provide { std.Unsafe } { provide { guest.Os } {
+        guest.store64(guard, 1)
+        let _ = guest.add64(GUARDS_RELEASED, 1)
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_guard_abort")
+pub fn guard_abort(guard: u64) { provide { std.Unsafe } { provide { guest.Os } { guest.and64(guard, 0xffff_ffff) } } }
+
+@target(os: "windows")
+@c_fn("bb_stack_fail")
+pub fn stack_fail() {
+    provide { std.Unsafe } { provide { guest.Os } {
+        guest.complain("STOP: guest stack protector detected corruption")
+        guest.Kernel.exit(22)
+    } }
+}
+
+/// The address of a linked module's thread-local variable: `index` has the module's id and an offset.
+@target(os: "windows")
+@c_fn("bb_tls_get_addr")
+pub fn tls_get_addr(index: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let module = if index == 0 { 0 } else { guest.r64(index) }
+        let m = TLS_TABLE + module % TLS_MODULES * 24
+        if module < 2 || module >= TLS_MODULES || guest.r64(m) == 0 || guest.r64(index + 8) >= guest.r64(m + 16) {
+            guest.halt("unsupported TLS module/offset")
+        }
+        let slot = me() + M_BLOCKS + module * 8
+        let block = guest.r64(slot)
+        if block == 0 {
+            block = guest.Kernel.calloc(1, guest.r64(m + 16))
+            if block == 0 { guest.halt("cannot allocate module TLS") }
+            let _ = guest.Kernel.copy(block, guest.r64(m), guest.r64(m + 8))
+            guest.w64(slot, block)
+        }
+        block + guest.r64(index + 8)
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_procparam")
+pub fn procparam() -> u64 { provide { std.Unsafe } { guest.r64(PROCPARAM) } }
+
+/// The game offers its own `malloc`; the libraries here use the host's.
+@target(os: "windows")
+@c_fn("bb_set_heap_api")
+pub fn set_heap_api(_api: u64) {
+    provide { std.Unsafe } { provide { guest.Os } { guest.say("Runtime: application heap API registered") } }
+}
+
+@target(os: "windows")
+pub shareable extern service RuntimeOwn {
+    @c_symbol("bb_runtime_symbol") fn symbol() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_runtime_lookup") fn lookup() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_runtime_report") fn report() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_init_env") fn init_env() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_atexit") fn atexit() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_cxa_atexit") fn cxa_atexit() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_cxa_finalize") fn cxa_finalize() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_exit") fn exit() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_guard_acquire") fn guard_acquire() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_guard_release") fn guard_release() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_guard_abort") fn guard_abort() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_stack_fail") fn stack_fail() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_tls_get_addr") fn tls_get_addr() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_procparam") fn procparam() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_set_heap_api") fn set_heap_api() -> std.ffi.CFn<u64>;
+}
+
+pub fn runtime_imports() -> Vec<guest.Import> needs { RuntimeOwn, RuntimeOs } {
+    [
+        guest.Import { name: "f7uOxY9mM1U#p#J", at: STACK_CANARY, kind: .Data }
+        guest.Import { name: "ZT4ODD2Ts9o#libSceLibcInternal", at: NEED_LIBC, kind: .Data }
+        guest.Import { name: "bzQExy189ZI#q#q", sig: "", at: RuntimeOwn.init_env().raw() }
+        guest.Import { name: "8G2LB+A3rzg#q#q", sig: "i", at: RuntimeOwn.atexit().raw() }
+        guest.Import { name: "tsvEmnenz48#q#q", sig: "iii", at: RuntimeOwn.cxa_atexit().raw() }
+        guest.Import { name: "H2e8t5ScQGc#q#q", sig: "i", at: RuntimeOwn.cxa_finalize().raw() }
+        guest.Import { name: "uMei1W9uyNo#q#q", sig: "i", at: RuntimeOwn.exit().raw() }
+        guest.Import { name: "3GPpjQdAMTw#q#q", sig: "i", at: RuntimeOwn.guard_acquire().raw() }
+        guest.Import { name: "9rAeANT2tyE#q#q", sig: "i", at: RuntimeOwn.guard_release().raw() }
+        guest.Import { name: "2emaaluWzUw#q#q", sig: "i", at: RuntimeOwn.guard_abort().raw() }
+        guest.Import { name: "Ou3iL1abvng#p#J", sig: "", at: RuntimeOwn.stack_fail().raw() }
+        guest.Import { name: "vNe1w4diLCs#p#J", sig: "i", at: RuntimeOwn.tls_get_addr().raw() }
+        guest.Import { name: "959qrazPIrg#p#J", sig: "", at: RuntimeOwn.procparam().raw() }
+        guest.Import { name: "p5EcQeEeJAE#p#J", sig: "i", at: RuntimeOwn.set_heap_api().raw() }
+        // Straight to Windows' C library: nothing of the game is called more often.
+        guest.Import { name: "8zTFvBIAIN8#q#q", sig: "iii", at: RuntimeOs.memset().raw() }
+        guest.Import { name: "Q3VBxCXhUHs#q#q", sig: "iii", at: RuntimeOs.memmove().raw() }
+        guest.Import { name: "+P6FRGH4LfA#q#q", sig: "iii", at: RuntimeOs.memmove().raw() }
+        guest.Import { name: "DfivPArhucg#q#q", sig: "iii", at: RuntimeOs.memcmp().raw() }
+        guest.Import { name: "j4ViWNHEgww#q#q", sig: "i", at: RuntimeOs.strlen().raw() }
+    ]
+}
+
+pub fn runtime_ports() -> Vec<guest.Port> needs { RuntimeOwn } {
+    [
+        guest.Port { name: "runtime_symbol", at: RuntimeOwn.symbol().raw() }
+        guest.Port { name: "runtime_lookup", at: RuntimeOwn.lookup().raw() }
+        guest.Port { name: "runtime_report", at: RuntimeOwn.report().raw() }
+    ]
+}

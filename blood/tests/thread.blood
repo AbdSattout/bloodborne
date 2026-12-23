@@ -1,0 +1,350 @@
+/// Threads: attributes, what a thread finds when it starts, its ends, keys, and many at once.
+namespace tests
+
+pub shareable extern service ThreadProbe {
+    fn describe(thread: u64, mut name: u64) -> i32 = "GetThreadDescription";
+    fn priority(thread: u64) -> u32 = "GetThreadPriority";
+    fn stack(mut low: u64, mut high: u64) = "GetCurrentThreadStackLimits";
+    fn query(at: u64, @ptr mut out: [u64], n: u64) -> u64 = "VirtualQuery";
+}
+const THIS_THREAD: u64 = 0xffff_ffff_ffff_fffe
+
+// The functions of the side under test, for callbacks: ROOM + these.
+const F_SELF: u64 = 0x100
+const F_ERRNO: u64 = 0x108
+const F_CREATE: u64 = 0x110
+const F_JOIN: u64 = 0x118
+const F_DETACH: u64 = 0x120
+const F_SET_KEY: u64 = 0x128
+const F_SET_PRIO: u64 = 0x130
+const F_RENAME: u64 = 0x138
+const F_TCB_OFFSET: u64 = 0x140
+/// `test_thread` as guest code, and a name for it.
+const F_THREAD: u64 = 0x148
+const F_NAME: u64 = 0x150
+const F_KEY: u64 = 0x158
+const F_ROUNDS: u64 = 0x160
+const F_WRONG: u64 = 0x168
+const F_GO: u64 = 0x170
+
+// A task for `test_thread`: what to do, what to return, what it works on, then what it saw.
+const D_WHAT: u64 = 0
+const D_RETURN: u64 = 8
+const D_ON: u64 = 16
+const D_SAW: u64 = 24
+const D_BYTES: u64 = 512
+
+priv fn f(at: u64) -> u64 needs { std.Unsafe } { guest.r64(ROOM + at) }
+
+@target(os: "windows")
+@c_fn("bb_test_thread")
+pub fn test_thread(d: u64) -> u64 {
+    provide { std.Unsafe } { provide { Os } {
+        let on = guest.r64(d + D_ON)
+        match guest.r64(d + D_WHAT) {
+            1 => look(d + D_SAW),
+            // Creates and joins, `on` times.
+            2 => {
+                let child = guest.Kernel.calloc(1, D_BYTES)
+                for i in 0..on {
+                    guest.w64(child + D_WHAT, 3)
+                    guest.w64(child + D_RETURN, i * 3)
+                    guest.w64(child + D_ON, 0)
+                    let made = guest.enter(f(F_CREATE), [child + 64, 0, f(F_THREAD), child, 0]) & 0xffff_ffff
+                    let joined = guest.enter(f(F_JOIN), [guest.r64(child + 64), child + 72]) & 0xffff_ffff
+                    let back = guest.r64(child + 72)
+                    if made != 0 || joined != 0 || back != i * 3 || guest.r64(child + D_SAW) != guest.r64(child + 64) { let _ = guest.add64(ROOM + F_WRONG, 1) }
+                }
+            },
+            // Its own handle must be known to it from the start.
+            3 => {
+                guest.w64(d + D_SAW, guest.enter(f(F_SELF), []))
+                if on != 0 { guest.Kernel.sleep(on.to_u32()) }
+            },
+            4 => { together(); guest.w64(d + D_SAW, guest.enter(f(F_JOIN), [on, 0]) & 0xffff_ffff) },
+            5 => { together(); guest.w64(d + D_SAW, guest.enter(f(F_DETACH), [on]) & 0xffff_ffff) },
+            6 => { let _ = guest.enter(f(F_SET_KEY), [f(F_KEY), on]) },
+            7 => {
+                guest.w64(d + D_SAW, guest.enter(f(F_JOIN), [guest.enter(f(F_SELF), []), 0]) & 0xffff_ffff)
+                guest.w64(d + D_SAW + 8, guest.enter(f(F_DETACH), [guest.enter(f(F_SELF), [])]) & 0xffff_ffff)
+            },
+            _ => {},
+        }
+        guest.r64(d + D_RETURN)
+    } }
+}
+
+/// Waits until everybody may start.
+priv fn together() needs { Os, std.Unsafe } { while guest.load64(ROOM + F_GO) == 0 { guest.pause() } }
+
+/// What a new thread finds, as numbers at `out`, and its name's units from `out + 128`.
+priv fn look(out: u64) needs { Os, std.Unsafe } {
+    let me = guest.enter(f(F_SELF), [])
+    let tcb = guest.gs(f(F_TCB_OFFSET))
+    guest.w64(out, if guest.r64(tcb) == tcb && guest.r64(tcb + 16) == me && tcb % 16 == 0 { 1 } else { 0 })
+    guest.w64(out + 8, guest.r64(tcb - 32))
+    guest.w64(out + 16, guest.r64(tcb - 24))
+    guest.w64(out + 24, guest.r64(tcb - 8))
+    guest.w64(tcb - 32, 1)
+    let errno = guest.enter(f(F_ERRNO), [])
+    guest.w64(out + 32, guest.r32(errno).to_u64())
+    guest.w32(errno, 77)
+    guest.w64(out + 40, if guest.enter(f(F_ERRNO), []) == errno && guest.r32(errno) == 77 { 1 } else { 0 })
+    let low: u64 = 0
+    let high: u64 = 0
+    ThreadProbe.stack(mut low, mut high)
+    guest.w64(out + 48, high - low)
+    // How much of it is there without touching it: the regions before are reserved, then the guard page.
+    let info: [u64; 6] = [0u64; 6]
+    let at = low
+    while at < high {
+        let _ = ThreadProbe.query(at, mut info[0..6], 48)
+        if info[4] == 0x4_0000_1000 { break }
+        at = info[0] + info[3]
+    }
+    guest.w64(out + 56, high - at)
+    guest.w64(out + 64, ThreadProbe.priority(THIS_THREAD).to_u64())
+    let _ = guest.enter(f(F_SET_PRIO), [me, 256])
+    guest.w64(out + 72, ThreadProbe.priority(THIS_THREAD).to_u64())
+    let name: u64 = 0
+    let _ = ThreadProbe.describe(THIS_THREAD, mut name)
+    let _ = guest.Kernel.copy(out + 128, name, 40)
+    let _ = guest.enter(f(F_RENAME), [me, f(F_NAME)])
+    let _ = ThreadProbe.describe(THIS_THREAD, mut name)
+    let _ = guest.Kernel.copy(out + 192, name, 40)
+}
+
+/// A key's destructor: notes the value, and sets the key again as long as F_ROUNDS lasts.
+@target(os: "windows")
+@c_fn("bb_test_destructor")
+pub fn test_destructor(v: u64) -> u64 {
+    provide { std.Unsafe } { provide { Os } {
+        note_value(v)
+        if f(F_ROUNDS) != 0 {
+            guest.w64(ROOM + F_ROUNDS, f(F_ROUNDS) - 1)
+            let _ = guest.enter(f(F_SET_KEY), [f(F_KEY), v + 1])
+        }
+        0
+    } }
+}
+
+priv fn name_at(at: u64) -> str needs { Os, std.Unsafe } {
+    let units: Vec<u16> = []
+    for i in 0..20 { let u = guest.r16(at + i * 2); if u == 0 { break }; units.push(u) }
+    guest.narrow(units)
+}
+
+priv fn task(what: u64, on: u64, back: u64) -> u64 needs { Os, std.Unsafe } {
+    let d = guest.Kernel.calloc(1, D_BYTES)
+    guest.w64(d + D_WHAT, what)
+    guest.w64(d + D_ON, on)
+    guest.w64(d + D_RETURN, back)
+    d
+}
+
+/// Guest code that calls `target` with its own argument, by either convention, and must not come back.
+priv fn leaving(slot: u64, target: u64, host: bool) -> u64 needs { Os, std.Unsafe } {
+    let c: Vec<u8> = []
+    // push rbx; [mov rcx, rdi; sub rsp, 32]; mov rax, target; call rax; ud2
+    c.push(0x53)
+    if host { for b in b"\x48\x89\xf9\x48\x83\xec\x20" { c.push(b) } }
+    c.push(0x48)
+    c.push(0xb8)
+    for i in 0..8 { c.push(((target >> (i * 8)) & 255).to_u8()) }
+    for b in b"\xff\xd0\x0f\x0b" { c.push(b) }
+    put_code(slot, c)
+}
+
+const CREATE: str = "6UgtwV+0zb4#p#J"
+const JOIN: str = "onNY9Byn-W8#p#J"
+
+/// Runs `code` on a thread of these attributes, and gives its handle, joined.
+priv fn once(mut s: Side, slot: u64, code: u64, argument: u64, name: u64, what: str) -> u64 needs { Os, std.Unsafe } {
+    let out = guest.Kernel.calloc(2, 8)
+    let made = hex(s.call(CREATE, [out, slot, code, argument, name]) & 0xffff_ffff)
+    let joined = hex(s.call(JOIN, [guest.r64(out), out + 8]) & 0xffff_ffff)
+    s.note("$what: create $made, join $joined, result ${hex(guest.r64(out + 8))}")
+    guest.r64(out)
+}
+
+/// The host's way to start a guest thread: thread, code, argument, stack, name. The reference does not export
+/// it, and gets the calls it consists of.
+priv fn spawn(mut s: Side, a: [u64]) -> u64 needs { Os, std.Unsafe } {
+    if s.blood { return s.host("runtime_thread_spawn", a) & 0xffff_ffff }
+    let slot = guest.Kernel.calloc(1, 8)
+    let r = s.call("wtkt-teR1so#I#J", [slot]) & 0xffff_ffff
+    if r == 0 && a[3] != 0 { r = s.call("2Q0z6rnBrTE#I#J", [slot, a[3]]) & 0xffff_ffff }
+    if r == 0 { r = s.call("Jmi+9w9u0E4#I#J", [a[0], slot, a[1], a[2], a[4]]) & 0xffff_ffff }
+    let _ = s.call("zHchY8ft5pk#I#J", [slot])
+    r
+}
+
+pub fn thread(mut s: Side) needs { Os, std.Unsafe } {
+    room()
+    for (at, name) in [(F_SELF, "aI+OeCz8xrQ#p#J"), (F_ERRNO, "9BcDykPmo1I#p#J"), (F_CREATE, CREATE), (F_JOIN, JOIN), (F_DETACH, "4qGrR6eoP9Y#p#J"),
+        (F_SET_KEY, "+BzXYkqYeLE#p#J"), (F_SET_PRIO, "W0Hpm2X0uPE#p#J"), (F_RENAME, "GBUY7ywdULE#p#J")] {
+        let at_ = s.find(name)
+        if at_ == 0 { guest.halt("no $name") }
+        guest.w64(ROOM + at, at_)
+    }
+    let code = as_guest(4, TestOwn.thread())
+    guest.w64(ROOM + F_THREAD, code)
+    guest.w64(ROOM + F_NAME, guest.cstr("a name of more than thirty-two characters"))
+    guest.w64(ROOM + F_TCB_OFFSET, if s.blood { runtime.tcb_offset() } else { Ref.call(Ref.proc(s.reference, b"runtime_thread_tcb_offset\0"), 0, 0, 0, 0) & 0xffff_ffff })
+    // Static TLS: 12 bytes of data in 32.
+    let data = guest.Kernel.calloc(4, 8)
+    guest.w64(data, 0x1122_3344_5566_7788)
+    guest.w64(data + 8, 0xaabb_ccdd)
+    if s.blood { runtime.set_main_tls(data, 12, 32, 32); runtime.attach_main() }
+    else { let _ = s.host("runtime_set_main_tls", [data, 12, 32, 32]); let _ = s.host("runtime_thread_attach_main", []) }
+
+    attributes(mut s)
+
+    // What threads find: by default, and with attributes.
+    let me = s.call("aI+OeCz8xrQ#p#J", [])
+    s.note("self again ${s.call("EotR8a3ASf4#I#J", []) == me}")
+    guest.w32(s.host("runtime_errno", []), 5)
+    let d = task(1, 0, 0xdead_beef_0000_1234)
+    let t = once(mut s, 0, code, d, 0, "plain")
+    saw(mut s, d + D_SAW)
+    s.note("errno here ${guest.r32(s.call("9BcDykPmo1I#p#J", []))}")
+    let slot = guest.Kernel.calloc(1, 8)
+    let param = guest.Kernel.calloc(2, 8)
+    for (stack, prio) in [(16384u64, 256u32), (0x20_0000, 700), (0x31_0000, 399), (0x9_0000, 400)] {
+        let _ = s.call("nsYoNRywwNg#p#J", [slot])
+        let _ = s.call("UTXzJbWhhTE#p#J", [slot, stack])
+        guest.w32(param, prio)
+        let _ = s.call("DzES9hQF4f4#p#J", [slot, param])
+        let _ = guest.Kernel.fill(d + D_SAW, 0, D_BYTES - D_SAW)
+        let _ = once(mut s, slot, code, d, guest.cstr("sixteen letters x"), "stack $stack, priority $prio")
+        saw(mut s, d + D_SAW)
+        let _ = s.call("62KCwEMmzcM#p#J", [slot])
+    }
+
+    // What may be asked about a finished thread, and about no thread.
+    for (what, h) in [("finished", t), ("main", me), ("none", 0u64), ("wrong", data)] {
+        s.note("$what: join ${hex(s.call(JOIN, [h, 0]))}, prio ${hex(s.call("1tKyG7RlMJo#p#J", [h, param]))} ${guest.r32(param)}, null ${hex(s.call("1tKyG7RlMJo#p#J", [h, 0]))}")
+        s.note("$what: affinity ${hex(s.call("bt3CTBKmGyI#p#J", [h, 3]))} ${hex(s.call("rcrVFJsQWRY#p#J", [h, param]))} ${guest.r64(param)} ${hex(s.call("rcrVFJsQWRY#p#J", [h, 0]))}")
+        s.note("$what: set prio ${hex(s.call("W0Hpm2X0uPE#p#J", [h, 500]))}, rename ${hex(s.call("GBUY7ywdULE#p#J", [h, 0]))} ${hex(s.call("GBUY7ywdULE#p#J", [h, f(F_NAME)]))}")
+        s.note("$what: detach ${hex(s.call("4qGrR6eoP9Y#p#J", [h]))} ${hex(s.call("4qGrR6eoP9Y#p#J", [h]))}, posix join ${hex(s.call("h9CcP3J0oVM#I#J", [h, 0]))}")
+    }
+    s.note("equal ${s.call("3PtV6p3QNX4#p#J", [t, t])} ${s.call("3PtV6p3QNX4#p#J", [t, me])}, yield ${s.call("T72hz6ffq08#p#J", [])}")
+    s.note("create wrong ${hex(s.call(CREATE, [0, 0, code, d, 0]))} ${hex(s.call(CREATE, [param, 0, 0, d, 0]))} ${hex(s.call(CREATE, [param, slot, code, d, 0]))}")
+    s.note("posix create wrong ${s.call("OxhIB8LB-PQ#I#J", [0, 0, code, d])} ${s.call("Jmi+9w9u0E4#I#J", [param, 0, 0, d, 0])}")
+    let _ = guest.Kernel.fill(d + D_SAW, 0, D_BYTES - D_SAW)
+    s.note("posix create ${s.call("OxhIB8LB-PQ#I#J", [param, 0, code, d])}, join ${s.call("h9CcP3J0oVM#I#J", [guest.r64(param), param + 8])} ${hex(guest.r64(param + 8))}, name ${name_at(d + D_SAW + 128)}")
+    s.note("posix named ${s.call("Jmi+9w9u0E4#I#J", [param, 0, code, d, guest.cstr("mine")])}, join ${s.call("h9CcP3J0oVM#I#J", [guest.r64(param), param + 8])}, name ${name_at(d + D_SAW + 128)}")
+    let self_task = task(7, 0, 0)
+    let _ = s.call(CREATE, [param, 0, code, self_task, 0])
+    guest.Kernel.sleep(100)
+    s.note("join self ${hex(guest.r64(self_task + D_SAW))}, detach self ${hex(guest.r64(self_task + D_SAW + 8))}, then join ${hex(s.call(JOIN, [guest.r64(param), 0]))}")
+
+    // Threads that leave from inside, by the guest's and by the host's function.
+    let _ = once(mut s, 0, leaving(5, s.find("3kg7rT0NQIs#p#J"), false), 0x1234_5678_9abc, 0, "exit")
+    let _ = once(mut s, 0, leaving(6, s.find("FJrT5LuUBAU#I#J"), false), 0, 0, "posix exit")
+    let _ = once(mut s, 0, if s.blood { leaving(7, s.host_at("runtime_thread_exit"), true) } else { leaving(7, s.find("3kg7rT0NQIs#p#J"), false) }, 99, 0, "host exit")
+    s.note("spawn small ${spawn(mut s, [param, code, d, 100, 0])}, null ${spawn(mut s, [0, code, d, 0, 0])}")
+    for stack in [0u64, 0x20_0000] {
+        s.note("spawn ${spawn(mut s, [param, code, d, stack, guest.cstr("np")])}, join ${if s.blood { s.host("runtime_thread_join_spawned", [guest.r64(param), param + 8]) } else { s.call("h9CcP3J0oVM#I#J", [guest.r64(param), param + 8]) }} ${hex(guest.r64(param + 8))}")
+        saw(mut s, d + D_SAW)
+    }
+
+    // Keys: destructors run for each value, again for those they set, and may leave.
+    let key = guest.Kernel.calloc(4, 4)
+    let destructor = as_guest(8, TestOwn.destructor())
+    s.note("key ${s.call("geDaqgH9lTg#p#J", [key, destructor])}")
+    guest.w64(ROOM + F_KEY, guest.r32(key).to_u64())
+    for rounds in [0u64, 2, 9] {
+        guest.w64(ROOM + F_ROUNDS, rounds)
+        let _ = once(mut s, 0, code, task(6, 0x10, 1), 0, "key, $rounds rounds")
+        s.note("destroyed${noted()}")
+    }
+    s.note("leaving key ${s.call("geDaqgH9lTg#p#J", [key + 4, leaving(5, s.find("3kg7rT0NQIs#p#J"), false)])}")
+    guest.w64(ROOM + F_ROUNDS, 0)
+    guest.w64(ROOM + F_KEY, guest.r32(key + 4).to_u64())
+    let _ = once(mut s, 0, code, task(6, 0x20, 1), 0, "leaves in a destructor")
+    for i in 0..2 { s.note("key delete ${s.call("PrdHuuDekhY#p#J", [guest.r32(key + i * 4).to_u64()])}") }
+
+    // Detached threads end by themselves.
+    let _ = s.call("nsYoNRywwNg#p#J", [slot])
+    let _ = s.call("-Wreprtu0Qs#p#J", [slot, 1])
+    let away = task(3, 0, 0)
+    s.note("detached ${s.call(CREATE, [param, slot, code, away, 0])}, join ${hex(s.call(JOIN, [guest.r64(param), 0]))}, detach ${hex(s.call("4qGrR6eoP9Y#p#J", [guest.r64(param)]))}")
+    let tries: u64 = 0
+    while guest.load64(away + D_SAW) == 0 && tries < 2000 { guest.Kernel.sleep(1); tries += 1 }
+    s.note("ran ${guest.load64(away + D_SAW) == guest.r64(param)}")
+
+    races(mut s, code)
+}
+
+priv fn saw(mut s: Side, at: u64) needs { Os, std.Unsafe } {
+    let t = ""
+    for i in 0..10 { t = "$t ${hex(guest.r64(at + i * 8))}" }
+    s.note("found$t, named ${name_at(at + 128)}, then ${name_at(at + 192)}")
+}
+
+priv fn attributes(mut s: Side) needs { Os, std.Unsafe } {
+    let slot = guest.Kernel.calloc(1, 8)
+    let v = guest.Kernel.calloc(2, 8)
+    s.note("init ${hex(s.call("nsYoNRywwNg#p#J", [0]))} ${hex(s.call("nsYoNRywwNg#p#J", [slot]))}, posix ${hex(s.call("wtkt-teR1so#I#J", [0]))}")
+    let get = [("-fA+7ZlGDQs#p#J", "stack"), ("JaRMy+QcpeU#p#J", "detach"), ("FXPWHNk8Of0#p#J", "param"), ("8+s5BzZjxSg#p#J", "affinity")]
+    for (name, what) in get { guest.w64(v, 0); s.note("$what ${hex(s.call(name, [slot, v]))} ${hex(guest.r64(v))}, null ${hex(s.call(name, [slot, 0]))}") }
+    for size in [0u64, 16383, 16384, 0x1_2345_6789] { s.note("set stack ${hex(s.call("UTXzJbWhhTE#p#J", [slot, size]))} ${hex(s.call("2Q0z6rnBrTE#I#J", [slot, size]))}") }
+    for x in [0u64, 1, 2, 3, 4, 5, 0xffff_ffff] {
+        s.note("set $x: detach ${hex(s.call("-Wreprtu0Qs#p#J", [slot, x]))} ${hex(s.call("E+tyo3lp5Lw#I#J", [slot, x]))}, policy ${hex(s.call("4+h9EzwKF4I#p#J", [slot, x]))}, inherit ${hex(s.call("eXbUSpEaTsA#p#J", [slot, x]))}, guard ${hex(s.call("El+cQ20DynU#p#J", [slot, x]))}")
+    }
+    guest.w64(v + 8, 0xffff_ffff_0000_0333)
+    s.note("param ${hex(s.call("DzES9hQF4f4#p#J", [slot, v + 8]))} ${hex(s.call("euKRgm0Vn2M#I#J", [slot, 0]))} ${hex(s.call("euKRgm0Vn2M#I#J", [slot, v + 8]))}")
+    s.note("affinity ${hex(s.call("3qxgM4ezETA#p#J", [slot, 0x1_0000_0003]))}")
+    for (name, what) in get { guest.w64(v, 0); let r = s.call(name, [slot, v]); s.note("$what ${hex(r)} ${hex(guest.r64(v))}") }
+    let me = s.call("aI+OeCz8xrQ#p#J", [])
+    s.note("of thread ${hex(s.call("x1X76arYMxU#p#J", [me, slot]))} ${hex(s.call("x1X76arYMxU#p#J", [0, slot]))} ${hex(s.call("x1X76arYMxU#p#J", [v, slot]))} ${hex(s.call("x1X76arYMxU#p#J", [me, 0]))}")
+    for (name, what) in get { guest.w64(v, 0); let r = s.call(name, [slot, v]); s.note("$what ${hex(r)} ${hex(guest.r64(v))}") }
+    s.note("destroy ${hex(s.call("62KCwEMmzcM#p#J", [slot]))} ${guest.r64(slot)}, again ${hex(s.call("62KCwEMmzcM#p#J", [slot]))} ${hex(s.call("zHchY8ft5pk#I#J", [slot]))}, null ${hex(s.call("62KCwEMmzcM#p#J", [0]))}")
+    for (name, what) in get { s.note("no $what ${hex(s.call(name, [slot, v]))}") }
+}
+
+/// Many threads create, join and detach at once.
+priv fn races(mut s: Side, code: u64) needs { Os, std.Unsafe } {
+    let h = guest.Kernel.calloc(64, 8)
+    let started = guest.Kernel.calloc(1, 8)
+    for i in 0..8 { let _ = s.call(CREATE, [h + i * 8, 0, code, task(2, 100, i), 0]) }
+    for i in 0..8 {
+        let r = s.call(JOIN, [guest.r64(h + i * 8), started])
+        s.note("maker $i: ${hex(r)} ${guest.r64(started)}")
+    }
+    s.note("wrong ${guest.r64(ROOM + F_WRONG)}")
+    // Four join one thread, which ends at about the same time: one of them does it.
+    let odd: u64 = 0
+    for round in 0..60 {
+        let _ = s.call(CREATE, [h, 0, code, task(3, round % 3, 0), 0])
+        let tasks: [u64; 4] = [0u64; 4]
+        guest.store64(ROOM + F_GO, 0)
+        for i in 0..4 {
+            tasks[i] = task(4, guest.r64(h), 0)
+            let _ = s.call(CREATE, [h + 8 + i * 8, 0, code, tasks[i], 0])
+        }
+        guest.store64(ROOM + F_GO, 1)
+        for i in 0..4 { let _ = s.call(JOIN, [guest.r64(h + 8 + i * 8), 0]) }
+        let won: u64 = 0
+        let late: u64 = 0
+        for i in 0..4 { let r = guest.r64(tasks[i] + D_SAW); if r == 0 { won += 1 } else if r == 0x8002_0016 { late += 1 } }
+        if won != 1 || late != 3 { odd += 1 }
+    }
+    s.note("rounds of four joins with another result than one: $odd")
+    // One joins and one detaches: the detach works, and so may the join before it.
+    odd = 0
+    for round in 0..60 {
+        let _ = s.call(CREATE, [h, 0, code, task(3, round % 3, 0), 0])
+        guest.store64(ROOM + F_GO, 0)
+        let a = task(4, guest.r64(h), 0)
+        let b = task(5, guest.r64(h), 0)
+        let _ = s.call(CREATE, [h + 8, 0, code, a, 0])
+        let _ = s.call(CREATE, [h + 16, 0, code, b, 0])
+        guest.store64(ROOM + F_GO, 1)
+        for i in 1..3 { let _ = s.call(JOIN, [guest.r64(h + i * 8), 0]) }
+        let joined = guest.r64(a + D_SAW)
+        if guest.r64(b + D_SAW) != 0 || (joined != 0 && joined != 0x8002_0016) { odd += 1 }
+    }
+    s.note("rounds of join and detach with another result: $odd")
+}
