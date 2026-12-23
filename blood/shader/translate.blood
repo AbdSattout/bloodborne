@@ -1,5 +1,98 @@
-/// The game's instructions as the program (frontend/translate).
+/// The game's instructions as the program (frontend/translate/translate.cpp): one block for each block of the
+/// control flow graph, one function for each kind of instruction, all of them `t_*.blood`. They reach operands
+/// through `Unit.src_*` and `Unit.set_*` (t_operand.blood) and make instructions with `u.ir` (emit.blood).
+/// What an instruction needs and nobody ported is `u.unknown(i)`.
 namespace shader
 
-pub fn pass_translate(mut u: Unit) needs { GuestMemory } fails { Missing } { let _ = u.code.len(); fail Missing { what: "translate" } }
-pub struct TranslateState { priv work: Vec<u32> = [] }
+/// Registers with no vertex, or patches, that a stage before this one made up.
+@derive(Copy) pub struct ScratchReg { pub offset: u32 = 0, pub vgpr: u32 = 0 }
+pub struct TranslateState {
+    /// Bytes from the start of the code to the end of the current instruction.
+    pub pc: u32 = 0
+    /// Which barycentric coordinate (attr.*) the shader gets in each of the first registers; 0 for none.
+    pub interp: [u64; 16] = [0; 16]
+    pub next_vgpr: u32 = 0
+    /// Scratch memory lives in registers of its own.
+    pub scratch: Vec<ScratchReg> = []
+    pub has_fetch: bool = false
+    pub fetch: FetchShader = FetchShader {}
+}
+
+pub fn pass_translate(mut u: Unit) needs { GuestMemory } fails { Missing } {
+    u.translate.scratch.clear()
+    u.translate.has_fetch = false
+    u.translate.interp = [0; 16]
+    u.translate.next_vgpr = u.runtime.num_allocated_vgprs
+    let _ = u.each_barycentric(|mut u, r, a, comp| { let _ = comp; u.translate.interp[r] = a })
+    for n in 0..u.cfg.blocks.len().to_u32() {
+        let c = u.cfg.blocks[n]
+        let block = u.ir.new_block()
+        u.ir.blocks[block].cfg = n
+        u.ir.order.push(block)
+        u.ir.at(block, NIL)
+        u.translate.pc = c.begin
+        for k in c.first..c.last + 1 {
+            let i = u.insts[k]
+            u.translate.pc += i.length
+            if i.op == gcn.S_SWAPPC_B64 { u.t_fetch(i)? } else { u.t_instruction(i) }
+        }
+        if c.cond != cond.True && c.cond != cond.False {
+            let v = u.ir.condition(c.cond)
+            u.ir.blocks[block].cond = u.ir.emit(op.ConditionRef, [v])
+        }
+        u.ir.check_missing()?
+    }
+    let first = u.ir.order[0]
+    u.ir.at(first, u.ir.blocks[first].first)
+    u.t_prologue()
+    for n in 0..u.cfg.blocks.len() {
+        let c = u.cfg.blocks[n]
+        if c.yes != NIL { u.ir.add_branch(u.ir.order[n], u.ir.order[c.yes])? }
+        if c.no != NIL { u.ir.add_branch(u.ir.order[n], u.ir.order[c.no])? }
+    }
+    u.ir.find_post_order(first)
+}
+/// Nobody ported this instruction, or the C++ has none for it either.
+pub fn Unit.unknown(mut u: Unit, i: GcnInst) { u.ir.miss("${gcn.NAME[i.op]}") }
+
+priv fn Unit.t_instruction(mut u: Unit, i: GcnInst) {
+    match i.category {
+        gcn.category.DataShare => { u.t_data_share(i) }
+        gcn.category.VectorInterpolation => { u.t_interpolation(i) }
+        gcn.category.ScalarMemory => { u.t_scalar_memory(i) }
+        gcn.category.VectorMemory => { u.t_vector_memory(i) }
+        gcn.category.Export => { u.t_export(i) }
+        gcn.category.FlowControl => { u.t_flow(i) }
+        gcn.category.ScalarALU => { u.t_scalar(i) }
+        gcn.category.VectorALU => { u.t_vector(i) }
+        gcn.category.DebugProfile => {}
+        _ => { u.unknown(i) }
+    }
+}
+/// The register that stands for `offset` bytes into scratch memory.
+pub fn Unit.scratch_vgpr(mut u: Unit, offset: u32) -> u32 {
+    for s in u.translate.scratch { if s.offset == offset { return s.vgpr } }
+    let r = u.translate.next_vgpr
+    if r >= 256 { u.ir.miss("translate: out of vector registers"); return 0 }
+    u.translate.next_vgpr = r + 1
+    u.translate.scratch.push(ScratchReg { offset: offset, vgpr: r })
+    r
+}
+/// The vertex's inputs, that the game loads with a small shader of its library: they become attributes.
+priv fn Unit.t_fetch(mut u: Unit, i: GcnInst) needs { GuestMemory } fails { Missing } {
+    match u.info.hw_stage { hw.Vertex | hw.Export | hw.Local => {}, _ => { fail Missing { what: "translate: a fetch shader in another stage" } } }
+    u.info.has_fetch_shader = true
+    u.info.fetch_shader_sgpr_base = i.src[0].code
+    let f = std.mem.replace(mut u.translate.fetch, FetchShader {})
+    f.read(u)?
+    for a in f.attributes {
+        let from = attr.Param0 + a.semantic.to_u64()
+        let sharp = a.sharp(u)?
+        let values = u.ir.construct([u.ir.get_attribute(from, 0, 0), u.ir.get_attribute(from, 1, 0), u.ir.get_attribute(from, 2, 0), u.ir.get_attribute(from, 3, 0)])
+        let converted = u.ir.read_conversion_4(values, number_conversion_of(sharp.raw_number(), sharp.raw_data()))
+        let moved = u.ir.swizzle(converted, sharp.swizzle())
+        for n in 0..4u32 { u.ir.set_vreg(a.dest_vgpr + n, u.ir.extract(moved, n)) }
+    }
+    u.translate.fetch = f
+    u.translate.has_fetch = true
+}
