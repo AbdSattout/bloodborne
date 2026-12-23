@@ -1,0 +1,70 @@
+# Porting a module to Blood
+
+The game's own x86-64 code runs as it is. It calls the PS4's system functions; those are C in `src/`
+and C++ in `gpu/`, built into `bbhost.dll`, and Blood replaces them one module at a time. A module moves
+whole: when it is Blood, its C file is no longer built.
+
+Read first: `runtime/sema.blood` with `host/ported/runtime_sema.c` and `tests/sema.blood` (a complete
+example), `guest/*.blood`, `host/port.h`.
+
+## Steps for `src/runtime_x.c`
+
+1. `runtime/x.blood`: the module. Functions the game or C calls are `@c_fn("bb_x_...")`, each opening
+   `provide { std.Unsafe } { provide { guest.Os } { ... } }`. `XOwn` gives their addresses, `x_imports()` lists
+   what the game imports, `x_ports()` what C and C++ still call.
+2. `host/ported/runtime_x.c`: a `PORT` line for each function other C code calls, and `PORT_RESOLVE`.
+   Its presence takes `src/runtime_x.c` out of the build. Thread-local variables that C still reads
+   stay here.
+3. `runtime/all.blood`: add the module to `Own`, `imports()` and `ports()`.
+4. `tests/x.blood` and its two lines in `tests/main.blood`: a series of calls whose results must be the
+   same in Blood and in the original's C.
+5. Build, test, play (below).
+
+`src/` stays unchanged. Behaviour stays the same, down to error numbers and the log lines that tools
+and people look for. Statistics nobody reads may go.
+
+## Facts about Blood here
+
+- No global variables, thread locals, inline assembly, or atomics on raw addresses. A module's
+  variables are constants in its block (`guest.V_X + offset`, 64 KiB, zero at the start). Atomics are
+  `guest.add64` and so on. Thread locals are `guest.Kernel.fls_*`/`tls_*` slots.
+- Addresses are `u64`. Structures in raw memory are offset constants with `guest.r32(at + F)`.
+- `guest.Os` = Win32 and C functions; put new ones into the module's own `extern service`, or into
+  `guest/kernel.blood` if others need them too. Extern services must be `shareable`.
+- `guest.enter(fn, args)` calls the game's code (System V convention) from Blood.
+- A `Vec` or `str` is freed at the end of its scope; memory that outlives a call is `guest.Kernel.calloc`.
+- Hot paths must not allocate: build strings only when they are printed.
+- Blood traps on integer overflow and on slices out of range: a trap ends the game. Use the wrapping
+  operators where C relied on wrapping. Never trust a value the game passes.
+- A callback on a thread Blood did not start works, heap included.
+- `blood guide` lists the language's guides (`blood guide ffi`, `traps`, `effects`, ...). Read them before
+  guessing. The compiler's messages are good.
+- `std.sys.Env` does not work in a worker; `provide` a service at the root of a `c_fn`; a `catch` must
+  cover every failure.
+- Keep to the style of the existing files: short, direct comments on what the code cannot say.
+
+## Commands
+
+From `blood/`, in Git Bash. `MAIN` is `/s/dev/blood-borne`, which has the built C++ libraries and the tools.
+
+    export PATH="/s/dev/tools/blood-llvm/bin:/s/dev/tools/blood-0.0.19/bin:$PATH"
+    blood load . && blood check --all-errors
+    # C side in seconds, with the graphics libraries of the main checkout:
+    BB="$(cygpath -m /s/dev/blood-borne/blood)"
+    (cd .. && /s/dev/blood-borne/.local/toolchain/sh.sh "BB_BUILT=$BB bash blood/host/quick.sh")
+    blood build tests.main -o out/bin/bb-tests.exe --release
+    cp -u /s/dev/blood-borne/blood/out/ref/bbref.dll out/bin/
+    (cd out/bin && ./bb-tests.exe bbref.dll x)
+    blood build loader.main -o out/bin/bb-blood.exe --release
+    # The real game, by script; one at a time on this PC, it waits for its turn (about 2 minutes each):
+    bash /s/dev/blood-borne/.local/game.sh "$PWD" 40      # then look at out/game/sheet.png
+
+A new checkout has no submodules and needs none. `quick.sh ref` rebuilds the reference DLL (main
+checkout only).
+
+## Rules on this PC
+
+- Never send real mouse or keyboard input, and never touch windows other than the game's. A firewall
+  prompt may be open; it is not ours to answer.
+- Do not change anything outside your checkout, except the output of `game.sh`.
+- Never put game files, or anything extracted from them, into git.

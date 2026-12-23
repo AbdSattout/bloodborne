@@ -10,9 +10,11 @@ done
 cmake -S host -B out/host -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBB_PGO=off -DBB_LTO=OFF \
     -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ > out/cmake.log 2>&1 || { tail -30 out/cmake.log; exit 1; }
 ninja -C out/host bbhost > out/host-build.log 2>&1 || { grep -v '^\[' out/host-build.log | tail -40; exit 1; }
+# What host/quick.sh links with.
+awk '/^build bbhost.dll/{on=1} on && /LINK_LIBRARIES =/{sub(/.*LINK_LIBRARIES = */,""); print; exit}' out/host/build.ninja | tr ' ' '\n' | sed 's/\$:/:/g' | grep -v '^$' > out/host/libs.txt
 # The copy with debug information stays in out/host.
-mkdir -p out/bin loader/lib && llvm-strip --strip-debug -o out/bin/bbhost.dll out/host/bbhost.dll
-llvm-dlltool -m i386:x86-64 -d host/bbhost.def -l loader/lib/bbhost.lib
+mkdir -p out/bin guest/lib && llvm-strip --strip-debug -o out/bin/bbhost.dll out/host/bbhost.dll
+llvm-dlltool -m i386:x86-64 -d host/bbhost.def -l guest/lib/bbhost.lib
 # The MSYS2 DLLs it needs, beside it. The Vulkan loader is the graphics driver's own.
 todo=(out/bin/bbhost.dll); declare -A seen=([vulkan-1.dll]=1)
 while ((${#todo[@]})); do

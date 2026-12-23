@@ -1,0 +1,266 @@
+/// Kernel semaphores: 32-bit ids, counted tokens and waiters in order of arrival. Semaphores ordered by
+/// priority (attribute 2) are served in that order too: host threads all have the same priority.
+/// Replaces src/runtime_sema.c.
+namespace runtime
+
+const SEMA: u64 = guest.V_SEMA
+const SEMA_LOCK: u64 = SEMA
+/// Live semaphores by id, an array of addresses. Ids count up from 1 and are never used again.
+const SEMA_BY_ID: u64 = SEMA + 8
+const SEMA_SIZE: u64 = SEMA + 16
+const SEMA_NEXT: u64 = SEMA + 24
+const SEMA_TRACE: u64 = SEMA + 32
+const SEMA_CREATED: u64 = SEMA + 40
+const SEMA_DELETED: u64 = SEMA + 48
+const SEMA_ACQUIRED: u64 = SEMA + 56
+const SEMA_SIGNALED: u64 = SEMA + 64
+const SEMA_TIMED_OUT: u64 = SEMA + 72
+
+// A semaphore.
+const S_COUNT: u64 = 0
+const S_INITIAL: u64 = 4
+const S_MAXIMUM: u64 = 8
+const S_ACTIVE: u64 = 12
+const S_DELETED: u64 = 16
+const S_FIRST: u64 = 24
+const S_BYTES: u64 = 32
+// A waiting thread.
+const W_NEED: u64 = 0
+const W_RESULT: u64 = 4
+const W_DONE: u64 = 8
+const W_EVENT: u64 = 16
+const W_NEXT: u64 = 24
+const W_BYTES: u64 = 32
+
+/// The PS4 kernel's error for an errno value.
+pub fn kernel_error(errno: u32) -> u32 { 0x8002_0000 | errno }
+
+priv fn sema_find(id: u32) -> u64 needs { guest.Sys } {
+    if id.to_u64() < guest.r64(SEMA_SIZE) { guest.r64(guest.r64(SEMA_BY_ID) + id.to_u64() * 8) } else { 0 }
+}
+
+priv fn bump(at: u64) needs { std.Unsafe } { guest.w64(at, guest.r64(at) + 1) }
+
+@target(os: "windows")
+@c_fn("bb_sema_create")
+pub fn sema_create(out: u64, name: u64, attr: u32, initial: i32, maximum: i32, options: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if out == 0 || name == 0 || attr > 2 || initial < 0 || maximum <= 0 || initial > maximum { return kernel_error(22) }
+        if options != 0 { guest.halt("semaphore options are not implemented") }
+        let s = guest.Kernel.calloc(1, S_BYTES)
+        guest.Kernel.lock(SEMA_LOCK)
+        defer guest.Kernel.unlock(SEMA_LOCK)
+        let id = std.num.max(guest.r64(SEMA_NEXT), 1)
+        let size = guest.r64(SEMA_SIZE)
+        if id >= size {
+            let grown = guest.Kernel.calloc(if size == 0 { 256 } else { size * 2 }, 8)
+            if grown == 0 || s == 0 { guest.Kernel.free(s); return kernel_error(12) }
+            let _ = guest.Kernel.copy(grown, guest.r64(SEMA_BY_ID), size * 8)
+            guest.Kernel.free(guest.r64(SEMA_BY_ID))
+            guest.w64(SEMA_BY_ID, grown)
+            guest.w64(SEMA_SIZE, if size == 0 { 256 } else { size * 2 })
+        }
+        if guest.r64(SEMA_CREATED) == 0 { guest.w64(SEMA_TRACE, if guest.env("BB_TRACE_SEMA").is_some() { 1 } else { 0 }) }
+        guest.w64(SEMA_NEXT, id + 1)
+        guest.wi32(s + S_COUNT, initial)
+        guest.wi32(s + S_INITIAL, initial)
+        guest.wi32(s + S_MAXIMUM, maximum)
+        guest.w64(guest.r64(SEMA_BY_ID) + id * 8, s)
+        guest.w32(out, id.to_u32())
+        bump(SEMA_CREATED)
+        guest.say("Runtime: semaphore id=$id, attr=$attr, initial=$initial, max=$maximum")
+        0
+    } }
+}
+
+/// `timeout`, if not null, is in microseconds and gets what was left of it.
+priv fn sema_take(id: u32, need: i32, timeout: u64, block: bool) -> u32 needs { guest.Sys } {
+    guest.Kernel.lock(SEMA_LOCK)
+    defer guest.Kernel.unlock(SEMA_LOCK)
+    let s = sema_find(id)
+    if s == 0 { return kernel_error(3) }
+    if need <= 0 || need > guest.ri32(s + S_MAXIMUM) { return kernel_error(22) }
+    let count = guest.ri32(s + S_COUNT)
+    if count >= need {
+        guest.wi32(s + S_COUNT, count - need)
+        bump(SEMA_ACQUIRED)
+        return 0
+    }
+    if !block { return kernel_error(16) }
+    if timeout != 0 && guest.r32(timeout) == 0 { bump(SEMA_TIMED_OUT); return kernel_error(60) }
+    if guest.r64(SEMA_TRACE) != 0 { guest.complain("Runtime: blocking wait on semaphore $id (need $need, count $count)") }
+    let w = guest.Kernel.calloc(1, W_BYTES)
+    if w == 0 { return kernel_error(12) }
+    guest.wi32(w + W_NEED, need)
+    let tail = s + S_FIRST
+    while guest.r64(tail) != 0 { tail = guest.r64(tail) + W_NEXT }
+    guest.w64(tail, w)
+    guest.w32(s + S_ACTIVE, guest.r32(s + S_ACTIVE) + 1)
+    let end = if timeout == 0 { 0 } else { now_ns() + guest.r32(timeout).to_u64() * 1000 }
+    while guest.r32(w + W_DONE) == 0 {
+        let ms: u32 = 0xffff_ffff
+        if timeout != 0 {
+            let now = now_ns()
+            if now >= end {
+                let p = s + S_FIRST
+                while guest.r64(p) != w { p = guest.r64(p) + W_NEXT }
+                guest.w64(p, guest.r64(w + W_NEXT))
+                guest.w32(w + W_RESULT, kernel_error(60))
+                bump(SEMA_TIMED_OUT)
+                break
+            }
+            ms = ((end - now + 999_999) / 1_000_000).to_u32()
+        }
+        let _ = guest.Kernel.sleep_on(w + W_EVENT, SEMA_LOCK, ms, 0)
+    }
+    let result = guest.r32(w + W_RESULT)
+    guest.Kernel.free(w)
+    if result == 0 { bump(SEMA_ACQUIRED) }
+    if timeout != 0 {
+        let now = now_ns()
+        guest.w32(timeout, if result != 0 || now >= end { 0 } else { ((end - now) / 1000).to_u32() })
+    }
+    let active = guest.r32(s + S_ACTIVE) - 1
+    guest.w32(s + S_ACTIVE, active)
+    if active == 0 && guest.r32(s + S_DELETED) != 0 { guest.Kernel.free(s) }
+    result
+}
+
+@target(os: "windows")
+@c_fn("bb_sema_wait")
+pub fn sema_wait(id: u32, need: i32, timeout: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { sema_take(id, need, timeout, true) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_sema_poll")
+pub fn sema_poll(id: u32, need: i32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { sema_take(id, need, 0, false) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_sema_signal")
+pub fn sema_signal(id: u32, count: i32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        guest.Kernel.lock(SEMA_LOCK)
+        defer guest.Kernel.unlock(SEMA_LOCK)
+        let s = sema_find(id)
+        if s == 0 { return kernel_error(3) }
+        let have = guest.ri32(s + S_COUNT)
+        if count <= 0 || count > guest.ri32(s + S_MAXIMUM) - have { return kernel_error(22) }
+        have += count
+        bump(SEMA_SIGNALED)
+        let p = s + S_FIRST
+        while guest.r64(p) != 0 {
+            let w = guest.r64(p)
+            let need = guest.ri32(w + W_NEED)
+            if need > have { p = w + W_NEXT; continue }
+            have -= need
+            guest.w64(p, guest.r64(w + W_NEXT))
+            guest.w32(w + W_DONE, 1)
+            guest.Kernel.wake(w + W_EVENT)
+        }
+        guest.wi32(s + S_COUNT, have)
+        0
+    } }
+}
+
+/// Wakes every waiter with `result`. Returns how many there were.
+priv fn sema_wake_all(s: u64, result: u32) -> i32 needs { guest.Sys } {
+    let n: i32 = 0
+    while guest.r64(s + S_FIRST) != 0 {
+        let w = guest.r64(s + S_FIRST)
+        guest.w64(s + S_FIRST, guest.r64(w + W_NEXT))
+        guest.w32(w + W_RESULT, result)
+        guest.w32(w + W_DONE, 1)
+        guest.Kernel.wake(w + W_EVENT)
+        n += 1
+    }
+    n
+}
+
+@target(os: "windows")
+@c_fn("bb_sema_cancel")
+pub fn sema_cancel(id: u32, count: i32, waiters: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        guest.Kernel.lock(SEMA_LOCK)
+        defer guest.Kernel.unlock(SEMA_LOCK)
+        let s = sema_find(id)
+        if s == 0 { return kernel_error(3) }
+        if count > guest.ri32(s + S_MAXIMUM) { return kernel_error(22) }
+        let n = sema_wake_all(s, kernel_error(85))
+        if waiters != 0 { guest.wi32(waiters, n) }
+        guest.wi32(s + S_COUNT, if count < 0 { guest.ri32(s + S_INITIAL) } else { count })
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_sema_delete")
+pub fn sema_delete(id: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        guest.Kernel.lock(SEMA_LOCK)
+        defer guest.Kernel.unlock(SEMA_LOCK)
+        let s = sema_find(id)
+        if s == 0 { return kernel_error(3) }
+        guest.w64(guest.r64(SEMA_BY_ID) + id.to_u64() * 8, 0)
+        guest.w32(s + S_DELETED, 1)
+        bump(SEMA_DELETED)
+        let _ = sema_wake_all(s, kernel_error(13))
+        if guest.r32(s + S_ACTIVE) == 0 { guest.Kernel.free(s) }
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_sema_report")
+pub fn sema_report() {
+    provide { std.Unsafe } { provide { guest.Os } {
+        guest.say("Runtime: semaphores created=${guest.r64(SEMA_CREATED)}, deleted=${guest.r64(SEMA_DELETED)}, acquired=${guest.r64(SEMA_ACQUIRED)}, signals=${guest.r64(SEMA_SIGNALED)}, timeouts=${guest.r64(SEMA_TIMED_OUT)}")
+    } }
+}
+
+/// For diagnosis: how many threads wait on a semaphore.
+@target(os: "windows")
+@c_fn("bb_sema_waiters")
+pub fn sema_waiters(id: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        guest.Kernel.lock(SEMA_LOCK)
+        defer guest.Kernel.unlock(SEMA_LOCK)
+        let n: u32 = 0
+        let s = sema_find(id)
+        let w = if s == 0 { 0 } else { guest.r64(s + S_FIRST) }
+        while w != 0 { n += 1; w = guest.r64(w + W_NEXT) }
+        n
+    } }
+}
+
+@target(os: "windows")
+pub shareable extern service SemaOwn {
+    @c_symbol("bb_sema_create") fn create() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_sema_wait") fn wait() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_sema_poll") fn poll() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_sema_signal") fn signal() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_sema_cancel") fn cancel() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_sema_delete") fn delete() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_sema_report") fn report() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_sema_waiters") fn waiters() -> std.ffi.CFn<u64>;
+}
+
+pub fn sema_imports() -> Vec<guest.Import> needs { SemaOwn } {
+    [
+        guest.Import { name: "188x57JYp0g#p#J", sig: "iiiiii", at: SemaOwn.create().raw() }
+        guest.Import { name: "Zxa0VhQVTsk#p#J", sig: "iii", at: SemaOwn.wait().raw() }
+        guest.Import { name: "4czppHBiriw#p#J", sig: "ii", at: SemaOwn.signal().raw() }
+        guest.Import { name: "12wOHk8ywb0#p#J", sig: "ii", at: SemaOwn.poll().raw() }
+        guest.Import { name: "4DM06U2BNEY#p#J", sig: "iii", at: SemaOwn.cancel().raw() }
+        guest.Import { name: "R1Jvn8bSCW8#p#J", sig: "i", at: SemaOwn.delete().raw() }
+    ]
+}
+
+pub fn sema_ports() -> Vec<guest.Port> needs { SemaOwn } {
+    [
+        guest.Port { name: "runtime_sema_report", at: SemaOwn.report().raw() }
+        guest.Port { name: "runtime_sema_waiters", at: SemaOwn.waiters().raw() }
+    ]
+}

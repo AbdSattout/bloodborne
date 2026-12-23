@@ -31,7 +31,10 @@ The game itself is the PlayStation 4 program. Its machine code runs as it is.
 `host/build.sh` builds what is not Blood yet into `bbhost.dll`, in the MSYS2 setup the original port
 describes. `tools/release.sh --pack 0.0.1` then builds and packs the rest.
 
-    host/ported.cmake    the C files that Blood has replaced
+    guest/               raw memory, atomics and locks for the runtime, and the table of the game's imports
+    runtime/             the PlayStation's system services, a file for each of the original's src/runtime_*.c
+    host/ported/         what is left in C of the services Blood has replaced
+    tests/               runs services in Blood and in the original's C, and compares
     bridge/              machine code between the two calling conventions, and the memory it lives in
     loader/              bb-blood.exe, which replaces src/probe.c
     launcher/            BloodborneBlood.exe
