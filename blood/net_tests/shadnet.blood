@@ -1,0 +1,100 @@
+/// A small shadNet server on 127.0.0.1: anybody may sign in, and a player is looked up by name. It has no rooms, so
+/// that nobody opens a port for other players.
+namespace net_tests
+
+@target(os: "windows")
+pub shareable extern service ShadnetOwn {
+    @c_symbol("bb_net_test_shadnet") fn listen() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_test_shadnet_client") fn client() -> std.ffi.CFn<u64>;
+}
+
+/// It runs until the program ends: what is signed in would else try again and again.
+pub struct Shadnet { priv job: u64, pub port: u16 }
+
+// The server's memory; a connection has its own copy of it.
+const SN_SOCKET: u64 = 0
+/// Where it stands whether names that begin with "Late" are answered.
+const SN_LATE: u64 = 8
+
+pub const SHADNET_ACCOUNT: u64 = 0x1122_3344_5566
+
+pub fn shadnet() -> Shadnet needs { Os, std.Unsafe } {
+    let (s, port) = loopback(net.SOCK_STREAM)
+    if net.Sock.listen(s, 8) != 0 { guest.halt("cannot listen on 127.0.0.1") }
+    let job = guest.Kernel.calloc(1, 16)
+    guest.w64(job + SN_SOCKET, s)
+    guest.w64(job + SN_LATE, guest.Kernel.calloc(1, 8))
+    let _ = guest.Kernel.close(Ref.thread(0, 0, ShadnetOwn.listen(), job, 0, 0))
+    Shadnet { job: job, port: port }
+}
+pub fn Shadnet.answer_late(s: Shadnet, yes: bool) needs { Os, std.Unsafe } { guest.store32(guest.r64(s.job + SN_LATE), if yes { 1 } else { 0 }) }
+
+@target(os: "windows")
+@c_fn("bb_net_test_shadnet")
+pub fn shadnet_thread(job: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, net.Sock, Ref, ShadnetOwn } {
+        while true {
+            let c = net.Sock.accept(guest.r64(job + SN_SOCKET), 0, 0)
+            if c == net.NO_SOCKET { return 1 }
+            let own = guest.Kernel.calloc(1, 16)
+            guest.w64(own + SN_SOCKET, c)
+            guest.w64(own + SN_LATE, guest.r64(job + SN_LATE))
+            let _ = guest.Kernel.close(Ref.thread(0, 0, ShadnetOwn.client(), own, 0, 0))
+        }
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_net_test_shadnet_client")
+pub fn shadnet_client(job: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, net.Sock } {
+        let s = guest.r64(job + SN_SOCKET)
+        let late = guest.r64(job + SN_LATE)
+        guest.Kernel.free(job)
+        if net.sock_write(s, net.packet(net.PACKET_SERVER_INFO, 0, 0, [net.PROTOCOL_VERSION.to_u8(), 0, 0, 0])) {
+            while shadnet_answer(s, late) {}
+        }
+        let _ = net.Sock.close(s)
+        0
+    } }
+}
+
+/// The body of a good reply.
+priv fn shadnet_good(message: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = [0]
+    b.push_u32_le(message.len().to_u32())
+    b.push_bytes(message)
+    b
+}
+/// Reads one request and answers it; false when the other side has left.
+priv fn shadnet_answer(s: u64, late: u64) -> bool needs { net.Sock, guest.Os, std.Unsafe } {
+    let head = match net.sock_read(s, net.PACKET_HEADER) { .Some(b) => b, .None => { return false } }
+    let p = net.Packet.read(head)
+    if !p.sound() { return false }
+    let body = match net.sock_read(s, p.size.to_u64() - net.PACKET_HEADER) { .Some(b) => b, .None => { return false } }
+    let answer: Vec<u8> = match p.command {
+        0 => shadnet_good(net.LoginReply { user_id: SHADNET_ACCOUNT }.encode()),
+        12 => shadnet_good(net.ServerFeaturesReply {}.encode()),
+        39 => shadnet_good(net.GetTokenReply { token: "token", user_id: SHADNET_ACCOUNT }.encode()),
+        41 => shadnet_lookup(body, late),
+        // The client's version wants no answer.
+        _ => { return true },
+    }
+    net.sock_write(s, net.packet(net.PACKET_REPLY, p.command, p.number, answer))
+}
+/// The name's first letters say how it goes. Else it is found, with an `x` behind it.
+priv fn shadnet_lookup(body: [u8], late: u64) -> Vec<u8> needs { guest.Os, std.Unsafe } {
+    if body.len() < 4 { return [1] }
+    let m = net.LookupOnlineIdRequest.decode(body[4..body.len()], net.MESSAGE_LIMITS) catch { _ => { return [1] } }
+    let name = m.npid
+    // NpHandler misses an answer that is there before it has written the question down.
+    guest.Kernel.sleep(1)
+    if name.starts_with("Gone") { return [26] }
+    if name.starts_with("Wrong") { return [3] }
+    if name.starts_with("Old") { return [2] }
+    if name.starts_with("Broken") { return [1] }
+    if name.starts_with("Short") { return [0, 200, 0, 0, 0, 1, 2, 3] }
+    if name.starts_with("Late") { while guest.load32(late) == 0 { guest.Kernel.sleep(1) } }
+    shadnet_good(net.LookupOnlineIdReply { account_id: 5, npid: "${name}x" }.encode())
+}

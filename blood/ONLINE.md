@@ -35,6 +35,8 @@ in the launcher, and before it a real evening of two people playing: no test her
 | `net/packet.blood`, `net/sock.blood` | shadNet's packet header; Windows' sockets with what a client needs |
 | `net/probe.blood` | the example, a whole file moved: `shadnet/server_probe.cpp`, with `host/ported_net/probe.cpp`, `net_tests/probe.blood`, `net_tests/ref/probe.cpp` |
 | `net/pc.blood`, `net/netctl.blood`, `net/resolver.blood` | piece 5: this PC's addresses, `sceNetCtl`, names to addresses |
+| `net/manager.blood`, `net/auth.blood`, `net/lookup.blood` | piece 12: the player's account, the ticket for the game's web server, who a name is. They ask `NpHandler`, in C++, through `host/ported_net/manager.cpp` |
+| `net_tests/shadnet.blood` | a small shadNet server on 127.0.0.1: both sides can sign in, and look players up |
 | `net_tests/` | Blood and C++ on the same input in one process, with servers on 127.0.0.1 (`loopback.blood`); compares results and log lines |
 | `host/quick.sh netref`, `tools/cut.py`, `host/CMakeLists.txt` | know `host/ported_net/`, and give its files the compiler flags of `bbnet` |
 
@@ -264,9 +266,19 @@ so no DLL would go, and a new version could only be tested with a real router.
 ## Differences known
 
 - Blood logs a name that is not UTF-8 with replacement signs; the lookup gets the bytes as they are.
+- An answer to `sceNpLookupNpId` that comes when the request is aborted, deleted or its context gone is dropped; the
+  original writes it to the game's memory all the same.
 - `probe` answers at once when a server refuses the connection; the original waited out its 3 s.
 - Blood's `proto` refuses a message with a number of more than 64 bits, or a field number of more than 29; protobuf drops the
   upper bits. No encoder writes such.
+
+## Seen on the way
+
+`_exit` runs the destructors of `bbhost.dll`'s C++ statics. Once signed in, `NpHandler` has threads there, and its
+destructor ends the process with "libc++abi: terminating" and code 127 (seen in `net-tests`, which therefore ends itself with
+`TerminateProcess`; not tried in the game). The original is one program and has no such step. The launcher would say "The
+game stopped unexpectedly" after an online game. Piece 11 takes the cause away; until then `bbhost.dll` would have to call
+`NpHandler::Shutdown` before the end.
 
 ## How these numbers were made
 
