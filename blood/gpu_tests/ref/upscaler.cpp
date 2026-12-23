@@ -32,6 +32,8 @@
 #include <vector>
 #include <fcntl.h>
 #include <io.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
 #include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
@@ -1088,3 +1090,5 @@ REF void ref_up_time(u64 *out) {
     }
     listen.End();
 }
+
+#include "../ref/frame_gen.h"

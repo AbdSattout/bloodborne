@@ -23,6 +23,11 @@ static_assert(sizeof(SceneTargets::Target) == 24 && offsetof(SceneTargets::Targe
 static_assert(sizeof(TemporalUpscaler::Target) == 24 && sizeof(TemporalUpscaler::Display) == 24);
 static_assert(sizeof(vk::UniqueImageView) == 32 && sizeof(vk::UniquePipeline) == 32 && sizeof(vk::UniqueSampler) == 32);
 
+static_assert(sizeof(Dlss::Resource) == 32 && sizeof(Dlss::Frame) == 152 && sizeof(Dlss::FeatureDesc) == 24);
+static_assert(offsetof(Dlss::Resource, format) == 16 && offsetof(Dlss::Frame, sharpness) == 144);
+static_assert(sizeof(FrameGenCamera) == 256 && offsetof(FrameGenCamera, view_to_world) == 16);
+static_assert(offsetof(FrameGenCamera, view_to_clip) == 64 && offsetof(FrameGenCamera, has_world_camera) == 13);
+
 // What a command recorded later brings with it.
 using Words = std::array<u64, 12>;
 inline Words Take(const u64 *words) {
@@ -89,6 +94,31 @@ inline void Mark(u64 key, const char *label, u32 hashed) {
         profiler->Mark(hashed ? key ^ std::hash<std::string_view>{}(label) : key, [label] { return std::string{label}; });
     }
 }
+// ---- DLSS, frame generation
+inline Dlss *DlssGet() { return Dlss::Get(); }
+inline u32 DlssAvailable(const Dlss *d) { return d->Available(); }
+inline const char *DlssProblem(const Dlss *d) {
+    static std::string problem;
+    problem = d->Problem();
+    return problem.c_str();
+}
+inline int DlssQuality(float scale) { return Dlss::QualityForScale(scale); }
+inline u32 DlssHas(const Dlss *d, const Dlss::FeatureDesc *desc) { return d->HasFeature(*desc); }
+inline u32 DlssCreate(Dlss *d, VkCommandBuffer cmdbuf, const Dlss::FeatureDesc *desc) { return d->CreateFeature(cmdbuf, *desc); }
+inline u32 DlssEvaluate(Dlss *d, VkCommandBuffer cmdbuf, const Dlss::Frame *frame) { return d->Evaluate(cmdbuf, *frame); }
+inline void DlssRelease(Dlss *d) { d->ReleaseFeature(); }
+inline u32 GenWanted(const FrameGenerator *g) { return g->Wanted(); }
+inline u64 GenBegin(FrameGenerator *g, VkCommandBuffer cmdbuf, VkImageView depth, u32 w, u32 h) {
+    return u64(VkImageView(g->BeginCapture(cmdbuf, depth, w, h)));
+}
+inline void GenEnd(FrameGenerator *g, VkCommandBuffer cmdbuf, const std::array<float, 2> *jitter, u32 valid, const FrameGenCamera *camera) {
+    g->EndCapture(cmdbuf, *jitter, valid != 0, *camera);
+}
+// `picture`: image, format, width, height.
+inline void GenHudless(FrameGenerator *g, VkCommandBuffer cmdbuf, const u64 *picture) {
+    g->CaptureHudless(cmdbuf, VkImage(picture[0]), vk::Format(picture[1]), u32(picture[2]), u32(picture[3]));
+}
+
 // ---- FSR 4
 inline Fsr4Upscaler *Fsr4New(const Instance *i, Scheduler *s, u32 refresh) { return new Fsr4Upscaler(*i, *s, refresh != 0); }
 inline void Fsr4Free(Fsr4Upscaler *f) { delete f; }
@@ -112,6 +142,12 @@ inline const u64 *All() {
     at = doors + 19;
     for (u64 door : {u64(&Near), u64(&Far), u64(&VerticalFov), u64(&TaaDepth), u64(&RecordMotion), u64(&ObjectView), u64(&ObjectImage), u64(&Camera),
              u64(&SetSize), u64(&EligibleScene), u64(&Read), u64(&IsDisplay), u64(&CanvasWidth), u64(&StageScale)}) *at++ = door;
+    at = doors + 40;
+    for (u64 door : {u64(&DlssGet), u64(&DlssAvailable), u64(&DlssProblem), u64(&DlssQuality), u64(&DlssHas), u64(&DlssCreate), u64(&DlssEvaluate),
+             u64(&DlssRelease), u64(&GenWanted), u64(&GenBegin), u64(&GenEnd), u64(&GenHudless)}) *at++ = door;
+    // Blood's own but with BB_TEST_DLSS=c++. The frame generator in upscaler.cpp's world is C++'s.
+    static const bool original_dlss = [] { const char *v = std::getenv("BB_TEST_DLSS"); return v && !std::strcmp(v, "c++"); }();
+    if (!original_dlss) std::fill_n(doors + 40, 8, 0);
     return doors;
 }
 } // namespace UpscalerDoors

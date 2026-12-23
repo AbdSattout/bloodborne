@@ -9,11 +9,6 @@
 #include <cstring>
 #include <fmt/format.h>
 #include "common/types.h"
-#include "fg401_support.h"
-#include "imgui/renderer/imgui_core.h"
-#include "native_fg401.h"
-#include "sdl_window.h"
-#include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
@@ -51,29 +46,9 @@ void *bb_device_loader() {
     return (void *)VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr;
 }
 void bb_device_cpp_instance(VkInstance instance) { VULKAN_HPP_DEFAULT_DISPATCHER.init(vk::Instance(instance)); }
-// The device is new: C++'s functions for it, its owner (the object's member), and DLSS.
-void bb_device_cpp_device(Instance *self, vk::UniqueDevice *owner, VkInstance instance, VkPhysicalDevice physical, VkDevice device) {
+// The device is new: C++'s functions for it, and its owner (the object's member).
+void bb_device_cpp_device(vk::UniqueDevice *owner, VkDevice device) {
     VULKAN_HPP_DEFAULT_DISPATCHER.init(vk::Device(device));
     *owner = vk::UniqueDevice{vk::Device(device), {nullptr, VULKAN_HPP_DEFAULT_DISPATCHER}};
-    if (Dlss *dlss = Dlss::Get()) dlss->Initialize(instance, physical, device);
 }
-// NVIDIA's DLSS adds to a list of `n` names with room for `room`: the instance's (no physical device) or the
-// device's extensions. Returns the new count.
-u32 bb_device_dlss(VkInstance instance, VkPhysicalDevice physical, const char **names, u32 n, u32 room) {
-    Dlss *dlss = Dlss::Get();
-    if (!dlss) return n;
-    std::vector<const char *> all(names, names + n);
-    if (physical) dlss->AppendDeviceExtensions(instance, physical, all);
-    else dlss->AppendInstanceExtensions(all);
-    n = u32(std::min<size_t>(all.size(), room));
-    std::copy_n(all.begin(), n, names);
-    return n;
-}
-void bb_device_dlss_off(s32 result) {
-    if (Dlss *dlss = Dlss::Get())
-        dlss->Disable(fmt::format("the Vulkan device failed with its extensions: {} (update or reinstall the NVIDIA "
-                                  "driver)", vk::to_string(vk::Result(result))));
-}
-// Frame generation 4.0.1 can run.
-u32 bb_device_fg401() { return Fg401WindowsSupported() && NativeFg401::Available(); }
 }

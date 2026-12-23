@@ -1,0 +1,125 @@
+/// Frame generation (gpu/frame_gen.blood, fg401.blood) and DLSS (gpu/dlss.blood) against the original on a device with the
+/// validation layer: frames of a small game (ref/frame_gen.h) with every generator, those that fail among them. Run it by
+/// itself, and rather with frame_gen.sh: DLSS and AMD's ML-FG are not on this PC, and it makes DLLs up that write down
+/// what they are given.
+///
+/// BB_TEST_ML=1: with the made-up FidelityFX, on a device as a Radeon RX 9000's would be. BB_TEST_DISABLE=1: ends with DLSS
+/// switched off. BB_TEST_CASE=N,M: only those; none: only the start; time: only the times. BB_TEST_TALK=1: the log, 2: also
+/// what is made, 3: also the commands. BB_TEST_SIDES, BB_TEST_VALIDATION and BB_TEST_KEEP as in upscaler.blood.
+namespace gpu_tests
+
+const FRAME_GEN_CALLS: [str; 4] = ["is it wanted", "depth and motion", "the picture before the UI", "a frame between"]
+
+@target(os: "windows")
+pub shareable extern service FrameGenC { @c_symbol("bb_gpu_tests_frame_gen") fn call() -> std.ffi.CFn<u64>; }
+
+/// The functions of ref/frame_gen.h's `FgCall`, by number.
+@target(os: "windows") @c_fn("bb_gpu_tests_frame_gen")
+pub fn frame_gen_c(f: u32, words: u64) -> u64 {
+    provide { std.Unsafe } { provide { gpu.AllOs } {
+        let a = guest.r64(words)
+        let b = guest.r64(words + 8)
+        let c = guest.r64(words + 16)
+        match f {
+            0 => {
+                let s = guest.Kernel.calloc(1, gpu.SCHED_BYTES)
+                gpu.scheduler_new(s, a, true, 0)
+                s
+            }
+            1 => { gpu.gen_scheduler_free(a); 0 }
+            2 => gpu.sched_command_buffer(a),
+            3 => { gpu.sched_finish(a, gpu.GEN_PLACES); 0 }
+            4 => {
+                guest.w64(gpu.GEN_THE, gpu.gen_new(a, b))
+                guest.r64(gpu.GEN_THE)
+            }
+            5 => { gpu.gen_free(a); 0 }
+            6 => gpu.gen_present(a, b, c),
+            7 => gpu.gen_begin(a, b, c, frame_gen_small(words, 3), frame_gen_small(words, 4)),
+            8 => { gpu.gen_end(a, b, c, frame_gen_small(words, 3) != 0, guest.r64(words + 32)); 0 }
+            9 => { gpu.gen_picture(a, b, c, frame_gen_small(words, 3), frame_gen_small(words, 4), frame_gen_small(words, 5)); 0 }
+            10 => { frame_gen_inner(a, b, c); 0 }
+            11 => gpu.dlss_extensions(a, b, c, frame_gen_small(words, 3), frame_gen_small(words, 4)).to_u64(),
+            12 => { gpu.dlss_initialize(a, b, c); 0 }
+            13 => { gpu.dlss_disable(guest.text(a)); 0 }
+            14 => {
+                guest.w64(a, guest.r64(gpu.DLSS_WHY))
+                (if gpu.dlss_there() { 1u64 } else { 0 }) | (if gpu.dlss_available() { 2u64 } else { 0 }) | gpu.dlss_gen_max().to_u64() << 8
+            }
+            15 => if gpu.dlss_has(vk.get<gpu.UpDlssFeature>(a)) { 1 } else { 0 },
+            16 => if gpu.dlss_create(a, vk.get<gpu.UpDlssFeature>(b)) { 1 } else { 0 },
+            17 => if gpu.dlss_evaluate(a, vk.get<gpu.UpDlssFrame>(b)) { 1 } else { 0 },
+            18 => { gpu.dlss_release(); 0 }
+            19 => gpu.dlss_quality(guest.rf32(words)).to_u64(),
+            _ => {
+                let luid: [u8; 8] = [0u8; 8]
+                for i in 0u64..8 { luid[i] = guest.r8(a + i) }
+                let why = gpu.fg_probe(luid, b != 0, c != 0)
+                guest.say("${if why.reason == "ready" { "yes" } else { why.reason.clone() }} (${why.detail}) ${gpu.fg_message(why)}")
+                0
+            }
+        }
+    } }
+}
+@inline priv fn frame_gen_small(words: u64, i: u64) -> u32 needs { std.Unsafe } { guest.r32(words + i * 8) }
+/// What `Maker::Inner` lists, and the camera.
+priv fn frame_gen_inner(g: u64, out: u64, camera: u64) needs { std.Unsafe, guest.Sys } {
+    let images = [gpu.GEN_DEPTH, gpu.GEN_MOTION, gpu.GEN_PICTURE]
+    for i in 0..images.len() { guest.w64(out + i * 8, guest.r64(g + images[i] + gpu.UNIQUE_IMAGE_IMAGE)) }
+    let sizes = [gpu.GEN_WIDTH, gpu.GEN_HEIGHT, gpu.GEN_PICTURE_FORMAT, gpu.GEN_PICTURE_WIDTH, gpu.GEN_PICTURE_HEIGHT]
+    for i in 0..sizes.len() { guest.w64(out + 24 + i * 8, guest.r32(g + sizes[i]).to_u64()) }
+    let flags = [gpu.GEN_HAS_PICTURE, gpu.GEN_CAPTURED, gpu.GEN_RESET, gpu.GEN_LAST_WITH]
+    for i in 0..flags.len() { guest.w64(out + 64 + i * 8, guest.r8(g + flags[i]).to_u64()) }
+    let rest: [u64; 9] = [
+        guest.r32(g + gpu.GEN_LAST_PROVIDER).to_u64(), guest.r32(g + gpu.GEN_CHANGES).to_u64(), guest.r64(g + gpu.GEN_JITTER), if guest.r64(g + gpu.GEN_FSR3) != 0 { 1 } else { 0 },
+        guest.r64(g + gpu.GEN_FSR3_FRAME), gpu.vector_bytes(g + gpu.GEN_FSR3_PENDING) / 16, gpu.vector_bytes(g + gpu.GEN_VIEWS) / gpu.GEN_VIEW_BYTES,
+        if guest.r64(g + gpu.GEN_OTHER) != 0 { 1 } else { 0 }, guest.r8(g + gpu.GEN_DEPTH_INVERTED).to_u64()
+    ]
+    for i in 0u64..9 { guest.w64(out + 96 + i * 8, rest[i]) }
+    let _ = guest.Kernel.copy(camera, g + gpu.GEN_CAMERA, 256)
+}
+
+pub fn frame_gen(mut t: Test) needs { Os, std.Unsafe } {
+    if gpu.device() != 0 {
+        guest.say("  not run: another piece has made its device")
+        return
+    }
+    let out = room(4096)
+    let _ = Ref.call(t.original("ref_fg_open"), out, FrameGenC.call().raw(), gpu.SETTINGS, gpu.SETTINGS_BYTES, 0)
+    gpu.device_ready(guest.r64(out), guest.r64(out + 8), guest.r64(out + 16), guest.r64(out + 24), guest.r64(out + 32))
+    let cases = guest.r64(out + 40)
+    let only = guest.env("BB_TEST_CASE") ?? ""
+    let sides = guest.env("BB_TEST_SIDES") ?? ""
+    let run = t.original("ref_fg_run")
+    let compare = t.original("ref_up_compare")
+    guest.w64(out, 0)
+    t.bad += Ref.call(t.original("ref_fg_start"), out, 0, 0, 0, 0)
+    t.checks += guest.r64(out)
+    for i in 0..cases {
+        if only != "" && !",$only,".contains(",$i,") { continue }
+        let named = Ref.call(t.original("ref_fg_name"), i, 0, 0, 0, 0)
+        if named == 0 { continue }
+        let name = guest.text(named)
+        // As in upscaler.blood: where nothing but pictures differs, both run again.
+        for again in 0u64..3 {
+            let _ = Ref.call(run, i, if sides == "blood" { 1 } else { 0 }, 0, 0, 0)
+            let _ = Ref.call(run, i, if sides == "c++" { 0 } else { 1 }, 1, 0, 0)
+            let _ = Ref.call(compare, i, out, 0, 0, 0)
+            if guest.r64(out + 8) == 0 || guest.r64(out + 8) != guest.r64(out + 48) || again == 2 { break }
+            guest.say("  $i $name: only pictures differ, once more")
+        }
+        t.checks += guest.r64(out)
+        t.bad += guest.r64(out + 8)
+        guest.say("  $i $name: ${guest.r64(out + 16)} images, ${guest.r64(out + 24)} lines of commands, ${guest.r64(out + 8)} differ; complaints ${guest.r64(out + 32)}, C++ ${guest.r64(out + 40)}")
+        if guest.r64(out + 32) > guest.r64(out + 40) { t.bad += 1 }
+    }
+    t.bad += Ref.call(t.original("ref_fg_files"), out, 0, 0, 0, 0)
+    guest.say("  ${guest.r64(out)} files of pictures")
+    if only == "" || only == "time" {
+        let _ = Ref.call(t.original("ref_fg_time"), out, 0, 0, 0, 0)
+        for i in 0u64..4 {
+            let n: u64 = if i == 0 { 100 } else { 1 }
+            guest.say("  ${FRAME_GEN_CALLS[i]}: Blood ${tenths(guest.r64(out + i * 8), n)} ns, C++ ${tenths(guest.r64(out + 32 + i * 8), n)} ns")
+        }
+    }
+}

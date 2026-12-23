@@ -1,0 +1,364 @@
+/// How frame_gen.blood makes the frames between two: what is common to all, then FSR 3.1, DLSS and ML-FG.
+namespace gpu
+
+@repr(C) @derive(Copy)
+struct GenOutput { image: u64, view: u64 }
+/// What was asked for: the finished frame and, if there is one, the same without UI, in the general layout.
+@derive(Copy)
+struct GenFrame { color: u64, color_view: u64, hudless: u64, hudless_view: u64, usage: u32, width: u32, height: u32 }
+
+/// `what`: a PresentGenerate, whose commands may be others afterwards. `outputs`: the frames to make, the oldest
+/// first, left in the general layout. Returns how many are made: none when off, and for frames without the game's
+/// scene (menus, films).
+fn gen_make(g: u64, what: u64, outputs: u64) -> u32 needs { UpSys } {
+    let p = vk.get<PresentGenerate>(what)
+    gen_no_ticket(g)
+    let now = clock_ns()
+    let ms = gen_ms(guest.r64(g + GEN_LAST_MADE), now)
+    guest.w64(g + GEN_LAST_MADE, now)
+    if !(ms > 0.0 && ms < 200.0) { ms = GEN_USUAL_MS }
+    if up_is(g, GEN_CAPTURED) && is_ml_frame_gen(present_frame_gen()) { ms = guest.rf32(g + GEN_CAPTURE_MS) }
+    // Views that FSR 3.1 took for frames the GPU has finished.
+    let pending = g + GEN_FSR3_PENDING
+    while guest.r64(g + GEN_FSR3) != 0 && vector_bytes(pending) != 0 && sched_is_free(gen_scheduler(g), guest.r64(vector_begin(pending) + 8)) {
+        let _ = GenC.retire(guest.r64(g + GEN_FSR3), guest.r64(vector_begin(pending)))
+        vector_remove(pending, vector_begin(pending), 16)
+    }
+    let active = present_frame_gen()
+    if is_ml_frame_gen(active) && !gen_overlaps() {
+        let why = guest.r64(SETTINGS + if active == FRAME_GEN_FSR402 { SETTINGS_FG402_PROBLEM } else { SETTINGS_FG401_PROBLEM })
+        gen_fail(g, active, if why != 0 { guest.text(why) } else { "ML-FG support check failed." })
+    }
+    let provider = present_frame_gen()
+    let captured = up_is(g, GEN_CAPTURED)
+    up_set(g, GEN_CAPTURED, false)
+    up_set(g, GEN_HAS_PICTURE, false)
+    if provider != guest.ri32(g + GEN_LAST_PROVIDER) {
+        guest.wi32(g + GEN_LAST_PROVIDER, provider)
+        up_set(g, GEN_RESET, true)
+    }
+    if provider == FRAME_GEN_OFF || !captured || p.count == 0 || p.width == 0 || p.height == 0 {
+        up_set(g, GEN_RESET, true)
+        return 0
+    }
+    // FSR 3.1 keeps the last input: it cannot switch between frames with and without UI.
+    let with = p.hudless != 0 && p.hudless_view != 0
+    if with != up_is(g, GEN_LAST_WITH) {
+        up_set(g, GEN_LAST_WITH, with)
+        up_set(g, GEN_RESET, true)
+        let changes = guest.r32(g + GEN_CHANGES) + 1
+        guest.w32(g + GEN_CHANGES, changes)
+        if changes <= 4 { guest.say("Frame generation: ${if with { "UI kept out of the generated frames" } else { "frames without a picture before the UI" }}") }
+    }
+    let f = GenFrame {
+        color: p.color, color_view: p.color_view, hudless: if with { p.hudless } else { 0 }, hudless_view: if with { p.hudless_view } else { 0 },
+        usage: p.color_usage, width: p.width, height: p.height,
+    }
+    let cmd = p.commands
+    let s = up_scratch()
+    let general = vk.IMAGE_LAYOUT_GENERAL
+    let read = vk.ACCESS_2_SHADER_READ_BIT
+    let write = vk.ACCESS_2_SHADER_WRITE_BIT
+    let drawn = vk.ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | write | vk.ACCESS_2_TRANSFER_WRITE_BIT
+    up_barrier(cmd, mut s, f.color, general, UP_ALL, drawn, UP_ALL, read)
+    if with { up_barrier(cmd, mut s, f.hudless, general, UP_ALL, drawn, UP_ALL, read) }
+    // What the outputs had was shown already.
+    let used = std.num.min(p.count, GEN_MOST)
+    let all: Vec<GenOutput> = []
+    let ready: Vec<vk.ImageMemoryBarrier2> = []
+    for i in 0..used.to_u64() {
+        let o = vk.get<GenOutput>(outputs + i * 16)
+        all.push(o)
+        ready.push(up_change(o.image, vk.IMAGE_LAYOUT_UNDEFINED, UP_ALL, 0, UP_ALL, write | read))
+    }
+    up_barriers(cmd, mut s, ready)
+    let made: u32 = 0
+    if gen_overlaps() {
+        made = gen_ml(g, what, mut s, f, all[0], ms)
+    } else if provider == FRAME_GEN_DLSS {
+        made = gen_dlss(g, cmd, mut s, f, all, std.num.min(gen_wanted_count(), used))
+    } else {
+        made = gen_fsr3(g, cmd, mut s, f, all[0].image, ms)
+        // The picture without UI is what is interpolated: this frame's UI goes on top.
+        if made != 0 && with { gen_draw_ui(g, cmd, mut s, f, all[0]) }
+    }
+    up_set(g, GEN_RESET, made == 0)
+    // On the other queue the outputs' barrier is recorded already.
+    if made != 0 && guest.r64(g + GEN_TICKET) == 0 {
+        let done: Vec<vk.ImageMemoryBarrier2> = []
+        for i in 0..made.to_u64() { done.push(up_change(all[i].image, general, UP_ALL, write, UP_ALL, vk.ACCESS_2_TRANSFER_READ_BIT)) }
+        up_barriers(cmd, mut s, done)
+    }
+    up_done(mut s)
+    made
+}
+
+/// Where the frame and the frame without UI differ, that is the UI, the frame's pixels replace the generated ones.
+priv fn gen_draw_ui(g: u64, cmd: u64, mut s: vk.Scratch, f: GenFrame, output: GenOutput) needs { UpSys } {
+    up_barrier(cmd, mut s, output.image, vk.IMAGE_LAYOUT_GENERAL, UP_ALL, vk.ACCESS_2_SHADER_WRITE_BIT, UP_COMPUTE, UP_SHADER)
+    up_bind(cmd, mut s, up_held(g, GEN_UI_PIPELINE), up_held(g, GEN_UI_LAYOUT), [output.view, f.color_view, f.hudless_view], 1, UP_STORAGE, UP_SAMPLED)
+    s.reset()
+    up_push(cmd, up_held(g, GEN_UI_LAYOUT), 8, s.put([f.width, f.height]))
+    up_dispatch(cmd, f.width, f.height)
+}
+
+// ---- FSR 3.1
+
+/// The library's structures (ffx_vk_fsr3_3_1_5_bridge.h).
+@repr(C) @derive(Copy)
+struct GenFsr3Image { image: u64 = 0, format: u32 = 0, width: u32 = 0, height: u32 = 0, layout: u32 = 0, usage: u32 = 0 }
+@repr(C) @derive(Copy)
+struct GenFsr3Create { physical: u64, device: u64, render: [u32; 2], display: [u32; 2], format: u32 }
+@repr(C) @derive(Copy)
+struct GenFsr3Prepare {
+    commands: u64
+    color: GenFsr3Image
+    depth: GenFsr3Image
+    motion: GenFsr3Image
+    render: [u32; 2]
+    jitter: [f32; 2]
+    motion_scale: [f32; 2] = [1.0f32; 2]
+    frame_ms: f32
+    luminance: [f32; 2] = [0.0f32, 1.0f32]
+    /// 0: sRGB.
+    transfer: u32 = 0
+    near: f32
+    far: f32
+    to_meters: f32 = 1.0
+    vertical_fov: f32
+    position: [f32; 3] = [0.0f32; 3]
+    up: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    right: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    forward: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    frame: u64
+    reset: u32
+}
+@repr(C) @derive(Copy)
+struct GenFsr3Dispatch {
+    commands: u64
+    color: GenFsr3Image
+    output: GenFsr3Image
+    distortion: GenFsr3Image = GenFsr3Image {}
+    display: [u32; 2]
+    /// All of it.
+    part: [u32; 4] = [0u32; 4]
+    frame_ms: f32
+    near: f32
+    far: f32
+    to_meters: f32 = 1.0
+    vertical_fov: f32
+    luminance: [f32; 2] = [0.0f32, 1.0f32]
+    transfer: u32 = 0
+    frame: u64
+    reset: u32
+}
+
+priv fn gen_fsr3(g: u64, cmd: u64, mut s: vk.Scratch, f: GenFrame, output: u64, ms: f32) -> u32 needs { UpSys } {
+    let w = guest.r32(g + GEN_WIDTH)
+    let h = guest.r32(g + GEN_HEIGHT)
+    if guest.r64(g + GEN_FSR3) != 0 && (guest.r32(g + GEN_FSR3_WIDTH) != f.width || guest.r32(g + GEN_FSR3_HEIGHT) != f.height
+        || guest.r32(g + GEN_FSR3_RENDER_WIDTH) != w || guest.r32(g + GEN_FSR3_RENDER_HEIGHT) != h) { gen_drop_fsr3(g) }
+    s.reset()
+    if guest.r64(g + GEN_FSR3) == 0 {
+        if GenC.create(s.put(GenFsr3Create { physical: physical_device(), device: device(), render: [w, h], display: [f.width, f.height], format: GEN_COLOR }), g + GEN_FSR3) != 0 {
+            guest.w64(g + GEN_FSR3, 0)
+            gen_fail(g, FRAME_GEN_FSR3, "FSR 3.1 frame generation context creation failed")
+            return 0
+        }
+        guest.w32(g + GEN_FSR3_WIDTH, f.width)
+        guest.w32(g + GEN_FSR3_HEIGHT, f.height)
+        guest.w32(g + GEN_FSR3_RENDER_WIDTH, w)
+        guest.w32(g + GEN_FSR3_RENDER_HEIGHT, h)
+        up_set(g, GEN_RESET, true)
+        let usage = s.put([0u64; 2])
+        let _ = GenC.memory(guest.r64(g + GEN_FSR3), usage)
+        guest.say("Frame generation: FSR 3.1 ${f.width}x${f.height} (depth and motion ${w}x$h), ${format("%.1f", [real(guest.r64(usage).to_f64() / 1e6)])} MB")
+    }
+    let context = guest.r64(g + GEN_FSR3)
+    let id = guest.r64(g + GEN_FSR3_FRAME) + 1
+    guest.w64(g + GEN_FSR3_FRAME, id)
+    let layout = vk.IMAGE_LAYOUT_GENERAL
+    let color = GenFsr3Image { image: if f.hudless != 0 { f.hudless } else { f.color }, format: GEN_COLOR, width: f.width, height: f.height, layout, usage: f.usage }
+    let near = guest.rf32(g + GEN_CAMERA)
+    let far = guest.rf32(g + GEN_CAMERA + GEN_CAMERA_FAR)
+    let vertical_fov = guest.rf32(g + GEN_CAMERA + GEN_CAMERA_FOV)
+    let reset: u32 = if up_is(g, GEN_RESET) { 1 } else { 0 }
+    let failed = GenC.prepare(context, s.put(GenFsr3Prepare {
+        commands: cmd, color,
+        depth: GenFsr3Image { image: gen_image(g, GEN_DEPTH), format: vk.FORMAT_R32_SFLOAT, width: w, height: h, layout, usage: GEN_INPUT_USAGE },
+        motion: GenFsr3Image { image: gen_image(g, GEN_MOTION), format: UP_MOTION, width: w, height: h, layout, usage: GEN_INPUT_USAGE },
+        render: [w, h], jitter: vk.get<[f32; 2]>(g + GEN_JITTER), frame_ms: ms, near, far, vertical_fov, frame: id, reset,
+    })) != 0
+    let why = "prepare"
+    if !failed {
+        why = "dispatch"
+        failed = GenC.dispatch(context, s.put(GenFsr3Dispatch {
+            commands: cmd, color,
+            output: GenFsr3Image { image: output, format: GEN_COLOR, width: f.width, height: f.height, layout, usage: GEN_INPUT_USAGE | vk.IMAGE_USAGE_TRANSFER_SRC_BIT },
+            display: [f.width, f.height], frame_ms: ms, near, far, vertical_fov, frame: id, reset,
+        })) != 0
+    }
+    let e = vector_push(g + GEN_FSR3_PENDING, 16)
+    guest.w64(e, id)
+    guest.w64(e + 8, sched_tick(gen_scheduler(g)))
+    if failed { gen_fail(g, FRAME_GEN_FSR3, "FSR 3.1 frame generation ($why) failed") }
+    if failed { 0 } else { 1 }
+}
+fn gen_drop_fsr3(g: u64) needs { UpSys } {
+    let context = guest.r64(g + GEN_FSR3)
+    if context == 0 { return }
+    gen_wait_submitted(g, GEN_AT_FSR3)
+    let _ = GenC.retire(context, guest.r64(g + GEN_FSR3_FRAME))
+    GenC.destroy(context)
+    guest.w64(g + GEN_FSR3, 0)
+    vector_clear(g + GEN_FSR3_PENDING)
+}
+
+// ---- DLSS
+
+/// It measures the time itself.
+priv fn gen_dlss(g: u64, cmd: u64, mut s: vk.Scratch, f: GenFrame, outputs: [GenOutput], count: u32) -> u32 needs { UpSys } {
+    if dlss_gen_max() < 1 {
+        gen_fail(g, FRAME_GEN_DLSS, "DLSS Frame Generation is unavailable")
+        return 0
+    }
+    let w = guest.r32(g + GEN_WIDTH)
+    let h = guest.r32(g + GEN_HEIGHT)
+    let wanted = DlssGenFeature { width: f.width, height: f.height, format: GEN_COLOR, render_width: w, render_height: h }
+    if !dlss_gen_has(wanted) {
+        // What is submitted may still use the one before; `cmd` stays open.
+        gen_wait_submitted(g, GEN_AT_DLSS)
+        dlss_gen_release()
+        if !dlss_gen_create(cmd, wanted) {
+            gen_fail(g, FRAME_GEN_DLSS, "DLSS Frame Generation feature creation failed")
+            return 0
+        }
+        up_set(g, GEN_RESET, true)
+    }
+    let camera = g + GEN_CAMERA
+    for i in 0..count {
+        let o = outputs[i.to_u64()]
+        if !dlss_gen_evaluate(cmd, mut s, DlssGenFrame {
+            frame: gen_bridge(f.color, f.color_view, GEN_COLOR, f.width, f.height)
+            depth: gen_bridge(gen_image(g, GEN_DEPTH), up_held(g, GEN_DEPTH_VIEW), vk.FORMAT_R32_SFLOAT, w, h)
+            motion: gen_bridge(gen_image(g, GEN_MOTION), up_held(g, GEN_MOTION_VIEW), UP_MOTION, w, h)
+            output: gen_bridge(o.image, o.view, GEN_COLOR, f.width, f.height)
+            hudless: if f.hudless != 0 { gen_bridge(f.hudless, f.hudless_view, GEN_COLOR, f.width, f.height) } else { BridgeImage {} }
+            jitter: vk.get<[f32; 2]>(g + GEN_JITTER)
+            near: guest.rf32(camera)
+            far: guest.rf32(camera + GEN_CAMERA_FAR)
+            vertical_fov: guest.rf32(camera + GEN_CAMERA_FOV)
+            depth_inverted: guest.r8(g + GEN_DEPTH_INVERTED).to_i32()
+            reset: guest.r8(g + GEN_RESET).to_i32()
+            count: count
+            index: i + 1
+            has_matrices: guest.r8(camera + GEN_CAMERA_HAS_MATRICES).to_i32()
+            view_to_clip: vk.get<[f32; 16]>(camera + GEN_CAMERA_VIEW_TO_CLIP)
+            clip_to_prev_clip: vk.get<[f32; 16]>(camera + GEN_CAMERA_CLIP_TO_PREVIOUS)
+            prev_clip_to_clip: vk.get<[f32; 16]>(camera + GEN_CAMERA_PREVIOUS_TO_CLIP)
+        }) {
+            gen_fail(g, FRAME_GEN_DLSS, "DLSS Frame Generation evaluation failed")
+            return 0
+        }
+    }
+    count
+}
+priv fn gen_bridge(image: u64, view: u64, format: u32, width: u32, height: u32) -> BridgeImage { BridgeImage { image, view, range: up_range(1), format, width, height } }
+
+// ---- AMD's ML-FG, on the other queue
+
+/// The frame that is finished there may be shown once the ticket's semaphore has its value. `what`: as in `gen_make`;
+/// the commands before are submitted.
+priv fn gen_ml(g: u64, what: u64, mut s: vk.Scratch, f: GenFrame, output: GenOutput, ms: f32) -> u32 needs { UpSys } {
+    let camera = g + GEN_CAMERA
+    if guest.r8(camera + GEN_CAMERA_HAS_WORLD) == 0 { return 0 }
+    let i = guest.r64(g + GEN_INSTANCE)
+    let provider = present_frame_gen()
+    if guest.r64(g + GEN_OTHER) == 0 {
+        let queue = guest.r64(i + INST_PRESENT_QUEUE)
+        if queue == guest.r64(i + INST_GRAPHICS_QUEUE) {
+            gen_fail(g, provider, "ML-FG requires a separate completion queue")
+            return 0
+        }
+        let other = guest.Kernel.calloc(1, SCHED_BYTES)
+        scheduler_new(other, i, false, queue)
+        guest.w64(g + GEN_OTHER, other)
+        guest.w64(g + GEN_ML, fg_new(i, gen_scheduler(g)))
+    }
+    let other = guest.r64(g + GEN_OTHER)
+    let ml = guest.r64(g + GEN_ML)
+    let w = guest.r32(g + GEN_WIDTH)
+    let h = guest.r32(g + GEN_HEIGHT)
+    let asked = FgFrame {
+        commands: guest.r64(what)
+        color: UpImage { image: if f.hudless != 0 { f.hudless } else { f.color }, width: f.width, height: f.height, format: GEN_COLOR }
+        depth: UpImage { image: gen_image(g, GEN_DEPTH), view: up_held(g, GEN_DEPTH_VIEW), width: w, height: h, format: vk.FORMAT_R32_SFLOAT }
+        motion: UpImage { image: gen_image(g, GEN_MOTION), view: up_held(g, GEN_MOTION_VIEW), width: w, height: h, format: UP_MOTION }
+        output: UpImage { image: output.image, view: output.view, width: f.width, height: f.height, format: GEN_COLOR }
+        jitter: vk.get<[f32; 2]>(g + GEN_JITTER)
+        frame_ms: ms
+        near: guest.rf32(camera)
+        far: guest.rf32(camera + GEN_CAMERA_FAR)
+        vertical_fov: guest.rf32(camera + GEN_CAMERA_FOV)
+        reset: up_is(g, GEN_RESET)
+        world: vk.get<[f32; 12]>(camera + GEN_CAMERA_WORLD)
+    }
+    let why = try { fg_record(ml, mut asked, other, provider == FRAME_GEN_FSR402)?; "" } catch { FgFail { why } => why }
+    guest.w64(what, sched_command_buffer(gen_scheduler(g)))
+    if why != "" {
+        gen_fail(g, provider, why)
+        return 0
+    }
+    let cmd = asked.commands
+    let general = vk.IMAGE_LAYOUT_GENERAL
+    if f.hudless != 0 {
+        if up_held(g, GEN_FUSED_PIPELINE) == 0 {
+            up_make_layout(g, mut s, GEN_FUSED_SET, GEN_FUSED_LAYOUT, 4, 1, UP_STORAGE, UP_SAMPLED, 8)
+            gen_make_pipeline(g, mut s, 2, GEN_FUSED_PIPELINE, GEN_FUSED_LAYOUT)
+        }
+        up_barriers(cmd, mut s, [up_change(output.image, general, UP_ALL, UP_ANY, UP_COMPUTE, vk.ACCESS_2_SHADER_WRITE_BIT),
+            up_change(asked.output.image, general, UP_ALL, UP_ANY, UP_COMPUTE, vk.ACCESS_2_SHADER_READ_BIT)])
+        up_bind(cmd, mut s, up_held(g, GEN_FUSED_PIPELINE), up_held(g, GEN_FUSED_LAYOUT), [output.view, f.color_view, f.hudless_view, asked.output.view], 1, UP_STORAGE, UP_SAMPLED)
+        s.reset()
+        up_push(cmd, up_held(g, GEN_FUSED_LAYOUT), 8, s.put([f.width, f.height]))
+        up_dispatch(cmd, f.width, f.height)
+    } else {
+        let read = vk.ACCESS_2_TRANSFER_READ_BIT
+        let write = vk.ACCESS_2_TRANSFER_WRITE_BIT
+        up_barriers(cmd, mut s, [up_change(asked.output.image, general, UP_ALL, UP_ANY, UP_TRANSFER, read), up_change(output.image, general, UP_ALL, UP_ANY, UP_TRANSFER, write)])
+        s.reset()
+        let part = s.put(vk.ImageCopy { src_subresource: up_layer(1), dst_subresource: up_layer(1), extent: vk.Extent3D { width: f.width, height: f.height, depth: 1 } })
+        vk.cmd_copy_image(cmd, asked.output.image, general, output.image, general, 1, part)
+        up_barrier(cmd, mut s, output.image, general, UP_TRANSFER, write, UP_ALL, UP_ANY)
+    }
+    up_barrier(cmd, mut s, output.image, general, UP_ALL, vk.ACCESS_2_MEMORY_WRITE_BIT, UP_ALL, vk.ACCESS_2_TRANSFER_READ_BIT)
+    guest.w64(g + GEN_TICKET, semaphore_handle(other + SCHED_WORK_SEMAPHORE))
+    guest.w64(g + GEN_TICKET + 8, sched_tick(other))
+    fg_flush(ml, other)
+    1
+}
+/// Ends ML-FG and its queue's scheduler. `at`: who waits.
+fn gen_drop_ml(g: u64, at: u64) needs { UpSys } {
+    let other = guest.r64(g + GEN_OTHER)
+    if other == 0 { return }
+    sched_finish(other, GEN_PLACES + at * PLACE_BYTES)
+    fg_free(guest.r64(g + GEN_ML))
+    if up_held(g, GEN_FUSED_PIPELINE) != 0 {
+        vk.destroy_pipeline(device(), up_held(g, GEN_FUSED_PIPELINE), 0)
+        vk.destroy_pipeline_layout(device(), up_held(g, GEN_FUSED_LAYOUT), 0)
+        vk.destroy_descriptor_set_layout(device(), up_held(g, GEN_FUSED_SET), 0)
+        guest.w64(g + GEN_FUSED_PIPELINE + GROUND_UNIQUE_HANDLE, 0)
+    }
+    gen_scheduler_free(other)
+    guest.w64(g + GEN_ML, 0)
+    guest.w64(g + GEN_OTHER, 0)
+}
+/// The end of a scheduler on the heap that is done (`scheduler_new`).
+pub fn gen_scheduler_free(s: u64) needs { UpSys } {
+    sched_close(s)
+    command_pool_free(s + SCHED_COMMAND_POOL)
+    semaphore_free(s + SCHED_WORK_SEMAPHORE)
+    guest.Kernel.free(guest.r64(s + SCHED_DEFERRED_SIGNALS_DONE))
+    guest.Kernel.free(guest.r64(s + SCHED_PRIORITY_PENDING_OPS_CV + WORLD_CV_LOCK))
+    guest.Kernel.free(s)
+}
