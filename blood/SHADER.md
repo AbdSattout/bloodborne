@@ -7,19 +7,19 @@ for the translator, `shader/spv_image.blood` for SPIR-V).
 
 ## State
 
-19 of the 402 golden shaders go the whole way from the game's code to byte-identical SPIR-V with nothing from the C++
+42 of the 402 golden shaders go the whole way from the game's code to byte-identical SPIR-V with nothing from the C++
 (`test.sh --chain`; the smallest is `000000007cde8e5f_0`). Every stage is also tested alone, on what the C++ made
 until then:
 
 | Stage | Equal of 402 | Missing |
 | --- | --- | --- |
 | decode, cfg | 402 | |
-| translate | 57 | most arithmetic. The rest of the 345 is right |
+| translate | 402 | |
 | ssa, const_prop, shared_*, clip_*, phi_simplify, inverse_ballot, intrinsics, lower_phis, structure, ssa_repair, dead_code, wave64, collect, and those that run twice | 402 | |
 | tessellation, ring | 402 | |
-| read_lane | 400 | the shaders that have such things |
+| read_lane, buffer_format | 402 | |
 | discover, patch | 402 | |
-| flatten, buffer_format | those with nothing to do | the stages |
+| flatten | 43, those with nothing to do | the stage |
 | spirv | 343 | motion vectors 53, atomics 5, one packed format |
 
 Nothing differs anywhere: what is not there says so.
@@ -85,7 +85,7 @@ the number of shaders.
 
 One flat namespace: private helpers start with their file's name (`phi_fold`). Stages follow in `Unit.run`.
 
-Speed: on 402 shaders the stages done take about 230 to 350 ms, the whole C++ 490 to 780 ms. `ssa` is the largest.
+Speed: on 402 shaders the stages done take about 350 to 380 ms, the whole C++ 490 to 780 ms. `ssa` is the largest.
 
 ## What this game uses
 
@@ -110,13 +110,17 @@ A helper several parts could use goes into your own file; a mistake in a shared 
 
 C++ sources are in `gpu/shadps4/shader_recompiler/`.
 
-**1. Scalar arithmetic, lanes, formats.** `t_scalar.blood`, `lane.blood` (read_lane), `buffer_format.blood`.
+**1. Scalar arithmetic, lanes, formats: done.** `t_scalar.blood`, `lane.blood` (read_lane), `buffer_format.blood`.
 From `frontend/translate/scalar_alu.cpp`, `ir/passes/{readlane_elimination_pass,lower_buffer_format_to_raw}.cpp`: 1,100
-lines, 21 opcodes. `BufferResource.sharp`, `convert.blood` and `Ir.pack_*` are there. About 500 lines of Blood.
+lines. All opcodes the C++ has, not only the 21 of this game; S_BITCMP on 64 bits is `Missing`, since the C++ stops there.
+Beyond the golden shaders, compared with the C++ on golden ones with changed code: 776 scalar instructions, 364 buffer
+formats, 299 control flows with lanes written and read.
 Test: `--stage translate`, `read_lane`, `buffer_format`.
 
-**2. Vector arithmetic.** `t_vector.blood`. From `frontend/translate/vector_alu.cpp`: 2,050 lines, 83 opcodes with
-comparisons. About 700 lines. Test: `--stage translate`.
+**2. Vector arithmetic: done.** `t_vector.blood`. From `frontend/translate/vector_alu.cpp`: 2,050 lines. All opcodes the
+C++ has, of which this game uses 83; 3,135 instructions compared with the C++ in the same way. Never compared, because
+the C++'s decoder does not know them: V_ADD3_U32, V_LSHL_ADD_U32, V_AND_OR_B32 and their like, V_{MIN3,MAX3,MED3}_F16,
+shifts of 16 bits. Test: `--stage translate`.
 
 **3. Memory instructions: done.** `t_memory.blood`, `t_share.blood`. From `frontend/translate/{vector_memory,data_share}.cpp`:
 1,100 lines, 28 opcodes (buffers, images, LDS, append and consume, quad swizzle). `Unit.scratch_vgpr` is there. About 500
