@@ -1,0 +1,97 @@
+/// A game folder whose eboot.bin is not the clean 1.09 one (another's frame rate patch, one cut off) gets it back when
+/// it is still on this PC: a patch tool's backup beside it, the update it was copied from, shadPS4's folders,
+/// Downloads. Only a file whose image is the clean one counts. The one it replaces stays, as eboot.bin.modified.
+namespace prep
+
+const BACKUPS: [str; 6] = [".bak", ".orig", ".original", ".backup", ".old", ".clean"]
+/// So many folders are looked into.
+const MOST: u64 = 4000
+
+pub fn is_clean(path: str) -> bool needs { Disk } {
+    let size = file_size(path)
+    if size < 80 << 20 || size >= 120 << 20 { return false }
+    try { sha256(read_program(read_file(path)?.view_of())?.image()?.view_of()) == CLEAN_IMAGE } catch { Trouble { .. } => false }
+}
+
+/// The folder and those below it to `depth`, without links and what is never a copy of the game's folder.
+priv fn below(top: str, depth: u64, mut out: Vec<str>) needs { Disk } {
+    if out.len() >= MOST { return }
+    out.push(top.clone())
+    if depth == 0 { return }
+    for n in folders(top) {
+        let name = std.text.ascii_lower_str(n)
+        if name.starts_with("mod-game-") || name.starts_with("$$recycle") || name.starts_with("dvdroot_ps4") || name.starts_with("sce_") || name == "out" || name == "windows" || is_link("$top\\$n") { continue }
+        below("$top\\$n", depth - 1, mut out)
+    }
+}
+
+/// The game folders in shadPS4's settings: the texts of the list installDirs.
+priv fn shadps4_folders(toml: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = std.text.find(toml, "installDirs") ?? toml.len()
+    let i = std.text.find_from(toml, "[", at) ?? toml.len()
+    while i < toml.len() && toml.byte(i) != ']' {
+        let quote = toml.byte(i)
+        i += 1
+        if quote != '"' && quote != '\'' { continue }
+        let d: Vec<u8> = []
+        while i < toml.len() && toml.byte(i) != quote {
+            if quote == '"' && toml.byte(i) == '\\' && i + 1 < toml.len() { i += 1 }
+            d.push(toml.byte(i))
+            i += 1
+        }
+        i += 1
+        out.push(std.text.from_utf8_lossy(d.view_of()))
+    }
+    out
+}
+
+priv fn clean_copy(game: str, port: str) -> Option<str> needs { Disk, std.sys.Env } {
+    for n in files(game) {
+        let name = std.text.ascii_lower_str(n)
+        if name == "eboot.bin" || name.starts_with("eboot.bin.modified") || !(name.starts_with("eboot") || BACKUPS.any({ b => name.ends_with(b) })) { continue }
+        if is_clean("$game\\$n") { return .Some("$game\\$n") }
+    }
+    let places: Vec<(str, u64)> = [(folder_of(game), 2)]
+    let settings = "${std.sys.Env.var("APPDATA") ?? ""}\\shadPS4\\config.toml"
+    if is_file(settings) { for f in shadps4_folders(try { std.text.from_utf8_lossy(read_file(settings)?.view_of()) } catch { Trouble { .. } => "" }) { places.push((f.clone(), 2)) } }
+    places.push(("${std.sys.Env.var("USERPROFILE") ?? ""}\\Downloads", 3))
+    places.push((folder_of(port), 2))
+    let seen: Vec<str> = []
+    for (top, depth) in places {
+        if !is_folder(top) { continue }
+        let all: Vec<str> = []
+        below(top, depth, mut all)
+        for f in all {
+            let path = "$f\\eboot.bin"
+            if f == game || holds(seen, path) { continue }
+            seen.push(path.clone())
+            if is_clean(path) { return .Some(path) }
+        }
+    }
+    .None
+}
+
+/// Puts the clean eboot.bin back; whether it did.
+pub fn restore_eboot(game: str, port: str, mut notes: Vec<str>) -> bool needs { Disk, std.sys.Env } {
+    let from = clean_copy(game, port) ?? return false
+    let (eboot, new) = ("$game\\eboot.bin", "$game\\eboot.bin.restoring")
+    let kept = "$eboot.modified"
+    let i: u64 = 2
+    while exists(kept) { kept = "$eboot.modified-$i"; i += 1 }
+    try {
+        copy_file(from, new)?
+        if !is_clean(new) { let _ = delete_file(new); return false }
+        rename(eboot, kept)?
+        try { rename(new, eboot)? } catch { Trouble { why } => { rename(kept, eboot)?; fail Trouble { why } } }
+        notes.push("Game files: eboot.bin was not the clean 1.09 one; the clean copy from ${folder_of(from)} replaced it, the old one is kept as ${last_part(kept)}")
+        true
+    } catch { Trouble { .. } => { let _ = delete_file(new); false } }
+}
+
+pub fn rename(from: str, to: str) needs { Disk } fails { Trouble } { try { std.sys.Fs.rename(from, to)? } catch { std.sys.IoError { kind, path } => fail refused(kind, path) } }
+
+test "shadPS4's folders" {
+    let all = shadps4_folders("[GUI]\ntheme = 1\ninstallDirs = [\"D:\\\\Games\", 'E:\\PS4',\n  {path = \"F:\\\\x\", enabled = true}]\n[Input]\n")
+    assert all.len() == 3 && all[0] == "D:\\Games" && all[1] == "E:\\PS4" && all[2] == "F:\\x"
+}

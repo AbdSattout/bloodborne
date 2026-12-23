@@ -1,0 +1,332 @@
+/// One image of the game and its two bundled system modules, as the game program loads it: the modules placed after
+/// the executable, their imports in one table, their exports bound to them. Exports are found by name, library and
+/// module, not by a file's own numbering.
+namespace prep
+
+/// A game program with its symbols, and the hashes it is known by.
+pub struct Module { pub file: str, pub program: Program, pub link: Linkage, pub sha256: str, pub image_sha256: str }
+
+/// A module as it was placed.
+pub struct Placement { pub file: str, pub base: u64, pub size: u64, start: u64, tls: Part, tls_module: u64, tls_relocations: u64, exports: u64, pub sha256: str, pub image_sha256: str }
+
+/// `segments`: address, size and rights (1 may run). `relocations`: where, what kind (0 an address, 1 or 2 an
+/// import), the address or the import's number, and what is added. `bindings`: import, address, kind.
+pub struct Linked {
+    pub image: Vec<u8>, pub entry: u64, pub segments: Vec<(u64, u64, u64)>, pub names: Vec<str>, pub relocations: Vec<(u64, u64, i64, i64)>
+    pub modules: Vec<Placement> = [], pub bindings: Vec<(u64, u64, u64)> = [], pub identities: Map<str, u64> = Map.new<str, u64>()
+}
+
+pub fn Linked.maps(l: Linked, at: u64, size: u64) -> bool { for s in l.segments { if s.0 <= at && at + size <= s.0 + s.1 { return true } }; false }
+pub fn Linked.runs(l: Linked, at: u64, size: u64) -> bool { for s in l.segments { if s.2 & 1 != 0 && s.0 <= at && at + size <= s.0 + s.1 { return true } }; false }
+
+pub fn read_module(path: str, name: str) -> Module needs { Disk } fails { Trouble } {
+    let d = read_file(path)?
+    try {
+        let program = read_program(d.view_of())?
+        let image = program.image()?
+        Module { file: last_part(path), link: program.linkage(name)?, program, sha256: sha256(d.view_of()), image_sha256: sha256(image.view_of()) }
+    } catch { Trouble { why } => fail Trouble { why: "$name: $why" } }
+}
+
+/// The executable alone: its image, and what it wants relocated and imported. `counts`: how many of each kind.
+pub fn start_link(m: Module, move image: Vec<u8>, mut counts: Map<u64, u64>) -> Linked fails { Trouble } {
+    let entry = m.program.entry
+    if !m.program.maps(entry, 1) { fail Trouble { why: "invalid memory image" } }
+    let l = Linked { image: move image, entry, segments: [], names: [], relocations: [] }
+    for x in m.program.parts { if x.loaded() { l.segments.push((x.address, x.memsz, x.flags)) } }
+    let imports = Map.new<u64, u64>()
+    for r in m.link.relocations {
+        counts.insert(r.kind, (counts.lookup(r.kind) ?? 0) + 1)
+        if !m.program.maps(r.at, 8) { fail Trouble { why: "relocation outside mapped segments: ${hex_number(r.at)}" } }
+        match r.kind {
+            8 => l.relocations.push((r.at, 0, r.addend, 0))
+            1 | 6 | 7 => {
+                if r.symbol >= m.link.symbols.len() { fail Trouble { why: "relocation of an unknown symbol" } }
+                let (section, value, kind) = (m.link.symbols[r.symbol].section, m.link.symbols[r.symbol].value.cast_signed(), m.link.symbols[r.symbol].kind)
+                if section == 0xfff1 { l.image.put_u64_le(r.at, value.wrapping_add(r.addend).cast_unsigned()) }
+                else if section != 0 { l.relocations.push((r.at, 0, value.wrapping_add(r.addend), 0)) }
+                else {
+                    if !imports.contains(r.symbol) { imports.insert(r.symbol, l.names.len()); l.names.push(m.link.symbols[r.symbol].name.clone()) }
+                    l.import_at(r.at, kind, imports.lookup(r.symbol) ?? 0, r.addend)?
+                }
+            }
+            _ => fail Trouble { why: "unsupported relocation ${r.kind}" }
+        }
+    }
+    for i in 0..l.names.len() {
+        if m.link.identity(l.names[i])? is .Some(id) { l.identities.insert(id.key.clone(), i) } else { fail Trouble { why: "unsupported symbol encoding '${l.names[i]}'" } }
+    }
+    l
+}
+
+priv fn Linked.import_at(mut l: Linked, at: u64, kind: u64, number: u64, addend: i64) fails { Trouble } {
+    let data = kind == 1
+    if (!data && addend != 0) || addend < 0 || addend >= 4096 { fail Trouble { why: "unsupported import addend" } }
+    l.relocations.push((at, if data { 2 } else { 1 }, number.to_i64(), addend))
+}
+
+/// The game finds its thread's data through FS, which is Windows' own: through GS, where this port has it.
+priv fn use_gs(mut image: Vec<u8>, p: Program, base: u64) -> u64 {
+    let load = hex("64488b042500000000")
+    let n: u64 = 0
+    for x in p.parts {
+        if x.kind != LOAD || x.flags & 1 == 0 { continue }
+        let at = base + x.address
+        let end = at + x.filesz
+        loop {
+            at = std.bytes.find(image.view_of(), at, end, load.view_of())
+            if at == end { break }
+            image[at] = 0x65
+            n += 1
+            at += load.len()
+        }
+    }
+    n
+}
+
+pub struct Report { pub linked: Linked, pub text: Json, pub gs: u64 }
+
+/// `sites`: the red-zone sites (none leaves them as they are). `plan`: the translations when the processor needs them.
+pub fn link_all(eboot: Module, move start: Linked, mut modules: Vec<Module>, sites: Option<Vec<u8>>, plan: Option<Vec<u8>>, mut notes: Vec<str>) -> Report fails { Trouble } {
+    let l = start
+    let size = l.image.len()
+    // The executable's short names by what they mean: the game program knows its imports by them.
+    let short = eboot.link.short_names()
+    let gs = use_gs(mut l.image, eboot.program, 0)
+    let exports = Map.new<str, (u64, u64)>()
+    // The C library's by code alone: how many, and the first.
+    let c_library = Map.new<str, (u64, u64, u64)>()
+    let changed: Vec<Json> = []
+    let tls_modules: u64 = 2
+    for k in 0..modules.len() {
+        if plan.is_some() && modules[k].file == "libc.prx" { changed.push(plain_strlen(mut modules[k])?); notes.push("CPU compatibility: replaced BMI1 strlen in the generated libc image") }
+        let base = (l.image.len() + 65535) / 65536 * 65536
+        let extent = modules[k].program.extent()?
+        if base + extent > LIMIT { fail Trouble { why: "linked image exceeds probe limit" } }
+        lengthen(mut l.image, base + extent)
+        modules[k].program.place(mut l.image, base)?
+        l.add_module(modules[k], base, extent, short, mut exports, mut c_library, mut tls_modules)?
+        gs += use_gs(mut l.image, modules[k].program, base)
+    }
+    let unresolved: Vec<str> = []
+    for (key, i) in l.identities.entries() {
+        let at = exports.lookup_str(key)
+        let parts = key.split("\t")
+        if at.is_none() && parts[1] == "libSceLibcInternal" { if c_library.lookup_str(parts[0]) is .Some(c) { if c.0 == 1 { at = .Some((c.1, c.2)) } } }
+        if at is .Some(a) { l.bindings.push((i, a.0, a.1)) } else { unresolved.push(l.names[i].clone()) }
+    }
+    let tls = eboot.program.part_of(TLS) ?? NO_PART
+    if tls.filesz > tls.memsz || tls.memsz > 1024 * 1024 || tls.address > size || tls.filesz > size - tls.address { fail Trouble { why: "unsupported eboot TLS layout" } }
+    let before: Vec<u8> = if plan.is_some() && sites.is_some() { l.image.clone() } else { [] }
+    let cpu = if plan is .Some(p) { translate(mut l, p.view_of(), eboot, changed, mut notes)? } else { no_translation() }
+    let zone_notes: Vec<str> = []
+    let zones = if sites is .Some(s) { guard_red_zones(mut l, before.view_of(), s.view_of(), mut zone_notes)? } else { zone_report(false, 0, 0, "", [], 0, 0) }
+    for n in zone_notes { notes.push(n.clone()) }
+
+    let r: Vec<(str, Json)> = []
+    let all: Vec<Json> = []
+    let places: Vec<str> = []
+    for m in l.modules {
+        all.push(.Object([
+            ("file", .Text(m.file.clone())), ("base", Json.hex(m.base)), ("size", Json.of(m.size)), ("init", Json.hex(m.start)), ("tls_address", Json.hex(m.tls.address)), ("tls_memsz", Json.of(m.tls.memsz)),
+            ("tls_filesz", Json.of(m.tls.filesz)), ("tls_module", Json.of(m.tls_module)), ("tls_relocations", Json.of(m.tls_relocations)), ("exports", Json.of(m.exports)), ("sha256", .Text(m.sha256.clone())), ("image_sha256", .Text(m.image_sha256.clone())),
+        ]))
+        places.push("${m.file}@${hex_number(m.base)}")
+    }
+    put_field(mut r, "modules", .List(all))
+    put_field(mut r, "bindings", Json.of(l.bindings.len()))
+    put_field(mut r, "imports", Json.of(l.names.len()))
+    put_field(mut r, "fs_loads_patched", Json.of(gs))
+    put_field(mut r, "main_tls", tls_json(tls))
+    put_field(mut r, "unresolved_imports", Json.texts(unresolved))
+    put_field(mut r, "cpu_compat", .Object(cpu))
+    put_field(mut r, "red_zone", .Object(zones))
+    notes.push("Linked modules: ${listed(places)}; ${l.bindings.len()} native bindings, ${unresolved.len()} imports left to the host runtime, fs->gs patched=$gs")
+    Report { linked: move l, text: .Object(r), gs }
+}
+
+/// With commas between.
+pub fn listed(all: Vec<str>) -> str { let out = ""; for i in 0..all.len() { if i > 0 { out.push(", ") }; out.push(all[i]) }; out }
+
+pub const NO_PART: Part = Part { kind: 0, flags: 0, offset: 0, address: 0, paddr: 0, filesz: 0, memsz: 0, align: 0 }
+pub fn tls_json(p: Part) -> Json { .Object([("vaddr", Json.of(p.address)), ("filesz", Json.of(p.filesz)), ("memsz", Json.of(p.memsz)), ("align", Json.of(p.align))]) }
+
+/// Its libraries ("l" before) and modules ("m") to their short names.
+pub fn Linkage.short_names(l: Linkage) -> Map<str, str> {
+    let short = Map.new<str, str>()
+    for (k, v) in l.libraries.entries() { short.insert("l$v", k.clone()) }
+    for (k, v) in l.modules.entries() { short.insert("m$v", k.clone()) }
+    short
+}
+
+priv fn Linked.add_module(mut l: Linked, m: Module, base: u64, extent: u64, short: Map<str, str>, mut exports: Map<str, (u64, u64)>, mut c_library: Map<str, (u64, u64, u64)>, mut tls_modules: u64) fails { Trouble } {
+    let file = m.file.clone()
+    for x in m.program.parts { if x.loaded() { l.segments.push((base + x.address, x.memsz, x.flags)) } }
+    let placed = Placement { file: file.clone(), base, size: extent, start: base + (m.link.tag(12) ?? 0), tls: NO_PART, tls_module: 0, tls_relocations: 0, exports: 0, sha256: m.sha256.clone(), image_sha256: m.image_sha256.clone() }
+    if m.program.part_of(TLS) is .Some(t) {
+        if t.filesz > t.memsz || !m.program.maps(t.address, t.memsz) { fail Trouble { why: "$file: unsupported TLS layout" } }
+        placed.tls = Part { address: base + t.address, ..t }
+        placed.tls_module = tls_modules
+        tls_modules += 1
+    }
+    for r in m.link.relocations {
+        if !m.program.maps(r.at, 8) { fail Trouble { why: "$file: relocation outside image ${hex_number(r.at)}" } }
+        let at = base + r.at
+        if r.kind == 8 { l.relocations.push((at, 0, base.to_i64().wrapping_add(r.addend), 0)); continue }
+        if r.symbol >= m.link.symbols.len() { fail Trouble { why: "$file: relocation of an unknown symbol" } }
+        let s = m.link.symbols[r.symbol].clone()
+        match r.kind {
+            16 => {
+                if s.name.len() > 0 || s.kind != 3 || r.addend != 0 || placed.tls_module == 0 { fail Trouble { why: "$file: unsupported external TLS relocation" } }
+                l.image.put_u64_le(at, placed.tls_module)
+                placed.tls_relocations += 1
+            }
+            1 | 6 | 7 => {
+                if s.section == 0xfff1 { l.image.put_u64_le(at, s.value.cast_signed().wrapping_add(r.addend).cast_unsigned()) }
+                else if s.section != 0 { l.relocations.push((at, 0, base.to_i64().wrapping_add(s.value.cast_signed()).wrapping_add(r.addend), 0)) }
+                else if m.link.identity(s.name)? is .Some(id) { let i = l.import_of(id, short); l.import_at(at, s.kind, i, r.addend)? }
+                // module_start and module_stop, which it need not have.
+                else if s.binding == 2 { l.image.put_u64_le(at, 0) }
+                else { fail Trouble { why: "$file: unsupported symbol encoding '${s.name}'" } }
+            }
+            _ => fail Trouble { why: "$file: unsupported relocation type ${r.kind}" }
+        }
+    }
+    for s in m.link.symbols {
+        if !s.exported() { continue }
+        if m.link.identity(s.name)? is .Some(id) {
+            if !m.program.maps(s.value, std.num.max(1, s.size)) { fail Trouble { why: "$file: export outside load segments" } }
+            if exports.contains_str(id.key) { fail Trouble { why: "$file: ambiguous export" } }
+            let kind: u64 = if s.kind == 1 { 2 } else { 1 }
+            exports.insert(id.key.clone(), (base + s.value, kind))
+            if id.library.starts_with("libc\t") {
+                let old = c_library.lookup_str(id.nid) ?? (0, base + s.value, kind)
+                c_library.insert(id.nid.clone(), (old.0 + 1, old.1, old.2))
+            }
+            placed.exports += 1
+        }
+    }
+    l.modules.push(move placed)
+}
+
+/// Whether others may use it: a function or data with a name.
+pub fn Symbol.exported(s: Symbol) -> bool { s.section != 0 && (s.binding == 1 || s.binding == 2) && (s.kind == 1 || s.kind == 2) && s.name.len() > 0 }
+
+/// The import's number: a new one, in the executable's own spelling when it knows the library, else with the
+/// library's name.
+priv fn Linked.import_of(mut l: Linked, id: Identity, short: Map<str, str>) -> u64 {
+    if l.identities.lookup_str(id.key) is .Some(i) { return i }
+    let i = l.names.len()
+    l.names.push(id.spelled(short) ?? "${id.nid}#${id.library.split("\t")[0]}")
+    l.identities.insert(id.key.clone(), i)
+    i
+}
+
+pub fn Identity.spelled(id: Identity, short: Map<str, str>) -> Option<str> {
+    if short.lookup_str("l${id.library}") is .Some(a) { if short.lookup_str("m${id.module}") is .Some(b) { return .Some("${id.nid}#$a#$b") } }
+    .None
+}
+
+// ---- the red zone
+
+priv fn zone_report(on: bool, sites: u64, available: u64, hash: str, overlaps: Vec<str>, bytes: u64, at: u64) -> Vec<(str, Json)> {
+    [
+        ("enabled", .Bool(on)), ("sites", Json.of(sites)), ("available", Json.of(available)), ("sites_sha256", if on { Json.Text(hash.clone()) } else { Json.Null }), ("cpu_overlaps", Json.texts(overlaps)),
+        ("trampoline_bytes", Json.of(bytes)), ("segment", if at > 0 { Json.hex(at) } else { Json.Null }),
+    ]
+}
+
+/// Windows writes an exception's frame right below the stack pointer, over the 128 bytes where the console lets a
+/// function keep its data. A store there that meets a page this port watches would go on with that data lost. The
+/// sites (patches/redzone.json: offset, bytes, the instructions' lengths, negative for a store) jump to a copy that
+/// stores with the stack pointer below them. One whose bytes differ stays as it is.
+priv fn guard_red_zones(mut l: Linked, before: [u8], text: [u8], mut notes: Vec<str>) -> Vec<(str, Json)> fails { Trouble } {
+    let sites = read_json(text)?.list("sites")
+    let targets: Vec<u64> = []
+    for r in l.relocations { targets.push(r.0) }
+    targets.sort()
+    let base = (l.image.len() + 65535) / 65536 * 65536
+    let code: Vec<u8> = []
+    let overlaps: Vec<str> = []
+    let done: u64 = 0
+    // A translated instruction within reach of a site: that one stays. Found before any site is changed.
+    let translated = Map.new<u64, bool>()
+    if before.len() > 0 {
+        for site in sites {
+            let all = site.items()
+            if all.len() != 3 { continue }
+            let start = all[0].number().cast_unsigned()
+            let end = start.saturating_add(all[1].string().len() / 2)
+            let near = std.num.max(start, 14) - 14
+            if end <= before.len() && !std.bytes.eq(l.image[near..end], before[near..end]) { overlaps.push(hex_number(start)); translated.insert(start, true) }
+        }
+    }
+    for site in sites {
+        let all = site.items()
+        if all.len() != 3 { continue }
+        let start = all[0].number()
+        let old = hex(all[1].string())
+        let end = start.cast_unsigned() + old.len()
+        let start = start.cast_unsigned()
+        if end > l.image.len() || old.len() < 5 { continue }
+        if translated.contains(start) { continue }
+        if !std.bytes.eq(l.image[start..end], old.view_of()) { continue }
+        if first_from(targets, std.num.max(start, 7) - 7) is .Some(n) { if n < end { continue } }
+        let here = base + code.len()
+        let from = start
+        for x in all[2].items() {
+            let n = x.number()
+            let next = from + std.num.max(n, 0 - n).cast_unsigned()
+            if next > end { fail Trouble { why: "patches/redzone.json is damaged" } }
+            if n < 0 { code.push_bytes(hex("488d642480").view_of()) }
+            code.push_bytes(l.image[from..next])
+            if n < 0 { code.push_bytes(hex("488da42480000000").view_of()) }
+            from = next
+        }
+        code.push_bytes(jump(base + code.len(), end).view_of())
+        while code.len() % 16 != 0 { code.push(0xcc) }
+        let go = jump(start, here)
+        while go.len() < old.len() { go.push(0xcc) }
+        l.image.copy_from_slice(start, go.view_of(), 0, go.len())
+        done += 1
+    }
+    let used = code.len()
+    if used > 0 {
+        while code.len() % 4096 != 0 { code.push(0xcc) }
+        lengthen(mut l.image, base)
+        l.image.push_bytes(code.view_of())
+        l.segments.push((base, code.len(), 5))
+    }
+    notes.push("Red zone: $done/${sites.len()} guest store sites run red-zone-safe (${overlaps.len()} left to CPU translations; BB_RED_ZONE=0 disables)")
+    zone_report(true, done, sites.len(), sha256(text), overlaps, used, if used > 0 { base } else { 0 })
+}
+
+// ---- the file
+
+/// boot-linked.bin, which the game program loads. `flag`: the C library's _init_env does nothing.
+pub fn Linked.file(l: Linked, eboot: Module, flag: bool) -> Vec<u8> fails { Trouble } {
+    let out = Vec.with_capacity<u8>(l.image.len() + l.relocations.len() * 32 + l.names.len() * 128 + 65536)
+    out.push_bytes(b"BBPROBE5")
+    let tls = eboot.program.part_of(TLS) ?? NO_PART
+    let parameters = eboot.program.part_of(PROCESS_PARAMETERS) ?? no_table("eboot.bin", PROCESS_PARAMETERS)?
+    push_longs(mut out, [l.image.len(), l.entry, l.segments.len(), l.relocations.len(), l.names.len(), if flag { 1 } else { 0 }, parameters.address, tls.address, tls.filesz, tls.memsz, tls.align, l.modules.len()])
+    for m in l.modules { push_longs(mut out, [m.base, m.size, m.start, m.tls.address, m.tls.memsz, m.tls.filesz, m.tls_module]) }
+    push_longs(mut out, [l.bindings.len()])
+    for b in l.bindings { push_longs(mut out, [b.0, b.1, b.2]) }
+    for s in l.segments { push_longs(mut out, [s.0, s.1, s.2]) }
+    l.put_rest(mut out)?
+    out
+}
+
+/// The names, the relocations and the image, as all these files end.
+pub fn Linked.put_rest(l: Linked, mut out: Vec<u8>) fails { Trouble } {
+    for n in l.names {
+        if n.len() >= 128 { fail Trouble { why: "import name too long" } }
+        out.push_str(n)
+        for _ in n.len()..128 { out.push(0) }
+    }
+    for r in l.relocations { push_longs(mut out, [r.0, r.1, r.2.cast_unsigned(), r.3.cast_unsigned()]) }
+    out.push_bytes(l.image.view_of())
+}
+
+pub fn push_longs(mut out: Vec<u8>, all: [u64]) { for n in all { out.push_u64_le(n) } }
