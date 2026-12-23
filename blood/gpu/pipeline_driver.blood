@@ -1,0 +1,216 @@
+/// What the pipeline cache begins with: what the graphics card can do, as the recompiler has to know it, and the driver's own
+/// cache of pipelines. That is one file, `driver.vkcache`, which a thread saves while the game runs, as a game is usually
+/// ended, not shut down. From renderer_vulkan/vk_pipeline_cache.cpp.
+namespace gpu
+
+const PLD: u64 = PLC + 0x180
+/// The thread that saves, how it is told to stop, and the lock of the file.
+const PLD_SAVER: u64 = PLD
+const PLD_STOP: u64 = PLD + 8
+const PLD_STOP_LOCK: u64 = PLD + 16
+const PLD_STOP_SAID: u64 = PLD + 24
+const PLD_LOCK: u64 = PLD + 32
+const PLD_NO_MEMORY: u64 = PLD + 40
+
+@inline priv fn plc_can(at: u64) -> bool needs { std.Unsafe } { guest.r8(plx(PLX_INSTANCE) + at) != 0 }
+
+/// The profile, where C++ has it.
+priv fn profile_make() needs { guest.Sys } {
+    let instance = plx(PLX_INSTANCE)
+    let card = std.ffi.Ptr.from_raw<vk.PhysicalDeviceProperties>(instance + INST_PROPERTIES).read()
+    let floats = std.ffi.Ptr.from_raw<vk.PhysicalDeviceVulkan12Properties>(instance + INST_VK12_PROPS).read()
+    let base = std.ffi.Ptr.from_raw<vk.PhysicalDeviceFeatures>(instance + INST_FEATURES).read()
+    let more = std.ffi.Ptr.from_raw<vk.PhysicalDeviceVulkan12Features>(instance + INST_VK12_FEATURES).read()
+    let vk11 = std.ffi.Ptr.from_raw<vk.PhysicalDeviceVulkan11Properties>(instance + INST_VK11_PROPS).read()
+    let atomics = std.ffi.Ptr.from_raw<vk.PhysicalDeviceShaderAtomicFloat2FeaturesEXT>(instance + INST_SHADER_ATOMIC_FLOAT2_FEATURES).read()
+    let workgroups = std.ffi.Ptr.from_raw<vk.PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>(instance + INST_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES).read()
+    let clock = std.ffi.Ptr.from_raw<vk.PhysicalDeviceShaderClockFeaturesKHR>(instance + INST_SHADER_CLOCK_FEATURES).read()
+    let driver = guest.r32(instance + INST_DRIVER_ID)
+    let nvidia = driver == vk.DRIVER_ID_NVIDIA_PROPRIETARY
+    let kosmic = driver == vk.DRIVER_ID_MESA_KOSMICKRISP
+    let barycentric = plc_can(INST_FRAGMENT_SHADER_BARYCENTRIC)
+    let p = shader.Profile {
+        max_viewport_width: card.limits.max_viewport_dimensions[0]
+        max_viewport_height: card.limits.max_viewport_dimensions[1]
+        max_shared_memory_size: card.limits.max_compute_shared_memory_size
+        supported_spirv: 0x0001_0600
+        subgroup_size: vk11.subgroup_size
+        sparse_page_shift: (plx(PLX_SPARSE_SHIFT) & 0xffff_ffff).to_u32()
+        support_int8: more.shader_int8 != 0
+        support_int16: base.shader_int16 != 0
+        support_int64: base.shader_int64 != 0
+        support_float16: more.shader_float16 != 0
+        support_float64: base.shader_float64 != 0
+        // Not eNone.
+        supports_denorm_behavior_independence: floats.denorm_behavior_independence != 2
+        supports_rounding_mode_independence: floats.rounding_mode_independence != 2
+        support_fp16_denorm_preserve: floats.shader_denorm_preserve_float16 != 0
+        support_fp16_denorm_flush: floats.shader_denorm_flush_to_zero_float16 != 0
+        support_fp16_round_to_zero: floats.shader_rounding_mode_rtz_float16 != 0
+        support_fp32_denorm_preserve: floats.shader_denorm_preserve_float32 != 0
+        support_fp32_denorm_flush: floats.shader_denorm_flush_to_zero_float32 != 0
+        support_fp32_round_to_zero: floats.shader_rounding_mode_rtz_float32 != 0
+        support_fp64_denorm_preserve: floats.shader_denorm_preserve_float64 != 0
+        support_fp64_denorm_flush: floats.shader_denorm_flush_to_zero_float64 != 0
+        support_fp64_round_to_zero: floats.shader_rounding_mode_rtz_float64 != 0
+        support_fp16_signed_zero_inf_nan_preserve: floats.shader_signed_zero_inf_nan_preserve_float16 != 0
+        support_fp32_signed_zero_inf_nan_preserve: floats.shader_signed_zero_inf_nan_preserve_float32 != 0
+        support_fp64_signed_zero_inf_nan_preserve: floats.shader_signed_zero_inf_nan_preserve_float64 != 0
+        supports_image_load_store_lod: plc_can(INST_IMAGE_LOAD_STORE_LOD)
+        supports_native_cube_calc: plc_can(INST_AMD_GCN_SHADER)
+        supports_trinary_minmax: plc_can(INST_AMD_SHADER_TRINARY_MINMAX)
+        supports_buffer_fp32_atomic_min_max: plc_can(INST_SHADER_ATOMIC_FLOAT2) && atomics.shader_buffer_float32_atomic_min_max != 0
+        supports_image_fp32_atomic_min_max: plc_can(INST_SHADER_ATOMIC_FLOAT2) && atomics.shader_image_float32_atomic_min_max != 0
+        supports_buffer_int64_atomics: more.shader_buffer_int64_atomics != 0
+        supports_shared_int64_atomics: more.shader_shared_int64_atomics != 0
+        supports_workgroup_explicit_memory_layout: plc_can(INST_WORKGROUP_MEMORY_EXPLICIT_LAYOUT) && workgroups.workgroup_memory_explicit_layout16_bit_access != 0
+        supports_amd_shader_explicit_vertex_parameter: plc_can(INST_AMD_SHADER_EXPLICIT_VERTEX_PARAMETER)
+        supports_fragment_shader_barycentric: barycentric
+        supports_shader_subgroup_clock: plc_can(INST_SHADER_CLOCK) && clock.shader_subgroup_clock != 0
+        needs_manual_interpolation: barycentric && nvidia
+        // Older cards of NVIDIA (Pascal) have no barycentrics. BB_INTERP_INT_FIX=0 or 1 says it instead.
+        needs_integer_interpolation_fix: if guest.env("BB_INTERP_INT_FIX") is .Some(_) { env_is("BB_INTERP_INT_FIX", '1') } else { !barycentric && nvidia }
+        needs_lds_barriers: nvidia || kosmic
+        needs_buffer_offsets: card.limits.min_storage_buffer_offset_alignment > 4
+        needs_unorm_fixup: kosmic
+        needs_clip_distance_emulation: nvidia
+        supports_shader_stencil_export: plc_can(INST_SHADER_STENCIL_EXPORT)
+        // BB_GCN_FLOAT=0 and BB_NAN_GUARD=0 turn these off, to compare.
+        gcn_float_rules: !env_is("BB_GCN_FLOAT", '0')
+        rt_nan_guard: !env_is("BB_NAN_GUARD", '0')
+    }
+    let words: Vec<u32> = []
+    shader.Profile.write(p, mut words)
+    let next: u64 = 0
+    rec_fields(REC_PROFILE, plx(PLX_PROFILE), mut words, mut next, true)
+}
+
+/// `CreateDriverCache`: from the file if this GPU and driver made it.
+priv fn driver_cache_open() needs { PcacheSys } {
+    let bytes: u64 = 0
+    let data: u64 = 0
+    let kept = guest.r64(CACHE_OPENED) != 0
+    if kept {
+        let file = FilesWin.create_at(guest.r64(CACHE_DRIVER), 0x8000_0000, 1, 0, 3, 0x80, 0)
+        if file != std.u64.MAX {
+            if FilesWin.length(file, mut bytes) == 0 || bytes > 0x4000_0000 { bytes = 0 }
+            data = guest.Kernel.malloc(bytes + 1)
+            if data == 0 || (files_read(file, data, bytes) ?? 0) != bytes { bytes = 0 }
+            let _ = guest.Kernel.close(file)
+        }
+    }
+    let s = vk.Scratch.new(256)
+    // VkPipelineCacheHeaderVersionOne: its size, the version, vendor, device and the driver's UUID.
+    let card = plx(PLX_INSTANCE) + INST_PROPERTIES
+    let usable = bytes > 32 && guest.r32(data + 4) == 1 && guest.r64(data + 8) == guest.r64(card + CARD_VENDOR) && guest.Kernel.compare(data + 16, card + CARD_UUID, 16) == 0
+    if !usable && bytes != 0 {
+        guest.say("Driver pipeline cache: made by another GPU or driver, starting a new one")
+        bytes = 0
+    }
+    let out = s.put(0u64)
+    // VkPipelineCacheCreateInfo: the type, nothing next, no flags, and the bytes there are.
+    let info = s.put([17u64, 0, 0, bytes, data])
+    let result = vk.create_pipeline_cache(plc_device(), info, 0, out)
+    if result != vk.SUCCESS && bytes != 0 {
+        log_warning("Render.Vulkan", "vk_pipeline_cache.cpp:519 CreateDriverCache", "The driver refused the saved pipeline cache (${vk_result_name(result)}): new one")
+        bytes = 0
+        guest.w64(info + 24, 0)
+        result = vk.create_pipeline_cache(plc_device(), info, 0, out)
+    }
+    if result != vk.SUCCESS { assert_failed("vk_pipeline_cache.cpp:526 CreateDriverCache", "Failed to create pipeline cache: ${vk_result_name(result)}") }
+    guest.w64(PLC_DRIVER_CACHE, guest.r64(out))
+    pipeline_done(mut s)
+    guest.Kernel.free(data)
+    if !kept { return }
+    guest.say("Driver pipeline cache: ${if bytes == 0 { "new" } else { "loaded" }} (${bytes >> 10} KiB)")
+    guest.w64(PLD_SAVER, FilesWin.thread(0, 0, PcacheFns.saver_thread(), 0, 0, 0))
+}
+// In `VkPhysicalDeviceProperties`: the vendor's and the device's number, and the driver's UUID.
+const CARD_VENDOR: u64 = 8
+const CARD_UUID: u64 = 276
+
+priv fn driver_cache_close() needs { PcacheSys } {
+    let thread = guest.r64(PLD_SAVER)
+    if thread == 0 { return }
+    guest.Kernel.lock(PLD_STOP_LOCK)
+    guest.w64(PLD_STOP, 1)
+    guest.Kernel.unlock(PLD_STOP_LOCK)
+    guest.Kernel.wake_all(PLD_STOP_SAID)
+    let _ = guest.Kernel.wait(thread, 0xffff_ffff)
+    let _ = guest.Kernel.close(thread)
+    if guest.load32(PLC_CHANGES) != 0 { driver_cache_save() }
+}
+/// Every 20 seconds, when pipelines were made since.
+priv fn driver_cache_saver() needs { PcacheSys } {
+    thread_name("bbport:DriverPipelineCache")
+    let seconds: u32 = 0
+    loop {
+        guest.Kernel.lock(PLD_STOP_LOCK)
+        if guest.r64(PLD_STOP) == 0 { let _ = guest.Kernel.sleep_on(PLD_STOP_SAID, PLD_STOP_LOCK, 1000, 0) }
+        let stop = guest.r64(PLD_STOP) != 0
+        guest.Kernel.unlock(PLD_STOP_LOCK)
+        if stop { return }
+        seconds += 1
+        if seconds >= 20 && guest.load32(PLC_CHANGES) != 0 {
+            seconds = 0
+            driver_cache_save()
+        }
+    }
+}
+
+/// `SaveDriverCache`. What could not be read is tried again at the next turn: memory can be used up while the game runs.
+priv fn driver_cache_save() needs { PcacheSys } {
+    guest.Kernel.lock(PLD_LOCK)
+    let changes = guest.swap32(PLC_CHANGES, 0)
+    let cache = guest.r64(PLC_DRIVER_CACHE)
+    let room = guest.Kernel.malloc(8)
+    let data: u64 = 0
+    let bytes: u64 = 0
+    let result = vk.INCOMPLETE
+    // It can grow between the two calls.
+    while room != 0 && result == vk.INCOMPLETE {
+        guest.Kernel.free(data)
+        data = 0
+        result = vk.get_pipeline_cache_data(plc_device(), cache, room, 0)
+        bytes = guest.r64(room)
+        if result != vk.SUCCESS || bytes == 0 { break }
+        data = guest.Kernel.malloc(bytes)
+        if data == 0 { break }
+        result = vk.get_pipeline_cache_data(plc_device(), cache, room, data)
+        bytes = guest.r64(room)
+    }
+    guest.Kernel.free(room)
+    if room == 0 || result == vk.SUCCESS && bytes != 0 && data == 0 {
+        let _ = guest.add32(PLC_CHANGES, changes)
+        if guest.swap64(PLD_NO_MEMORY, 1) == 0 { guest.say("Driver pipeline cache: not saved, out of memory (tried again later)") }
+    } else if result != vk.SUCCESS || bytes == 0 {
+        log_warning("Render.Vulkan", "vk_pipeline_cache.cpp:560 SaveDriverCache", "Could not read the driver pipeline cache: ${vk_result_name(result)}")
+        let _ = guest.add32(PLC_CHANGES, changes)
+    } else { driver_cache_write(data, bytes) }
+    guest.Kernel.free(data)
+    guest.Kernel.unlock(PLD_LOCK)
+}
+/// Written beside and then moved: a game that ends while writing keeps the file before.
+priv fn driver_cache_write(data: u64, bytes: u64) needs { PcacheSys } {
+    let temp = files_at(guest.r64(CACHE_DRIVER))
+    for c in std.bytes.of_str(".new") { temp.push(c.to_u16()) }
+    let path = files_z(temp)
+    let file = FilesWin.create(path, 0x4000_0000, 3, 0, 2, 0x80, 0)
+    let whole = file != std.u64.MAX && files_write(file, data, bytes)
+    if file != std.u64.MAX { let _ = guest.Kernel.close(file) }
+    if !whole { log_warning("Render.Vulkan", "vk_pipeline_cache.cpp:572 SaveDriverCache", "Could not write ${guest.narrow(temp)}"); return }
+    let at = files_keep(temp)
+    // MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED
+    if FilesWin.move_at(at, guest.r64(CACHE_DRIVER), 3) == 0 {
+        log_warning("Render.Vulkan", "vk_pipeline_cache.cpp:580 SaveDriverCache", "Could not save the driver pipeline cache: ${files_error(guest.Kernel.last_error())}")
+        let _ = FilesWin.delete(path)
+    } else if log_on(LOG_INFO) { log(LOG_INFO, "Render.Vulkan", "vk_pipeline_cache.cpp:585 SaveDriverCache", "Driver pipeline cache saved (${bytes >> 10} KiB)") }
+    guest.Kernel.free(at)
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_pcache_saver_thread")
+pub fn pcache_saver_thread(_arg: u64) -> u32 {
+    provide { std.Unsafe } { provide { vk.Os, FilesWin, PcacheFns, shader.GuestMemory, CacheFns, PipelinesC } { driver_cache_saver() } }
+    0
+}

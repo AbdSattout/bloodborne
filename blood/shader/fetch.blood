@@ -21,8 +21,12 @@ pub struct FetchShader {
     /// The registers added to the vertex and instance number; NIL for none.
     pub vertex_offset: u32 = NIL
     pub instance_offset: u32 = NIL
+    /// Bytes of its code so far.
+    pub size: u32 = 0
     priv loads: [u32; 104] = [0; 104]
 }
+/// One of which nothing was read yet, for `step`.
+pub fn FetchShader.start() -> FetchShader { FetchShader {} }
 priv fn low_8(x: u32) -> u32 { x & 0xff }
 
 /// The attributes of `u`'s fetch shader; none when it has none.
@@ -32,41 +36,48 @@ pub fn FetchShader.read(mut f: FetchShader, u: Unit) needs { GuestMemory } fails
     f.instance_offset = NIL
     if !u.info.has_fetch_shader { return () }
     f.loads = [0; 104]
+    f.size = 0
     let base = u.info.fetch_shader_sgpr_base
     let address = u.user_data[base].to_u64() | u.user_data[base + 1].to_u64() << 32
     loop {
-        let code: [u32; 2] = [u.memory.word(address)?, 0]
+        let at = address + f.size.to_u64()
+        let code: [u32; 2] = [u.memory.word(at)?, 0]
         // The last instruction may be the last word there is.
-        code[1] = try { u.memory.word(address + 4)? } catch { Missing { .. } => 0 }
-        let at: u64 = 0
-        let i = decode(code, mut at)?
-        address += i.length.to_u64()
-        if i.op == gcn.S_SETPC_B64 { return () }
-        if i.class == gcn.class.ScalarMemRd {
-            f.loads[i.dst[0].code] = low_8(i.bits(CTL_SMRD_OFFSET.0, CTL_SMRD_OFFSET.1)) | i.src[0].code * 2 << 8
-            continue
-        }
-        if i.op == gcn.V_ADD_I32 {
-            match i.dst[0].code {
-                0 => { f.vertex_offset = i.src[0].code }
-                3 => { f.instance_offset = i.src[0].code }
-                _ => { fail Missing { what: "fetch shader: an offset to another register" } }
-            }
-        }
-        if i.class == gcn.class.VectorMemBufFmt {
-            let load = f.loads[i.src[2].code * 4]
-            let a = VertexAttribute { semantic: f.attributes.len().to_u32(), dest_vgpr: low_8(i.src[1].code), num_elements: i.bits(CTL_BUF_COUNT.0, CTL_BUF_COUNT.1),
-                sgpr_base: load >> 8, dword_offset: low_8(load), inst_offset: low_8(i.bits(CTL_BUF_OFFSET.0, CTL_BUF_OFFSET.1)), instance_data: low_8(i.src[0].code) }
-            match i.op {
-                gcn.TBUFFER_LOAD_FORMAT_X | gcn.TBUFFER_LOAD_FORMAT_XY | gcn.TBUFFER_LOAD_FORMAT_XYZ | gcn.TBUFFER_LOAD_FORMAT_XYZW => {
-                    a.data_format = i.bits(CTL_MTBUF_DFMT.0, CTL_MTBUF_DFMT.1)
-                    a.num_format = i.bits(CTL_MTBUF_NFMT.0, CTL_MTBUF_NFMT.1)
-                }
-                _ => {}
-            }
-            f.attributes.push(a)
+        code[1] = try { u.memory.word(at + 4)? } catch { Missing { .. } => 0 }
+        if !f.step(code)? { return () }
+    }
+}
+/// The next instruction; false when it is the last.
+pub fn FetchShader.step(mut f: FetchShader, code: [u32; 2]) -> bool fails { Missing } {
+    let at: u64 = 0
+    let i = decode(code, mut at)?
+    f.size += i.length
+    if i.op == gcn.S_SETPC_B64 { return false }
+    if i.class == gcn.class.ScalarMemRd {
+        f.loads[i.dst[0].code] = low_8(i.bits(CTL_SMRD_OFFSET.0, CTL_SMRD_OFFSET.1)) | i.src[0].code * 2 << 8
+        return true
+    }
+    if i.op == gcn.V_ADD_I32 {
+        match i.dst[0].code {
+            0 => { f.vertex_offset = i.src[0].code }
+            3 => { f.instance_offset = i.src[0].code }
+            _ => { fail Missing { what: "fetch shader: an offset to another register" } }
         }
     }
+    if i.class == gcn.class.VectorMemBufFmt {
+        let load = f.loads[i.src[2].code * 4]
+        let a = VertexAttribute { semantic: f.attributes.len().to_u32(), dest_vgpr: low_8(i.src[1].code), num_elements: i.bits(CTL_BUF_COUNT.0, CTL_BUF_COUNT.1),
+            sgpr_base: load >> 8, dword_offset: low_8(load), inst_offset: low_8(i.bits(CTL_BUF_OFFSET.0, CTL_BUF_OFFSET.1)), instance_data: low_8(i.src[0].code) }
+        match i.op {
+            gcn.TBUFFER_LOAD_FORMAT_X | gcn.TBUFFER_LOAD_FORMAT_XY | gcn.TBUFFER_LOAD_FORMAT_XYZ | gcn.TBUFFER_LOAD_FORMAT_XYZW => {
+                a.data_format = i.bits(CTL_MTBUF_DFMT.0, CTL_MTBUF_DFMT.1)
+                a.num_format = i.bits(CTL_MTBUF_NFMT.0, CTL_MTBUF_NFMT.1)
+            }
+            _ => {}
+        }
+        f.attributes.push(a)
+    }
+    true
 }
 /// The words `offset` words into the table whose address is in user data `base`; 104 for the user data itself.
 /// A null table reads as zeros.

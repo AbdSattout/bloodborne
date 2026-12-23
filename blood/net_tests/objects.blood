@@ -1,0 +1,802 @@
+/// Sockets, epolls and lookups against the original's: the same script runs on Blood's and then on the original's, all of
+/// it on 127.0.0.1, and what each says about its results is compared.
+namespace net_tests
+
+@target(os: "windows")
+pub shareable extern service ObjectsTest {
+    @c_symbol("bb_net_test_objects") fn later() -> std.ffi.CFn<u64>;
+}
+
+/// The transport between players on 127.0.0.1: its UDP port. `BB_P2P_ADDRESS` says so, or it would be open to everybody.
+priv fn players_here(start: bool) -> u32 needs { Os, std.Unsafe } {
+    if (guest.env("BB_P2P_ADDRESS") ?? "") != "127.0.0.1" { guest.halt("the transport would listen to other PCs") }
+    let l = log_catch()
+    // The usual port is the game's setting too, so the transport gets another one.
+    let s = net.Sock.socket(net.AF_INET, net.SOCK_DGRAM, 0)
+    let a = net.address([127, 0, 0, 1], 3658)
+    if start { let _ = net.Sock.bind(s, a[0..16], 16) }
+    if !start { net.p2p_stop() } else if !net.p2p_ensure() { guest.halt("no transport between players") }
+    let _ = net.Sock.close(s)
+    let _ = log_caught(l)
+    net.p2p_port().to_u32()
+}
+
+/// What can be done: ref/objects.cpp has the same numbers.
+@derive(Copy, Eq)
+priv enum Do {
+    New, Bind, Listen, Connect, Accept, Send, Recv, Shutdown, Name, SetOption, Option, Info, Set, Time, Abort, Close, Readable
+    EpollNew, EpollControl, EpollWait, EpollAbort, EpollEnd, ExternalNew, ExternalDone, ExternalEnd, Kind, All
+    PeerNew, PeerBind, PeerConnect, PeerAccept, PeerSend, PeerRecv, PeerPorts, PeerName, Protect, Protection, Local
+}
+priv fn objects_number(d: Do) -> u64 {
+    match d {
+        .New => 0, .Bind => 1, .Listen => 2, .Connect => 3, .Accept => 4, .Send => 5, .Recv => 6, .Shutdown => 7, .Name => 8, .SetOption => 9
+        .Option => 10, .Info => 11, .Set => 12, .Time => 13, .Abort => 14, .Close => 15, .Readable => 16, .EpollNew => 17, .EpollControl => 18
+        .EpollWait => 19, .EpollAbort => 20, .EpollEnd => 21, .ExternalNew => 22, .ExternalDone => 23, .ExternalEnd => 24, .Kind => 25, .All => 26
+        .PeerNew => 27, .PeerBind => 28, .PeerConnect => 29, .PeerAccept => 30, .PeerSend => 31, .PeerRecv => 32, .PeerPorts => 33, .PeerName => 34
+        .Protect => 35, .Protection => 36, .Local => 37
+    }
+}
+
+/// One of the two sides. `door` is the original's, or 0 for Blood. `room` is memory for addresses, results and bytes.
+priv struct Play { door: u64, room: u64, said: Vec<str> }
+const P_ARGS: u64 = 0
+const P_TO: u64 = 64
+const P_FROM: u64 = 256
+const P_OUT: u64 = 512
+const P_READY: u64 = 1024
+const P_BYTES: u64 = 0x1_0000
+/// A job for another thread: door, what, pause in ms, arguments, result.
+const P_JOB: u64 = 0x8000
+const MANY: u64 = 0x40_0000
+
+/// `a` are the arguments, a[7] is a second result.
+priv fn bit(b: bool) -> u64 { if b { 1 } else { 0 } }
+priv fn objects_do(door: u64, what: u64, a: u64) -> i64 needs { Os, std.Unsafe } {
+    if door != 0 { return Ref.call(door, what, a, 0, 0, 0).to_i64() }
+    let id = guest.ri32(a)
+    let one = guest.ri32(a + 8)
+    let two = guest.ri32(a + 16)
+    let three = guest.r32(a + 24)
+    match what {
+        0 => net.socket_new(net.HostKind { family: id, kind: one, protocol: two }),
+        1 => net.socket_bind(id, guest.r64(a + 8), two),
+        2 => net.socket_listen(id, one),
+        3 => net.socket_connect(id, guest.r64(a + 8), two, 0),
+        4 => { let r = net.socket_accept(id, guest.r64(a + 8)); guest.w64(a + 56, if r.id > 0 { r.length.to_u64() } else { 0 }); r.id },
+        5 => net.socket_send(id, guest.r64(a + 8), guest.r64(a + 16), three, guest.r64(a + 32) != 0, net.To { at: guest.r64(a + 40), length: guest.ri32(a + 48) }),
+        6 => { let r = net.socket_recv(id, guest.r64(a + 8), guest.r64(a + 16), three, guest.r64(a + 32) != 0, guest.r64(a + 40)); guest.w64(a + 56, r.length.to_u64()); r.n },
+        7 => net.socket_shutdown(id, one),
+        8 => net.socket_name(id, one != 0, guest.r64(a + 16)),
+        9 => net.socket_set_option(id, one, two, guest.r64(a + 24), guest.ri32(a + 32)),
+        10 => { let n = guest.ri32(a + 32); let r = net.socket_option(id, one, two, guest.r64(a + 24), mut n); guest.w64(a + 56, n.to_u64()); r },
+        11 => {
+            let i = net.socket_info(id)
+            if i.errno != 0 { return -(i.errno.to_i64()) }
+            let all = [i.kind.to_u64(), bit(i.p2p), bit(i.nonblocking), bit(i.reuse_addr), bit(i.connected), bit(i.listening), i.recv_time.to_u64()
+                i.send_time.to_u64(), i.connect_time.to_u64(), i.accept_time.to_u64(), i.pending.to_u64()]
+            for k in 0..all.len() { guest.w64(guest.r64(a + 8) + k * 8, all[k]) }
+            0
+        },
+        12 => net.socket_set(id, if one == 0 { net.Setting.NonBlocking } else if one == 1 { net.Setting.ReuseAddr } else { net.Setting.ReusePort }, two),
+        13 => net.socket_set_time(id, if one == 0 { net.Timeout.Recv } else if one == 1 { net.Timeout.Send } else if one == 2 { net.Timeout.Connect } else { net.Timeout.Accept }, guest.r64(a + 16).to_i64()),
+        14 => net.socket_abort(id, one.to_u32()),
+        15 => net.socket_close(id),
+        16 => net.socket_readable(id),
+        17 => net.epoll_new(),
+        18 => net.epoll_control(id, if one == 0 { net.EpollOp.Add } else if one == 1 { net.EpollOp.Modify } else { net.EpollOp.Delete }, two, three, guest.r64(a + 32)),
+        19 => {
+            let r = net.epoll_wait(id, guest.r64(a + 16), guest.r64(a + 24).to_i64())
+            if r > 0 { let _ = guest.Kernel.copy(guest.r64(a + 8), net.object_thread() + net.OT_READY, r.to_u64() * 16) }
+            r
+        },
+        20 => net.epoll_abort(id, one.to_u32()),
+        21 => net.epoll_end(id),
+        22 => net.external_new(),
+        23 => net.external_done(id, one != 0),
+        24 => net.external_end(id),
+        25 => net.object_kind(id).to_i64(),
+        26 => { let all: i64 = 0; for s in net.object_sockets() { all = (all * 7 + s.to_i64()) % 1_000_003 }; all },
+        27 => net.socket_new(net.HostKind { family: 2, kind: if id != 0 { 1 } else { 2 }, p2p: true }),
+        28 => net.socket_bind_peer(id, (one & 0xffff).to_u16()),
+        29 => net.socket_connect(id, guest.r64(a + 8), 16, (two & 0xffff).to_u16()),
+        30 => { let r = net.socket_accept(id, guest.r64(a + 8)); guest.w64(a + 56, r.port.to_u64()); r.id },
+        31 => net.socket_send(id, guest.r64(a + 8), guest.r64(a + 16), 0, guest.r64(a + 24) != 0, net.To { at: guest.r64(a + 32), length: 16, port: (guest.r64(a + 40) & 0xffff).to_u16(), how: guest.r32(a + 48) }),
+        32 => { let r = net.socket_recv(id, guest.r64(a + 8), guest.r64(a + 16), three, guest.r64(a + 32) != 0, guest.r64(a + 40)); guest.w64(a + 56, r.port.to_u64()); r.n },
+        33 => net.socket_peer_ports(id),
+        34 => net.socket_peer_name(id, guest.r64(a + 8)),
+        35 => net.socket_protect(id, one.to_u32()),
+        36 => net.socket_protection(id),
+        _ => players_here(id != 0).to_i64(),
+    }
+}
+
+@target(os: "windows")
+@c_fn("bb_net_test_objects")
+pub fn objects_later(job: u64) -> u32 {
+    provide { std.Unsafe } { provide { Os } {
+        guest.Kernel.sleep(guest.r32(job + 16))
+        guest.w64(job + 88, objects_do(guest.r64(job), guest.r64(job + 8), job + 24).to_u64())
+        0
+    } }
+}
+
+/// With BB_TEST_SAY at once too, to see where it hangs.
+priv fn Play.say(mut p: Play, line: str) needs { Os, std.Unsafe } {
+    if guest.env("BB_TEST_SAY") is .Some(_) { guest.say("  ${if p.door == 0 { "Blood" } else { "C++" }} $line") }
+    p.said.push(line.clone())
+}
+/// The result, without a word.
+priv fn Play.quiet(p: Play, what: Do, args: [i64]) -> i64 needs { Os, std.Unsafe } {
+    for i in 0..8 { guest.w64(p.room + i * 8, if i < args.len() { args[i].to_u64() } else { 0 }) }
+    objects_do(p.door, objects_number(what), p.room)
+}
+priv fn Play.go(mut p: Play, note: str, what: Do, args: [i64]) -> i64 needs { Os, std.Unsafe } {
+    let r = p.quiet(what, args)
+    p.say("$note: $r")
+    r
+}
+/// On another thread after a pause.
+priv fn Play.later(p: Play, slot: u64, ms: u32, what: Do, args: [i64]) -> u64 needs { Os, std.Unsafe } {
+    let job = p.room + P_JOB + slot * 128
+    guest.w64(job, p.door)
+    guest.w64(job + 8, objects_number(what))
+    guest.w64(job + 16, ms.to_u64())
+    for i in 0..8 { guest.w64(job + 24 + i * 8, if i < args.len() { args[i].to_u64() } else { 0 }) }
+    Ref.thread(0, 0, ObjectsTest.later(), job, 0, 0)
+}
+priv fn Play.after(mut p: Play, note: str, slot: u64, thread: u64) -> i64 needs { Os, std.Unsafe } {
+    if guest.Kernel.wait(thread, 20_000) != 0 { guest.halt("$note: a thread of the test hangs, door ${p.door}") }
+    let _ = guest.Kernel.close(thread)
+    let r = guest.r64(p.room + P_JOB + slot * 128 + 88).to_i64()
+    p.say("$note, on its thread: $r")
+    r
+}
+
+/// Windows' address at `P_TO + slot * 32`.
+priv fn Play.address(p: Play, slot: u64, ip: u32, port: i64) -> i64 needs { Os, std.Unsafe } {
+    let at = p.room + P_TO + slot * 32
+    let _ = guest.Kernel.fill(at, 0, 32)
+    guest.w16(at, 2)
+    guest.w16(at + 2, net.swap16((port & 0xffff).to_u16()))
+    guest.w32(at + 4, net.swap32(ip))
+    at.to_i64()
+}
+priv fn port_at(at: u64) -> i64 needs { std.Unsafe } { net.swap16(guest.r16(at + 2)).to_i64() }
+priv fn Play.port(p: Play, id: i64) -> i64 needs { Os, std.Unsafe } {
+    let _ = p.quiet(.Name, [id, 0, (p.room + P_OUT).to_i64()])
+    port_at(p.room + P_OUT)
+}
+/// A family, address, and whether the port is the one of `id`.
+priv fn Play.says(mut p: Play, note: str, at: u64, id: i64) needs { Os, std.Unsafe } {
+    let port = port_at(at)
+    p.say("$note: family ${guest.r16(at)}, ${guest.r32(at + 4)}, port right ${port == p.port(id)}")
+}
+priv fn Play.info(mut p: Play, note: str, id: i64) needs { Os, std.Unsafe } {
+    let out = p.room + P_OUT
+    let _ = guest.Kernel.fill(out, 0, 128)
+    let r = p.quiet(.Info, [id, out.to_i64()])
+    let s = "$note: $r"
+    for i in 0u64..11 { s.push(" ${guest.r64(out + i * 8).to_i64()}") }
+    p.say(s)
+}
+/// What an epoll finds, the lowest id first.
+priv fn Play.wait(mut p: Play, note: str, ep: i64, room: i64, us: i64) -> i64 needs { Os, std.Unsafe } {
+    let r = p.quiet(.EpollWait, [ep, (p.room + P_READY).to_i64(), room, us])
+    // The original's Windows needs a moment to see all that is there.
+    if us == 0 && r >= 0 && room > 0 {
+        for _ in 0..5 {
+            guest.Kernel.sleep(1)
+            r = p.quiet(.EpollWait, [ep, (p.room + P_READY).to_i64(), room, us])
+        }
+    }
+    let s = "$note: $r"
+    for id in 0u32..140 {
+        for i in 0..(if r > 0 { r.to_u64() } else { 0 }) {
+            let at = p.room + P_READY + i * 16
+            if guest.r32(at + 4) == id { s.push(", $id: ${guest.r32(at)} ${guest.r64(at + 8)}") }
+        }
+    }
+    p.say(s)
+    r
+}
+priv fn Play.close(p: Play, ids: [i64]) needs { Os, std.Unsafe } { for id in ids { let _ = p.quiet(.Close, [id]) } }
+
+const HOME: u32 = 0x7f00_0001
+priv fn Play.bound(p: Play, kind: i64) -> i64 needs { Os, std.Unsafe } {
+    let s = p.quiet(.New, [2, kind, 0])
+    if p.quiet(.Bind, [s, p.address(5, HOME, 0), 16]) != 0 { guest.halt("no port on 127.0.0.1") }
+    s
+}
+/// A server, a client and the server's side of it.
+priv fn Play.joined(p: Play) -> (i64, i64, i64) needs { Os, std.Unsafe } {
+    let l = p.bound(1)
+    let _ = p.quiet(.Listen, [l, 5])
+    let c = p.quiet(.New, [2, 1, 6])
+    if p.quiet(.Connect, [c, p.address(5, HOME, p.port(l)), 16]) != 0 { guest.halt("no connection on 127.0.0.1") }
+    (l, c, p.quiet(.Accept, [l, (p.room + P_FROM).to_i64()]))
+}
+
+priv fn objects_errors(mut p: Play) needs { Os, std.Unsafe } {
+    let out = (p.room + P_OUT).to_i64()
+    let ep = p.go("the first id", .EpollNew, [])
+    let x = p.go("a lookup", .ExternalNew, [])
+    for id in [0i64, -1, 1, 2, 3, 77, 4096, 100_000, -2_000_000_000] {
+        let note = "id $id"
+        for d in [Do.Bind, .Listen, .Connect, .Accept, .Send, .Recv, .Shutdown, .Name, .SetOption, .Option, .Info, .Set, .Time, .Abort, .Close, .Readable
+            .PeerBind, .PeerConnect, .PeerAccept, .PeerSend, .PeerRecv, .PeerPorts, .PeerName, .Protect, .Protection, .Kind] {
+            let to = p.address(0, HOME, 9)
+            let args = [id, to, 16, 0, 1, 0, 0]
+            if d == .Accept || d == .Name || d == .Info || d == .PeerAccept || d == .PeerName { args[1] = out }
+            if d == .PeerSend { args[4] = 0 }
+            if d == .Name { args[1] = 0; args[2] = out }
+            if d == .Set || d == .Time || d == .Abort || d == .Listen || d == .Shutdown || d == .Protect || d == .PeerBind { args[1] = 1 }
+            if d == .SetOption || d == .Option { args[1] = 0xffff; args[2] = 4; args[3] = out; args[4] = 4 }
+            let _ = p.go("$note, ${objects_number(d)}", d, args)
+        }
+        for op in 0i64..3 { let _ = p.go("$note in an epoll, $op", .EpollControl, [ep, op, id, 1, 5]) }
+        if id != ep { let _ = p.go("$note as the epoll", .EpollControl, [id, 0, x, 1, 5]); let _ = p.wait("$note to wait on", id, 4, 0) }
+        if id != ep && id != x { let _ = p.go("$note ends", .EpollEnd, [id]); let _ = p.go("$note is no lookup", .ExternalEnd, [id]) }
+    }
+    let _ = p.wait("no room", ep, 0, 0)
+    for family in [1i64, 2, 23, 5, -1] {
+        for kind in [0i64, 1, 2, 4, 5, 9] {
+            for protocol in [0i64, 6, 17, 1, 200] {
+                let s = p.go("new $family, $kind, $protocol", .New, [family, kind, protocol])
+                if s > 0 { p.info("told", s); let _ = p.go("and closed", .Close, [s]) }
+            }
+        }
+    }
+    let s = p.go("another", .New, [2, 1, 0])
+    let _ = p.go("the epoll goes", .EpollEnd, [ep])
+    let _ = p.go("again", .EpollEnd, [ep])
+    let u = p.go("its id is free", .New, [2, 2, 0])
+    let _ = p.go("the lookup goes", .ExternalEnd, [x])
+    p.close([s, u])
+    let first: i64 = 0
+    for i in 0..130 { let r = p.quiet(.New, [2, 2, 0]); if i == 0 { first = r }; if i > 125 { p.say("socket $i: $r") } }
+    let _ = p.go("no more lookups", .ExternalNew, [])
+    let e2 = p.go("but epolls", .EpollNew, [])
+    let _ = p.go("all", .All, [])
+    for i in 0i64..128 { let _ = p.quiet(.Close, [first + i]) }
+    let _ = p.go("none", .All, [])
+    let _ = p.quiet(.EpollEnd, [e2])
+}
+
+priv fn objects_datagrams(mut p: Play) needs { Os, std.Unsafe } {
+    let text = (p.room + P_BYTES).to_i64()
+    let into = text + 0x10_0000
+    let from = p.room + P_FROM
+    for i in 0..4000 { guest.w8(text.to_u64() + i, (i & 255).to_u8()) }
+    let a = p.bound(2)
+    let b = p.bound(2)
+    let c = p.quiet(.New, [2, 2, 17])
+    p.says("its own", p.room + P_OUT, a)
+    let to_b = p.address(0, HOME, p.port(b))
+    let _ = p.go("to nobody", .Send, [c, text, 5, 0, 0, 0, 0])
+    let _ = p.go("to all without the right", .Send, [c, text, 5, 0, 0, p.address(1, 0xffff_ffff, 9), 16])
+    for n in [5i64, 0, 1200, 3000] {
+        let _ = p.go("$n bytes", .Send, [a, text, n, 0, 0, to_b, 16])
+        guest.Kernel.sleep(2)
+        let _ = p.go("waiting", .Readable, [b])
+        let _ = p.go("looked at", .Recv, [b, into, 2000, 2, 0, from.to_i64()])
+        p.says("of", from, a)
+        let _ = guest.Kernel.fill(into.to_u64(), 0, 4000)
+        let _ = guest.Kernel.fill(from, 0, 32)
+        let _ = p.go("received", .Recv, [b, into, 2000, 0, 0, from.to_i64()])
+        p.say("address ${guest.r64(p.room + 56)}, last byte ${guest.r8(into.to_u64() + 1999)}")
+        p.says("of", from, a)
+        let _ = p.go("nothing left", .Recv, [b, into, 2000, 0, 1, 0])
+    }
+    let _ = p.go("too long", .Send, [a, text, 70_000, 0, 0, to_b, 16])
+    // A player who is not there.
+    let gone = p.quiet(.New, [2, 2, 0])
+    let _ = p.quiet(.Bind, [gone, p.address(1, HOME, 0), 16])
+    let nobody = p.address(2, HOME, p.port(gone))
+    p.close([gone])
+    let _ = p.go("to one who is gone", .Send, [a, text, 5, 0, 0, nobody, 16])
+    guest.Kernel.sleep(5)
+    let _ = p.go("no error of it", .Recv, [a, into, 100, 0, 1, 0])
+    p.info("nor here", a)
+    let _ = p.go("connected", .Connect, [a, to_b, 16])
+    let _ = p.go("without an address", .Send, [a, text, 7, 0, 0, 0, 0])
+    let _ = p.go("the other's name", .Name, [a, 1, (p.room + P_OUT).to_i64()])
+    let _ = p.go("nobody's name", .Name, [b, 1, (p.room + P_OUT).to_i64()])
+    let _ = p.go("all of it", .Recv, [b, into, 100, 8, 0, 0])
+    p.info("connected", a)
+    let _ = p.go("a second time here", .Bind, [b, p.address(1, HOME, 0), 16])
+    let _ = p.go("the same port", .Bind, [c, to_b, 16])
+    let _ = p.go("shared", .Set, [c, 1, 1])
+    let _ = p.go("the same port again", .Bind, [c, to_b, 16])
+    let _ = p.go("no server", .Listen, [a, 3])
+    let _ = p.go("no answers", .Accept, [a, (p.room + P_OUT).to_i64()])
+    let _ = p.go("ended", .Shutdown, [a, 1])
+    let _ = p.go("after the end", .Send, [a, text, 7, 0, 0, 0, 0])
+    let _ = p.go("ended in no way", .Shutdown, [a, 7])
+    // Time.
+    let _ = p.go("patience", .Time, [b, 0, 60_000])
+    let start = net.host_clock()
+    let _ = p.go("too late", .Recv, [b, into, 100, 0, 0, 0])
+    let ms = (net.host_clock() - start) / 1000
+    p.say("after 60 ms ${ms >= 60 && ms < 1500}")
+    p.close([a, b, c])
+}
+
+priv fn objects_streams(mut p: Play) needs { Os, std.Unsafe } {
+    let text = (p.room + P_BYTES).to_i64()
+    let into = text + 0x10_0000
+    let from = p.room + P_FROM
+    let l = p.bound(1)
+    let _ = p.go("accept before listen", .Accept, [l, from.to_i64()])
+    let _ = p.go("listen", .Listen, [l, 5])
+    let _ = p.go("a server connects", .Connect, [l, p.address(0, HOME, 9), 16])
+    p.info("server", l)
+    for i in 0i64..4 { let _ = p.go("time $i", .Time, [l, i, if i == 2 { -5 } else { 40_000 + i }]) }
+    let _ = p.go("nobody in time", .Accept, [l, from.to_i64()])
+    let c = p.quiet(.New, [2, 1, 0])
+    let _ = p.go("not connected", .Recv, [c, into, 5, 0, 0, 0])
+    let _ = p.go("not connected either", .Send, [c, text, 5, 0, 0, 0, 0])
+    let _ = p.go("connect", .Connect, [c, p.address(0, HOME, p.port(l)), 16])
+    let _ = p.go("twice", .Connect, [c, p.address(0, HOME, p.port(l)), 16])
+    let _ = p.go("reuse", .Set, [l, 1, 1])
+    let s = p.go("accept", .Accept, [l, from.to_i64()])
+    p.say("address ${guest.r64(p.room + 56)}")
+    p.says("of", from, c)
+    p.info("inherited", s)
+    for i in 0i64..4 { let _ = p.quiet(.Time, [s, i, 0]) }
+    let _ = p.go("hello", .Send, [c, text, 5, 0, 0, 0, 0])
+    let _ = p.go("hello there", .Recv, [s, into, 100, 0, 0, from.to_i64()])
+    p.say("address ${guest.r64(p.room + 56)}")
+    // All of it, in parts.
+    let _ = p.quiet(.Send, [c, text, 5, 0, 0, 0, 0])
+    let t = p.later(0, 40, .Send, [c, text, 7, 0, 0, 0, 0])
+    let _ = p.go("twelve", .Recv, [s, into, 12, 8, 0, 0])
+    let _ = p.after("the seven", 0, t)
+    let _ = p.quiet(.Send, [c, text, 5, 0, 0, 0, 0])
+    let _ = p.quiet(.Time, [s, 0, 50_000])
+    let _ = p.go("twelve in time", .Recv, [s, into, 12, 8, 0, 0])
+    let _ = p.go("nothing in time", .Recv, [s, into, 12, 8, 0, 0])
+    let _ = p.go("nothing of nothing", .Recv, [s, into, 0, 8, 0, 0])
+    let _ = p.quiet(.Time, [s, 0, 0])
+    // More than fits.
+    for i in 0..MANY / 8 { guest.w64(text.to_u64() + i * 8, i * 0x9e37_79b9) }
+    let t2 = p.later(0, 0, .Send, [c, text, 3_000_000, 0, 0, 0, 0])
+    let far = text + MANY.to_i64()
+    let _ = p.go("three million", .Recv, [s, far, 3_000_000, 8, 0, 0])
+    let _ = p.after("all sent", 0, t2)
+    p.say("the same ${guest.Kernel.compare(text.to_u64(), far.to_u64(), 3_000_000)}")
+    // Nobody reads: a send ends in time, with what it could.
+    let _ = p.quiet(.Time, [c, 1, 50_000])
+    let some = p.quiet(.Send, [c, text, 4_000_000, 0, 0, 0, 0])
+    p.say("some of it ${some > 0 && some < 4_000_000}")
+    // Windows may find some more room while it waits.
+    let more: i64 = 0
+    while some > 0 && more < 1_000_000 { let n = p.quiet(.Send, [c, text, 10_000, 0, 0, 0, 0]); if n <= 0 { break }; more += n }
+    let _ = p.go("no more of it", .Send, [c, text, 10, 0, 0, 0, 0])
+    let _ = p.go("nor so", .Send, [c, text, 10, 0, 1, 0, 0])
+    let left = some + more
+    while left > 0 { let n = p.quiet(.Recv, [s, far, 1_000_000, 0, 0, 0]); if n <= 0 { break }; left -= n }
+    p.say("then $left")
+    let _ = p.go("end of sending", .Shutdown, [c, 1])
+    let _ = p.go("its end", .Recv, [s, into, 5, 0, 0, 0])
+    let _ = p.go("all of the end", .Recv, [s, into, 5, 8, 0, 0])
+    let _ = p.go("after the end", .Send, [c, text, 5, 0, 0, 0, 0])
+    p.info("ended", c)
+    let _ = p.go("closed", .Close, [s])
+    guest.Kernel.sleep(5)
+    let _ = p.go("the other closed", .Recv, [c, into, 5, 0, 0, 0])
+    p.close([c])
+    // Nobody there.
+    let port = p.port(l)
+    p.close([l])
+    let c2 = p.quiet(.New, [2, 1, 0])
+    let _ = p.go("nobody listens", .Connect, [c2, p.address(0, HOME, port), 16])
+    p.info("so it says", c2)
+    let _ = p.quiet(.Time, [c2, 2, 30_000])
+    let _ = p.go("not in this time", .Connect, [c2, p.address(0, HOME, port), 16])
+    let _ = p.quiet(.Abort, [c2, 2])
+    let _ = p.go("aborted before", .Connect, [c2, p.address(0, HOME, port), 16])
+    p.close([c2])
+    // Closing with patience, and without.
+    for blocking in [0i64, 1] {
+        let (l2, a, b) = p.joined()
+        guest.w32(p.room + P_OUT, 0x2_0001)
+        let _ = p.go("linger", .SetOption, [a, 0xffff, 0x80, (p.room + P_OUT).to_i64(), 4])
+        let _ = p.go("mode", .Set, [a, 0, 1 - blocking])
+        let _ = p.go("last words", .Send, [a, text, 1000, 0, 0, 0, 0])
+        let _ = p.go("close", .Close, [a])
+        let _ = p.go("last words arrive", .Recv, [b, into, 1000, 8, 0, 0])
+        let _ = p.go("and the end", .Recv, [b, into, 1000, 0, 0, 0])
+        p.close([b, l2])
+    }
+    // Options.
+    let o = p.quiet(.New, [2, 1, 0])
+    let out = p.room + P_OUT
+    for level in [0xffffi64, 0, 6] {
+        for name in [1i64, 2, 3, 4, 8, 10, 0x20, 0x80, 0x1001, 0x1002, 0x1005, 0x1006, 0x1008, 77] {
+            guest.w64(out, 9)
+            let _ = p.go("option $level, $name", .Option, [o, level, name, out.to_i64(), 8])
+            p.say("is ${guest.r64(p.room + 56)} long, ${guest.r32(out)}")
+            guest.w64(out, 3)
+            let _ = p.go("set $level, $name", .SetOption, [o, level, name, out.to_i64(), 4])
+            let _ = p.go("short $level, $name", .SetOption, [o, level, name, out.to_i64(), 1])
+        }
+    }
+    p.close([o])
+}
+
+priv fn objects_aborts(mut p: Play) needs { Os, std.Unsafe } {
+    let text = (p.room + P_BYTES).to_i64()
+    let into = text + 0x10_0000
+    let (l, c, s) = p.joined()
+    let u = p.bound(2)
+    let _ = p.go("nothing to end", .Abort, [c, 0])
+    for flags in 0i64..8 {
+        let note = "flags $flags"
+        for id in [c, u] {
+            let t = p.later(0, 40, .Abort, [id, flags])
+            let _ = p.go("$note, receive", .Recv, [id, into, 10, 0, 0, 0])
+            let _ = p.after(note, 0, t)
+            // What was kept.
+            let _ = p.go("$note, then without waiting", .Recv, [id, into, 10, 0, 1, 0])
+            let _ = p.go("$note, then send", .Send, [id, text, 1, 0, 1, if id == u { p.address(3, HOME, p.port(u)) } else { 0 }, 16])
+            let _ = p.go("$note, then send again", .Send, [id, text, 1, 0, 0, if id == u { p.address(3, HOME, p.port(u)) } else { 0 }, 16])
+            guest.Kernel.sleep(2)
+            let _ = p.go("$note, all away", .Recv, [if id == u { u } else { s }, into, 100, 0, 1, 0])
+            let _ = p.quiet(.Recv, [u, into, 100, 0, 1, 0])
+            let _ = p.go("$note when nobody waits", .Abort, [id, flags])
+            let _ = p.go("$note, keeps", .Send, [id, text, 1, 0, 1, if id == u { p.address(3, HOME, p.port(u)) } else { 0 }, 16])
+            let _ = p.quiet(.Recv, [u, into, 100, 0, 1, 0])
+            let _ = p.quiet(.Recv, [u, into, 100, 0, 1, 0])
+            let _ = p.quiet(.Recv, [c, into, 100, 0, 1, 0])
+        }
+        let t = p.later(0, 40, .Abort, [l, flags])
+        let _ = p.go("$note, accept", .Accept, [l, (p.room + P_FROM).to_i64()])
+        let _ = p.after(note, 0, t)
+    }
+    // A send that is stuck half way.
+    for flags in [0i64, 2, 4, 6] {
+        let t = p.later(0, 100, .Abort, [c, flags])
+        let some = p.quiet(.Send, [c, text, 4_000_000, 0, 0, 0, 0])
+        p.say("stuck, $flags: ${some > 0 && some < 4_000_000}")
+        let _ = p.after("stuck", 0, t)
+        let _ = p.go("stuck once more", .Send, [c, text, 1, 0, 1, 0, 0])
+        let _ = p.go("stuck twice more", .Send, [c, text, 1, 0, 1, 0, 0])
+        while p.quiet(.Recv, [s, into, 1_000_000, 0, 1, 0]) > 0 { guest.Kernel.sleep(1) }
+    }
+    // Closed under a call; and two that wait.
+    let t = p.later(0, 40, .Close, [u])
+    let _ = p.go("closed while receiving", .Recv, [u, into, 10, 0, 0, 0])
+    let _ = p.after("close", 0, t)
+    let one = p.later(1, 0, .Recv, [c, into, 10, 0, 0, 0])
+    let two = p.later(2, 0, .Recv, [c, into, 10, 0, 0, 0])
+    guest.Kernel.sleep(200)
+    let _ = p.go("both", .Abort, [c, 0])
+    let _ = p.after("one", 1, one)
+    let _ = p.after("two", 2, two)
+    let t = p.later(0, 40, .Close, [l])
+    let _ = p.go("closed while accepting", .Accept, [l, (p.room + P_FROM).to_i64()])
+    let _ = p.after("close", 0, t)
+    p.close([c, s])
+}
+
+priv fn objects_epolls(mut p: Play) needs { Os, std.Unsafe } {
+    let text = (p.room + P_BYTES).to_i64()
+    let into = text + 0x10_0000
+    let ep = p.quiet(.EpollNew, [])
+    let (l, c, s) = p.joined()
+    let u = p.bound(2)
+    let fresh = p.quiet(.New, [2, 1, 0])
+    let to_u = p.address(4, HOME, p.port(u))
+    let start = net.host_clock()
+    let _ = p.wait("nothing registered", ep, 10, 60_000)
+    let ms = (net.host_clock() - start) / 1000
+    p.say("after 60 ms ${ms >= 60 && ms < 1500}")
+    let all = [l, c, s, u, fresh]
+    for events in [1i64, 2, 3, 0, 4, 8] {
+        for i in 0..all.len() { let _ = p.go("add ${all[i]}", .EpollControl, [ep, 0, all[i], events, 100 + i.to_i64()]) }
+        let _ = p.go("twice", .EpollControl, [ep, 0, c, events, 1])
+        if events == 0 || events >= 4 { let _ = p.wait("events $events", ep, 10, 30_000) } else { let _ = p.wait("events $events", ep, 10, 0) }
+        let _ = p.quiet(.Send, [c, text, 5, 0, 0, 0, 0])
+        let _ = p.quiet(.Send, [u, text, 5, 0, 0, to_u, 16])
+        guest.Kernel.sleep(5)
+        let _ = p.wait("events $events, with bytes", ep, 10, 20_000)
+        let _ = p.wait("still there", ep, 10, 20_000)
+        let _ = p.quiet(.Recv, [s, into, 50, 0, 1, 0])
+        let _ = p.quiet(.Recv, [u, into, 50, 0, 1, 0])
+        for i in 0..all.len() { let _ = p.go("remove ${all[i]}", .EpollControl, [ep, 2, all[i], 0, 0]) }
+        let _ = p.go("remove twice", .EpollControl, [ep, 2, c, 0, 0])
+        let _ = p.go("change none", .EpollControl, [ep, 1, c, 1, 0])
+    }
+    // Changing.
+    let _ = p.go("add", .EpollControl, [ep, 0, s, 1, 7])
+    let _ = p.go("change", .EpollControl, [ep, 1, s, 2, 8])
+    let _ = p.wait("changed", ep, 1, 0)
+    // While somebody waits.
+    let _ = p.quiet(.EpollControl, [ep, 1, s, 1, 9])
+    let t = p.later(0, 40, .EpollControl, [ep, 0, c, 2, 10])
+    let _ = p.wait("another one meanwhile", ep, 5, -1)
+    let _ = p.after("add", 0, t)
+    let _ = p.quiet(.EpollControl, [ep, 2, c, 0, 0])
+    let t = p.later(0, 40, .Send, [c, text, 5, 0, 0, 0, 0])
+    let _ = p.wait("bytes meanwhile", ep, 5, -1)
+    let _ = p.after("send", 0, t)
+    let _ = p.quiet(.Recv, [s, into, 50, 0, 1, 0])
+    // Aborts.
+    for flags in 0i64..2 {
+        let _ = p.go("abort nothing, $flags", .EpollAbort, [ep, flags])
+        let _ = p.wait("what it did", ep, 5, 10_000)
+        let t = p.later(0, 40, .EpollAbort, [ep, flags])
+        let _ = p.wait("aborted, $flags", ep, 5, -1)
+        let _ = p.after("abort", 0, t)
+        let _ = p.wait("no more", ep, 5, 10_000)
+        let t = p.later(0, 40, .Abort, [s, flags])
+        let _ = p.wait("its socket aborted, $flags", ep, 5, -1)
+        let _ = p.after("abort", 0, t)
+        let _ = p.go("the socket itself", .Recv, [s, into, 50, 0, 1, 0])
+        let _ = p.wait("no more of that", ep, 5, 10_000)
+        let _ = p.go("and when nobody waits", .Abort, [s, 0])
+    }
+    let t = p.later(0, 40, .Close, [s])
+    let _ = p.wait("its only one closed", ep, 5, 100_000)
+    let _ = p.after("close", 0, t)
+    let _ = p.wait("the other side's end", ep, 5, 0)
+    let _ = p.go("the end of it", .EpollControl, [ep, 0, c, 1, 11])
+    let _ = p.wait("the end here", ep, 5, 1_000_000)
+    let _ = p.quiet(.EpollControl, [ep, 1, c, 2, 11])
+    let _ = p.wait("to write", ep, 5, 1_000_000)
+    let _ = p.quiet(.EpollControl, [ep, 1, c, 3, 11])
+    let _ = p.wait("both", ep, 5, 1_000_000)
+    p.close([c])
+    // Connections that come, and one that does not.
+    let port = p.port(l)
+    let n = p.quiet(.New, [2, 1, 0])
+    let _ = p.quiet(.Set, [n, 0, 1])
+    let _ = p.quiet(.EpollControl, [ep, 0, l, 1, 12])
+    let _ = p.quiet(.EpollControl, [ep, 0, n, 2, 13])
+    let _ = p.go("connecting", .Connect, [n, p.address(0, HOME, port), 16])
+    guest.Kernel.sleep(5)
+    let _ = p.wait("both sides", ep, 5, 1_000_000)
+    p.info("connected", n)
+    let a = p.quiet(.Accept, [l, (p.room + P_FROM).to_i64()])
+    // It ends hard.
+    guest.w32(p.room + P_OUT, 1)
+    let _ = p.quiet(.SetOption, [a, 0xffff, 0x80, (p.room + P_OUT).to_i64(), 4])
+    p.close([a])
+    guest.Kernel.sleep(5)
+    let _ = p.quiet(.EpollControl, [ep, 1, n, 1, 14])
+    let _ = p.wait("torn", ep, 5, 1_000_000)
+    let _ = p.go("so", .Recv, [n, into, 10, 0, 1, 0])
+    p.info("torn", n)
+    p.close([n, l])
+    for events in 1i64..4 {
+        let m = p.quiet(.New, [2, 1, 0])
+        let _ = p.quiet(.Set, [m, 0, 1])
+        let _ = p.go("to nobody", .Connect, [m, p.address(0, HOME, port), 16])
+        let _ = p.quiet(.EpollControl, [ep, 0, m, events, 15])
+        let _ = p.wait("nobody, $events", ep, 5, 4_000_000)
+        p.info("nobody", m)
+        p.close([m])
+    }
+    // Lookups.
+    let x = p.quiet(.ExternalNew, [])
+    let y = p.quiet(.ExternalNew, [])
+    let _ = p.go("add a lookup", .EpollControl, [ep, 0, x, 1, 16])
+    let _ = p.go("add twice", .EpollControl, [ep, 0, x, 1, 16])
+    let _ = p.go("add another", .EpollControl, [ep, 0, y, 2, 17])
+    let _ = p.wait("not yet", ep, 5, 10_000)
+    let t = p.later(0, 40, .ExternalDone, [x, 0])
+    let _ = p.wait("found", ep, 5, -1)
+    let _ = p.after("done", 0, t)
+    let _ = p.wait("once", ep, 5, 10_000)
+    let _ = p.go("change it", .EpollControl, [ep, 1, x, 1, 18])
+    let _ = p.wait("still once", ep, 5, 10_000)
+    let _ = p.go("aborted", .ExternalDone, [y, 1])
+    let _ = p.wait("nobody asked", ep, 5, 10_000)
+    let _ = p.go("asks", .EpollControl, [ep, 1, y, 1, 19])
+    let _ = p.wait("told", ep, 5, 10_000)
+    let _ = p.go("again", .EpollControl, [ep, 2, y, 0, 0])
+    let _ = p.go("again", .EpollControl, [ep, 0, y, 1, 20])
+    let _ = p.wait("told anew", ep, 5, 10_000)
+    let _ = p.go("over", .ExternalEnd, [x])
+    let _ = p.go("no more", .EpollControl, [ep, 2, x, 0, 0])
+    let _ = p.quiet(.ExternalEnd, [y])
+    // Each in turn, when the game asks for one at a time.
+    let many = [p.bound(2), p.bound(2), p.bound(2), p.bound(2)]
+    for m in many { let _ = p.quiet(.EpollControl, [ep, 0, m, 2, m]) }
+    let seen: [i64; 4] = [0i64; 4]
+    for i in 0..40 {
+        let _ = p.quiet(.EpollWait, [ep, (p.room + P_READY).to_i64(), 1, 0])
+        for k in 0..4 { if many[k] == guest.r32(p.room + P_READY + 4).to_i64() { seen[k] += 1 } }
+    }
+    for k in 0..4 { p.say("turn $k: ${seen[k] > 0}") }
+    let _ = p.wait("all", ep, 200, 0)
+    // The epoll goes while it waits, and before.
+    let e2 = p.quiet(.EpollNew, [])
+    let t = p.later(0, 40, .EpollEnd, [e2])
+    let _ = p.wait("ends", e2, 5, -1)
+    let _ = p.after("end", 0, t)
+    let _ = p.go("ends with sockets", .EpollEnd, [ep])
+    p.close([u, fresh, many[0], many[1], many[2], many[3]])
+    let _ = p.go("all gone", .All, [])
+}
+
+priv fn objects_players(mut p: Play) needs { Os, std.Unsafe } {
+    let text = (p.room + P_BYTES).to_i64()
+    let into = text + 0x10_0000
+    let from = p.room + P_FROM
+    let _ = p.go("no transport", .PeerNew, [0])
+    let udp = p.quiet(.Local, [1])
+    let home = p.address(0, HOME, udp)
+    let ep = p.quiet(.EpollNew, [])
+    let a = p.go("a player", .PeerNew, [0])
+    let b = p.go("another", .PeerNew, [0])
+    p.info("player", a)
+    let _ = p.go("where", .PeerBind, [a, 1000])
+    let _ = p.go("the same", .PeerBind, [b, 1000])
+    let _ = p.go("elsewhere", .PeerBind, [b, 1001])
+    p.say("${p.quiet(.PeerPorts, [a]) - (udp << 16)}, ${p.quiet(.PeerPorts, [b]) - (udp << 16)}")
+    let _ = p.go("nobody's name", .PeerName, [a, from.to_i64()])
+    let _ = p.go("to nobody", .PeerSend, [a, text, 5, 0, 0, 0, 0])
+    for how in 0i64..4 {
+        let _ = p.go("to him, $how", .PeerSend, [a, text, 100 + how, 0, home, 1001, how])
+        let _ = p.go("looked at", .PeerRecv, [b, into, 50, 2, 0, from.to_i64()])
+        let _ = guest.Kernel.fill(from, 0, 128)
+        let _ = p.go("received", .PeerRecv, [b, into, 500, 0, 0, from.to_i64()])
+        p.say("from ${guest.r64(p.room + 56)}, ${guest.r32(from + 4)}, right ${port_at(from) == udp}, ${guest.Kernel.compare(text.to_u64(), into.to_u64(), 100)}")
+    }
+    let _ = p.go("protection", .Protection, [a])
+    let _ = p.go("protect", .Protect, [a, 3])
+    let _ = p.go("protection now", .Protection, [a])
+    let _ = p.go("no servers", .Listen, [a, 1])
+    let _ = p.go("no accepting", .PeerAccept, [a, from.to_i64()])
+    let _ = p.go("ending", .Shutdown, [a, 1])
+    let _ = p.go("bytes", .Readable, [a])
+    let _ = p.go("an option", .Option, [a, 0xffff, 4, from.to_i64(), 4])
+    let _ = p.go("friends", .PeerConnect, [a, home, 1001])
+    let _ = p.go("his port", .PeerName, [a, from.to_i64()])
+    for i in [a, b] { let _ = p.go("add", .EpollControl, [ep, 0, i, 3, i]) }
+    let _ = p.wait("writable", ep, 5, 0)
+    let _ = p.quiet(.PeerSend, [a, text, 5, 0, 0, 0, 0])
+    guest.Kernel.sleep(20)
+    let _ = p.wait("one has something", ep, 5, 0)
+    let _ = p.quiet(.EpollControl, [ep, 1, a, 1, 1])
+    let _ = p.quiet(.EpollControl, [ep, 1, b, 1, 2])
+    let _ = p.wait("only he", ep, 5, -1)
+    let _ = p.quiet(.PeerRecv, [b, into, 50, 0, 0, 0])
+    let _ = p.wait("nobody", ep, 5, 20_000)
+    let t = p.later(0, 40, .PeerSend, [a, text, 5, 0, 0, 0, 0])
+    let _ = p.wait("now", ep, 5, -1)
+    let _ = p.after("send", 0, t)
+    let _ = p.quiet(.PeerRecv, [b, into, 50, 0, 0, 0])
+    let t = p.later(0, 40, .Abort, [b, 0])
+    let _ = p.go("aborted", .PeerRecv, [b, into, 50, 0, 0, 0])
+    let _ = p.after("abort", 0, t)
+    let _ = p.quiet(.Time, [b, 0, 30_000])
+    let _ = p.go("in time", .PeerRecv, [b, into, 50, 0, 0, 0])
+    p.close([a, b])
+    let _ = p.wait("gone", ep, 5, 20_000)
+
+    let l = p.go("a server", .PeerNew, [1])
+    let _ = p.go("where", .PeerBind, [l, 2000])
+    let _ = p.go("not yet", .PeerAccept, [l, from.to_i64()])
+    let _ = p.go("listen", .Listen, [l, 4])
+    let c = p.quiet(.PeerNew, [1])
+    let _ = p.go("not connected", .PeerSend, [c, text, 5, 0, 0, 0, 0])
+    let _ = p.go("not connected", .PeerRecv, [c, into, 5, 0, 0, 0])
+    p.info("not connected", c)
+    let _ = p.go("a server connects", .PeerConnect, [l, home, 2000])
+    let _ = p.go("connect", .PeerConnect, [c, home, 2000])
+    let s = p.go("accept", .PeerAccept, [l, from.to_i64()])
+    p.say("${guest.r32(from + 4)}, right ${port_at(from) == udp}, ${guest.r64(p.room + 56) == (p.quiet(.PeerPorts, [c]) & 0xffff).to_u64()}")
+    p.info("client", c)
+    p.info("accepted", s)
+    let _ = p.go("hello", .PeerSend, [c, text, 5, 0, 0, 0, 0])
+    let _ = p.go("looked at", .PeerRecv, [s, into, 5, 10, 0, from.to_i64()])
+    let _ = p.go("hello there", .PeerRecv, [s, into, 5, 8, 0, from.to_i64()])
+    let t = p.later(0, 0, .PeerSend, [c, text, 300_000, 0, 0, 0, 0])
+    let far = text + MANY.to_i64()
+    let _ = p.go("much", .PeerRecv, [s, far, 300_000, 8, 0, 0])
+    let _ = p.after("much", 0, t)
+    p.say("the same ${guest.Kernel.compare(text.to_u64(), far.to_u64(), 300_000)}")
+    for i in [l, c, s] { let _ = p.quiet(.EpollControl, [ep, 0, i, 3, i]) }
+    guest.Kernel.sleep(60)
+    let _ = p.wait("writable", ep, 5, 0)
+    let _ = p.go("the end", .Shutdown, [c, 1])
+    let _ = p.go("of it", .PeerRecv, [s, into, 5, 0, 0, 0])
+    let _ = p.wait("ended", ep, 5, 0)
+    let t = p.later(0, 40, .Abort, [l, 0])
+    let _ = p.go("aborted", .PeerAccept, [l, from.to_i64()])
+    let _ = p.after("abort", 0, t)
+    let c2 = p.quiet(.PeerNew, [1])
+    let _ = p.go("nobody listens", .PeerConnect, [c2, home, 2001])
+    p.info("nobody", c2)
+    p.close([c, s, l, c2])
+    let _ = p.quiet(.EpollEnd, [ep])
+    let _ = p.quiet(.Local, [0])
+}
+
+priv struct Registered { ep: i64, id: i64, events: i64, data: i64 }
+/// The same random calls, none of which waits.
+priv fn objects_random(mut p: Play) needs { Os, std.Unsafe } {
+    let r = Random.new(11)
+    let text = (p.room + P_BYTES).to_i64()
+    let into = text + 0x10_0000
+    let ids: Vec<i64> = []
+    let ports: Vec<i64> = [9, 9]
+    let regs: Vec<Registered> = []
+    let eps = [p.quiet(.EpollNew, []), p.quiet(.EpollNew, [])]
+    for turn in 0..900 {
+        let id = if ids.len() > 0 { ids[r.below(ids.len().to_u32()).to_u64()] } else { 50 }
+        let to = p.address(0, HOME, ports[r.below(ports.len().to_u32()).to_u64()])
+        let n = r.below(300).to_i64()
+        match r.below(16) {
+            0 => if ids.len() < 12 {
+                let s = p.go("$turn new", .New, [2, 2, 0])
+                let _ = p.quiet(.Bind, [s, p.address(5, HOME, 0), 16])
+                let _ = p.quiet(.Set, [s, 0, 1])
+                ids.push(s)
+                ports.push(p.port(s))
+            },
+            1 | 2 | 3 => { let _ = p.go("$turn send $id, $n", .Send, [id, text, n, 0, 1, to, 16]); guest.Kernel.sleep(1) },
+            4 | 5 | 6 => { let _ = p.go("$turn receive $id", .Recv, [id, into, n, if r.below(3) == 0 { 2 } else { 0 }, 1, 0]) },
+            7 | 8 => {
+                let (ep, op, events) = (eps[r.below(2).to_u64()], r.below(3).to_i64(), r.below(4).to_i64())
+                if p.go("$turn control $id in $ep, $op, $events", .EpollControl, [ep, op, id, events, n]) == 0 {
+                    regs.retain { x => x.ep != ep || x.id != id }
+                    if op != 2 { regs.push(Registered { ep: ep, id: id, events: events, data: n }) }
+                }
+            },
+            9 | 10 | 11 => {
+                let ep = eps[r.below(2).to_u64()]
+                // The original's Windows part loses sight of a socket now and then, though it has bytes to read.
+                if p.door != 0 {
+                    for x in regs {
+                        if x.ep != ep || p.quiet(.EpollControl, [ep, 2, x.id, 0, 0]) != 0 { continue }
+                        let _ = p.quiet(.EpollControl, [ep, 0, x.id, x.events, x.data])
+                    }
+                }
+                let _ = p.wait("$turn wait $ep", ep, 20, 0)
+            },
+            12 => { let _ = p.go("$turn abort $id", .Abort, [id, r.below(8).to_i64()]) },
+            13 => { let _ = p.go("$turn waiting $id", .Readable, [id]) },
+            14 => { let _ = p.go("$turn abort an epoll", .EpollAbort, [eps[r.below(2).to_u64()], r.below(2).to_i64()]) },
+            _ => if r.below(3) == 0 && ids.len() > 0 {
+                let k = r.below(ids.len().to_u32()).to_u64()
+                let _ = p.go("$turn close ${ids[k]}", .Close, [ids[k]])
+                let _ = (ids.remove(k) ?? 0)
+                let _ = (ports.remove(k + 2) ?? 0)
+            },
+        }
+    }
+    p.close(ids)
+    for e in eps { let _ = p.quiet(.EpollEnd, [e]) }
+}
+
+pub fn objects(mut t: Test) needs { Os, std.Unsafe } {
+    net.sock_start()
+    let _ = Ref.call(t.original("ref_objects_start"), 0, 0, 0, 0, 0)
+    pc_setting(t, "BB_P2P_ADDRESS", "127.0.0.1")
+    for script in 0..7 {
+        if guest.env("BB_TEST_ONLY") is .Some(only) && only != "$script" { continue }
+        let sides: Vec<Vec<str>> = []
+        for door in [0u64, t.original("ref_objects")] {
+            let p = Play { door: door, room: guest.Kernel.calloc(1, P_BYTES + 2 * MANY), said: [] }
+            match script {
+                0 => objects_errors(mut p),
+                1 => objects_datagrams(mut p),
+                2 => objects_streams(mut p),
+                3 => objects_aborts(mut p),
+                4 => objects_epolls(mut p),
+                5 => objects_players(mut p),
+                _ => objects_random(mut p),
+            }
+            guest.Kernel.free(p.room)
+            sides.push(p.said)
+        }
+        t.same("steps of script $script", sides[0].len(), sides[1].len())
+        for i in 0..std.num.min(sides[0].len(), sides[1].len()) {
+            t.same_text("script $script, step $i", sides[0][i], sides[1][i])
+        }
+    }
+}

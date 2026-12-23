@@ -1,0 +1,330 @@
+/// Addresses for net/http.blood: a URL's parts as Sony's library takes them (sceHttpUriParse), the player's own
+/// servers in place of others (host_overrides.json), where a redirect leads, and what is written in the request.
+namespace net
+
+/// Where a request goes.
+pub struct HttpPlace { pub secure: bool, pub host: Vec<u8>, pub port: u32 }
+priv struct HttpUrl { scheme: Vec<u8>, host: Vec<u8>, port: u32 }
+
+pub fn http_scheme(secure: bool) -> str { if secure { "https" } else { "http" } }
+
+/// The byte there, 0 after the end: the original reads up to a C string's zero.
+priv fn http_at(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0 } }
+priv fn http_alnum(b: u8) -> bool { std.text.is_ascii_alnum(b) }
+/// `!$%&'()*+,-.:;=_~`, what a user's name and password may have besides letters and digits.
+priv fn http_user_byte(b: u8) -> bool { http_alnum(b) || std.bytes.find_byte(b"!$%&'()*+,-.:;=_~", 0, 17, b) < 17 }
+priv fn http_host_byte(b: u8) -> bool { http_alnum(b) || b == '-' || b == '.' || b == '_' }
+priv fn http_starts(b: [u8], with: [u8]) -> bool { b.len() >= with.len() && http_same(b[0..with.len()], with) }
+
+const HTTP_URL_HOST: u64 = 0xff
+const HTTP_URL_PART: u64 = 0x3fff
+
+/// The parts that a connection needs, or nothing for a URL that Sony's library refuses.
+priv fn http_parse_url(u: [u8]) -> Option<HttpUrl> needs { guest.Sys } {
+    let i: u64 = 0
+    while i < 0x20 && (http_alnum(http_at(u, i)) || http_at(u, i) == '+' || http_at(u, i) == '-' || http_at(u, i) == '.') { i += 1 }
+    let scheme: Vec<u8> = []
+    let at: u64 = 0
+    if i > 0 && http_at(u, i) == ':' && std.text.is_ascii_alpha(u[0]) {
+        scheme.push_bytes(u[0..i])
+        at = i + 1
+    }
+    if http_at(u, at) == '/' && http_at(u, at + 1) == '/' { at += 2 }
+    // A user before an `@`.
+    let user = at
+    while http_user_byte(http_at(u, user)) { user += 1 }
+    if http_at(u, user) == '@' { at = user + 1 }
+
+    let host = at
+    let end = at
+    if http_at(u, at) == '[' {
+        host += 1
+        end = host
+        while http_host_byte(http_at(u, end)) || http_at(u, end) == ':' {
+            end += 1
+            if end - at == HTTP_URL_HOST { return .None }
+        }
+        if http_at(u, end) != ']' { return .None }
+        at = end + 1
+    } else {
+        // A name that begins with a dot is an empty one.
+        if http_at(u, at) != '.' { while http_host_byte(http_at(u, end)) {
+            end += 1
+            if end - at == HTTP_URL_HOST { return .None }
+        } }
+        at = end
+    }
+    let port: u32 = 0
+    if http_starts(scheme, b"https") { port = 443 } else if http_starts(scheme, b"http") || http_starts(scheme, b"ttp") { port = 80 }
+    if http_at(u, at) == ':' {
+        at += 1
+        let digits: u64 = 0
+        let given: u32 = 0
+        while digits < 5 && std.text.is_ascii_digit(http_at(u, at + digits)) {
+            given = given * 10 + (u[at + digits] - '0').to_u32()
+            digits += 1
+        }
+        if given > 0x1_0000 { http_log(LOG_ERROR, 4177, "sceHttpUriParse", "Invalid URL"); return .None }
+        let after = http_at(u, at + digits)
+        if after != 0 && after != '/' { return .None }
+        if digits > 0 { port = given & 0xffff }
+        at += digits
+    }
+    // The rest is only measured. The first byte of a query and of a fragment is theirs.
+    let query = std.num.min(std.bytes.find_byte(u, at, u.len(), '?'), std.bytes.find_byte(u, at, u.len(), '#'))
+    let fragment = std.bytes.find_byte(u, query, u.len(), '#')
+    if query - at > HTTP_URL_PART || fragment - query > HTTP_URL_PART || u.len() - fragment > HTTP_URL_PART { return .None }
+    let name: Vec<u8> = []
+    name.push_bytes(u[host..end])
+    .Some(HttpUrl { scheme: move scheme, host: move name, port: port })
+}
+
+/// A number as `strtoul` reads it: spaces before it and anything after it do not matter. Nothing for 0 and for what
+/// is no port.
+priv fn http_port(b: [u8]) -> Option<u32> {
+    let i: u64 = 0
+    while http_at(b, i) == ' ' || http_at(b, i) >= 9 && http_at(b, i) <= 13 { i += 1 }
+    if http_at(b, i) == '+' { i += 1 }
+    let n: u32 = 0
+    while std.text.is_ascii_digit(http_at(b, i)) {
+        n = n * 10 + (b[i] - '0').to_u32()
+        if n > 0xffff { return .None }
+        i += 1
+    }
+    if n == 0 { .None } else { .Some(n) }
+}
+
+// The player's servers.
+
+/// Read once: an empty list after that, or headers of name and value (the file's keys and texts, by key).
+const HTTP_OVERRIDES: u64 = V_HTTP + 0x100
+const HTTP_OVERRIDES_READ: u64 = V_HTTP + 0x118
+const HTTP_SETUP_LOCK: u64 = V_HTTP + 0x120
+
+priv fn http_file(path: str) -> Option<Vec<u8>> needs { HttpSys } {
+    // To read, others may write; the file must be there.
+    let file = HttpWin.open_file(guest.wide(path), 0x8000_0000, 3, 0, 3, 0x80, 0)
+    if file == std.u64.MAX { return .None }
+    defer { let _ = guest.Kernel.close(file) }
+    let n: u64 = 0
+    if HttpWin.file_length(file, mut n) == 0 || n > 0x100_0000 { return .None }
+    let b: Vec<u8> = Vec.zeroed_u8(n)
+    let got: u64 = 0
+    while got < n {
+        let done: u32 = 0
+        if HttpWin.read_file(file, mut b[got..n], (n - got).to_u32(), mut done, 0) == 0 || done == 0 { break }
+        got += done.to_u64()
+    }
+    b.truncate(got)
+    .Some(move b)
+}
+
+priv fn http_read_overrides() needs { HttpSys } {
+    guest.Kernel.lock(HTTP_SETUP_LOCK)
+    defer { guest.Kernel.unlock(HTTP_SETUP_LOCK) }
+    if guest.r32(HTTP_OVERRIDES_READ) != 0 { return }
+    guest.w32(HTTP_OVERRIDES_READ, 1)
+    let path = guest.env("SHADPS4_HTTP_HOST_OVERRIDES_JSON") ?? ""
+    if path == "" {
+        let user = guest.env("BB_GPU_USER_DIR") ?? ""
+        if user == "" {
+            let here: Vec<u16> = [0u16 for _ in 0..32_768]
+            let n = HttpWin.current_dir(32_768, mut here).to_u64()
+            user = "${guest.narrow(here[0..std.num.min(n, 32_768)])}\\user"
+        }
+        path = "$user\\host_overrides.json"
+    }
+    let .Some(b) = http_file(path) else { return }
+    let found: Vec<HttpHeader> = []
+    let text: Vec<u8> = []
+    text.push_bytes(if http_starts(b, [0xef, 0xbb, 0xbf]) { b[3..b.len()] } else { b[0..b.len()] })
+    if !b.is_empty() {
+        http_overrides_of(text, mut found) catch { e => {
+            http_log(LOG_ERROR, 313, "ParseHostOverridesJson", "host overrides JSON parse failed: $e")
+            found = []
+        } }
+    }
+    for h in found { http_header_add(HTTP_OVERRIDES, h.name, h.value) }
+    http_log(LOG_INFO, 362, "LoadHostOverrideState", "loaded ${found.len()} host override entries from $path")
+}
+
+/// The file's texts, by key. Of two with the same key the last counts.
+priv fn http_overrides_of(b: [u8], mut to: Vec<HttpHeader>) needs { guest.Sys } fails { std.json.Bad } {
+    let me = "ParseHostOverridesJson"
+    let all = std.json.Cursor.new(b)
+    all.skip_value()?
+    if !all.at_end() { http_log(LOG_ERROR, 313, me, "host overrides JSON parse failed: something after it at byte ${all.offset()}"); return }
+    let c = std.json.Cursor.new(b)
+    if c.kind()? != std.json.Kind.Object { http_log(LOG_ERROR, 317, me, "host overrides JSON root must be an object"); return }
+    let kinds: Vec<bool> = []
+    while c.next_field()? is .Some(f) {
+        let key = std.bytes.of_str(f.key_str()?)
+        let is_text = f.value.kind()? == std.json.Kind.Str
+        let value: Vec<u8> = if is_text { std.bytes.of_str(f.value.as_str()?) } else { [] }
+        // In order.
+        let i: u64 = 0
+        while i < to.len() && http_less(to[i].name, key) { i += 1 }
+        if i < to.len() && to[i].name.view_of().eq(key) {
+            to[i].value = move value
+            kinds[i] = is_text
+        } else {
+            to.insert(i, HttpHeader { name: move key, value: move value }) catch { _ => {} }
+            kinds.insert(i, is_text) catch { _ => {} }
+        }
+    }
+    let all_found = std.mem.replace(mut to, [])
+    let i: u64 = 0
+    for h in all_found {
+        let is_text = kinds[i]
+        i += 1
+        if http_at(h.name, 0) == '_' { continue }
+        if !is_text { http_log(LOG_ERROR, 326, me, "host overrides JSON: value for '${http_show(h.name)}' is not a string; skipped"); continue }
+        if h.value.is_empty() { http_log(LOG_ERROR, 331, me, "host overrides JSON: value for '${http_show(h.name)}' is empty; skipped"); continue }
+        to.push(HttpHeader { name: h.name.clone(), value: h.value.clone() })
+    }
+}
+priv fn http_less(a: [u8], b: [u8]) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i] < b[i] } }
+    a.len() < b.len()
+}
+
+/// The entry's text for a key, empty when there is none.
+priv fn http_override_of(key: [u8]) -> Vec<u8> needs { guest.Sys } {
+    for i in 0..http_list_len(HTTP_OVERRIDES) {
+        let h = http_list_at(HTTP_OVERRIDES, i)
+        if http_get(h).view_of().eq(key) { return http_get(h + 16) }
+    }
+    []
+}
+/// The key that is for this place, the most exact one first.
+priv fn http_override_key(p: HttpPlace) -> Option<Vec<u8>> needs { guest.Sys } {
+    let named: Vec<u8> = p.host.clone()
+    named.push_str(":${p.port}")
+    let full = std.bytes.of_str("${http_scheme(p.secure)}://")
+    full.push_bytes(named)
+    for k in [full, named, p.host.clone()] { if !http_override_of(k).is_empty() { return .Some(k.clone()) } }
+    // `*.example.com` is for every host below it.
+    for i in 0..http_list_len(HTTP_OVERRIDES) {
+        let k = http_get(http_list_at(HTTP_OVERRIDES, i))
+        let n = p.host.len()
+        if k.len() > 2 && k[0] == '*' && k[1] == '.' && n > k.len() - 1 && p.host[n - (k.len() - 1)..n].eq(k[1..k.len()]) { return .Some(move k) }
+    }
+    if http_override_of(b"*").is_empty() { .None } else { .Some(std.bytes.of_str("*")) }
+}
+
+/// The place, or the player's own in its stead.
+pub fn http_override(p: HttpPlace) -> HttpPlace needs { HttpSys } {
+    http_read_overrides()
+    let .Some(key) = http_override_key(p) else { return HttpPlace { secure: p.secure, host: p.host.clone(), port: p.port } }
+    let to = http_override_of(key)
+    let secure = p.secure
+    let port = p.port
+    let named = std.bytes.find(to, 0, to.len(), b"://")
+    let from: u64 = 0
+    if named < to.len() {
+        from = named + 3
+        if http_same(to[0..named], b"https") { secure = true } else if http_same(to[0..named], b"http") { secure = false }
+    }
+    let colon = std.bytes.find_byte(to, from, to.len(), ':')
+    let host: Vec<u8> = []
+    host.push_bytes(to[from..colon])
+    if colon < to.len() && http_port(to[colon + 1..to.len()]) is .Some(v) { port = v } else if secure != p.secure {
+        // The other scheme's usual port, when it was the usual one.
+        if p.port == 443 && p.secure { port = 80 } else if p.port == 80 && !p.secure { port = 443 }
+    }
+    http_log(LOG_INFO, 433, "ApplyHostOverride", "host override active: ${http_scheme(p.secure)}://${http_show(p.host)}:${p.port} -> ${http_scheme(secure)}://${http_show(host)}:$port (matched key '${http_show(key)}')")
+    HttpPlace { secure: secure, host: move host, port: port }
+}
+
+// What a request asks for.
+
+/// The path and query of a URL, or a path as it is.
+pub fn http_path_of(url: [u8]) -> Vec<u8> {
+    let from: u64 = 0
+    if http_at(url, 0) != '/' {
+        let named = std.bytes.find(url, 0, url.len(), b"://")
+        from = if named < url.len() { std.bytes.find_byte(url, named + 3, url.len(), '/') } else { url.len() }
+    }
+    if from == url.len() { return [47u8] }
+    let p: Vec<u8> = []
+    p.push_bytes(url[from..url.len()])
+    p
+}
+
+/// Where a redirect leads. Nothing for one that is relative or no address.
+pub fn http_resolve(from: HttpPlace, to: [u8]) -> Option<(HttpPlace, Vec<u8>)> {
+    let path: Vec<u8> = []
+    let named = std.bytes.find(to, 0, to.len(), b"://")
+    if named == to.len() {
+        if http_at(to, 0) != '/' { return .None }
+        path.push_bytes(to)
+        return .Some((HttpPlace { secure: from.secure, host: from.host.clone(), port: from.port }, move path))
+    }
+    let secure = http_same(to[0..named], b"https")
+    if !secure && !http_same(to[0..named], b"http") { return .None }
+    let host = named + 3
+    let end = std.bytes.find_byte(to, host, to.len(), '/')
+    if end == host { return .None }
+    let colon = std.bytes.find_byte(to, host, end, ':')
+    let port: u32 = if secure { 443 } else { 80 }
+    if colon < end {
+        let .Some(v) = http_port(to[colon + 1..end]) else { return .None }
+        port = v
+    }
+    let name: Vec<u8> = []
+    name.push_bytes(to[host..colon])
+    if end == to.len() { path.push('/') } else { path.push_bytes(to[end..to.len()]) }
+    .Some((HttpPlace { secure: secure, host: move name, port: port }, move path))
+}
+
+const HTTP_HEX: [u8] = b"0123456789ABCDEF"
+priv fn http_escape(mut to: Vec<u8>, b: u8) {
+    to.push('%')
+    to.push(HTTP_HEX[(b >> 4).to_u64()])
+    to.push(HTTP_HEX[(b & 15).to_u64()])
+}
+priv fn http_nibble(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { (b - '0').to_u32() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 } else if b >= 'A' && b <= 'F' { (b - 'A').to_u32() + 10 } else { 16 }
+}
+
+/// A path and query as cpp-httplib, the original's client, writes them. The query's parts are read and written anew.
+pub fn http_target(path: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let query = std.bytes.find_byte(path, 0, path.len(), '?')
+    for b in path[0..query] {
+        if b >= 0x80 || std.bytes.find_byte(b" +\r\n',;", 0, 7, b) < 7 { http_escape(mut out, b) } else { out.push(b) }
+    }
+    let mark: u8 = '?'
+    let at = query + 1
+    while at <= path.len() {
+        let end = std.bytes.find_byte(path, at, path.len(), '&')
+        let from = at
+        let to = end
+        while from < to && (path[from] == ' ' || path[from] == 9) { from += 1 }
+        while to > from && (path[to - 1] == ' ' || path[to - 1] == 9) { to -= 1 }
+        let equals = std.bytes.find_byte(path, from, to, '=')
+        if equals > from {
+            out.push(mark)
+            mark = '&'
+            http_query_part(mut out, path[from..equals])
+            if equals < to {
+                out.push('=')
+                http_query_part(mut out, path[equals + 1..to])
+            }
+        }
+        at = end + 1
+    }
+    out
+}
+priv fn http_query_part(mut out: Vec<u8>, b: [u8]) {
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c == '%' && i + 1 < b.len() && http_nibble(b[i]) < 16 && http_nibble(b[i + 1]) < 16 {
+            c = (http_nibble(b[i]) * 16 + http_nibble(b[i + 1])).to_u8()
+            i += 2
+        } else if c == '+' { c = ' ' }
+        if http_alnum(c) || std.bytes.find_byte(b"-._~!$'()*,;:@/?", 0, 16, c) < 16 { out.push(c) } else if c == ' ' { out.push('+') } else { http_escape(mut out, c) }
+    }
+}

@@ -1,12 +1,10 @@
 // renderer_vulkan/vk_graphics_pipeline.cpp, vk_compute_pipeline.cpp and vk_pipeline_common.cpp are gpu/pipelines.blood
-// now. The objects are still C++'s: here are their members, and the emitters of the auxiliary shaders.
+// now. The objects are still C++'s: here are their members.
 #include "bbport_guest_memory.h"
 #include "bbport_settings.h"
 #include "pipelines.h"
 #include "port_gpu.h"
 #include "record.h"
-#include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
-#include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 
@@ -21,6 +19,7 @@ BLOOD(u32, gpu_pipelines_inputs, (VertexInputsJob * job))
 BLOOD(u64, gpu_pipelines_bind,
       (const Bound *, u64, Bound *, u64, vk::WriteDescriptorSet *, u64, void *, u64, void *, u64, void *, vk::WriteDescriptorSet *))
 BLOOD(void, gpu_pipelines_bound, (void *at, VkCommandBuffer cmdbuf))
+BLOOD(void, gpu_pcache_auxiliary, (u32 kind, const Shader::RuntimeInfo *runtime, std::vector<u32> *out))
 
 vk::Extent2D ReflectionShadingRate() {
     static const u64 rate = gpu_pipelines_rate([] {
@@ -51,6 +50,17 @@ void Pipeline::BindResources(DescriptorWrites &writes, const Shader::PushData &p
 
 // ---- GraphicsPipeline
 
+/// An auxiliary shader (`pcache_auxiliary` has the kinds). It is made from the outputs or inputs that `fill` sets.
+static std::vector<u32> Auxiliary(u32 kind, Shader::HwStage hw, Shader::SwStage sw, auto &&fill) {
+    alignas(Shader::RuntimeInfo) char room[sizeof(Shader::RuntimeInfo)]; // no default constructor
+    auto &runtime = *reinterpret_cast<Shader::RuntimeInfo *>(room);
+    runtime.Initialize(hw, sw);
+    fill(runtime.hw);
+    std::vector<u32> out;
+    gpu_pcache_auxiliary(kind, &runtime, &out);
+    return out;
+}
+
 GraphicsPipeline::GraphicsPipeline(const Instance &instance, Scheduler &scheduler, DescriptorHeap &desc_heap, const Shader::Profile &profile, const GraphicsPipelineKey &key_,
                                    vk::PipelineCache pipeline_cache, std::span<const Shader::Info *, MaxShaderStages> infos,
                                    std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos, std::optional<const Shader::Gcn::FetchShaderData> fetch_shader_,
@@ -80,12 +90,12 @@ GraphicsPipeline::GraphicsPipeline(const Instance &instance, Scheduler &schedule
         GetVertexInputs(sdata.vertex_attributes, sdata.vertex_bindings, sdata.divisors, guest_buffers, vs.step_rate_0, vs.step_rate_1);
     }
 
-    using namespace Shader::Backend::SPIRV;
     const u32 want = gpu_pipelines_prepare(&job);
-    const auto &fs = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
-    if (want & (WantRectTcs | WantQuadTcs)) sdata.tcs = EmitAuxilaryTessShader(want & WantQuadTcs ? AuxShaderType::QuadListTCS : AuxShaderType::RectListTCS, fs);
-    if (want & WantTes) sdata.tes = EmitAuxilaryTessShader(AuxShaderType::PassthroughTES, fs);
-    if (want & WantDiscard) sdata.fragment = EmitDiscardFragmentShader(runtime_infos[u32(Shader::SwStage::Vertex)].hw.vs.outputs);
+    const auto fragment = [&](auto &hw) { hw.fs = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs; };
+    const auto vertex = [&](auto &hw) { hw.vs.outputs = runtime_infos[u32(Shader::SwStage::Vertex)].hw.vs.outputs; };
+    if (want & (WantRectTcs | WantQuadTcs)) sdata.tcs = Auxiliary(want & WantQuadTcs ? 1 : 0, Shader::HwStage::Fragment, Shader::SwStage::Fragment, fragment);
+    if (want & WantTes) sdata.tes = Auxiliary(2, Shader::HwStage::Fragment, Shader::SwStage::Fragment, fragment);
+    if (want & WantDiscard) sdata.fragment = Auxiliary(3, Shader::HwStage::Vertex, Shader::SwStage::Vertex, vertex);
 
     if (deferred) {
         deferred_build = std::make_unique<DeferredBuild>(pipeline_cache, sdata, (want & WantDiscard) != 0);

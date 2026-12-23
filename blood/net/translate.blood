@@ -1,0 +1,294 @@
+/// Between the console's numbers and Windows': families, kinds of sockets, addresses, options, flags, events. From
+/// core/libraries/net/net_translate.cpp. An errno is the console's; 0 is none. Addresses in memory are the console's
+/// `NET_SOCKADDR...` on one side and Windows' `sockaddr_storage` (`HOST_ADDRESS_BYTES`) on the other.
+namespace net
+
+@target(os: "windows")
+pub shareable extern service TranslateOwn {
+    @c_symbol("bb_net_translate_errno_name") fn errno_name() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_translate_sockaddr") fn sockaddr() -> std.ffi.CFn<u64>;
+}
+pub fn translate_ports() -> Vec<guest.Port> needs { TranslateOwn } {
+    [
+        guest.Port { name: "net_errno_name", at: TranslateOwn.errno_name().raw() },
+        guest.Port { name: "net_sockaddr", at: TranslateOwn.sockaddr().raw() },
+    ]
+}
+
+/// What the game hears, `net_error.h`; the socket layer below uses the same numbers.
+pub const EPERM: u32 = 1
+pub const ENOENT: u32 = 2
+pub const EINTR: u32 = 4
+pub const EBADF: u32 = 9
+pub const EACCES: u32 = 13
+pub const EFAULT: u32 = 14
+pub const ENOTBLK: u32 = 15
+pub const EEXIST: u32 = 17
+pub const EINVAL: u32 = 22
+pub const ENFILE: u32 = 23
+pub const EMFILE: u32 = 24
+pub const ENOSPC: u32 = 28
+pub const EWOULDBLOCK: u32 = 35
+pub const EINPROGRESS: u32 = 36
+pub const ENOTSOCK: u32 = 38
+pub const EDESTADDRREQ: u32 = 39
+pub const EMSGSIZE: u32 = 40
+pub const EPROTOTYPE: u32 = 41
+pub const ENOPROTOOPT: u32 = 42
+pub const EPROTONOSUPPORT: u32 = 43
+pub const EOPNOTSUPP: u32 = 45
+pub const EAFNOSUPPORT: u32 = 47
+pub const EADDRINUSE: u32 = 48
+pub const EADDRNOTAVAIL: u32 = 49
+pub const ENETDOWN: u32 = 50
+pub const ENOBUFS: u32 = 55
+pub const EISCONN: u32 = 56
+pub const ENOTCONN: u32 = 57
+pub const ETOOMANYREFS: u32 = 59
+pub const ENAMETOOLONG: u32 = 63
+pub const ENOTEMPTY: u32 = 66
+pub const EPROCUNAVAIL: u32 = 76
+pub const EPROTO: u32 = 92
+pub const EINTERNAL: u32 = 204
+
+const G_UNIX: u32 = 1
+const G_INET: u32 = 2
+const G_INET6: u32 = 28
+const G_TCP: i32 = 6
+const G_UDP: i32 = 17
+
+/// Windows' `sockaddr_storage`, and what of it an address of a family fills.
+pub const HOST_ADDRESS_BYTES: u64 = 128
+const HOST_IN_BYTES: u32 = 16
+const HOST_IN6_BYTES: u32 = 28
+const HOST_INET6: i32 = 23
+const HOST_UNIX: i32 = 1
+pub const SOCK_RAW: i32 = 3
+
+/// A player's UDP port when he does not say another.
+pub const P2P_PORT: u16 = 3658
+
+@overflow(wrap) @inline pub fn swap16(v: u16) -> u16 { (v << 8) | (v >> 8) }
+@overflow(wrap) @inline pub fn swap32(v: u32) -> u32 { (v << 24) | ((v & 0xff00) << 8) | ((v >> 8) & 0xff00) | (v >> 24) }
+
+/// Windows' family, or -1.
+pub fn to_host_family(family: i32) -> i32 {
+    match family { 1 => HOST_UNIX, 2 => AF_INET, 28 => HOST_INET6, _ => -1 }
+}
+pub fn to_guest_family(host: i32) -> u32 {
+    match host { 1 => G_UNIX, 2 => G_INET, 23 => G_INET6, _ => 0 }
+}
+
+@derive(Copy)
+pub struct HostKind { pub family: i32 = 0, pub kind: i32 = 0, pub protocol: i32 = 0, pub p2p: bool = false, pub errno: u32 = 0 }
+
+pub fn to_host_kind(family: i32, kind: i32, protocol: i32) -> HostKind {
+    if family == 1 {
+        if kind != SOCK_STREAM && kind != SOCK_DGRAM { return HostKind { errno: EPROTONOSUPPORT } }
+        return HostKind { family: HOST_UNIX, kind: kind }
+    }
+    // The console says this for a family too, not EAFNOSUPPORT.
+    if family != 2 { return HostKind { errno: EPROTONOSUPPORT } }
+    let (host, p2p) = match kind {
+        1 => (SOCK_STREAM, false),
+        2 => (SOCK_DGRAM, false),
+        3 => (SOCK_RAW, false),
+        6 => (SOCK_DGRAM, true),
+        10 => (SOCK_STREAM, true),
+        _ => return HostKind { errno: EPROTONOSUPPORT },
+    }
+    if host != SOCK_RAW && protocol != 0 {
+        let natural = if p2p { -1 } else if host == SOCK_STREAM { G_TCP } else { G_UDP }
+        if protocol != natural { return HostKind { errno: EPROTOTYPE } }
+    }
+    HostKind { family: AF_INET, kind: host, protocol: protocol, p2p: p2p }
+}
+
+pub fn to_guest_type(host: i32, p2p: bool) -> i32 {
+    if host == SOCK_STREAM { if p2p { 10 } else { 1 } } else if host == SOCK_DGRAM { if p2p { 6 } else { 2 } } else { 3 }
+}
+
+/// How long the text at `at` is, no more than `most`.
+pub fn text_length(at: u64, most: u64) -> u64 needs { std.Unsafe } {
+    let n: u64 = 0
+    while n < most && guest.r8(at + n) != 0 { n += 1 }
+    n
+}
+
+/// The game's address for Windows, `HOST_ADDRESS_BYTES` at `out`: its length, or minus the errno.
+pub fn to_host_address(at: u64, n: u32, out: u64) -> i32 needs { guest.Sys } {
+    if at == 0 { return -EFAULT.to_i32() }
+    if n < 2 { return -EINVAL.to_i32() }
+    let _ = guest.Kernel.fill(out, 0, HOST_ADDRESS_BYTES)
+    match guest.r8(at + NET_SOCKADDR_SA_FAMILY).to_u32() {
+        2 => {
+            if n.to_u64() < NET_SOCKADDR_IN_BYTES { return -EINVAL.to_i32() }
+            guest.w16(out, AF_INET.to_u16())
+            guest.w16(out + 2, guest.r16(at + NET_SOCKADDR_IN_SIN_PORT))
+            guest.w32(out + 4, guest.r32(at + NET_SOCKADDR_IN_SIN_ADDR))
+            HOST_IN_BYTES.to_i32()
+        },
+        28 => {
+            if n.to_u64() < NET_SOCKADDR_IN6_BYTES { return -EINVAL.to_i32() }
+            // But for the first two bytes both are the same.
+            let _ = guest.Kernel.copy(out + 2, at + 2, NET_SOCKADDR_IN6_BYTES - 2)
+            guest.w16(out, HOST_INET6.to_u16())
+            HOST_IN6_BYTES.to_i32()
+        },
+        1 => {
+            let path = at + NET_SOCKADDR_UN_SUN_PATH
+            let length = text_length(path, std.num.min(n.to_u64(), NET_SOCKADDR_UN_BYTES) - 2)
+            guest.w16(out, HOST_UNIX.to_u16())
+            let _ = guest.Kernel.copy(out + 2, path, length)
+            (2 + length + 1).to_i32()
+        },
+        _ => -EAFNOSUPPORT.to_i32(),
+    }
+}
+
+/// As much of an address as the game has room for, and its whole length.
+priv fn translate_copy_out(from: u64, n: u32, out: u64, length: u64) needs { guest.Sys } {
+    if out != 0 { let _ = guest.Kernel.copy(out, from, std.num.min(guest.r32(length), n).to_u64()) }
+    guest.w32(length, n)
+}
+
+/// Windows' address for the game. `scratch` is room for one more, which is overwritten.
+pub fn to_guest_address(host: u64, n: i32, out: u64, length: u64, scratch: u64) needs { guest.Sys } {
+    let family = guest.r16(host).to_i32()
+    let _ = guest.Kernel.fill(scratch, 0, HOST_ADDRESS_BYTES)
+    if family == AF_INET && n >= HOST_IN_BYTES.to_i32() {
+        guest.w8(scratch, NET_SOCKADDR_IN_BYTES.to_u8())
+        guest.w8(scratch + 1, G_INET.to_u8())
+        guest.w16(scratch + NET_SOCKADDR_IN_SIN_PORT, guest.r16(host + 2))
+        guest.w32(scratch + NET_SOCKADDR_IN_SIN_ADDR, guest.r32(host + 4))
+        translate_copy_out(scratch, NET_SOCKADDR_IN_BYTES.to_u32(), out, length)
+    } else if family == HOST_INET6 && n >= HOST_IN6_BYTES.to_i32() {
+        let _ = guest.Kernel.copy(scratch, host, HOST_IN6_BYTES.to_u64())
+        guest.w8(scratch, NET_SOCKADDR_IN6_BYTES.to_u8())
+        guest.w8(scratch + 1, G_INET6.to_u8())
+        translate_copy_out(scratch, NET_SOCKADDR_IN6_BYTES.to_u32(), out, length)
+    } else if family == HOST_UNIX {
+        guest.w8(scratch, NET_SOCKADDR_UN_BYTES.to_u8())
+        guest.w8(scratch + 1, G_UNIX.to_u8())
+        if n > 2 {
+            let path = text_length(host + 2, std.num.min(n.to_u64() - 2, 103))
+            let _ = guest.Kernel.copy(scratch + NET_SOCKADDR_UN_SUN_PATH, host + 2, path)
+        }
+        translate_copy_out(scratch, NET_SOCKADDR_UN_BYTES.to_u32(), out, length)
+    } else {
+        guest.w32(length, 0)
+    }
+}
+
+@derive(Copy)
+pub struct PeerPort { pub errno: u32 = 0, pub port: u16 = 0 }
+
+/// The game's address of a player: his UDP address for Windows at `out`, and the port that only our side knows. For a
+/// stream the game keeps the two in each other's place.
+pub fn to_peer_address(at: u64, n: u32, stream: bool, out: u64) -> PeerPort needs { guest.Sys } {
+    if at == 0 { return PeerPort { errno: EFAULT } }
+    if n.to_u64() != NET_SOCKADDR_IN_BYTES { return PeerPort { errno: EINVAL } }
+    if guest.r8(at + NET_SOCKADDR_SA_FAMILY).to_u32() != G_INET { return PeerPort { errno: EAFNOSUPPORT } }
+    let port = guest.r16(at + NET_SOCKADDR_IN_SIN_PORT)
+    let vport = guest.r16(at + NET_SOCKADDR_IN_SIN_VPORT)
+    let udp = if !stream { port } else if vport != 0 { vport } else { swap16(P2P_PORT) }
+    let ip = guest.r32(at + NET_SOCKADDR_IN_SIN_ADDR)
+    let _ = guest.Kernel.fill(out, 0, HOST_ADDRESS_BYTES)
+    guest.w16(out, AF_INET.to_u16())
+    guest.w16(out + 2, udp)
+    guest.w32(out + 4, ip)
+    PeerPort { port: swap16(if stream { port } else { vport }) }
+}
+
+/// The other way. `scratch` as in `to_guest_address`.
+pub fn from_peer_address(host: u64, port: u16, stream: bool, out: u64, length: u64, scratch: u64) needs { guest.Sys } {
+    let _ = guest.Kernel.fill(scratch, 0, NET_SOCKADDR_IN_BYTES)
+    guest.w8(scratch, NET_SOCKADDR_IN_BYTES.to_u8())
+    guest.w8(scratch + 1, G_INET.to_u8())
+    let udp: u16 = 0
+    if guest.r16(host).to_i32() == AF_INET {
+        udp = guest.r16(host + 2)
+        guest.w32(scratch + NET_SOCKADDR_IN_SIN_ADDR, guest.r32(host + 4))
+    }
+    guest.w16(scratch + NET_SOCKADDR_IN_SIN_PORT, if stream { swap16(port) } else { udp })
+    guest.w16(scratch + NET_SOCKADDR_IN_SIN_VPORT, if stream { udp } else { swap16(port) })
+    translate_copy_out(scratch, NET_SOCKADDR_IN_BYTES.to_u32(), out, length)
+}
+
+const G_PEEK: u32 = 0x2
+const G_WAITALL: u32 = 0x40
+const G_DONTWAIT: u32 = 0x80
+const G_NOSIGNAL: u32 = 0x2_0000
+const G_USECRYPTO: u32 = 0x10_0000
+const G_USESIGNATURE: u32 = 0x20_0000
+/// With G_PEEK, which it contains.
+pub const G_PEEKLEN: u32 = 0x40_0002
+pub const HOST_PEEK: u32 = 2
+pub const HOST_WAITALL: u32 = 8
+
+@derive(Copy)
+pub struct HostFlags {
+    pub host: u32, pub dontwait: bool, pub peek: bool, pub peeklen: bool, pub waitall: bool, pub crypto: bool, pub signature: bool
+    pub unsupported: u32
+}
+
+pub fn to_host_flags(flags: u32) -> HostFlags {
+    let peeklen = flags & G_PEEKLEN == G_PEEKLEN
+    let peek = flags & G_PEEK != 0
+    let waitall = flags & G_WAITALL != 0
+    let known = G_PEEK | G_WAITALL | G_DONTWAIT | G_USECRYPTO | G_USESIGNATURE | G_NOSIGNAL | (if peeklen { G_PEEKLEN } else { 0 })
+    HostFlags {
+        host: (if peek { HOST_PEEK } else { 0 }) | (if waitall { HOST_WAITALL } else { 0 })
+        dontwait: flags & G_DONTWAIT != 0, peek: peek, peeklen: peeklen, waitall: waitall
+        crypto: flags & G_USECRYPTO != 0, signature: flags & G_USESIGNATURE != 0
+        unsupported: flags & ~known
+    }
+}
+
+@derive(Copy, Eq)
+pub enum OptionValue { None, Int, Linger, Raw }
+
+pub const G_SOCKET: i32 = 0xffff
+
+/// How Windows takes an option's value; `None` when it has no such. Level and name are the same numbers there, but the
+/// name of TCP's MAXSEG.
+pub fn to_host_option(level: i32, name: i32) -> OptionValue {
+    match level {
+        0xffff => match name {
+            0x8 | 0x20 | 0x1001 | 0x1002 | 0x1003 | 0x1004 => .Int,
+            0x80 => .Linger,
+            _ => .None,
+        },
+        0 => match name {
+            2 | 3 | 4 | 10 | 11 => .Int,
+            9 | 12 | 13 => .Raw,
+            _ => .None,
+        },
+        6 => if name == 1 || name == 2 { .Int } else { .None },
+        _ => .None,
+    }
+}
+pub fn to_host_option_name(level: i32, name: i32) -> i32 { if level == G_TCP && name == 2 { 4 } else { name } }
+
+/// Ports that the console keeps for itself.
+pub fn reserved_port(port: u16) -> bool {
+    (port >= 1 && port <= 1023) || port == 5353 || (port >= 8540 && port <= 8579) || (port >= 9293 && port <= 9310) || port >= 40000
+}
+pub fn reserved_p2p_port(port: u16) -> bool { port == 5353 || port >= 32768 }
+
+pub fn default_send_buffer(host: i32) -> i32 { if host == SOCK_STREAM { 32768 } else { 9216 } }
+pub fn default_receive_buffer(host: i32) -> i32 { if host == SOCK_STREAM { 65536 } else { 40960 } }
+
+/// Events between the game and the layer below.
+pub const EV_IN: u32 = 1
+pub const EV_OUT: u32 = 2
+pub const EV_ERR: u32 = 4
+pub const EV_HUP: u32 = 8
+/// Only for the game: something that is no socket has finished, a lookup.
+pub const EV_DONE: u32 = 16
+
+pub fn to_host_events(e: u32) -> u32 { (e & 3) | ((e >> 1) & 4) | ((e >> 1) & 8) }
+pub fn to_guest_events(e: u32) -> u32 { (e & 3) | ((e & 4) << 1) | ((e & 8) << 1) | ((e & 16) << 12) }
+
+/// `ENOTSOCK` below is `EBADF` for the game.
+pub fn to_guest_errno(e: u32) -> u32 { if e == ENOTSOCK { EBADF } else { e } }
