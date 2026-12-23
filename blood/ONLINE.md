@@ -34,6 +34,9 @@ in the launcher, and before it a real evening of two people playing: no test her
 | `net/layout_game.blood` | where the fields of the 162 structures lie that cross to the game (`NET_...`, `CTL_...`, `HTTP_...`, `NP_...`, `M2_...` for matching, `SIG_...`, `SCORE_...`, `WEB_...`), from the compiler, by `tools/layout.py net/layouts/game.txt` |
 | `net/packet.blood`, `net/sock.blood` | shadNet's packet header; Windows' sockets with what a client needs |
 | `net/probe.blood` | the example, a whole file moved: `shadnet/server_probe.cpp`, with `host/ported_net/probe.cpp`, `net_tests/probe.blood`, `net_tests/ref/probe.cpp` |
+| `net/client.blood` | piece 10, the connection to the shadNet server, whole; `host/ported_net/client.cpp` keeps the class and its callbacks. Other pieces use `client_submit` and its like |
+| `net/score.blood` | piece 13, the game's 14 functions for score boards and their replies. `host/ported_net/score.cpp` is the way to `NpHandler` and back: piece 11 must call `score_fail` where it fails a user's requests, and give `SCORE_STATE` and the following three in Blood |
+| `net_tests/talk.blood` | the shadNet server of the tests: plays a script, notes what it hears, serves several at once. Its header says how to use it |
 | `net/codec.blood`, `net/stream.blood`, `net/transport.blood`, `net/transport_p2p.blood` | pieces 1, 2 and 7: packets and keys, streams, the UDP socket between players with everything on it. `guest_net.cpp` still sees classes (`host/ported_net/transport.cpp`); they go with piece 4 |
 | `net/pc.blood`, `net/netctl.blood`, `net/resolver.blood` | piece 5: this PC's addresses, `sceNetCtl`, names to addresses |
 | `net/manager.blood`, `net/auth.blood`, `net/lookup.blood` | piece 12: the player's account, the ticket for the game's web server, who a name is. They ask `NpHandler`, in C++, through `host/ported_net/manager.cpp` |
@@ -276,10 +279,16 @@ so no DLL would go, and a new version could only be tested with a real router.
   is not lost. No context without parameters or NP ID: an error, where the original crashes. Lists of more than 65,536,
   or without an address, count as empty.
 - `probe` answers at once when a server refuses the connection; the original waited out its 3 s.
+- The client answers at once too: it gives up on a server that refuses after 15 s instead of 47 s. It refuses a greeting of
+  more than 8 MiB. A web API event with a length of 2 GB or more crashed the original; here the field is empty.
+- Scores: the original puts a request on its list after sending it; an answer that is faster is lost and the game waits
+  for ever (seen once in some thousand calls on loopback). Blood adds it first. An answer to a request that the game has
+  given up is no longer written to the game's memory; an answer to another question than the one asked is refused, where
+  the original wrote to address 0; and `sceNpScoreRecordGameData` refuses more than 256 MiB.
 - `transport` keeps at most 8,192 datagrams for a socket (the original only counts bytes, so empty ones had no end), and 4,096
   addresses behind the relay. An address in `BB_P2P_ADDRESS` that is none leaves the players' network off.
-- Blood's `proto` refuses a message with a number of more than 64 bits, or a field number of more than 29; protobuf drops the
-  upper bits. No encoder writes such.
+- Blood's `proto` refuses a message with a number of more than 64 bits, a field number of more than 29, or a field of the
+  wrong kind; protobuf drops the upper bits, or keeps the field as unknown. No encoder writes such.
 
 ## Seen on the way
 
