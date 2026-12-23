@@ -1,0 +1,332 @@
+/// The images that the window shows, from vk_swapchain.cpp. The presenter's thread uses them; the thread that draws asks
+/// only whether they are HDR.
+namespace gpu
+
+const SC_HANDLE: u64 = SWAPCHAIN
+/// Format and colour space without HDR.
+const SC_FORMAT: u64 = SWAPCHAIN + 8
+const SC_SPACE: u64 = SWAPCHAIN + 12
+const SC_MODE: u64 = SWAPCHAIN + 16
+const SC_TRANSFORM: u64 = SWAPCHAIN + 20
+const SC_ALPHA: u64 = SWAPCHAIN + 24
+/// The size asked for, and the images' own.
+const SC_SIZE: u64 = SWAPCHAIN + 32
+const SC_EXTENT: u64 = SWAPCHAIN + 40
+const SC_COUNT: u64 = SWAPCHAIN + 48
+/// The image being shown, and which semaphore tells that it is free.
+const SC_IMAGE: u64 = SWAPCHAIN + 52
+const SC_FRAME: u64 = SWAPCHAIN + 56
+/// The window's surface has changed.
+const SC_STALE: u64 = SWAPCHAIN + 60
+/// The game wants HDR, and there is HDR.
+const SC_HDR: u64 = SWAPCHAIN + 64
+const SC_HAS_HDR: u64 = SWAPCHAIN + 68
+const SC_FAMILIES: u64 = SWAPCHAIN + 72
+/// How many of the following there are now, for when they are destroyed.
+const SC_MADE: u64 = SWAPCHAIN + 80
+const SC_IMAGES: u64 = SWAPCHAIN + 0x100
+const SC_VIEWS: u64 = SWAPCHAIN + 0x300
+const SC_FREE: u64 = SWAPCHAIN + 0x500
+const SC_READY: u64 = SWAPCHAIN + 0x700
+const SC_MOST: u32 = 64
+
+const HDR_FORMAT: u32 = vk.FORMAT_A2B10G10R10_UNORM_PACK32
+const HDR_SPACE: u32 = vk.COLOR_SPACE_HDR10_ST2084_EXT
+
+@inline priv fn sc_hdr() -> bool needs { std.Unsafe } { guest.r32(SC_HDR) != 0 }
+@inline priv fn sc_count() -> u64 needs { std.Unsafe } { guest.r32(SC_COUNT).to_u64() }
+@inline priv fn sc_image() -> u64 needs { std.Unsafe } { guest.r32(SC_IMAGE).to_u64() * 8 }
+/// V-Sync waits for the display.
+@inline priv fn sc_waits() -> bool needs { std.Unsafe } {
+    let mode = guest.r32(SC_MODE)
+    mode == vk.PRESENT_MODE_FIFO_KHR || mode == vk.PRESENT_MODE_FIFO_RELAXED_KHR
+}
+
+pub fn swapchain_open(world: u64) needs { PrSys } {
+    present_world_open(world)
+    guest.w32(SC_STALE, 1)
+    swapchain_format()
+    swapchain_mode()
+    let size = present_window()
+    swapchain_make(size.width, size.height)
+}
+pub fn swapchain_close() needs { PrSys } {
+    swapchain_destroy()
+    vk.destroy_surface_khr(instance(), pw(PW_SURFACE), 0)
+}
+
+priv fn swapchain_make(width: u32, height: u32) needs { PrSys } {
+    guest.w32(SC_SIZE, width)
+    guest.w32(SC_SIZE + 4, height)
+    guest.w32(SC_STALE, 0)
+    swapchain_destroy()
+    swapchain_surface()
+    let graphics = pw(PW_GRAPHICS_FAMILY).to_u32()
+    let present = pw(PW_PRESENT_FAMILY).to_u32()
+    guest.w32(SC_FAMILIES, graphics)
+    guest.w32(SC_FAMILIES + 4, present)
+    let hdr = sc_hdr()
+    let s = vk.Scratch.new(256)
+    let info = s.put(vk.SwapchainCreateInfoKHR {
+        p_next: ll_swapchain_next()
+        surface: pw(PW_SURFACE)
+        min_image_count: guest.r32(SC_COUNT)
+        image_format: if hdr { HDR_FORMAT } else { guest.r32(SC_FORMAT) }
+        image_color_space: if hdr { HDR_SPACE } else { guest.r32(SC_SPACE) }
+        image_extent: vk.Extent2D { width: guest.r32(SC_EXTENT), height: guest.r32(SC_EXTENT + 4) }
+        image_array_layers: 1
+        image_usage: vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT
+        image_sharing_mode: if graphics == present { vk.SHARING_MODE_EXCLUSIVE } else { vk.SHARING_MODE_CONCURRENT }
+        queue_family_index_count: if graphics == present { 1 } else { 2 }
+        p_queue_family_indices: SC_FAMILIES
+        pre_transform: guest.r32(SC_TRANSFORM)
+        composite_alpha: guest.r32(SC_ALPHA)
+        present_mode: guest.r32(SC_MODE)
+        clipped: 1
+    })
+    let result = vk.create_swapchain_khr(device(), info, 0, SC_HANDLE)
+    guest.Kernel.free(info)
+    if result != vk.SUCCESS { image_failed("vk_swapchain.cpp:80 Create", "Failed to create swapchain: ", result) }
+    ll_swapchain(guest.r64(SC_HANDLE))
+    swapchain_images()
+    swapchain_semaphores()
+    // With fewer images than before, the original read past the end of its semaphores here.
+    if guest.r32(SC_FRAME) >= guest.r32(SC_COUNT) { guest.w32(SC_FRAME, 0) }
+}
+
+pub fn swapchain_remake(size: PresentSize) needs { PrSys } {
+    if log_on(LOG_DEBUG) { log(LOG_DEBUG, "Render.Vulkan", "vk_swapchain.cpp:90 Recreate", "Recreate the swapchain: width=${size.width} height=${size.height} HDR=${sc_hdr()}") }
+    swapchain_make(size.width, size.height)
+}
+
+pub fn swapchain_set_hdr(on: bool) needs { PrSys } {
+    if sc_hdr() == on { return }
+    let result = vk.device_wait_idle(device())
+    if result != vk.SUCCESS { log_warning("ImGui", "vk_swapchain.cpp:102 SetHDR", "Failed to wait for Vulkan device idle on mode change: ${present_result(result)}") }
+    guest.w32(SC_HDR, if on { 1 } else { 0 })
+    swapchain_remake(present_size(guest.r64(SC_SIZE)))
+}
+
+/// False when the swapchain must be made anew.
+priv fn swapchain_acquire() -> bool needs { PrSys } {
+    let result = vk.acquire_next_image_khr(device(), guest.r64(SC_HANDLE), 0xffff_ffff_ffff_ffff, guest.r64(SC_FREE + guest.r32(SC_FRAME).to_u64() * 8), 0, SC_IMAGE)
+    match result {
+        vk.SUCCESS => {}
+        vk.SUBOPTIMAL_KHR | vk.ERROR_SURFACE_LOST_KHR | vk.ERROR_OUT_OF_DATE_KHR | vk.ERROR_UNKNOWN => guest.w32(SC_STALE, 1),
+        _ => {
+            log(LOG_CRITICAL, "Render.Vulkan", "vk_swapchain.cpp:128 AcquireNextImage", "Swapchain acquire returned unknown result ${present_result(result)}")
+            unreachable("vk_swapchain.cpp:129 AcquireNextImage", "")
+        }
+    }
+    guest.r32(SC_STALE) == 0
+}
+
+/// `id`: the game frame's number for the latency markers, 0 for none (VK_KHR_present_id). False as above.
+priv fn swapchain_present(mut s: PresentRoom, queue: u64, id: u64) -> bool needs { PrSys } {
+    let next: u64 = 0
+    if id != 0 && pw_flag(PRESENT_CAN_ID) {
+        let ids = s.put(id)
+        next = s.put(vk.PresentIdKHR { swapchain_count: 1, p_present_ids: ids })
+    }
+    let info = s.put(vk.PresentInfoKHR {
+        p_next: next
+        wait_semaphore_count: 1
+        p_wait_semaphores: SC_READY + sc_image()
+        swapchain_count: 1
+        p_swapchains: SC_HANDLE
+        p_image_indices: SC_IMAGE
+    })
+    let result = vk.queue_present_khr(if queue != 0 { queue } else { pw(PW_PRESENT_QUEUE) }, info)
+    if result == vk.ERROR_OUT_OF_DATE_KHR || result == vk.SUBOPTIMAL_KHR { guest.w32(SC_STALE, 1) } else if result != vk.SUCCESS {
+        image_failed("vk_swapchain.cpp:155 Present", "Swapchain presentation failed: ", result)
+    }
+    guest.w32(SC_FRAME, (guest.r32(SC_FRAME) + 1) % guest.r32(SC_COUNT))
+    guest.r32(SC_STALE) == 0
+}
+
+const SC_LIST_FORMATS: u32 = 0
+const SC_LIST_MODES: u32 = 1
+const SC_LIST_IMAGES: u32 = 2
+/// `at` is the caller's to free.
+struct SwapchainList { at: u64, count: u64, result: i32 }
+
+/// Asks how many there are, then for them, again while there are more by then.
+priv fn swapchain_list(what: u32, bytes: u64) -> SwapchainList needs { PrSys } {
+    let count = guest.Kernel.calloc(1, 16)
+    let at: u64 = 0
+    let result = vk.SUCCESS
+    loop {
+        result = swapchain_ask(what, count, 0)
+        if result == vk.SUCCESS && guest.r32(count) != 0 {
+            guest.Kernel.free(at)
+            at = guest.Kernel.calloc(guest.r32(count).to_u64(), bytes)
+            result = swapchain_ask(what, count, at)
+        }
+        if result != vk.INCOMPLETE { break }
+    }
+    let n = guest.r32(count).to_u64()
+    guest.Kernel.free(count)
+    SwapchainList { at: at, count: if at == 0 { 0 } else { n }, result: result }
+}
+priv fn swapchain_ask(what: u32, count: u64, at: u64) -> i32 needs { PrSys } {
+    let surface = pw(PW_SURFACE)
+    match what {
+        SC_LIST_FORMATS => vk.get_physical_device_surface_formats_khr(physical_device(), surface, count, at),
+        SC_LIST_MODES => vk.get_physical_device_surface_present_modes_khr(physical_device(), surface, count, at),
+        _ => vk.get_swapchain_images_khr(device(), guest.r64(SC_HANDLE), count, at),
+    }
+}
+
+priv fn swapchain_format() needs { PrSys } {
+    let all = swapchain_list(SC_LIST_FORMATS, 8)
+    if all.result != vk.SUCCESS { image_failed("vk_swapchain.cpp:167 FindPresentFormat", "Failed to query surface formats: ", all.result) }
+    let hdr = false
+    // On a display that Windows runs in HDR the picture is encoded anew for the desktop's sRGB (post_process.frag). In 8
+    // bits the game's 12 darkest levels are 4 then; 10 bits keep them apart.
+    let deep = false
+    let plain: u64 = 0
+    for i in 0..all.count {
+        let format = guest.r32(all.at + i * 8)
+        let space = guest.r32(all.at + i * 8 + 4)
+        // Only Rec. 2020 with PQ, which the game would give; others would need another colour space.
+        if format == HDR_FORMAT && space == HDR_SPACE { hdr = true }
+        if format == HDR_FORMAT && space == vk.COLOR_SPACE_SRGB_NONLINEAR_KHR { deep = true }
+        if plain == 0 && (format == vk.FORMAT_R8G8B8A8_UNORM || format == vk.FORMAT_B8G8R8A8_UNORM) { plain = all.at + i * 8 }
+    }
+    guest.w32(SC_HAS_HDR, if hdr && pw_flag(PRESENT_WANT_HDR) { 1 } else { 0 })
+    let format = vk.FORMAT_R8G8B8A8_UNORM
+    let space = vk.COLOR_SPACE_SRGB_NONLINEAR_KHR
+    // A single undefined format: any will do.
+    if all.count != 0 && guest.r32(all.at) != vk.FORMAT_UNDEFINED {
+        if deep && pw_call(PW_ON_HDR_DISPLAY, 0, 0, 0, 0) != 0 && pw_flag(PRESENT_WANT_HDR_GAMMA) { format = HDR_FORMAT } else if plain != 0 {
+            format = guest.r32(plain)
+            space = guest.r32(plain + 4)
+        } else { unreachable("vk_swapchain.cpp:212 FindPresentFormat", "Unable to find required swapchain format!") }
+    }
+    guest.w32(SC_FORMAT, format)
+    guest.w32(SC_SPACE, space)
+    guest.Kernel.free(all.at)
+}
+
+priv fn present_mode_name(mode: u32) -> str {
+    match mode { vk.PRESENT_MODE_IMMEDIATE_KHR => "Immediate", vk.PRESENT_MODE_MAILBOX_KHR => "Mailbox", _ => "Fifo" }
+}
+
+priv fn swapchain_mode() needs { PrSys } {
+    let all = swapchain_list(SC_LIST_MODES, 4)
+    if all.result != vk.SUCCESS {
+        guest.Kernel.free(all.at)
+        log_error("Render", "vk_swapchain.cpp:220 FindPresentMode", "Failed to query available present modes, falling back to Fifo as guaranteed supported option.")
+        guest.w32(SC_MODE, vk.PRESENT_MODE_FIFO_KHR)
+        return
+    }
+    // A variable refresh rate needs V-Sync: with Mailbox not every driver's display follows the game's frames. The frame
+    // limit keeps the game below the refresh rate.
+    let asked = guest.text(pw(PW_PRESENT_MODE))
+    let mode = match asked { "Mailbox" => vk.PRESENT_MODE_MAILBOX_KHR, "Fifo" => vk.PRESENT_MODE_FIFO_KHR, "Immediate" => vk.PRESENT_MODE_IMMEDIATE_KHR, _ => 0xffff_ffffu32 }
+    if pw_flag(PRESENT_WANT_VRR) {
+        guest.say("VRR: V-Sync (FIFO), frame cap ${pw(PW_FRAME_LIMIT)} FPS (display ${pw_call(PW_REFRESH_HZ, 0, 0, 0, 0) & 0xffff_ffff} Hz)")
+        mode = vk.PRESENT_MODE_FIFO_KHR
+    } else if mode == 0xffff_ffff {
+        log_error("Render.Vulkan", "vk_swapchain.cpp:241 FindPresentMode", "Unknown present mode $asked, defaulting to Mailbox.")
+        mode = vk.PRESENT_MODE_MAILBOX_KHR
+    }
+    let there = false
+    for i in 0..all.count { if guest.r32(all.at + i * 4) == mode { there = true } }
+    if !there {
+        // Every driver has this one.
+        log_warning("Render", "vk_swapchain.cpp:249 FindPresentMode", "Requested present mode ${present_mode_name(mode)} is not supported, falling back to Fifo.")
+        mode = vk.PRESENT_MODE_FIFO_KHR
+    }
+    guest.w32(SC_MODE, mode)
+    guest.Kernel.free(all.at)
+}
+
+// VkSurfaceCapabilitiesKHR: numbers of images, sizes, and what the surface can.
+const SURFACE_MIN_IMAGES: u64 = 0
+const SURFACE_MAX_IMAGES: u64 = 4
+const SURFACE_EXTENT: u64 = 8
+const SURFACE_MIN_EXTENT: u64 = 16
+const SURFACE_MAX_EXTENT: u64 = 24
+const SURFACE_TRANSFORMS: u64 = 36
+const SURFACE_TRANSFORM: u64 = 40
+const SURFACE_ALPHAS: u64 = 44
+
+/// Which frame generation runs: the one chosen, or what stands in for it.
+priv fn present_frame_gen() -> i32 needs { std.Unsafe } {
+    let chosen = set_i(SETTINGS_FRAME_GEN)
+    let other = set_i(SETTINGS_FG401_FALLBACK)
+    if is_ml_frame_gen(chosen) && set_i(SETTINGS_FG401_FALLBACK_SOURCE) == chosen && other >= 0 { other } else { chosen }
+}
+
+priv fn swapchain_surface() needs { PrSys } {
+    let can = guest.Kernel.calloc(1, 64)
+    let result = vk.get_physical_device_surface_capabilities_khr(physical_device(), pw(PW_SURFACE), can)
+    if result != vk.SUCCESS { image_failed("vk_swapchain.cpp:258 SetSurfaceProperties", "Failed to query surface capabilities: ", result) }
+    let own = guest.r32(can + SURFACE_EXTENT) != 0xffff_ffff
+    for i in 0u64..2 {
+        guest.w32(SC_EXTENT + i * 4, if own { guest.r32(can + SURFACE_EXTENT + i * 4) } else {
+            std.num.max(guest.r32(can + SURFACE_MIN_EXTENT + i * 4), std.num.min(guest.r32(can + SURFACE_MAX_EXTENT + i * 4), guest.r32(SC_SIZE + i * 4)))
+        })
+    }
+    // One more than the driver needs, to draw into; two where frames are generated, which shows several per game frame.
+    let count = guest.r32(can + SURFACE_MIN_IMAGES) + (if present_frame_gen() != 0 { 2u32 } else { 1 })
+    let most = guest.r32(can + SURFACE_MAX_IMAGES)
+    guest.w32(SC_COUNT, if most > 0 { std.num.min(count, most) } else { count })
+    let turned = guest.r32(can + SURFACE_TRANSFORMS) & vk.SURFACE_TRANSFORM_IDENTITY_BIT_KHR == 0
+    guest.w32(SC_TRANSFORM, if turned { guest.r32(can + SURFACE_TRANSFORM) } else { vk.SURFACE_TRANSFORM_IDENTITY_BIT_KHR })
+    // Not every surface can be opaque.
+    let opaque = guest.r32(can + SURFACE_ALPHAS) & vk.COMPOSITE_ALPHA_OPAQUE_BIT_KHR != 0
+    guest.w32(SC_ALPHA, if opaque { vk.COMPOSITE_ALPHA_OPAQUE_BIT_KHR } else { vk.COMPOSITE_ALPHA_INHERIT_BIT_KHR })
+    guest.Kernel.free(can)
+}
+
+priv fn swapchain_destroy() needs { PrSys } {
+    let result = vk.device_wait_idle(device())
+    if result != vk.SUCCESS { log_warning("Render.Vulkan", "vk_swapchain.cpp:294 Destroy", "Failed to wait for device to become idle: ${present_result(result)}") }
+    let old = guest.r64(SC_HANDLE)
+    if old == 0 { return }
+    let n = guest.r64(SC_MADE)
+    for i in 0..n { vk.destroy_image_view(device(), guest.r64(SC_VIEWS + i * 8), 0) }
+    ll_swapchain(0)
+    vk.destroy_swapchain_khr(device(), old, 0)
+    for i in 0..n { vk.destroy_semaphore(device(), guest.r64(SC_FREE + i * 8), 0) }
+    for i in 0..n { vk.destroy_semaphore(device(), guest.r64(SC_READY + i * 8), 0) }
+}
+
+priv fn swapchain_semaphores() needs { PrSys } {
+    let info = present_put(guest.Kernel.calloc(1, 64), vk.SemaphoreCreateInfo {})
+    let n = sc_count()
+    for i in 0..n {
+        let result = vk.create_semaphore(device(), info, 0, SC_FREE + i * 8)
+        if result != vk.SUCCESS { image_failed("vk_swapchain.cpp:327 RefreshSemaphores", "Failed to create image acquired semaphore: ", result) }
+    }
+    for i in 0..n {
+        let result = vk.create_semaphore(device(), info, 0, SC_READY + i * 8)
+        if result != vk.SUCCESS { image_failed("vk_swapchain.cpp:333 RefreshSemaphores", "Failed to create present ready semaphore: ", result) }
+    }
+    guest.Kernel.free(info)
+    for i in 0..n {
+        image_name(vk.OBJECT_TYPE_SEMAPHORE, guest.r64(SC_FREE + i * 8), "Swapchain Semaphore: image_acquired $i")
+        image_name(vk.OBJECT_TYPE_SEMAPHORE, guest.r64(SC_READY + i * 8), "Swapchain Semaphore: present_ready $i")
+    }
+}
+
+priv fn swapchain_images() needs { PrSys } {
+    let all = swapchain_list(SC_LIST_IMAGES, 8)
+    if all.result != vk.SUCCESS { image_failed("vk_swapchain.cpp:347 SetupImages", "Failed to create swapchain images: ", all.result) }
+    if all.count > SC_MOST.to_u64() { guest.halt("the driver gives a window ${all.count} images") }
+    guest.w32(SC_COUNT, all.count.to_u32())
+    guest.w64(SC_MADE, all.count)
+    let format = if sc_hdr() { HDR_FORMAT } else { guest.r32(SC_FORMAT) }
+    for i in 0..all.count {
+        let image = guest.r64(all.at + i * 8)
+        guest.w64(SC_IMAGES + i * 8, image)
+        guest.w64(SC_VIEWS + i * 8, present_view(image, format, vk.COMPONENT_SWIZZLE_IDENTITY, "vk_swapchain.cpp:367 SetupImages", "Failed to create image view: "))
+    }
+    guest.Kernel.free(all.at)
+    for i in 0..all.count {
+        image_name(vk.OBJECT_TYPE_IMAGE, guest.r64(SC_IMAGES + i * 8), "Swapchain Image $i")
+        image_name(vk.OBJECT_TYPE_IMAGE_VIEW, guest.r64(SC_VIEWS + i * 8), "Swapchain ImageView $i")
+    }
+}

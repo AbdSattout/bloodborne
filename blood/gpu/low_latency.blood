@@ -1,0 +1,763 @@
+/// Lower input latency, from vk_low_latency.cpp (whose header says why): NVIDIA Reflex or AMD Anti-Lag 2, else the
+/// frame limit alone. The game's render thread waits after it handed over a frame until the next one should begin, so
+/// that frames do not queue up between the game and the display. A frame keeps one number from the game's thread to the
+/// display. Also measures the time from the game starting a frame to its present, for the counter and the log.
+///
+/// The game's thread may hand over frames before `ll_init`: all of this works from zeroed memory.
+namespace gpu
+
+const LL_OFF: u32 = 0
+const LL_REFLEX: u32 = 1
+const LL_ANTI_LAG: u32 = 2
+/// Neither Reflex nor Anti-Lag 2: the limit only.
+const LL_PACING: u32 = 3
+
+const LL_MODE: u64 = V_PRESENT
+const LL_BOOST: u64 = V_PRESENT + 4
+/// Lines about latency are wanted (BB_FRAME_STATS=1 or BB_LATENCY_LOG=1).
+const LL_LOG: u64 = V_PRESENT + 8
+/// BB_PRESENT_PACING=0.
+const LL_UNPACED: u64 = V_PRESENT + 12
+/// The time between frames that the limit keeps, in nanoseconds; 0 without a limit. One vblank with LL_VBLANKS.
+const LL_PERIOD: u64 = V_PRESENT + 16
+const LL_NEXT_START: u64 = V_PRESENT + 24
+const LL_DEVICE: u64 = V_PRESENT + 32
+/// The swapchain against the markers and the sleep, which other threads make.
+const LL_LOCK: u64 = V_PRESENT + 40
+const LL_SWAPCHAIN: u64 = V_PRESENT + 48
+/// The timeline that Reflex signals.
+const LL_SLEEP: u64 = V_PRESENT + 56
+const LL_SLEEP_VALUE: u64 = V_PRESENT + 64
+/// The usual time between the starts of frames, in milliseconds (f64), and when the last one started.
+const LL_USUAL: u64 = V_PRESENT + 72
+const LL_STARTED: u64 = V_PRESENT + 80
+/// BB_REFLEX_CAP (f64) and BB_REFLEX_GPU_WAKE=0.
+const LL_CAP: u64 = V_PRESENT + 88
+const LL_DRIVER_ONLY: u64 = V_PRESENT + 96
+/// What BB_LOW_LATENCY=auto is on this GPU: 0 not known yet, 1 boost, 2 off.
+const LL_AUTO: u64 = V_PRESENT + 100
+/// The frames the game has handed over: it works on the one after them.
+const LL_FRAME: u64 = V_PRESENT + 104
+/// Numbers of frames handed over and not flipped yet: a ring of 8, with its ends counted up for good.
+const LL_QUEUE_LOCK: u64 = V_PRESENT + 112
+const LL_QUEUE_FIRST: u64 = V_PRESENT + 120
+const LL_QUEUE_LAST: u64 = V_PRESENT + 128
+const LL_QUEUE: u64 = V_PRESENT + 0x100
+const LL_QUEUE_ROOM: u64 = 8
+
+/// The presets that flip on vblanks (30, 60, 90 FPS): their rate is kept before the game starts a frame, and a finished
+/// frame is flipped at once. A frame takes LL_PRESET_VBLANKS (2 for 30 FPS, where the game waits for two itself) or the
+/// game's flip rate, which video out tells.
+const LL_VBLANKS: u64 = V_PRESENT + 136
+const LL_PRESET_VBLANKS: u64 = V_PRESENT + 140
+const LL_FLIP_VBLANKS: u64 = V_PRESENT + 144
+const LL_READY: u64 = V_PRESENT + 148
+
+/// Everything measured, and present pacing's numbers, under one lock.
+const LL_MEASURE_LOCK: u64 = V_PRESENT + 152
+const LL_WINDOW: u64 = V_PRESENT + 160
+const LL_LAST_PRESENT: u64 = V_PRESENT + 168
+const LL_SMOOTHED: u64 = V_PRESENT + 176
+/// The times between presents, a vector of f64.
+const LL_INTERVALS: u64 = V_PRESENT + 184
+
+/// The GPU's work of a frame that was flipped: number, timeline and its value.
+const LL_WORK_LOCK: u64 = V_PRESENT + 0x160
+/// Frames whose GPU work the watching thread waits for, a ring like that of the numbers.
+const LL_WATCH_LOCK: u64 = V_PRESENT + 0x168
+const LL_WATCH_ARRIVED: u64 = V_PRESENT + 0x170
+const LL_WATCH_FIRST: u64 = V_PRESENT + 0x178
+const LL_WATCH_LAST: u64 = V_PRESENT + 0x180
+const LL_WATCH: u64 = V_PRESENT + 0x200
+const LL_WATCH_ROOM: u64 = 16
+/// What the pacer's milliseconds count from.
+const LL_EPOCH: u64 = V_PRESENT + 0x188
+/// The clock and the sleep of gpu_tests; 0 in the game.
+pub const LL_TEST_NOW: u64 = V_PRESENT + 0x190
+pub const LL_TEST_SLEEP: u64 = V_PRESENT + 0x198
+
+/// Sums since the last lines in the log.
+const LL_SUMS: u64 = V_PRESENT + 0x390
+const LL_SUM: u64 = LL_SUMS
+const LL_WORST: u64 = LL_SUMS + 8
+/// The game, the GPU thread, waiting to present, the present.
+const LL_PARTS: u64 = LL_SUMS + 16
+const LL_FRAMES: u64 = LL_SUMS + 48
+const LL_DONE_FRAMES: u64 = LL_SUMS + 52
+const LL_DONE_SUM: u64 = LL_SUMS + 56
+const LL_LEAD_SUM: u64 = LL_SUMS + 64
+const LL_HELD_SUM: u64 = LL_SUMS + 72
+const LL_LATE_WORST: u64 = LL_SUMS + 80
+const LL_LEADS: u64 = LL_SUMS + 88
+const LL_HELD: u64 = LL_SUMS + 92
+const LL_LATE: u64 = LL_SUMS + 96
+const LL_SUMS_BYTES: u64 = 104
+
+const LL_PACER: u64 = V_PRESENT + 0x400
+/// Structures for Vulkan, each used by one thread or under LL_LOCK.
+const LL_CHAIN: u64 = V_PRESENT + 0x800
+const LL_MARKER: u64 = V_PRESENT + 0x840
+const LL_SIGNAL: u64 = V_PRESENT + 0x880
+const LL_SLEEP_INFO: u64 = V_PRESENT + 0x8c0
+const LL_WAIT: u64 = V_PRESENT + 0x900
+const LL_WAIT_FOR: u64 = V_PRESENT + 0x940
+const LL_WATCH_WAIT: u64 = V_PRESENT + 0x980
+/// Two, by the stage: the game's thread and the presenter's.
+const LL_ANTI_LAG_ROOM: u64 = V_PRESENT + 0xa00
+
+/// Of the last 64 frames: number, and when the game started it, submitted it, when the GPU thread reached its flip,
+/// when its present began.
+const LL_TIMES: u64 = V_PRESENT + 0x1000
+const LL_TIMES_BYTES: u64 = 40
+const TIME_START: u64 = 8
+const TIME_SUBMIT: u64 = 16
+const TIME_FLIP: u64 = 24
+const TIME_PRESENT: u64 = 32
+const LL_WORK: u64 = V_PRESENT + 0x2000
+/// Of LL_WORK and LL_WATCH: number, semaphore, value.
+const LL_WORK_BYTES: u64 = 24
+const LL_KEPT: u64 = 64
+
+/// `LowLatencyFacts` of host/ported_gpu/vk_low_latency.cpp.
+const FACT_DEVICE: u64 = 0
+const FACT_CREATE_SEMAPHORE: u64 = 8
+const FACT_VENDOR: u64 = 16
+const FACT_REFLEX: u64 = 20
+const FACT_ANTI_LAG: u64 = 24
+const FACT_VRR: u64 = 28
+const FACT_LIMIT: u64 = 32
+const FACT_VBLANK_HZ: u64 = 36
+
+@target(os: "windows")
+pub shareable extern service LowLatencyOs {
+    @indirect fn call(fp: u64, a: u64, b: u64, c: u64, d: u64) -> u64;
+}
+pub bundle LlOs = { vk.Os, FilesWin, FormatOs, LowLatencyOs }
+pub bundle LlSys = { LlOs, std.Unsafe }
+
+/// Writes a structure for Vulkan.
+@inline priv fn present_put<T: std.Copy>(at: u64, move v: T) -> u64 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<T>(at).write(move v)
+    at
+}
+@inline priv fn present_rf(at: u64) -> f64 needs { std.Unsafe } { std.f64.from_bits(guest.r64(at)) }
+@inline priv fn present_wf(at: u64, v: f64) needs { std.Unsafe } { guest.w64(at, std.f64.to_bits(v)) }
+/// Milliseconds of nanoseconds.
+@inline priv fn present_ms(ns: i64) -> f64 { ns.to_f64() / 1000000.0 }
+
+/// Nanoseconds of std::chrono's steady clock.
+@inline priv fn ll_now() -> i64 needs { LlSys } {
+    let other = guest.r64(LL_TEST_NOW)
+    if other == 0 { clock_ns().to_i64() } else { LowLatencyOs.call(other, 0, 0, 0, 0).to_i64() }
+}
+priv fn ll_sleep_until(deadline: i64) needs { LlSys } {
+    let other = guest.r64(LL_TEST_SLEEP)
+    if other == 0 { sleep_until(deadline) } else { let _ = LowLatencyOs.call(other, deadline.to_u64(), 0, 0, 0) }
+}
+
+@inline priv fn ll_mode() -> u32 needs { std.Unsafe } { guest.r32(LL_MODE) }
+@inline priv fn ll_logs() -> bool needs { std.Unsafe } { guest.r32(LL_LOG) != 0 }
+/// Where the times of frame `id` are. The memory keeps another frame's when it is not one of the last.
+@inline priv fn ll_times(id: u64) -> u64 { LL_TIMES + id % LL_KEPT * LL_TIMES_BYTES }
+
+// ---- the driver
+
+priv fn ll_marker(marker: u32, id: u64) needs { LlSys } {
+    guest.Kernel.lock(LL_LOCK)
+    let swapchain = guest.r64(LL_SWAPCHAIN)
+    if swapchain != 0 {
+        vk.set_latency_marker_nv(guest.r64(LL_DEVICE), swapchain, present_put(LL_MARKER, vk.SetLatencyMarkerInfoNV { present_id: id, marker: marker }))
+    }
+    guest.Kernel.unlock(LL_LOCK)
+}
+
+priv fn ll_anti_lag(stage: u32, id: u64) needs { LlSys } {
+    let at = LL_ANTI_LAG_ROOM + stage.to_u64() * 0x80
+    let shown = present_put(at + 0x40, vk.AntiLagPresentationInfoAMD { stage: stage, frame_index: id })
+    // Its own limit stays off: `ll_submitted` keeps it.
+    vk.anti_lag_update_amd(guest.r64(LL_DEVICE), present_put(at, vk.AntiLagDataAMD { mode: vk.ANTI_LAG_MODE_ON_AMD, p_presentation_info: shown }))
+}
+
+/// Waits until the driver signals that the next frame should begin. Bounded, for nothing is presented while the window
+/// is minimized, and the driver sleeps too long after a hitch: at most BB_REFLEX_CAP (2) times the usual frame, at
+/// least 4 ms. Ends also when the GPU has done the frame just handed over: it has nothing to run then. That work is
+/// known once the GPU thread has flipped the frame; until then this looks every millisecond.
+priv fn ll_reflex_sleep(submitted: u64) needs { LlSys } {
+    let device = guest.r64(LL_DEVICE)
+    let sleep = guest.r64(LL_SLEEP)
+    guest.Kernel.lock(LL_LOCK)
+    let swapchain = guest.r64(LL_SWAPCHAIN)
+    if swapchain == 0 { guest.Kernel.unlock(LL_LOCK); return }
+    let value = guest.r64(LL_SLEEP_VALUE) + 1
+    guest.w64(LL_SLEEP_VALUE, value)
+    let asked = vk.latency_sleep_nv(device, swapchain, present_put(LL_SLEEP_INFO, vk.LatencySleepInfoNV { signal_semaphore: sleep, value: value }))
+    guest.Kernel.unlock(LL_LOCK)
+    if asked != vk.SUCCESS { return }
+
+    let usual = present_rf(LL_USUAL)
+    let cap = present_rf(LL_CAP)
+    let bound: i64 = 100_000_000
+    if cap > 0.0 && usual > 0.0 {
+        let ms = cap * usual
+        bound = ((if ms < 4.0 { 4.0 } else if 100.0 < ms { 100.0 } else { ms }) * 1000000.0).to_i64()
+    }
+    let begin = ll_now()
+    let deadline = begin + bound
+    let result = vk.TIMEOUT
+    let idle = false
+    guest.w64(LL_WAIT_FOR, sleep)
+    guest.w64(LL_WAIT_FOR + 16, value)
+    let one = present_put(LL_WAIT, vk.SemaphoreWaitInfo { semaphore_count: 1, p_semaphores: LL_WAIT_FOR, p_values: LL_WAIT_FOR + 16 })
+    loop {
+        let now = ll_now()
+        if now >= deadline { result = vk.TIMEOUT; break }
+        let left = (deadline - now).to_u64()
+        if guest.r32(LL_DRIVER_ONLY) != 0 { result = vk.wait_semaphores(device, one, left); break }
+        let work: u64 = 0
+        let done: u64 = 0
+        guest.Kernel.lock(LL_WORK_LOCK)
+        let entry = LL_WORK + submitted % LL_KEPT * LL_WORK_BYTES
+        if guest.r64(entry) == submitted { work = guest.r64(entry + 8); done = guest.r64(entry + 16) }
+        guest.Kernel.unlock(LL_WORK_LOCK)
+        if work == 0 {
+            let slice = std.num.min(left, 1_000_000)
+            result = vk.wait_semaphores(device, one, slice)
+            if result == vk.TIMEOUT && slice < left { continue }
+            break
+        }
+        guest.w64(LL_WAIT_FOR + 8, work)
+        guest.w64(LL_WAIT_FOR + 24, done)
+        let any = present_put(LL_WAIT, vk.SemaphoreWaitInfo { flags: vk.SEMAPHORE_WAIT_ANY_BIT, semaphore_count: 2, p_semaphores: LL_WAIT_FOR, p_values: LL_WAIT_FOR + 16 })
+        result = vk.wait_semaphores(device, any, left)
+        if result == vk.SUCCESS {
+            guest.w64(LL_WAIT_FOR + 32, 0)
+            let _ = vk.get_semaphore_counter_value(device, sleep, LL_WAIT_FOR + 32)
+            idle = guest.r64(LL_WAIT_FOR + 32) < value
+        }
+        break
+    }
+    let end = ll_now()
+    let last = guest.ri64(LL_STARTED)
+    if last != 0 {
+        // Down fast, up slowly and clipped: a hitch hardly moves it.
+        let interval = present_ms(end - last)
+        if usual <= 0.0 { usual = pacer_min(interval, 50.0) } else if interval < usual { usual += 0.2 * (interval - usual) } else { usual += 0.02 * (pacer_min(interval, 2.0 * usual) - usual) }
+        present_wf(LL_USUAL, usual)
+    }
+    guest.wi64(LL_STARTED, end)
+    let slept = present_ms(end - begin)
+    if ll_logs() && (slept > 4.0 || result == vk.TIMEOUT) {
+        let why = if idle { ", ended: the GPU had finished the frame" } else if result == vk.TIMEOUT { ", cut at the bound" } else { "" }
+        guest.say("${format("Reflex sleep: %.1f ms", [real(slept)])}$why${format(" (usual frame %.1f ms)", [real(usual)])}")
+    }
+}
+
+// ---- the start
+
+priv fn ll_setting() -> str needs { guest.Sys } {
+    match guest.r32(LL_AUTO) { 1 => "boost", 2 => "off", _ => guest.env("BB_LOW_LATENCY") ?? "" }
+}
+priv fn ll_flag(name: str) -> bool needs { guest.Sys } { (guest.env(name) ?? "").starts_with("1") }
+priv fn ll_no(name: str) -> bool needs { guest.Sys } { (guest.env(name) ?? "").starts_with("0") }
+/// A setting's text for the C library.
+priv fn ll_text(name: str) -> Option<Vec<u8>> needs { guest.Sys } {
+    let .Some(v) = guest.env(name) else { return .None }
+    let b = std.bytes.of_str(v)
+    b.push(0)
+    .Some(b)
+}
+
+/// Whether BB_LOW_LATENCY asks for it. `auto`: Reflex + Boost on NVIDIA, where the driver otherwise lowers the GPU's
+/// clocks while the game's threads wait for it, and off on other GPUs.
+pub fn ll_wanted(vendor: u32) -> bool needs { guest.Sys } {
+    if ll_setting() == "auto" {
+        let boost = vendor == 0x10de
+        guest.w32(LL_AUTO, if boost { 1 } else { 2 })
+        guest.say("Low latency: auto, ${if boost { "NVIDIA: Reflex + Boost" } else { "off on this GPU" }}")
+    }
+    let setting = ll_setting()
+    setting == "on" || setting == "boost"
+}
+
+/// When the device is made. The table of Vulkan's functions is not filled yet.
+pub fn ll_init(facts: u64) needs { LlSys } {
+    ll_settle(facts)
+    // Video out waits for this before it asks for LL_VBLANKS.
+    guest.store32(LL_READY, 1)
+}
+
+priv fn ll_settle(facts: u64) needs { LlSys } {
+    guest.wi64(LL_EPOCH, ll_now())
+    guest.w32(LL_LOG, if ll_flag("BB_FRAME_STATS") || ll_flag("BB_LATENCY_LOG") { 1 } else { 0 })
+    guest.w32(LL_UNPACED, if ll_no("BB_PRESENT_PACING") { 1 } else { 0 })
+    guest.w32(LL_DRIVER_ONLY, if ll_no("BB_REFLEX_GPU_WAKE") { 1 } else { 0 })
+    present_wf(LL_CAP, if ll_text("BB_REFLEX_CAP") is .Some(v) { FilesWin.float(v) } else { 2.0 })
+    let device = guest.r64(facts + FACT_DEVICE)
+    guest.w64(LL_DEVICE, device)
+    let limit = guest.r32(facts + FACT_LIMIT)
+    let period: i64 = if limit != 0 { (1_000_000_000 / limit).to_i64() } else { 0 }
+    guest.wi64(LL_PERIOD, period)
+    if !ll_wanted(guest.r32(facts + FACT_VENDOR)) {
+        // A variable refresh rate with V-Sync: the frame is paced before it starts, or V-Sync and the limiter would
+        // each hold it, for a frame or two.
+        if guest.r32(facts + FACT_VRR) != 0 && period != 0 {
+            guest.w32(LL_MODE, LL_PACING)
+            guest.store32(SETTINGS + SETTINGS_LATENCY_MODE, 4)
+        }
+        return
+    }
+    let boost = ll_setting() == "boost"
+    guest.w32(LL_BOOST, if boost { 1 } else { 0 })
+    let _ = present_put(LL_CHAIN, vk.SwapchainLatencyCreateInfoNV { latency_mode_enable: 1 })
+    let mode = LL_PACING
+    if guest.r32(facts + FACT_REFLEX) != 0 {
+        let kind = present_put(LL_SIGNAL, vk.SemaphoreTypeCreateInfo { semaphore_type: vk.SEMAPHORE_TYPE_TIMELINE })
+        let info = present_put(LL_WAIT, vk.SemaphoreCreateInfo { p_next: kind })
+        let made = LowLatencyOs.call(guest.r64(facts + FACT_CREATE_SEMAPHORE), device, info, 0, LL_SLEEP) & 0xffff_ffff
+        mode = if made == 0 { LL_REFLEX } else { LL_OFF }
+    } else if guest.r32(facts + FACT_ANTI_LAG) != 0 { mode = LL_ANTI_LAG }
+    guest.w32(LL_MODE, mode)
+    guest.store32(SETTINGS + SETTINGS_LATENCY_MODE, match mode { LL_REFLEX => if boost { 2 } else { 1 }, LL_ANTI_LAG => 3, LL_PACING => 4, _ => 0 })
+    match mode {
+        LL_REFLEX => guest.say("Low latency: NVIDIA Reflex${if boost { " + Boost" } else { "" }}"),
+        LL_ANTI_LAG => guest.say("Low latency: AMD Anti-Lag 2"),
+        LL_PACING => guest.say("Low latency: frame pacing only (this GPU or driver has neither NVIDIA Reflex, VK_NV_low_latency2, nor AMD Anti-Lag 2, VK_AMD_anti_lag)"),
+        _ => {}
+    }
+    let hz = guest.r32(facts + FACT_VBLANK_HZ)
+    if period != 0 || hz > 120 || ll_no("BB_VBLANK_LIMIT") { return }
+    guest.w32(LL_VBLANKS, 1)
+    guest.wi64(LL_PERIOD, (1_000_000_000 / hz).to_i64())
+    // The preset: 30 on a 60 Hz vblank is the game's own 30 FPS, at flip rate 0.
+    let vblanks: u32 = 1
+    if ll_text("BB_FPS") is .Some(v) {
+        let rate = FilesWin.number(v, 0, 10)
+        if rate > 0 && rate.to_i64() < hz.to_i64() { vblanks = std.num.max(1u32, (hz + rate.to_u32() / 2) / rate.to_u32()) }
+    }
+    guest.w32(LL_PRESET_VBLANKS, vblanks)
+    guest.say("Low latency: the ${hz / vblanks} FPS preset ($hz Hz vblank) keeps its rate before each frame, a finished frame is flipped at once")
+}
+
+// ---- the swapchain
+
+/// Chained into the swapchain's create info while Reflex is on.
+pub fn ll_swapchain_next() -> u64 needs { std.Unsafe } { if ll_mode() == LL_REFLEX { LL_CHAIN } else { 0 } }
+
+/// The swapchain the markers and the sleep go to, 0 while it is made anew.
+pub fn ll_swapchain(swapchain: u64) needs { LlSys } {
+    if ll_mode() != LL_REFLEX { return }
+    let device = guest.r64(LL_DEVICE)
+    guest.Kernel.lock(LL_LOCK)
+    guest.w64(LL_SWAPCHAIN, swapchain)
+    if swapchain == 0 {
+        // The game's thread, if it waits for the old one's signal, goes on.
+        let value = guest.r64(LL_SLEEP_VALUE) + 1
+        guest.w64(LL_SLEEP_VALUE, value)
+        let _ = vk.signal_semaphore(device, present_put(LL_SIGNAL, vk.SemaphoreSignalInfo { semaphore: guest.r64(LL_SLEEP), value: value }))
+        guest.Kernel.unlock(LL_LOCK)
+        return
+    }
+    let mode = present_put(LL_SIGNAL, vk.LatencySleepModeInfoNV { low_latency_mode: 1, low_latency_boost: guest.r32(LL_BOOST) })
+    let result = vk.set_latency_sleep_mode_nv(device, swapchain, mode)
+    if result != vk.SUCCESS {
+        log_warning("Render.Vulkan", "vk_low_latency.cpp:481 OnSwapchain", "Reflex: the driver did not take the sleep mode ($result)")
+    }
+    guest.Kernel.unlock(LL_LOCK)
+}
+
+// ---- a frame's way
+
+/// The game's thread, just before it submits a frame with its flip: the number goes in line for the GPU thread first.
+/// Put there after the submit, a frame whose flip the GPU thread reached before went without one, and every later flip
+/// took the number of the frame before it.
+pub fn ll_submitting() needs { guest.Sys } {
+    guest.Kernel.lock(LL_QUEUE_LOCK)
+    let last = guest.r64(LL_QUEUE_LAST)
+    // Flips that never came, of frames the game dropped, do not hold the numbers back.
+    if last - guest.r64(LL_QUEUE_FIRST) >= LL_QUEUE_ROOM { guest.w64(LL_QUEUE_FIRST, last - LL_QUEUE_ROOM + 1) }
+    guest.w64(LL_QUEUE + last % LL_QUEUE_ROOM * 8, guest.r64(LL_FRAME) + 1)
+    guest.w64(LL_QUEUE_LAST, last + 1)
+    guest.Kernel.unlock(LL_QUEUE_LOCK)
+}
+
+/// That submit failed: the number leaves the line.
+pub fn ll_not_submitted() needs { guest.Sys } {
+    guest.Kernel.lock(LL_QUEUE_LOCK)
+    let last = guest.r64(LL_QUEUE_LAST)
+    if last != guest.r64(LL_QUEUE_FIRST) && guest.r64(LL_QUEUE + (last - 1) % LL_QUEUE_ROOM * 8) == guest.r64(LL_FRAME) + 1 { guest.w64(LL_QUEUE_LAST, last - 1) }
+    guest.Kernel.unlock(LL_QUEUE_LOCK)
+}
+
+/// The game's thread, after it submitted a frame with its flip: returns when the next one should begin.
+pub fn ll_submitted() needs { LlSys } {
+    let frame = guest.r64(LL_FRAME) + 1
+    let next = frame + 1
+    guest.Kernel.lock(LL_MEASURE_LOCK)
+    let times = ll_times(frame)
+    if guest.r64(times) == frame { guest.wi64(times + TIME_SUBMIT, ll_now()) }
+    guest.Kernel.unlock(LL_MEASURE_LOCK)
+    guest.w64(LL_FRAME, frame)
+    let mode = ll_mode()
+    if mode == LL_REFLEX {
+        ll_marker(vk.LATENCY_MARKER_SIMULATION_END_NV, frame)
+        ll_marker(vk.LATENCY_MARKER_RENDERSUBMIT_START_NV, frame)
+        ll_reflex_sleep(frame)
+        ll_marker(vk.LATENCY_MARKER_SIMULATION_START_NV, next)
+        ll_marker(vk.LATENCY_MARKER_INPUT_SAMPLE_NV, next)
+    } else if mode == LL_ANTI_LAG { ll_anti_lag(vk.ANTI_LAG_STAGE_INPUT_AMD, next) }
+    if ll_paces_frames() {
+        // The next start is a period after this one's, but no earlier than a little less than a period from now: a late
+        // frame does not make the next one early.
+        let period = ll_period()
+        let start = guest.ri64(LL_NEXT_START)
+        if start > ll_now() { ll_sleep_until(start) }
+        guest.wi64(LL_NEXT_START, std.num.max(start + period, ll_now() + period - period / 16))
+    }
+    guest.Kernel.lock(LL_MEASURE_LOCK)
+    let now = ll_now()
+    let own = ll_times(next)
+    guest.w64(own, next)
+    for at in [TIME_START, TIME_SUBMIT, TIME_FLIP, TIME_PRESENT] { guest.wi64(own + at, now) }
+    guest.Kernel.unlock(LL_MEASURE_LOCK)
+}
+
+/// Whether the frame limit is kept before the game starts a frame: video out then shows a finished one at once.
+@inline pub fn ll_paces_frames() -> bool needs { std.Unsafe } { ll_mode() != LL_OFF && guest.ri64(LL_PERIOD) != 0 }
+@inline pub fn ll_initialized() -> bool needs { guest.Atom } { guest.load32(LL_READY) != 0 }
+@inline pub fn ll_limits_vblanks() -> bool needs { guest.Sys } { ll_initialized() && guest.r32(LL_VBLANKS) != 0 }
+/// Video out: the vblanks of a flip, as the game wants them.
+@inline pub fn ll_flip_vblanks(n: u32) needs { guest.Atom } { guest.store32(LL_FLIP_VBLANKS, std.num.max(n, 1u32)) }
+
+@inline priv fn ll_period() -> i64 needs { guest.Sys } {
+    let period = guest.ri64(LL_PERIOD)
+    if guest.r32(LL_VBLANKS) == 0 { return period }
+    period * std.num.max(std.num.max(guest.r32(LL_PRESET_VBLANKS), guest.load32(LL_FLIP_VBLANKS)), 1u32).to_i64()
+}
+
+/// The GPU thread, at the flip of a submitted frame: its number.
+pub fn ll_submit_end() -> u64 needs { LlSys } {
+    let id: u64 = 0
+    guest.Kernel.lock(LL_QUEUE_LOCK)
+    let first = guest.r64(LL_QUEUE_FIRST)
+    if first != guest.r64(LL_QUEUE_LAST) {
+        id = guest.r64(LL_QUEUE + first % LL_QUEUE_ROOM * 8)
+        guest.w64(LL_QUEUE_FIRST, first + 1)
+    }
+    guest.Kernel.unlock(LL_QUEUE_LOCK)
+    if id == 0 { return 0 }
+    if ll_mode() == LL_REFLEX { ll_marker(vk.LATENCY_MARKER_RENDERSUBMIT_END_NV, id) }
+    let now = ll_now()
+    guest.Kernel.lock(LL_MEASURE_LOCK)
+    let times = ll_times(id)
+    if guest.r64(times) == id { guest.wi64(times + TIME_FLIP, now) }
+    guest.Kernel.unlock(LL_MEASURE_LOCK)
+    id
+}
+
+/// The GPU thread, after the flip's submission: `semaphore` reaches `value` when the frame's GPU work is done.
+pub fn ll_gpu_work(id: u64, semaphore: u64, value: u64) needs { guest.Sys } {
+    if id == 0 || semaphore == 0 || ll_mode() != LL_REFLEX { return }
+    guest.Kernel.lock(LL_WORK_LOCK)
+    ll_note(LL_WORK + id % LL_KEPT * LL_WORK_BYTES, id, semaphore, value)
+    guest.Kernel.unlock(LL_WORK_LOCK)
+}
+@inline priv fn ll_note(at: u64, id: u64, semaphore: u64, value: u64) needs { std.Unsafe } {
+    guest.w64(at, id)
+    guest.w64(at + 8, semaphore)
+    guest.w64(at + 16, value)
+}
+
+// ---- when a finished frame is shown (gpu/present_pacing.blood)
+
+/// Video out: frame `id` is done, and is shown no earlier than the time returned; 0 when there is nothing to wait for.
+pub fn ll_present_target(id: u64) -> i64 needs { LlSys } {
+    if id == 0 || guest.r32(LL_UNPACED) != 0 || !ll_paces_frames() { return 0 }
+    guest.Kernel.lock(LL_MEASURE_LOCK)
+    let times = ll_times(id)
+    let known = guest.r64(times) == id
+    let started = guest.ri64(times + TIME_START)
+    guest.Kernel.unlock(LL_MEASURE_LOCK)
+    if !known { return 0 }
+    let period = ll_period()
+    let epoch = guest.ri64(LL_EPOCH)
+    let start = present_ms(started - epoch)
+    let now = present_ms(ll_now() - epoch)
+    let show = pacer_show(LL_PACER, start, now, present_ms(period))
+    guest.Kernel.lock(LL_MEASURE_LOCK)
+    present_wf(LL_LEAD_SUM, present_rf(LL_LEAD_SUM) + (show - start))
+    guest.w32(LL_LEADS, guest.r32(LL_LEADS) + 1)
+    if show > now {
+        present_wf(LL_HELD_SUM, present_rf(LL_HELD_SUM) + (show - now))
+        guest.w32(LL_HELD, guest.r32(LL_HELD) + 1)
+    }
+    guest.Kernel.unlock(LL_MEASURE_LOCK)
+    epoch + (show * 1000000.0).to_i64()
+}
+
+/// Video out, after that wait: the frame is shown now.
+pub fn ll_present_shown(target: i64) needs { LlSys } {
+    let now = ll_now()
+    pacer_shown(LL_PACER, present_ms(now - guest.ri64(LL_EPOCH)))
+    if target == 0 || now <= target { return }
+    let late = present_ms(now - target)
+    guest.Kernel.lock(LL_MEASURE_LOCK)
+    present_wf(LL_LATE_WORST, pacer_max(present_rf(LL_LATE_WORST), late))
+    if late > 0.25 { guest.w32(LL_LATE, guest.r32(LL_LATE) + 1) }
+    guest.Kernel.unlock(LL_MEASURE_LOCK)
+}
+
+// ---- the present
+
+/// The presenter, before the present of the game's frame `id`; 0 is none of the game's.
+pub fn ll_present_start(id: u64) needs { LlSys } {
+    if id == 0 { return }
+    guest.Kernel.lock(LL_MEASURE_LOCK)
+    let now = ll_now()
+    let times = ll_times(id)
+    if guest.r64(times) == id { guest.wi64(times + TIME_PRESENT, now) }
+    if ll_logs() {
+        let last = guest.ri64(LL_LAST_PRESENT)
+        if last != 0 { present_wf(vector_push(LL_INTERVALS, 8), present_ms(now - last)) }
+        guest.wi64(LL_LAST_PRESENT, now)
+    }
+    guest.Kernel.unlock(LL_MEASURE_LOCK)
+    let mode = ll_mode()
+    if mode == LL_REFLEX { ll_marker(vk.LATENCY_MARKER_PRESENT_START_NV, id) } else if mode == LL_ANTI_LAG { ll_anti_lag(vk.ANTI_LAG_STAGE_PRESENT_AMD, id) }
+}
+
+/// And after it.
+pub fn ll_present_end(id: u64) needs { LlSys } {
+    if id == 0 { return }
+    if ll_mode() == LL_REFLEX { ll_marker(vk.LATENCY_MARKER_PRESENT_END_NV, id) }
+    let now = ll_now()
+    guest.Kernel.lock(LL_MEASURE_LOCK)
+    let times = ll_times(id)
+    if guest.r64(times) == id {
+        let before = guest.ri64(times + TIME_START)
+        let all = present_ms(now - before)
+        for i in 0u64..4 {
+            let then = if i == 3 { now } else { guest.ri64(times + TIME_SUBMIT + i * 8) }
+            present_wf(LL_PARTS + i * 8, present_rf(LL_PARTS + i * 8) + present_ms(then - before))
+            before = then
+        }
+        present_wf(LL_SUM, present_rf(LL_SUM) + all)
+        present_wf(LL_WORST, pacer_max(present_rf(LL_WORST), all))
+        guest.w32(LL_FRAMES, guest.r32(LL_FRAMES) + 1)
+        // Smoothed over about a second for the counter; loading does not stick.
+        let sample = pacer_min(all, 250.0)
+        let smoothed = present_rf(LL_SMOOTHED)
+        smoothed = if smoothed == 0.0 { sample } else { smoothed + (sample - smoothed) * 0.02 }
+        present_wf(LL_SMOOTHED, smoothed)
+        guest.wf32(SETTINGS + SETTINGS_LATENCY_MS, smoothed.to_f32())
+    }
+    if guest.r64(LL_WINDOW) == 0 { guest.wi64(LL_WINDOW, now) }
+    if now - guest.ri64(LL_WINDOW) >= 5_000_000_000 {
+        if ll_logs() { ll_report() }
+        vector_clear(LL_INTERVALS)
+        let _ = guest.Kernel.fill(LL_SUMS, 0, LL_SUMS_BYTES)
+        guest.wi64(LL_WINDOW, now)
+    }
+    guest.Kernel.unlock(LL_MEASURE_LOCK)
+}
+
+/// Two lines about the last 5 seconds: the latency, and the times between presents, which RTSS and PresentMon graph.
+priv fn ll_report() needs { LlSys } {
+    let frames = guest.r32(LL_FRAMES)
+    if frames != 0 {
+        let n = frames.to_f64()
+        let name = match ll_mode() {
+            LL_REFLEX => if guest.r32(LL_BOOST) != 0 { "NVIDIA Reflex + Boost" } else { "NVIDIA Reflex" },
+            LL_ANTI_LAG => "AMD Anti-Lag 2",
+            LL_PACING => "low latency pacing",
+            _ => "low latency off",
+        }
+        let done = guest.r32(LL_DONE_FRAMES)
+        let head = format("Latency: %.1f ms from the game starting a frame to its present (worst %.1f ms, %u frames, ", [real(present_rf(LL_SUM) / n), guest.r64(LL_WORST), frames.to_u64()])
+        let tail = format("game %.1f, GPU thread %.1f, waiting to present %.1f, present %.1f ms; GPU finished it at %.1f ms",
+            [real(present_rf(LL_PARTS) / n), real(present_rf(LL_PARTS + 8) / n), real(present_rf(LL_PARTS + 16) / n), real(present_rf(LL_PARTS + 24) / n),
+             real(if done != 0 { present_rf(LL_DONE_SUM) / done.to_f64() } else { 0.0 })])
+        guest.say("$head$name): $tail")
+    }
+    let count = vector_bytes(LL_INTERVALS) / 8
+    if count <= 2 { return }
+    let first = vector_begin(LL_INTERVALS)
+    // The bits of numbers that are not negative have the numbers' order.
+    let sorted: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count { sorted.push(guest.r64(first + i * 8)) }
+    sorted.sort()
+    let median = std.f64.from_bits(sorted[count / 2])
+    let sum = 0.0f64
+    let squares = 0.0f64
+    let spikes: u64 = 0
+    for i in 0..count {
+        let ms = present_rf(first + i * 8)
+        sum += ms
+        squares += ms * ms
+        if ms > 1.5 * median { spikes += 1 }
+    }
+    let mean = sum / count.to_f64()
+    let spread = std.f64.sqrt(pacer_max(0.0, squares / count.to_f64() - mean * mean))
+    let head = format("Present pacing: median %.2f ms, stddev %.2f ms, min %.2f ms, p1 %.2f ms, p99 %.2f ms, %u over 1.5x median; ",
+        [real(median), real(spread), sorted[0], sorted[count / 100], sorted[std.num.min(count - 1, count * 99 / 100)], spikes])
+    let leads = guest.r32(LL_LEADS)
+    let held = guest.r32(LL_HELD)
+    let tail = if leads != 0 {
+        format("pacing lead %.2f ms, %u of %u frames held %.2f ms on average; %u waits woke over 0.25 ms late (worst %.2f ms)",
+            [real(present_rf(LL_LEAD_SUM) / leads.to_f64()), held.to_u64(), leads.to_u64(), real(if held != 0 { present_rf(LL_HELD_SUM) / held.to_f64() } else { 0.0 }),
+             guest.r32(LL_LATE).to_u64(), guest.r64(LL_LATE_WORST)])
+    } else if !ll_paces_frames() { "no low latency limit" } else if guest.r32(LL_UNPACED) == 0 { "pacing on, no frames yet" } else { "present pacing off" }
+    guest.say("$head$tail")
+}
+
+// ---- when the GPU has finished a frame, for the log only
+
+/// The presenter: the GPU work of the game's frame `id` is done when `semaphore` reaches `value`.
+pub fn ll_watch(id: u64, semaphore: u64, value: u64) needs { guest.Sys } {
+    if id == 0 || !ll_logs() || semaphore == 0 { return }
+    guest.Kernel.lock(LL_WATCH_LOCK)
+    let last = guest.r64(LL_WATCH_LAST)
+    if last - guest.r64(LL_WATCH_FIRST) < LL_WATCH_ROOM {
+        ll_note(LL_WATCH + last % LL_WATCH_ROOM * LL_WORK_BYTES, id, semaphore, value)
+        guest.w64(LL_WATCH_LAST, last + 1)
+    }
+    guest.Kernel.unlock(LL_WATCH_LOCK)
+    guest.Kernel.wake(LL_WATCH_ARRIVED)
+}
+
+/// Waits for the next frame there and for the GPU to finish it.
+pub fn ll_watch_one() needs { LlSys } {
+    guest.Kernel.lock(LL_WATCH_LOCK)
+    while guest.r64(LL_WATCH_FIRST) == guest.r64(LL_WATCH_LAST) { let _ = guest.Kernel.sleep_on(LL_WATCH_ARRIVED, LL_WATCH_LOCK, 0xffff_ffff, 0) }
+    let first = guest.r64(LL_WATCH_FIRST)
+    let entry = LL_WATCH + first % LL_WATCH_ROOM * LL_WORK_BYTES
+    let id = guest.r64(entry)
+    ll_note(LL_WATCH_WAIT + 0x40, id, guest.r64(entry + 8), guest.r64(entry + 16))
+    guest.w64(LL_WATCH_FIRST, first + 1)
+    guest.Kernel.unlock(LL_WATCH_LOCK)
+    let wait = present_put(LL_WATCH_WAIT, vk.SemaphoreWaitInfo { semaphore_count: 1, p_semaphores: LL_WATCH_WAIT + 0x48, p_values: LL_WATCH_WAIT + 0x50 })
+    if vk.wait_semaphores(guest.r64(LL_DEVICE), wait, 1_000_000_000) != vk.SUCCESS { return }
+    let now = ll_now()
+    guest.Kernel.lock(LL_MEASURE_LOCK)
+    let times = ll_times(id)
+    if guest.r64(times) == id {
+        present_wf(LL_DONE_SUM, present_rf(LL_DONE_SUM) + present_ms(now - guest.ri64(times + TIME_START)))
+        guest.w32(LL_DONE_FRAMES, guest.r32(LL_DONE_FRAMES) + 1)
+    }
+    guest.Kernel.unlock(LL_MEASURE_LOCK)
+}
+
+// ---- for C++
+
+@target(os: "windows")
+@c_fn("bb_gpu_ll_watcher")
+pub fn ll_watcher_c(argument: u64) -> u32 {
+    provide { std.Unsafe } { provide { LlOs } { while true { ll_watch_one() } } }
+    0
+}
+@target(os: "windows")
+@c_fn("bb_gpu_ll_watch_one")
+pub fn ll_watch_one_c() { provide { std.Unsafe } { provide { LlOs } { ll_watch_one() } } }
+
+@target(os: "windows")
+@c_fn("bb_gpu_ll_wanted")
+pub fn ll_wanted_c(vendor: u32) -> u32 { provide { std.Unsafe } { provide { guest.Os } { if ll_wanted(vendor) { 1 } else { 0 } } } }
+@target(os: "windows")
+@c_fn("bb_gpu_ll_init")
+pub fn ll_init_c(facts: u64) {
+    provide { std.Unsafe } { provide { LlOs, LowLatencyFns } {
+        ll_init(facts)
+        if ll_logs() && guest.r64(LL_TEST_NOW) == 0 { let _ = FilesWin.thread(0, 0, LowLatencyFns.watcher(), 0, 0, 0) }
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_ll_swapchain_next")
+pub fn ll_swapchain_next_c() -> u64 { provide { std.Unsafe } { ll_swapchain_next() } }
+@target(os: "windows")
+@c_fn("bb_gpu_ll_swapchain")
+pub fn ll_swapchain_c(swapchain: u64) { provide { std.Unsafe } { provide { LlOs } { ll_swapchain(swapchain) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_ll_submitting")
+pub fn ll_submitting_c() { provide { std.Unsafe } { provide { guest.Os } { ll_submitting() } } }
+@target(os: "windows")
+@c_fn("bb_gpu_ll_not_submitted")
+pub fn ll_not_submitted_c() { provide { std.Unsafe } { provide { guest.Os } { ll_not_submitted() } } }
+@target(os: "windows")
+@c_fn("bb_gpu_ll_submitted")
+pub fn ll_submitted_c() { provide { std.Unsafe } { provide { LlOs } { ll_submitted() } } }
+/// Bits: 1 paces frames, 2 initialized, 4 limits the presets on vblanks.
+@target(os: "windows")
+@c_fn("bb_gpu_ll_state")
+pub fn ll_state_c() -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        (if ll_paces_frames() { 1u32 } else { 0 }) | (if ll_initialized() { 2u32 } else { 0 }) | (if ll_limits_vblanks() { 4u32 } else { 0 })
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_ll_flip_vblanks")
+pub fn ll_flip_vblanks_c(n: u32) { provide { std.Unsafe } { provide { guest.Os } { ll_flip_vblanks(n) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_ll_present_target")
+pub fn ll_present_target_c(id: u64) -> i64 { provide { std.Unsafe } { provide { LlOs } { ll_present_target(id) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_ll_present_shown")
+pub fn ll_present_shown_c(target: i64) { provide { std.Unsafe } { provide { LlOs } { ll_present_shown(target) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_ll_submit_end")
+pub fn ll_submit_end_c() -> u64 { provide { std.Unsafe } { provide { LlOs } { ll_submit_end() } } }
+@target(os: "windows")
+@c_fn("bb_gpu_ll_gpu_work")
+pub fn ll_gpu_work_c(id: u64, semaphore: u64, value: u64) { provide { std.Unsafe } { provide { guest.Os } { ll_gpu_work(id, semaphore, value) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_ll_present_start")
+pub fn ll_present_start_c(id: u64) { provide { std.Unsafe } { provide { LlOs } { ll_present_start(id) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_ll_present_end")
+pub fn ll_present_end_c(id: u64) { provide { std.Unsafe } { provide { LlOs } { ll_present_end(id) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_ll_watch")
+pub fn ll_watch_c(id: u64, semaphore: u64, value: u64) { provide { std.Unsafe } { provide { guest.Os } { ll_watch(id, semaphore, value) } } }
+
+@target(os: "windows")
+pub shareable extern service LowLatencyFns {
+    @c_symbol("bb_gpu_ll_watcher") fn watcher() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ll_watch_one") fn watch_one() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ll_wanted") fn wanted() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ll_init") fn init() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ll_swapchain_next") fn swapchain_next() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ll_swapchain") fn swapchain() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ll_submitting") fn submitting() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ll_not_submitted") fn not_submitted() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ll_submitted") fn submitted() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ll_state") fn state() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ll_flip_vblanks") fn flip_vblanks() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ll_present_target") fn present_target() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ll_present_shown") fn present_shown() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ll_submit_end") fn submit_end() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ll_gpu_work") fn gpu_work() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ll_present_start") fn present_start() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ll_present_end") fn present_end() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_ll_watch") fn watch() -> std.ffi.CFn<u64>;
+}
+pub bundle LowLatencyOwn = { LowLatencyFns, LowLatencyOs }
+
+/// gpu_tests gives the same functions to the original's rig, in this order, and then `watch_one`.
+pub fn low_latency_ports() -> Vec<guest.Port> needs { LowLatencyOwn } {
+    [
+        guest.Port { name: "gpu_ll_wanted", at: LowLatencyFns.wanted().raw() }
+        guest.Port { name: "gpu_ll_init", at: LowLatencyFns.init().raw() }
+        guest.Port { name: "gpu_ll_swapchain_next", at: LowLatencyFns.swapchain_next().raw() }
+        guest.Port { name: "gpu_ll_swapchain", at: LowLatencyFns.swapchain().raw() }
+        guest.Port { name: "gpu_ll_submitting", at: LowLatencyFns.submitting().raw() }
+        guest.Port { name: "gpu_ll_not_submitted", at: LowLatencyFns.not_submitted().raw() }
+        guest.Port { name: "gpu_ll_submitted", at: LowLatencyFns.submitted().raw() }
+        guest.Port { name: "gpu_ll_state", at: LowLatencyFns.state().raw() }
+        guest.Port { name: "gpu_ll_flip_vblanks", at: LowLatencyFns.flip_vblanks().raw() }
+        guest.Port { name: "gpu_ll_present_target", at: LowLatencyFns.present_target().raw() }
+        guest.Port { name: "gpu_ll_present_shown", at: LowLatencyFns.present_shown().raw() }
+        guest.Port { name: "gpu_ll_submit_end", at: LowLatencyFns.submit_end().raw() }
+        guest.Port { name: "gpu_ll_gpu_work", at: LowLatencyFns.gpu_work().raw() }
+        guest.Port { name: "gpu_ll_present_start", at: LowLatencyFns.present_start().raw() }
+        guest.Port { name: "gpu_ll_present_end", at: LowLatencyFns.present_end().raw() }
+        guest.Port { name: "gpu_ll_watch", at: LowLatencyFns.watch().raw() }
+    ]
+}

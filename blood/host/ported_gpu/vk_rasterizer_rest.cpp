@@ -213,26 +213,6 @@ u32 bb_gpu_rest_description(void *out) noexcept {
     return Libraries::Kernel::sceKernelIsNeoMode() != 0;
 }
 
-// The buffer cache.
-u32 bb_gpu_rest_buf_written(BufferCache *cache, u64 address, u64 bytes) noexcept { return cache->IsRegionGpuModified(address, bytes); }
-const VideoCore::Buffer *bb_gpu_rest_buf_gds(BufferCache *cache) noexcept { return cache->GetGdsBuffer(); }
-const VideoCore::Buffer *bb_gpu_rest_buf_obtain(BufferCache *cache, u64 address, u32 bytes, u32 written, u32 texel, u64 *offset) noexcept {
-    const auto [buffer, at] = cache->ObtainBuffer(address, bytes, written != 0, texel != 0);
-    *offset = at;
-    return buffer;
-}
-void bb_gpu_rest_buf_close(BufferCache *cache) noexcept { cache->CloseGpuWrites(); }
-u32 bb_gpu_rest_buf_changed(BufferCache *cache, u64 address, u64 bytes, u32 how, u32 held) noexcept {
-    switch (how) {
-    case 0: cache->InvalidateMemory(address, bytes, held != 0); break;
-    case 1: cache->InvalidateWriteFault(address, bytes, held != 0); break;
-    case 2: cache->ExtendWriteFault(address); break;
-    default: cache->ReadMemory(address, bytes, false, held != 0);
-    }
-    return 0;
-}
-void bb_gpu_rest_buf_pass(BufferCache *cache, u32 what) noexcept { what ? cache->RunArenaCollector() : cache->ProcessFaultBuffer(); }
-
 u64 bb_gpu_rest_hash(const void *at, u64 bytes) noexcept { return XXH3_64bits(at, bytes); }
 // Whether the profile knows a label; with a text it does from then on.
 u32 bb_gpu_rest_label(GpuProfiler *profiler, u64 key, const char *text, u64 bytes) noexcept {

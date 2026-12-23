@@ -1,0 +1,210 @@
+/// The whole buffer cache against the original's: random draws, uploads, faults, copies back, submissions and GPU
+/// progress in the same order on both, on a stage (ref/buffers.cpp) that writes down every call to Vulkan, the
+/// scheduler, the staging pool, the page watchers, the texture cache and the game's memory. After each step both must
+/// have asked for the same things, and their sets must be equal. Then times.
+namespace gpu_tests
+
+const BUFFERS_STEPS: u64 = 60_000
+
+/// The addresses used: some megabytes, and both sides of places where two arenas meet.
+priv fn buffers_address(mut r: Random) -> u64 {
+    match r.below(8) {
+        0 => 0x20_0000_0000 - 0x100_0000 + r.below(0x200_0000).to_u64(),
+        1 => 0x11_0000_0000 - 0x80_0000 + r.below(0x100_0000).to_u64(),
+        2 => 0x12_0000_0000 - 0x80_0000 + r.below(0x100_0000).to_u64(),
+        _ => 0x10_4000_0000 + r.below(0x300_0000).to_u64(),
+    }
+}
+
+priv fn buffers_size(mut r: Random) -> u64 {
+    (match r.below(32) { 0 => r.below(0x180_0000), 1 | 2 => r.below(0x40_0000), 3 | 4 | 5 => r.below(0x8_0000), 6 => 0x4000 + r.below(2), _ => 1 + r.below(0x5000) }).to_u64()
+}
+
+/// Blood's side of `ref_buffers_op`.
+priv fn buffers_op(t: Test, turn: u64, what: u64, at: u64, size: u64, how: u64) -> u64 needs { Os, std.Unsafe } {
+    match what {
+        0 | 1 => {
+            let offset: u64 = 0
+            let b = if what == 0 { gpu.buffers_obtain(at, size.to_u32(), how & 1 != 0, how & 2 != 0, mut offset) } else { gpu.buffers_obtain_for_image(at, size.to_u32(), mut offset) }
+            let say = t.original("ref_buffers_said")
+            let _ = Ref.call(say, 101, guest.r64(b + gpu.BUFFER_BUFFER_BUFFER), offset, 0, 0)
+            return offset
+        }
+        2 => gpu.buffers_close_writes(),
+        3 => gpu.buffers_invalidate(at, size, how & 1 != 0),
+        4 => gpu.buffers_write_fault(at, size, how & 1 != 0),
+        5 => gpu.buffers_extend_fault(at),
+        6 => gpu.buffers_read(at, size, how & 2 != 0, how & 1 != 0),
+        7 => {
+            let info = turn + 0x800
+            let _ = guest.Kernel.fill(info, 0, gpu.SUBMIT_BYTES)
+            guest.w32(info + gpu.SUBMIT_NUM_WAIT_SEMAS, (how & 1).to_u32())
+            gpu.arena_submit(info)
+            let _ = Ref.call(t.original("ref_buffers_submitted"), info, how & 1, 0, 0, 0)
+        }
+        8 => {
+            guest.w64(gpu.ARENA_START_NS, std.perf.now_ns() - at * 1_000_000_000 - 500_000_000)
+            guest.w64(gpu.ARENA_LAST_REPORT, at)
+            gpu.arena_collect()
+        }
+        9 => gpu.buffers_synchronize_all(),
+        10 => gpu.faults_process(),
+        _ => return (if gpu.dirty_by_cpu(at, size) { 1 } else { 0 }) | (if gpu.dirty_by_gpu(at, size) { 2 } else { 0 }),
+    }
+    0
+}
+
+priv fn buffers_start(mut t: Test, setup: [u64], turn: u64) -> u64 needs { Os, std.Unsafe } {
+    let make = t.original("ref_buffers_make")
+    let side = t.original("ref_buffers_side")
+    for i in 0u64..setup.len() { guest.w64(turn + i * 8, setup[i]) }
+    let _ = Ref.call(t.original("ref_buffers_setup"), turn, 0, 0, 0, 0)
+    let shift = Ref.call(t.original("ref_buffers_new"), 0, 0, 0, 0, 0)
+    // The other, as the glue makes it.
+    let _ = Ref.call(side, 1, 0, 0, 0, 0)
+    let _ = guest.Kernel.fill(gpu.V_BUFFERS, 0, 0x1_0000)
+    let own = room(gpu.BUFFER_CACHE_BYTES)
+    let stream = Ref.call(make, 0, 0, 0, 0, 0)
+    let _ = Ref.call(make, 1, 0, 0, 0, 0)
+    let semaphore = Ref.call(make, 2, 0, 0, 0, 0)
+    gpu.buffers_outside(Ref.call(t.original("ref_buffers_table"), 0, 0, 0, 0, 0))
+    gpu.buffers_open(own, stream)
+    let bytes = gpu.arena_table_bytes()
+    let bits = Ref.call(make, 3, bytes, 0, 0, 0)
+    let lists = Ref.call(make, 4, 0, 0, 0, 0)
+    let _ = Ref.call(make, 7, bits, 0, 0, 0)
+    let code = Ref.call(t.original("ref_buffers_shader"), turn, 0, 0, 0, 0)
+    gpu.faults_open(bits, lists, code, guest.r64(turn))
+    let table = Ref.call(make, 5, bytes, 0, 0, 0)
+    gpu.arena_ready(table, semaphore)
+    if setup[8] == 0 { let _ = Ref.call(make, 6, 0, 0, 0, 0) }
+    t.same("block size", guest.r32(own + gpu.BUFFER_CACHE_BLOCK_SHIFT).to_u64(), guest.r32(shift).to_u64())
+    let _ = Ref.call(side, 0, 0, 0, 0, 0)
+    own
+}
+
+priv fn buffers_series(mut t: Test, name: str, setup: [u64], seed: u64) needs { Os, std.Unsafe } {
+    let turn = room(0x1000)
+    let own = buffers_start(mut t, setup, turn)
+    let toggles = Ref.call(t.original("ref_dirty_toggles"), 0, 0, 0, 0, 0)
+    let side = t.original("ref_buffers_side")
+    let op = t.original("ref_buffers_op")
+    let world = t.original("ref_buffers_turn")
+    let compare = t.original("ref_buffers_compare")
+    let state = t.original("ref_buffers_state")
+    let total = turn + 0x100
+    let counts: [u64; 12] = [0u64; 12]
+    t.same("$name: the start", Ref.call(compare, 0, total, 0, 0, 0), 0)
+    let r = Random.new(seed)
+    let again = room(0x1000)
+    for i in 0u64..256 { guest.w64(again + i * 16, buffers_address(mut r)); guest.w64(again + i * 16 + 8, 1 + r.below(0x9000).to_u64()) }
+    let seconds: u64 = 1
+    for step in 1u64..BUFFERS_STEPS {
+        if t.bad != 0 { break }
+        // Hot pages go by the clock: always off.
+        if step % 500 == 0 { guest.w64(toggles, 32768 | [0u64, 0, 0, 256, 1024, 16384, 65536, 1u64 << 60, 4, 64, 256 | 16384][r.below(11).to_u64()]) }
+        // First what the world does by itself.
+        let event = r.below(100)
+        let a = r.next().to_u64()
+        let b: u64 = 0
+        let kind: u64 = 99
+        if event < 20 { kind = 0 } else if event < 21 { kind = 1 } else if event < 23 {
+            kind = 2
+            b = 0x1_0000_0000
+            a = b / 100 * [50u64, 84, 86, 90, 120][r.below(5).to_u64()]
+        }
+        if kind != 99 { for s in 0u64..2 { let _ = Ref.call(side, s, 0, 0, 0, 0); let _ = Ref.call(world, kind, a, b, 0, 0) } }
+        let what = [0u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 2, 3, 4, 4, 4, 4, 5, 6, 7, 7, 8, 9, 10, 11][r.below(27).to_u64()]
+        // These are over everything: seldom.
+        if (what == 9 || what == 10) && r.below(8) != 0 { what = 0 }
+        let how = if what == 0 { [0u64, 0, 0, 1, 1, 2, 2, 3][r.below(8).to_u64()] } else { r.below(4).to_u64() }
+        let at = buffers_address(mut r)
+        let size = buffers_size(mut r)
+        if r.below(2) == 0 {
+            let k = again + r.below(256).to_u64() * 16
+            at = guest.r64(k)
+            size = guest.r64(k + 8)
+        }
+        if r.below(4) == 0 { at &= 0xffff_ffff_ffff_fff0 }
+        if what == 4 && r.below(4) != 0 { size = 8 }
+        // An image's own copies stay below what the driver allows.
+        if what == 8 { seconds += [0u64, 0, 0, 1, 3, 20, 70][r.below(7).to_u64()]; at = seconds }
+        // A submission takes a tick, and then its binds go first.
+        if what == 7 { for s in 0u64..2 { let _ = Ref.call(side, s, 0, 0, 0, 0); let _ = Ref.call(world, 3, 0, 0, 0, 0) } }
+        counts[what] += 1
+        let _ = Ref.call(side, 0, 0, 0, 0, 0)
+        let x = Ref.call(op, what, at, size, how, 0)
+        let _ = Ref.call(side, 1, 0, 0, 0, 0)
+        let y = buffers_op(t, turn, what, at, size, how)
+        let where_ = "$name, step $step, operation $what ($how) at ${std.text.fmt_hex_u64(at, 1)}, ${std.text.fmt_hex_u64(size, 1)} bytes"
+        t.same("$where_: answer", y, x)
+        t.same("$where_: calls", Ref.call(compare, step, total, 0, 0, 0), 0)
+        guest.w64(turn + 0x200, guest.r64(own + gpu.BUFFER_CACHE_ARENA_BACKED))
+        guest.w64(turn + 0x208, guest.r64(own + gpu.BUFFER_CACHE_RESERVE_USED))
+        guest.w64(turn + 0x210, guest.r64(own + gpu.BUFFER_CACHE_RESERVE_SIZE))
+        if step % 4 == 0 { t.same("$where_: set that differs", Ref.call(state, gpu.ARENA_RESIDENT, gpu.BUFFERS_MODIFIED, gpu.BUFFERS_STAMPS, gpu.BUFFERS_OPEN, turn + 0x200), 0) }
+    }
+    let seen = turn + 0x300
+    let _ = Ref.call(t.original("ref_buffers_seen"), seen, 0, 0, 0, 0)
+    guest.say("  $name: ${guest.r64(total)} numbers in calls; ${guest.r64(seen)} chunks released, ${guest.r64(seen + 8)} needed again, ${guest.r64(seen + 16)} read by shaders, ${guest.r64(seen + 24)} arenas, ${guest.r64(seen + 56)} copies back on the side; at the end ${guest.r64(seen + 32)} MiB of video memory, ${guest.r64(seen + 40)} of system memory, ${guest.r64(seen + 48)} of the reserve")
+    guest.w64(toggles, 0)
+}
+
+/// Addresses like the game's draws, nothing changed in between, and a stage that does next to nothing.
+priv fn buffers_times(mut t: Test) needs { Os, std.Unsafe } {
+    let turn = room(0x1000)
+    let _ = buffers_start(mut t, [4u64 << 30, 0x1_0000, 4u64 << 30, 100, 0, 0, 0x22, 1, 1, 1, 0], turn)
+    let side = t.original("ref_buffers_side")
+    let run = t.original("ref_buffers_run")
+    let ranges = room(0x1_0000)
+    let r = Random.new(5)
+    let _ = Ref.call(t.original("ref_buffers_quiet"), 1, 0, 0, 0, 0)
+    for kind in 0u64..3 {
+        // Small and only read; large and only read; written.
+        for i in 0u64..1024 {
+            guest.w64(ranges + i * 16, 0x10_4000_0000 + kind * 0x800_0000 + i * 0x1_0000 + r.below(0x1000).to_u64() * 16)
+            guest.w64(ranges + i * 16 + 8, (match kind { 0 => 16 + r.below(0x800), 1 => 0x4001 + r.below(0x1_0000), _ => 16 + r.below(0x4000) }).to_u64())
+        }
+        let written: u64 = if kind == 2 { 1 } else { 0 }
+        let rounds: u64 = 102_400
+        let ours: u64 = 0
+        let theirs: u64 = 0
+        let sums: [u64; 2] = [0u64; 2]
+        for round in 0u64..21 {
+            let _ = Ref.call(side, 0, 0, 0, 0, 0)
+            let t0 = std.perf.now_ns()
+            let x = Ref.call(run, written, ranges, rounds, 3, 0)
+            let t1 = std.perf.now_ns()
+            let _ = Ref.call(side, 1, 0, 0, 0, 0)
+            let t2 = std.perf.now_ns()
+            let y: u64 = 0
+            for i in 0..rounds {
+                let k = ranges + (i & 1023) * 16
+                let offset: u64 = 0
+                y += guest.r64(gpu.buffers_obtain(guest.r64(k), guest.r32(k + 8), written != 0, false, mut offset) + gpu.BUFFER_SIZE_BYTES)
+                if written != 0 && i & 3 == 3 { gpu.buffers_close_writes() }
+            }
+            let t3 = std.perf.now_ns()
+            // The first round makes the memory resident.
+            if round == 0 { continue }
+            theirs += t1 - t0
+            ours += t3 - t2
+            sums[0] += y
+            sums[1] += x
+        }
+        t.same("sizes of the buffers", sums[0], sums[1])
+        guest.say("  ${match kind { 0 => "a small buffer, only read", 1 => "a large buffer, only read, nothing changed", _ => "a written buffer, nothing changed, 4 to a draw" }}: Blood ${tenths(ours, rounds * 20)} ns, C++ ${tenths(theirs, rounds * 20)} ns")
+    }
+    let _ = Ref.call(t.original("ref_buffers_quiet"), 0, 0, 0, 0, 0)
+}
+
+pub fn buffers(mut t: Test) needs { Os, std.Unsafe } {
+    let _ = Ref.call(t.original("ref_buffers_free"), vk.TABLE, 0, 0, 0, 0)
+    let _ = Ref.call(gpu.DeviceOwn.ready().raw(), t.original("ref_buffers_vulkan"), 1, 2, 0x11, 3)
+    // The largest buffer, the size of a block, video memory, slabs of it and of system memory, integrated, a queue to
+    // copy back, coherent memory, draws without indices, how to copy back, and the submission of a copy back that fails.
+    buffers_series(mut t, "one kind of memory", [16u64 << 30, 0x1_0000, 4u64 << 30, 2, 0, 0, 0x22, 0, 1, 1, 0], 11)
+    buffers_series(mut t, "system memory too", [2u64 << 30, 0x1_0000, 4u64 << 30, 2, 40, 0, 0x22, 1, 0, 1, 300], 12)
+    buffers_series(mut t, "small blocks, precise", [4u64 << 30, 0x1000, 8u64 << 30, 30, 0, 1, 0, 1, 1, 2, 0], 13)
+    if t.bad == 0 { buffers_times(mut t) }
+}

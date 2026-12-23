@@ -1,0 +1,128 @@
+/// The pages that shaders read by address and the GPU did not have: a shader sets a bit for each, a compute shader makes
+/// a list of them, and when the GPU is done with that they get memory and the game's data, for the next time. From
+/// fault_manager.cpp. The GPU's thread.
+namespace gpu
+
+const FAULTS: u64 = V_BUFFERS + 0x700
+/// The bits, and where the lists go: both a C++ Buffer.
+const FAULTS_BITS: u64 = FAULTS + 0
+const FAULTS_LISTS: u64 = FAULTS + 8
+const FAULTS_SET_LAYOUT: u64 = FAULTS + 16
+const FAULTS_LAYOUT: u64 = FAULTS + 24
+const FAULTS_PIPELINE: u64 = FAULTS + 32
+/// The next list, and for each the tick after which it can be read, or 0 when it was.
+const FAULTS_NEXT: u64 = FAULTS + 40
+const FAULTS_TICKS: u64 = FAULTS + 48
+const FAULTS_RANGES: u64 = FAULTS + 112
+const FAULTS_RUN: u64 = FAULTS + 136
+const FAULTS_CALL: u64 = V_BUFFERS + 0x8800
+
+const FAULTS_AREAS: u64 = 8
+/// Words in a list: the number of pages, then their addresses.
+const FAULTS_MOST: u64 = 1024
+const FAULTS_AREA: u64 = FAULTS_MOST * 8
+
+@overflow(wrap) priv fn faults_bytes() -> u64 needs { std.Unsafe } { arena_table_bytes() / 64 }
+
+/// `code`: the compute shader, in SPIR-V.
+@overflow(wrap) pub fn faults_open(bits: u64, lists: u64, code: u64, code_bytes: u64) needs { BuffersSys, BuffersRun } {
+    guest.w64(FAULTS_BITS, bits)
+    guest.w64(FAULTS_LISTS, lists)
+    guest.w64(FAULTS_RUN, BuffersRun.buffers_run_faults().raw())
+    let call = FAULTS_CALL
+    let out = call + 0x300
+    let binding = vk.DescriptorSetLayoutBinding { descriptor_type: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptor_count: 1, stage_flags: vk.SHADER_STAGE_COMPUTE_BIT }
+    let _ = buffers_put(call, binding)
+    binding.binding = 1
+    let _ = buffers_put(call + 24, binding)
+    let sets = buffers_put(call + 64, vk.DescriptorSetLayoutCreateInfo { flags: vk.DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT, binding_count: 2, p_bindings: call })
+    vk.check(vk.create_descriptor_set_layout(device(), sets, 0, FAULTS_SET_LAYOUT), "the layout for faults")
+    vk.check(vk.create_shader_module(device(), buffers_put(call, vk.ShaderModuleCreateInfo { code_size: code_bytes, p_code: code }), 0, out), "the shader for faults")
+    let shader = guest.r64(out)
+    name_object(vk.OBJECT_TYPE_SHADER_MODULE, shader, "Fault Buffer Parser")
+    vk.check(vk.create_pipeline_layout(device(), buffers_put(call, vk.PipelineLayoutCreateInfo { set_layout_count: 1, p_set_layouts: FAULTS_SET_LAYOUT }), 0, FAULTS_LAYOUT), "the pipeline layout for faults")
+    // Two constants: the size of a page in bits, and the length of a list.
+    guest.w32(call, arena_block_shift().to_u32())
+    guest.w32(call + 4, FAULTS_MOST.to_u32())
+    let _ = buffers_put(call + 8, vk.SpecializationMapEntry { constant_id: 0, offset: 0, size: 4 })
+    let _ = buffers_put(call + 24, vk.SpecializationMapEntry { constant_id: 1, offset: 4, size: 4 })
+    let constants = buffers_put(call + 40, vk.SpecializationInfo { map_entry_count: 2, p_map_entries: call + 8, data_size: 8, p_data: call })
+    // "main"
+    guest.w64(call + 80, 0x6e69_616d)
+    let info = buffers_put(call + 96, vk.ComputePipelineCreateInfo {
+        stage: vk.PipelineShaderStageCreateInfo { stage: vk.SHADER_STAGE_COMPUTE_BIT, r#module: shader, p_name: call + 80, p_specialization_info: constants },
+        layout: guest.r64(FAULTS_LAYOUT),
+    })
+    vk.check(vk.create_compute_pipelines(device(), 0, 1, info, 0, FAULTS_PIPELINE), "the pipeline for faults")
+    name_object(vk.OBJECT_TYPE_PIPELINE, guest.r64(FAULTS_PIPELINE), "Fault Buffer Parser Pipeline")
+    vk.destroy_shader_module(device(), shader, 0)
+}
+
+pub fn faults_close() needs { BuffersSys } {
+    if guest.r64(FAULTS_PIPELINE) != 0 { vk.destroy_pipeline(device(), guest.r64(FAULTS_PIPELINE), 0) }
+    if guest.r64(FAULTS_LAYOUT) != 0 { vk.destroy_pipeline_layout(device(), guest.r64(FAULTS_LAYOUT), 0) }
+    if guest.r64(FAULTS_SET_LAYOUT) != 0 { vk.destroy_descriptor_set_layout(device(), guest.r64(FAULTS_SET_LAYOUT), 0) }
+}
+
+/// Records the making of a list of the faults up to now. `faults_done` reads it when the GPU is past that.
+@overflow(wrap) pub fn faults_process() needs { BuffersSys } {
+    let area = guest.r64(FAULTS_NEXT)
+    let scheduler = guest.r64(BUFFERS_SCHEDULER)
+    let wait = guest.r64(FAULTS_TICKS + area * 8)
+    if wait != 0 { BuffersOut.buffers_f_wait(guest.r64(BUFFERS_F_WAIT), scheduler, wait, 1) }
+    let lists = guest.r64(FAULTS_LISTS)
+    let _ = guest.Kernel.fill(buffer_mapped(lists) + area * FAULTS_AREA, 0, FAULTS_AREA)
+
+    let call = FAULTS_CALL
+    let bits = buffer_handle(guest.r64(FAULTS_BITS))
+    let bytes = faults_bytes()
+    let before = buffers_put(call, vk.BufferMemoryBarrier2 {
+        src_stage_mask: vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT, src_access_mask: vk.ACCESS_2_SHADER_WRITE_BIT,
+        dst_stage_mask: vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, dst_access_mask: vk.ACCESS_2_SHADER_READ_BIT, buffer: bits, size: bytes,
+    })
+    let after = buffers_put(call + 0x60, vk.BufferMemoryBarrier2 {
+        src_stage_mask: vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, src_access_mask: vk.ACCESS_2_SHADER_WRITE_BIT,
+        dst_stage_mask: vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dst_access_mask: vk.ACCESS_2_SHADER_WRITE_BIT, buffer: bits, size: bytes,
+    })
+    let from = buffers_put(call + 0xc0, vk.DescriptorBufferInfo { buffer: bits, range: bytes })
+    let to = buffers_put(call + 0xe0, vk.DescriptorBufferInfo { buffer: buffer_handle(lists), offset: area * FAULTS_AREA, range: FAULTS_AREA })
+    let write = vk.WriteDescriptorSet { descriptor_count: 1, descriptor_type: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, p_buffer_info: from }
+    let writes = buffers_put(call + 0x100, write)
+    write.dst_binding = 1
+    write.p_buffer_info = to
+    let _ = buffers_put(call + 0x140, write)
+
+    let commands = BuffersOut.buffers_f_commands(guest.r64(BUFFERS_F_COMMANDS), scheduler)
+    let layout = guest.r64(FAULTS_LAYOUT)
+    vk.cmd_pipeline_barrier2(commands, buffers_put(call + 0x180, vk.DependencyInfo { dependency_flags: vk.DEPENDENCY_BY_REGION_BIT, buffer_memory_barrier_count: 1, p_buffer_memory_barriers: before }))
+    vk.cmd_bind_pipeline(commands, vk.PIPELINE_BIND_POINT_COMPUTE, guest.r64(FAULTS_PIPELINE))
+    vk.cmd_push_descriptor_set(commands, vk.PIPELINE_BIND_POINT_COMPUTE, layout, 0, 2, writes)
+    // Each group has 64 threads for 32 pages each.
+    vk.cmd_dispatch(commands, ((bytes / 4 + 63) / 64).to_u32(), 1, 1)
+    vk.cmd_pipeline_barrier2(commands, buffers_put(call + 0x180, vk.DependencyInfo { dependency_flags: vk.DEPENDENCY_BY_REGION_BIT, buffer_memory_barrier_count: 1, p_buffer_memory_barriers: after }))
+
+    BuffersOut.buffers_f_later(guest.r64(BUFFERS_F_LATER), scheduler, guest.r64(FAULTS_RUN), area)
+    guest.w64(FAULTS_TICKS + area * 8, buffers_tick())
+    guest.w64(FAULTS_NEXT, (area + 1) % FAULTS_AREAS)
+}
+
+/// The GPU made the list.
+@overflow(wrap) pub fn faults_done(area: u64) needs { BuffersSys } {
+    let list = buffer_mapped(guest.r64(FAULTS_LISTS)) + area * FAULTS_AREA
+    let page = 1u64 << arena_block_shift()
+    ranges_clear(FAULTS_RANGES)
+    for i in 0..std.num.min(guest.r32(list).to_u64(), FAULTS_MOST - 1) {
+        let address = guest.r64(list + 8 + i * 8)
+        ranges_add(FAULTS_RANGES, address, address + page)
+        buffers_log(BUFFERS_LOG_FAULT, address, 0)
+    }
+    for i in 0..ranges_count(FAULTS_RANGES) {
+        let start = guest.r64(range(FAULTS_RANGES, i) + RANGE_START)
+        let size = guest.r64(range(FAULTS_RANGES, i) + RANGE_END) - start
+        if size > 0xffff_ffff { guest.halt("Buffer size is too large") }
+        let offset: u64 = 0
+        let _ = buffers_obtain(start, size.to_u32(), false, false, mut offset)
+        arena_keep(start, size)
+    }
+    guest.w64(FAULTS_TICKS + area * 8, 0)
+}
