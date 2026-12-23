@@ -1,6 +1,6 @@
 // The original's window and mouse camera beside Blood's, for gpu_tests/window.blood. No window is opened and no input
 // is sent: SDL, the menu and the output are replaced by functions here that play a script and note every call, for the
-// original by macros and for Blood in the import table of the test's program. Both sides get the same script, then
+// original by macros and for Blood in the import table of the test's program (the menu: at gpu.WINDOW_DOORS). Both sides get the same script, then
 // their notes and their objects are compared.
 #include <windows.h>
 #include <algorithm>
@@ -111,15 +111,14 @@ static SDL_MouseButtonFlags F_SDL_GetRelativeMouseState(float *x, float *y) { //
     if (y) *y = b;
     return 0;
 }
-static void F_host_window_text_entry(int active, const char *p, u64 pn, const char *t, u64 tn) {
+static void F_text_entry(int active, const char *p, u64 pn, const char *t, u64 tn) {
     Note("entry %d %s | %s", active, std::string(p, pn).c_str(), std::string(t, tn).c_str());
     world->text_entry = active;
 }
-static int F_host_window_text_area(float *out) { std::memcpy(out, world->area, 28); return world->text_entry && world->area_there; }
-static void F_host_window_menu_text(SDL_Window *w) { Note("menu text %p", w); }
-static int F_host_window_menu_event(const SDL_Event *e) { Note("menu event %x", e->type); return world->menu_takes >> (e->type & 31) & 1; }
-static int F_host_window_menu_captures() { return world->menu_open || world->text_entry; }
-static void F_host_window_string_set(std::string *s, const char *t, u64 n) { s->assign(t, n); }
+static int F_text_area(float *out) { std::memcpy(out, world->area, 28); return world->text_entry && world->area_there; }
+static void F_menu_text(SDL_Window *w) { Note("menu text %p", w); }
+static int F_menu_event(const SDL_Event *e) { Note("menu event %x", e->type); return world->menu_takes >> (e->type & 31) & 1; }
+static int F_menu_captures() { return world->menu_open || world->text_entry; }
 static BOOL WINAPI F_WriteFile(HANDLE file, const void *data, DWORD n, DWORD *done, OVERLAPPED *o) {
     if (!recording) return WriteFile(file, data, n, done, o);
     Note("print %s", std::string(static_cast<const char *>(data), n).c_str());
@@ -135,9 +134,7 @@ static BOOL WINAPI F_WriteFile(HANDLE file, const void *data, DWORD n, DWORD *do
     X(SDL_GetCurrentVideoDriver) X(SDL_GetWindowProperties) X(SDL_GetWindowSizeInPixels) X(SDL_GetWindowSize)          \
     X(SDL_SetWindowTitle) X(SDL_SetTextInputArea) X(SDL_StartTextInput) X(SDL_StopTextInput) X(SDL_PollEvent)          \
     X(SDL_GetTicks) X(SDL_SetWindowRelativeMouseMode) X(SDL_ShowCursor) X(SDL_HideCursor) X(SDL_GetGamepadTypeForID)   \
-    X(SDL_GetGamepadNameForID) X(SDL_GetGamepadStringForType) X(SDL_GetRelativeMouseState) X(host_window_text_entry)   \
-    X(host_window_text_area) X(host_window_menu_text) X(host_window_menu_event) X(host_window_menu_captures)           \
-    X(host_window_string_set) X(WriteFile)
+    X(SDL_GetGamepadNameForID) X(SDL_GetGamepadStringForType) X(SDL_GetRelativeMouseState) X(WriteFile)
 
 /// Puts the functions above into the import table of the test's program; the number that were found.
 static u32 Replace(bool on) {
@@ -216,11 +213,11 @@ static u32 Replace(bool on) {
 #define SDL_GetGamepadStringForType F_SDL_GetGamepadStringForType
 namespace FakeOverlay {
 using TextArea = BbOverlay::TextArea;
-static bool HandleEvent(const SDL_Event &e) { return F_host_window_menu_event(&e); }
-static void UpdateTextInput(SDL_Window *w) { F_host_window_menu_text(w); }
-static bool CapturesInput() { return F_host_window_menu_captures(); }
-static void SetTextEntry(bool on, const std::string &p, const std::string &t) { F_host_window_text_entry(on, p.data(), p.size(), t.data(), t.size()); }
-static bool TextEntryArea(TextArea &a) { return F_host_window_text_area(&a.x); }
+static bool HandleEvent(const SDL_Event &e) { return F_menu_event(&e); }
+static void UpdateTextInput(SDL_Window *w) { F_menu_text(w); }
+static bool CapturesInput() { return F_menu_captures(); }
+static void SetTextEntry(bool on, const std::string &p, const std::string &t) { F_text_entry(on, p.data(), p.size(), t.data(), t.size()); }
+static bool TextEntryArea(TextArea &a) { return F_text_area(&a.x); }
 } // namespace FakeOverlay
 namespace FakeMouse {
 static void Start() {}
@@ -285,7 +282,7 @@ struct Blood {
     void (*close)(void *);
     u32 (*poll)(void *);
     void (*text_begin)(void *, const char *, u64, const char *, u64);
-    int (*text_poll)(void *, std::string *);
+    int (*text_poll)(void *, char *, u64);
     void (*text_cancel)(void *);
     void (*mouse_take)(void *, MouseInput *);
     void (*input)(void *, u32, s32, s32);
@@ -299,6 +296,7 @@ struct Blood {
     void (*aim_turn)(uintptr_t, float, float);
     void (*pads)(u32 what, void *, u32 id, s32 which, u32 value, u32 *out);
     u32 *active, *pad_in_use, *device;
+    u64 *menu; // the address of the menu's functions
 };
 static u64 checks, bad;
 static bool Same(const char *what, bool same) {
@@ -495,9 +493,13 @@ static void Windows(const Blood &b, std::mt19937 &rng) {
             Same("the prompts' device", FakePrompts::device == *b.device);
             Same("the camera's hook", Cam::Instance().IsEnabled() == static_cast<Cam *>(b.aim_at())->IsEnabled());
             SameWindow(*one, *two);
-            std::string x, y = "what was there";
-            const int s = one->PollTextInput(x), t = b.text_poll(two, &y);
-            Same("the text", s == t && x == y);
+            // The original gives a string, of which its caller (shim/bbgpu.cpp) copied what fits.
+            static char typed[4096];
+            const u64 room = rng() % 8 ? sizeof(typed) : rng() % 20;
+            std::memset(typed, 'x', sizeof(typed));
+            std::string x;
+            const int s = one->PollTextInput(x), t = b.text_poll(two, typed, room);
+            Same("the text", s == t && (room ? x.substr(0, room - 1) == typed : typed[0] == 'x'));
             ended += s != 0 && !base.events.empty();
             captured += one->mouse_captured_last;
             hooked += kept[0].active;
@@ -761,8 +763,12 @@ REF u64 ref_window(const Blood *b, u32 seed) {
     std::mt19937 rng(seed);
     Pads(*b, rng);
     Camera(*b, rng);
+    static const void *const menu[] = {
+        reinterpret_cast<void *>(F_text_entry), reinterpret_cast<void *>(F_text_area), reinterpret_cast<void *>(F_menu_text),
+        reinterpret_cast<void *>(F_menu_event), reinterpret_cast<void *>(F_menu_captures)};
+    *b->menu = reinterpret_cast<u64>(menu);
     const u32 found = Replace(true);
-    if (Same("all of SDL is replaced", found == 41)) {
+    if (Same("all of SDL is replaced", found == 35)) {
         Windows(*b, rng);
         Mouse(*b);
         Times(*b);
@@ -770,5 +776,6 @@ REF u64 ref_window(const Blood *b, u32 seed) {
         std::fprintf(stderr, "  %u functions replaced\n", found);
     }
     Replace(false);
+    *b->menu = 0;
     return checks << 32 | bad;
 }

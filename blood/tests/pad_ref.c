@@ -64,21 +64,12 @@ static void note_list(const char *name, const char *const *list, int count) {
 void bbgpu_prompts_configure(const char *const *list, int count) { note_list("prompts", list, count); }
 void bbgpu_prompts_configure_pad(const char *const *list, int count) { note_list("pad prompts", list, count); }
 
-/* Makes bbhost.dll's functions jump to the stand-ins. */
-EXPORT int pad_ref_stand_in(void *(*find)(void *, const char *), void *dll, int (*protect)(void *, size_t, uint32_t, uint32_t *)) {
-    static const struct { const char *name; void *to; } all[] = {
-#define ONE(name) {#name, (void *)name}
-        ONE(bbgpu_input_note_read), ONE(bbgpu_overlay_captures_input), ONE(bbgpu_mouse_take), ONE(bbgpu_input_reload_requested),
-        ONE(bbgpu_input_configure), ONE(bbgpu_mouse_camera_configure), ONE(bbgpu_prompts_configure), ONE(bbgpu_prompts_configure_pad),
-    };
-    for (size_t i = 0; i < sizeof(all) / sizeof(*all); ++i) {
-        unsigned char *at = find(dll, all[i].name), jump[12] = {0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0};
-        uint32_t old;
-        if (!at || !protect(at, sizeof(jump), 0x40, &old)) return 0;
-        memcpy(jump + 2, &all[i].to, 8);
-        memcpy(at, jump, sizeof(jump));
-    }
-    return 1;
+/* The same for Blood: the first eight of the table that runtime/graphics.blood describes. */
+EXPORT void pad_ref_stand_in(void **asks) {
+    void *const all[] = {(void *)bbgpu_input_note_read, (void *)bbgpu_overlay_captures_input, (void *)bbgpu_mouse_take,
+        (void *)bbgpu_input_reload_requested, (void *)bbgpu_input_configure, (void *)bbgpu_mouse_camera_configure,
+        (void *)bbgpu_prompts_configure, (void *)bbgpu_prompts_configure_pad};
+    memcpy(asks, all, sizeof(all));
 }
 
 EXPORT int pad_ref_start(void) {

@@ -21,7 +21,6 @@
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_fsr4vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
-#include "video_core/renderer_vulkan/vk_low_latency.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
 namespace Vulkan {
@@ -112,11 +111,10 @@ void *bb_device_loader() {
     return (void *)VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr;
 }
 void bb_device_cpp_instance(VkInstance instance) { VULKAN_HPP_DEFAULT_DISPATCHER.init(vk::Instance(instance)); }
-// The device is new: C++'s functions for it, its owner (the object's member), low latency, and DLSS.
+// The device is new: C++'s functions for it, its owner (the object's member), and DLSS.
 void bb_device_cpp_device(Instance *self, vk::UniqueDevice *owner, VkInstance instance, VkPhysicalDevice physical, VkDevice device) {
     VULKAN_HPP_DEFAULT_DISPATCHER.init(vk::Device(device));
     *owner = vk::UniqueDevice{vk::Device(device), {nullptr, VULKAN_HPP_DEFAULT_DISPATCHER}};
-    LowLatency::Init(*self);
     if (Dlss *dlss = Dlss::Get()) dlss->Initialize(instance, physical, device);
 }
 // NVIDIA's DLSS adds to a list of `n` names with room for `room`: the instance's (no physical device) or the
@@ -150,7 +148,6 @@ u32 bb_device_wanted(u32 bit) {
     default: return Fg401WindowsSupported() && NativeFg401::Available();
     }
 }
-u32 bb_device_low_latency(u32 vendor) { return LowLatency::Wanted(vendor); }
 // 0 the folder of the logs, 1 fsr4vk's DLL.
 u32 bb_device_path(u32 which, char *out, u32 size) {
     return text_out(which ? Fsr4Vk::LibraryPathUtf8() : Common::FS::GetUserPathString(Common::FS::PathType::LogDir), out,
