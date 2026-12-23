@@ -1,0 +1,270 @@
+/// What the online side wants to know of this PC and its network: from net/net_util.cpp, and the part of
+/// net/net_kernel.cpp that the sockets ask. The router (UPnP) stays in C++, net/net_upnp.cpp: ONLINE.md says why.
+namespace net
+
+@target(os: "windows")
+pub shareable extern service PcOwn {
+    @c_symbol("bb_net_pc_get") fn get() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_pc_retrieve") fn retrieve() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_pc_external") fn external() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_pc_port") fn port() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_pc_p2p") fn p2p() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_pc_public") fn public() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_ctl_nothing") fn ctl_nothing() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_ctl_unregister") fn ctl_unregister() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_ctl_state") fn ctl_state() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_ctl_info") fn ctl_info() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_ctl_register") fn ctl_register() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_ctl_nat") fn ctl_nat() -> std.ffi.CFn<u64>;
+
+    fn adapters_info(list: u64, mut n: u32) -> u32 = "GetAdaptersInfo";
+    fn adapters(family: u32, flags: u32, reserved: u64, list: u64, mut n: u32) -> u32 = "GetAdaptersAddresses";
+
+    // The router, in host/ported_net/pc.cpp.
+    fn upnp_map(port: u16) = "host_pc_upnp_map";
+    fn upnp_unmap(port: u16) = "host_pc_upnp_unmap";
+    fn upnp_address() -> u32 = "host_pc_upnp_address";
+}
+pub bundle PcSys = { PcOwn, SockSys }
+
+/// What `pc_get` tells and `pc_retrieve` asks Windows for.
+pub const PC_MAC: u32 = 0
+pub const PC_GATEWAY: u32 = 1
+pub const PC_NETMASK: u32 = 2
+pub const PC_IP: u32 = 3
+
+const PC_LOCK: u64 = V_PC + 0
+/// Our address as the other side of the router sees it, as on the wire. 0 until a server or the router told.
+const PC_EXTERNAL: u64 = V_PC + 8
+/// 16 bytes for each of the four above: the MAC's 6, or a C string.
+const PC_FACTS: u64 = V_PC + 16
+const PC_FACT_BYTES: u64 = 16
+/// `netctl.blood`'s, from here on.
+const PC_CTL: u64 = V_PC + 0x100
+
+pub fn pc_ports() -> Vec<guest.Port> needs { PcOwn } {
+    [
+        guest.Port { name: "net_pc_get", at: PcOwn.get().raw() },
+        guest.Port { name: "net_pc_retrieve", at: PcOwn.retrieve().raw() },
+        guest.Port { name: "net_pc_external", at: PcOwn.external().raw() },
+        guest.Port { name: "net_pc_port", at: PcOwn.port().raw() },
+        guest.Port { name: "net_pc_p2p", at: PcOwn.p2p().raw() },
+        guest.Port { name: "net_pc_public", at: PcOwn.public().raw() },
+        guest.Port { name: "net_ctl_nat", at: PcOwn.ctl_nat().raw() },
+    ]
+}
+
+@target(os: "windows")
+@c_fn("bb_net_pc_get")
+pub fn pc_get_c(which: u32, to: u64) { provide { std.Unsafe } { provide { guest.Os } { guest.put_bytes(to, pc_get(which)[0..16]) } } }
+@target(os: "windows")
+@c_fn("bb_net_pc_retrieve")
+pub fn pc_retrieve_c(which: u32) -> u32 { provide { std.Unsafe } { provide { guest.Os, Sock, PcOwn } { if pc_retrieve(which) { 1 } else { 0 } } } }
+/// Sets it first with `set`.
+@target(os: "windows")
+@c_fn("bb_net_pc_external")
+pub fn pc_external_c(set: u32, address: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if set != 0 { pc_set_external(address) }
+        pc_external()
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_net_pc_port")
+pub fn pc_port_c() -> u32 { provide { std.Unsafe } { provide { guest.Os } { pc_p2p_port().to_u32() } } }
+@target(os: "windows")
+@c_fn("bb_net_pc_p2p")
+pub fn pc_p2p_c(started: u32, port: u32) {
+    provide { std.Unsafe } { provide { guest.Os, Sock, PcOwn } { if started != 0 { pc_p2p_started((port & 0xffff).to_u16()) } else { pc_p2p_stopped((port & 0xffff).to_u16()) } } }
+}
+@target(os: "windows")
+@c_fn("bb_net_pc_public")
+pub fn pc_public_c() -> u32 { provide { std.Unsafe } { provide { guest.Os, Sock, PcOwn } { pc_public() } } }
+
+/// The last answer: 6 bytes for the MAC, else a C string, empty before the first.
+pub fn pc_get(which: u32) -> [u8; 16] needs { guest.Sys } {
+    let a: [u8; 16] = [0u8; 16]
+    if which > PC_IP { return a }
+    guest.Kernel.lock(PC_LOCK)
+    let _ = guest.Kernel.copy_out(mut a[0..16], pc_fact(which), 16)
+    guest.Kernel.unlock(PC_LOCK)
+    a
+}
+pub fn pc_get_text(which: u32) -> str needs { guest.Sys } {
+    let a = pc_get(which)
+    let n: u64 = 0
+    while n < 15 && a[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(a[0..n])
+}
+priv fn pc_fact(which: u32) -> u64 { PC_FACTS + which.to_u64() * PC_FACT_BYTES }
+priv fn pc_keep(which: u32, b: [u8]) needs { guest.Sys } {
+    let a: [u8; 16] = [0u8; 16]
+    for i in 0..std.num.min(b.len(), 15) { a[i] = b[i] }
+    guest.put_bytes(pc_fact(which), a[0..16])
+}
+
+pub fn pc_external() -> u32 needs { guest.Sys } { guest.load32(PC_EXTERNAL) }
+pub fn pc_set_external(address: u32) needs { guest.Sys } { guest.store32(PC_EXTERNAL, address) }
+
+/// An address as on the wire (the first byte lowest) as text.
+pub fn pc_dotted(a: u32) -> str { "${a & 255}.${(a >> 8) & 255}.${(a >> 16) & 255}.${a >> 24}" }
+
+/// Asks Windows anew. False leaves the last answer.
+pub fn pc_retrieve(which: u32) -> bool needs { PcSys } {
+    guest.Kernel.lock(PC_LOCK)
+    defer { guest.Kernel.unlock(PC_LOCK) }
+    match which {
+        PC_MAC => pc_retrieve_mac(),
+        PC_GATEWAY => pc_retrieve_gateway(),
+        PC_NETMASK => pc_retrieve_netmask(),
+        // As the original does it: the address a connection to the internet starts from. This does connect.
+        PC_IP => pc_retrieve_ip(address([1, 1, 1, 1], 80)),
+        _ => false,
+    }
+}
+
+const PC_OVERFLOW: u32 = 111
+
+/// Of the first adapter.
+priv fn pc_retrieve_mac() -> bool needs { PcSys } {
+    let n: u32 = 704
+    let list = guest.Kernel.calloc(1, 704)
+    if PcOwn.adapters_info(list, mut n) == PC_OVERFLOW {
+        guest.Kernel.free(list)
+        list = guest.Kernel.calloc(1, n.to_u64())
+    }
+    let good = PcOwn.adapters_info(list, mut n) == 0 && n != 0
+    if good { pc_keep(PC_MAC, guest.bytes(list + 408, 6)) }
+    guest.Kernel.free(list)
+    good
+}
+
+// IP_ADAPTER_ADDRESSES, and its lists of addresses.
+const PC_NEXT: u64 = 8
+const PC_UNICAST: u64 = 24
+const PC_TYPE: u64 = 100
+const PC_STATUS: u64 = 104
+const PC_GATEWAYS: u64 = 208
+const PC_SOCKADDR: u64 = 16
+const PC_PREFIX: u64 = 56
+const PC_LOOPBACK: u32 = 24
+const PC_UP: u32 = 1
+
+/// The adapters with their IPv4 addresses, to be freed; 0 when Windows does not say. With `again` it may need more room.
+priv fn pc_adapters(flags: u32, again: bool) -> u64 needs { PcSys } {
+    let n: u32 = 15_000
+    let list = guest.Kernel.calloc(1, n.to_u64())
+    let r = PcOwn.adapters(AF_INET.to_u32(), flags, 0, list, mut n)
+    if r == PC_OVERFLOW && again {
+        guest.Kernel.free(list)
+        list = guest.Kernel.calloc(1, n.to_u64())
+        r = PcOwn.adapters(AF_INET.to_u32(), flags, 0, list, mut n)
+    }
+    if r == 0 { return list }
+    guest.Kernel.free(list)
+    0
+}
+
+/// The first one of an adapter that is up.
+priv fn pc_retrieve_gateway() -> bool needs { PcSys } {
+    let list = pc_adapters(0x80, false)
+    if list == 0 { return false }
+    defer { guest.Kernel.free(list) }
+    let a = list
+    while a != 0 {
+        if guest.r32(a + PC_STATUS) == PC_UP {
+            let g = guest.r64(a + PC_GATEWAYS)
+            while g != 0 {
+                let to = guest.r64(g + PC_SOCKADDR)
+                if guest.r16(to) == 2 { pc_keep(PC_GATEWAY, std.bytes.of_str(pc_dotted(guest.r32(to + 4)))); return true }
+                g = guest.r64(g + PC_NEXT)
+            }
+        }
+        a = guest.r64(a + PC_NEXT)
+    }
+    false
+}
+
+/// The last one there is, as the original.
+priv fn pc_retrieve_netmask() -> bool needs { PcSys } {
+    let list = pc_adapters(0xe, true)
+    if list == 0 { return false }
+    let found = false
+    let a = list
+    while a != 0 {
+        if guest.r32(a + PC_TYPE) != PC_LOOPBACK && guest.r32(a + PC_STATUS) == PC_UP {
+            let u = guest.r64(a + PC_UNICAST)
+            while u != 0 {
+                if guest.r16(guest.r64(u + PC_SOCKADDR)) == 2 { pc_keep(PC_NETMASK, std.bytes.of_str(pc_mask(guest.r8(u + PC_PREFIX).to_u64()))); found = true }
+                u = guest.r64(u + PC_NEXT)
+            }
+        }
+        a = guest.r64(a + PC_NEXT)
+    }
+    guest.Kernel.free(list)
+    found
+}
+/// "255.255.255.0" for 24.
+pub fn pc_mask(prefix: u64) -> str {
+    let m = if prefix == 0 { 0u64 } else { (0xffff_ffffu64 << (32 - std.num.min(prefix, 32))) & 0xffff_ffff }
+    "${m >> 24}.${(m >> 16) & 255}.${(m >> 8) & 255}.${m & 255}"
+}
+
+/// Our own address on a connection to `to`. Waits as long as Windows does.
+pub fn pc_retrieve_ip(to: [u8; 16]) -> bool needs { SockSys } {
+    sock_start()
+    let s = Sock.socket(AF_INET, SOCK_STREAM, 0)
+    if s == NO_SOCKET { return false }
+    defer { let _ = Sock.close(s) }
+    let a: [u8; 16] = to
+    let n: i32 = 16
+    if Sock.connect(s, a[0..16], 16) != 0 || Sock.name(s, mut a[0..16], mut n) != 0 { return false }
+    pc_keep(PC_IP, std.bytes.of_str("${a[4]}.${a[5]}.${a[6]}.${a[7]}"))
+    true
+}
+
+/// A setting that is on with 1; what is not set is off.
+priv fn pc_flag(name: str) -> bool needs { guest.Sys } { (guest.env(name) ?? "").starts_with("1") }
+
+/// As C's `atoi`: the number at the start, 0 without one.
+pub fn pc_number(text: str) -> i32 {
+    let b = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < b.len() && (b[i] == 32 || (b[i] >= 9 && b[i] <= 13)) { i += 1 }
+    let minus = i < b.len() && b[i] == '-'
+    if i < b.len() && (b[i] == '-' || b[i] == '+') { i += 1 }
+    let n: i64 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        n = std.num.min(n * 10 + (b[i] - '0').to_i64(), 0x8000_0000)
+        i += 1
+    }
+    if minus { (0 - n).to_i32() } else { std.num.min(n, 0x7fff_ffff).to_i32() }
+}
+
+/// The UDP port for other players: the PS4's, unless BB_P2P_PORT names one (0: any free one).
+pub fn pc_p2p_port() -> u16 needs { guest.Sys } {
+    let v = guest.env("BB_P2P_PORT") ?? ""
+    let port = if v == "" { 3658 } else { pc_number(v) }
+    if port >= 0 && port <= 0xffff { return port.to_u16() }
+    log(LOG_WARNING, "Lib.Net", "net_kernel.cpp:102 operator()", "p2p_port $port is not a UDP port, using 3658")
+    3658
+}
+
+/// The socket for other players is open: the router is asked to forward its port, if that is wanted.
+pub fn pc_p2p_started(port: u16) needs { PcSys } {
+    if !online() || !pc_flag("BB_UPNP") {
+        log(LOG_INFO, "Lib.Net", "net_kernel.cpp:110 operator()", "P2P on UDP port $port: UPnP forwarding off")
+        return
+    }
+    log(LOG_INFO, "Lib.Net", "net_kernel.cpp:114 operator()", "P2P on UDP port $port: asking the router to forward it (UPnP)")
+    PcOwn.upnp_map(port)
+}
+pub fn pc_p2p_stopped(port: u16) needs { PcSys } {
+    log(LOG_DEBUG, "Lib.Net", "net_kernel.cpp:121 operator()", "P2P on UDP port $port stopped: removing any UPnP mapping")
+    PcOwn.upnp_unmap(port)
+}
+/// Our address for others: the router's answer before the server's.
+pub fn pc_public() -> u32 needs { PcSys } {
+    let a = PcOwn.upnp_address()
+    if a != 0 { a } else { pc_external() }
+}

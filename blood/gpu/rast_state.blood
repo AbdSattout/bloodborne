@@ -1,0 +1,250 @@
+/// The state a draw takes from the game's registers rather than from its pipeline: viewports, scissors, depth, stencil,
+/// culling, blending (the C++ original: UpdateDynamicState and the functions it calls, vk_rasterizer.cpp:3338 to 3646).
+/// What changed since the last draw is recorded with it.
+namespace gpu
+
+/// The numbers of `StencilFunc` and `CompareFunc` used here.
+const REST_STENCIL_REPLACE_OP: u32 = 4
+const REST_COMPARE_NEVER: u32 = 0
+const REST_COMPARE_ALWAYS: u32 = 7
+
+/// Room for 16 VkViewport and 16 VkRect2D: only one thread draws at a time.
+const REST_VIEWPORTS: u64 = V_REST + 0x100
+const REST_SCISSORS: u64 = V_REST + 0x280
+
+@inline @overflow(wrap) priv fn rest_s16(v: u32) -> i32 { ((v & 0xffff) ^ 0x8000).to_i32() - 0x8000 }
+@inline priv fn rest_least(a: i32, b: i32) -> i32 { if b < a { b } else { a } }
+@inline priv fn rest_most(a: i32, b: i32) -> i32 { if a < b { b } else { a } }
+/// A scissor's side at 0 and up.
+@inline priv fn rest_from_0(v: i32) -> i32 { if v < 0 { 0 } else { v } }
+
+/// All of it, for the registers `regs`, and records it. `r` is the rasterizer.
+pub fn rast_update_state(r: u64, regs: u64, pipeline: u64, indexed: bool) needs { SchedSys } {
+    let s = guest.r64(r + RAS_SCHEDULER)
+    let instance = guest.r64(r + RAS_INSTANCE)
+    let d = s + SCHED_DYNAMIC_STATE
+    rest_viewports(r, regs, instance, d)
+    rest_depth_stencil(regs, d)
+    rest_primitive(regs, instance, d, indexed)
+    dyn_line_width(d, guest.r32(regs + REG_LINE_CONTROL).to_f32() / 8.0)
+    let c = regs + REG_BLEND_CONSTANTS
+    dyn_blend_constants(d, [guest.rf32(c), guest.rf32(c + 4), guest.rf32(c + 8), guest.rf32(c + 12)])
+    let m = pipeline + GRAPHICS_KEY + KEY_WRITE_MASKS
+    dyn_write_masks(d, [guest.r32(m), guest.r32(m + 4), guest.r32(m + 8), guest.r32(m + 12), guest.r32(m + 16), guest.r32(m + 20), guest.r32(m + 24), guest.r32(m + 28)])
+    dyn_feedback(d, guest.r8(r + RAS_ATTACHMENT_FEEDBACK_LOOP) != 0)
+    let can: u32 = 0
+    if guest.r32(instance + INST_FEATURES + FEATURE_DEPTH_BOUNDS) != 0 { can = DYN_CAN_BOUNDS }
+    if guest.r8(instance + INST_DYNAMIC_STATE_3) != 0 && guest.r32(instance + INST_DYNAMIC_STATE_3_FEATURES + FEATURE_WRITE_MASK) != 0 { can |= DYN_CAN_WRITE_MASKS }
+    if guest.r8(instance + INST_ATTACHMENT_FEEDBACK_LOOP) != 0 { can |= DYN_CAN_FEEDBACK }
+    dyn_commit(s, can)
+}
+// In VkPhysicalDeviceFeatures, ..ExtendedDynamicState3FeaturesEXT, ..PrimitiveTopologyListRestartFeaturesEXT and
+// VkPhysicalDeviceLimits (which starts at 296 of VkPhysicalDeviceProperties).
+const FEATURE_DEPTH_BOUNDS: u64 = 56
+const FEATURE_WRITE_MASK: u64 = 56
+const FEATURE_LIST_RESTART: u64 = 16
+const FEATURE_PATCH_RESTART: u64 = 20
+const LIMIT_VIEWPORT: u64 = 296 + 280
+
+/// A corner of the scissor that the screen, the window and the generic scissor make together.
+@inline @overflow(wrap) priv fn rest_corner(regs: u64, at: u64, offset: u32, least: bool) -> i32 needs { std.Unsafe } {
+    let screen = rest_s16(guest.r16(regs + REG_SCREEN_SCISSOR + at).to_u32())
+    let window = rest_s16((guest.r16(regs + REG_WINDOW_SCISSOR + at).to_u32() & 0x7fff) + offset)
+    let generic = rest_s16((guest.r16(regs + REG_GENERIC_SCISSOR + at).to_u32() & 0x7fff) + offset)
+    if least { rest_least(rest_least(screen, window), generic) } else { rest_most(rest_most(screen, window), generic) }
+}
+
+@overflow(wrap) priv fn rest_viewports(r: u64, regs: u64, instance: u64, d: u64) needs { guest.Sys } {
+    let offset = guest.r32(regs + REG_WINDOW_OFFSET)
+    // window_offset_disable: the top bit of the top left corner.
+    let moved = guest.r32(regs + REG_WINDOW_SCISSOR) >> 31 == 0
+    let ox = if moved { offset } else { 0 }
+    let oy = if moved { offset >> 16 } else { 0 }
+    let left = rest_corner(regs, 0, ox, false)
+    let top = rest_corner(regs, 2, oy, false)
+    let right = rest_corner(regs, 4, ox, true)
+    let bottom = rest_corner(regs, 6, oy, true)
+    if guest.r32(regs + REG_POLYGON_CONTROL) & (1 << 16) != 0 && offset != 0 {
+        log_error("Render.Vulkan", "vk_rasterizer.cpp:3412 UpdateViewportScissorState", "PA_SU_SC_MODE_CNTL.VTX_WINDOW_OFFSET_ENABLE support is not yet implemented.")
+    }
+
+    let on = guest.r32(regs + REG_VIEWPORT_CONTROL)
+    let clip = guest.r32(regs + REG_CLIPPER_CONTROL)
+    let unclipped = clip & (1 << 16) != 0 || guest.r32(regs + REG_PRIMITIVE_TYPE) == PRIM_RECT_LIST
+    let centered = clip & (1 << 19) == 0
+    let any_depth = guest.r8(instance + INST_DEPTH_RANGE_UNRESTRICTED) != 0
+    let own_scissors = guest.r32(regs + REG_MODE_CONTROL) & 2 != 0
+    let sx = guest.rf32(r + RAS_TARGET_SCALE)
+    let sy = guest.rf32(r + RAS_TARGET_SCALE + 4)
+    let n: u64 = 0
+    for i in 0u64..16 {
+        let vp = regs + REG_VIEWPORTS + i * 24
+        if guest.rf32(vp) == 0.0 { continue }
+        let to = REST_VIEWPORTS + n * 24
+        // A clip space from -1 to 1 has its middle at zoffset.
+        let zoffset = if on & 32 != 0 { guest.rf32(vp + 20) } else { 0.0 }
+        let zscale = if on & 16 != 0 { guest.rf32(vp + 16) } else { 1.0 }
+        let near = if centered { zoffset - zscale } else { zoffset }
+        let far = zoffset + zscale
+        if !any_depth {
+            if near < 0.0 { near = 0.0 }
+            if 1.0 < far { far = 1.0 }
+        }
+        if unclipped {
+            // The shader makes clip space from screen space then: the largest window of the hardware.
+            guest.w64(to, 0)
+            guest.wf32(to + 8, rest_window(instance, 0))
+            guest.wf32(to + 12, rest_window(instance, 4))
+        } else {
+            let xoffset = if on & 2 != 0 { guest.rf32(vp + 4) } else { 0.0 }
+            let xscale = if on & 1 != 0 { guest.rf32(vp) } else { 1.0 }
+            let yoffset = if on & 8 != 0 { guest.rf32(vp + 12) } else { 0.0 }
+            let yscale = if on & 4 != 0 { guest.rf32(vp + 8) } else { 1.0 }
+            guest.wf32(to, (xoffset - xscale) * sx)
+            guest.wf32(to + 4, (yoffset - yscale) * sy)
+            guest.wf32(to + 8, xscale * 2.0 * sx)
+            guest.wf32(to + 12, yscale * 2.0 * sy)
+        }
+        guest.wf32(to + 16, near)
+        guest.wf32(to + 20, far)
+
+        let x0 = left
+        let y0 = top
+        let x1 = right
+        let y1 = bottom
+        if own_scissors {
+            let own = regs + REG_VIEWPORT_SCISSORS + i * 8
+            x0 = rest_most(x0, rest_s16(guest.r16(own).to_u32() & 0x7fff))
+            y0 = rest_most(y0, rest_s16(guest.r16(own + 2).to_u32() & 0x7fff))
+            x1 = rest_least(rest_from_0(x1), (guest.r16(own + 4).to_u32() & 0x7fff).to_i32())
+            y1 = rest_least(rest_from_0(y1), (guest.r16(own + 6).to_u32() & 0x7fff).to_i32())
+        }
+        let w = rest_from_0(x1) - rest_from_0(x0)
+        let h = rest_from_0(y1) - rest_from_0(y0)
+        let scissor = REST_SCISSORS + n * 16
+        if sx != 1.0 || sy != 1.0 {
+            let ax = rest_scaled(x0, sx)
+            let ay = rest_scaled(y0, sy)
+            guest.wi32(scissor, ax)
+            guest.wi32(scissor + 4, ay)
+            guest.wi32(scissor + 8, rest_from_0(rest_scaled(x0 + w, sx) - ax))
+            guest.wi32(scissor + 12, rest_from_0(rest_scaled(y0 + h, sy) - ay))
+        } else {
+            guest.wi32(scissor, x0)
+            guest.wi32(scissor + 4, y0)
+            guest.wi32(scissor + 8, w)
+            guest.wi32(scissor + 12, h)
+        }
+        n += 1
+    }
+    if n == 0 {
+        // Vulkan wants one at least.
+        let v: [f32; 6] = [-1.0, -1.0, 1.0, 1.0, 0.0, 1.0]
+        for i in 0u64..6 { guest.wf32(REST_VIEWPORTS + i * 4, v[i]) }
+        guest.w64(REST_SCISSORS, 0)
+        guest.w64(REST_SCISSORS + 8, 1 | (1 << 32))
+        n = 1
+    }
+    dyn_viewports(d, REST_VIEWPORTS, n)
+    dyn_scissors(d, REST_SCISSORS, n)
+}
+/// std::lround of a scaled corner.
+priv fn rest_scaled(v: i32, f: f32) -> i32 { std.f64.round((v.to_f32() * f).to_f64()).to_i32() }
+@inline priv fn rest_window(instance: u64, side: u64) -> f32 needs { std.Unsafe } {
+    std.num.min(guest.r32(instance + INST_PROPERTIES + LIMIT_VIEWPORT + side), 16384).to_f32()
+}
+
+/// Whether depth (0) or stencil (4) has a format and an address to read (0) or write (8).
+@inline priv fn rest_plane(regs: u64, plane: u64, write: u64) -> bool needs { std.Unsafe } {
+    let formats: u32 = if plane == 0 { 3 } else { 1 }
+    guest.r32(regs + REG_DEPTH_BUFFER_Z_READ_BASE + plane + write) != 0 && guest.r32(regs + REG_DEPTH_BUFFER + plane) & formats != 0
+}
+
+@inline priv fn rest_ops(control: u32, compare: u32) -> [u32; 4] needs { guest.Sys } {
+    let fail = vk_stencil_op(control & 15)
+    let pass = vk_stencil_op((control >> 4) & 15)
+    let depth_fail = vk_stencil_op((control >> 8) & 15)
+    [fail, pass, depth_fail, vk_compare_op(compare)]
+}
+/// A face with ReplaceOp anywhere writes the other reference value.
+@inline priv fn rest_uses_op(control: u32) -> bool {
+    control & 15 == REST_STENCIL_REPLACE_OP || (control >> 4) & 15 == REST_STENCIL_REPLACE_OP || (control >> 8) & 15 == REST_STENCIL_REPLACE_OP
+}
+/// Whether the test needs its own value then. `face`: test value, mask, write mask, operation value, a byte each.
+@inline priv fn rest_conflict(compare: u32, face: u32) -> bool {
+    compare != REST_COMPARE_ALWAYS && compare != REST_COMPARE_NEVER && face & 0xff != face >> 24
+}
+
+@overflow(wrap) priv fn rest_depth_stencil(regs: u64, d: u64) needs { guest.Sys } {
+    let c = guest.r32(regs + REG_DEPTH_CONTROL)
+    let render = guest.r32(regs + REG_DEPTH_RENDER_CONTROL)
+    let depth = c & 2 != 0 && rest_plane(regs, 0, 0)
+    dyn_depth_test(d, depth)
+    if depth {
+        dyn_depth_write(d, c & 4 != 0 && render & 1 == 0)
+        dyn_depth_compare(d, vk_compare_op((c >> 4) & 7))
+    }
+    dyn_bounds_test(d, c & 8 != 0)
+    if c & 8 != 0 { dyn_bounds(d, guest.rf32(regs + REG_DEPTH_BOUNDS_MIN), guest.rf32(regs + REG_DEPTH_BOUNDS_MAX)) }
+
+    // Polygon offset of front, back, para.
+    let bias = (guest.r32(regs + REG_POLYGON_CONTROL) >> 11) & 7
+    dyn_bias_enabled(d, bias != 0)
+    if bias != 0 {
+        let side = regs + if bias & 1 != 0 { REG_POLY_OFFSET_FRONT_SCALE } else { REG_POLY_OFFSET_BACK_SCALE }
+        dyn_bias(d, guest.rf32(side + 4), guest.rf32(regs + REG_POLY_OFFSET_DEPTH_BIAS), guest.rf32(side) / 16.0)
+    }
+
+    let stencil = c & 1 != 0 && rest_plane(regs, 4, 0)
+    dyn_stencil_test(d, stencil)
+    if !stencil { return }
+    let two = c & 0x80 != 0
+    let control = guest.r32(regs + REG_STENCIL_CONTROL)
+    let compare = (c >> 8) & 7
+    let back_compare = (c >> 20) & 7
+    let ops = rest_ops(control, compare)
+    dyn_stencil_ops(d, ops, if two { rest_ops(control >> 12, back_compare) } else { ops })
+
+    let front = guest.r32(regs + REG_STENCIL_REF_FRONT)
+    let back = if two { guest.r32(regs + REG_STENCIL_REF_BACK) } else { front }
+    let front_op = rest_uses_op(control)
+    let back_op = if two { rest_uses_op(control >> 12) } else { front_op }
+    if front_op && rest_conflict(compare, front) || back_op && two && rest_conflict(back_compare, back) {
+        log_warning("Render.Vulkan", "vk_rasterizer.cpp:3595 UpdateDepthStencilState", "Stencil test requires test_val while ReplaceOp requires op_val; the stencil test will use op_val")
+    }
+    dyn_stencil_references(d, if front_op { front >> 24 } else { front & 0xff }, if back_op { back >> 24 } else { back & 0xff })
+    let keep = render & 2 == 0
+    dyn_stencil_write_masks(d, if keep { (front >> 16) & 0xff } else { 0 }, if keep { (back >> 16) & 0xff } else { 0 })
+    dyn_stencil_compare_masks(d, (front >> 8) & 0xff, (back >> 8) & 0xff)
+}
+
+priv fn rest_primitive(regs: u64, instance: u64, d: u64, indexed: bool) needs { guest.Sys } {
+    let prim = guest.r32(regs + REG_PRIMITIVE_TYPE)
+    let restart = guest.r32(regs + REG_ENABLE_PRIMITIVE_RESTART) & 1 != 0 && rest_may_restart(instance, prim)
+    if indexed && restart {
+        let index = guest.r32(regs + REG_PRIMITIVE_RESTART_INDEX)
+        if index != 0xffff && index != 0xffff_ffff { assert_failed("vk_rasterizer.cpp:3629 UpdatePrimitiveState", "Primitive restart index other than -1 is not supported yet") }
+    }
+    let polygon = guest.r32(regs + REG_POLYGON_CONTROL)
+    let cull = if primitive_is_culled(prim) { vk_cull_mode(polygon & 3) } else { vk.CULL_MODE_NONE }
+    let face = vk_front_face((polygon >> 2) & 1)
+    dyn_restart(d, restart)
+    dyn_discard(d, guest.r32(regs + REG_CLIPPER_CONTROL) & (1 << 22) != 0)
+    dyn_cull(d, cull)
+    dyn_front_face(d, face)
+}
+/// Lists can only be started again where the device can, and so patches: quads and rectangles are drawn as such.
+priv fn rest_may_restart(instance: u64, prim: u32) -> bool needs { guest.Sys } {
+    let any = guest.r8(instance + INST_LIST_RESTART) != 0
+    if !any || guest.r32(instance + INST_LIST_RESTART_FEATURES + FEATURE_LIST_RESTART) == 0 {
+        match vk_topology(prim) {
+            vk.PRIMITIVE_TOPOLOGY_POINT_LIST | vk.PRIMITIVE_TOPOLOGY_LINE_LIST | vk.PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
+            | vk.PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY | vk.PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY => return false,
+            _ => {}
+        }
+    }
+    if !any || guest.r32(instance + INST_LIST_RESTART_FEATURES + FEATURE_PATCH_RESTART) == 0 {
+        if prim == PRIM_PATCH || prim == PRIM_QUAD_LIST || prim == PRIM_RECT_LIST { return false }
+    }
+    true
+}

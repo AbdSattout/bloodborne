@@ -1,0 +1,110 @@
+/// What this PC says of itself, and `sceNetCtl`: the same answers and log lines from both sides, offline and online. The
+/// one question that connects to the internet, our own address, is only asked of a server here.
+namespace net_tests
+
+const PC_ROOM: u64 = 320
+
+/// Sets it for both sides; "" takes it away.
+pub fn pc_setting(t: Test, name: str, value: str) needs { Os, std.Unsafe } {
+    let _ = Ref.call(t.original("ref_set_env"), guest.cstr(name), guest.cstr(value), 0, 0, 0)
+}
+
+/// One call of either side, each with its own memory, filled alike.
+priv fn pc_ctl(mut t: Test, what: str, which: u32, a: u64, first: u32) needs { Os, std.Unsafe } {
+    let ours = guest.Kernel.calloc(1, PC_ROOM)
+    let theirs = guest.Kernel.calloc(1, PC_ROOM)
+    for at in [ours, theirs] {
+        let _ = guest.Kernel.fill(at, 0xa5, PC_ROOM)
+        guest.w32(at, first)
+    }
+    let l = log_catch()
+    let r = match which {
+        0 => net.ctl_check(),
+        1 => net.ctl_unregister(),
+        2 => net.ctl_state(ours),
+        3 => net.ctl_info(if a > 0x7fff_ffff { (a.to_i64() - 0x1_0000_0000).to_i32() } else { a.to_i32() }, ours),
+        4 => net.ctl_register(a, 7, ours),
+        _ => net.ctl_nat(ours),
+    }
+    let said = log_caught(l)
+    let l2 = log_catch()
+    let door = t.original("ref_ctl")
+    let o = if which == 4 { Ref.call(door, 4, a, 7, theirs, 0) } else { Ref.call(door, which.to_u64(), a, theirs, 0, 0) }
+    let said2 = log_caught(l2)
+    t.same("$what: result", r.to_u64(), o & 0xffff_ffff)
+    t.same_bytes("$what: memory", guest.bytes(ours, PC_ROOM), guest.bytes(theirs, PC_ROOM))
+    t.same_text("$what: log", said, said2)
+    guest.Kernel.free(ours)
+    guest.Kernel.free(theirs)
+}
+
+pub fn pc(mut t: Test) needs { Os, std.Unsafe } {
+    let fact = t.original("ref_pc_fact")
+    let to = guest.Kernel.calloc(1, 16)
+    for which in [net.PC_MAC, net.PC_GATEWAY, net.PC_NETMASK] {
+        let good = net.pc_retrieve(which)
+        let theirs = Ref.call(fact, which.to_u64(), to, 0, 0, 0) & 0xff
+        t.same("fact $which: found", if good { 1 } else { 0 }, theirs)
+        t.same_bytes("fact $which", net.pc_get(which)[0..16], guest.bytes(to, 16))
+    }
+    t.same("this PC has a MAC and a netmask", if net.pc_get(net.PC_NETMASK)[0] != 0 { 1 } else { 0 }, 1)
+    for p in [(0u64, "0.0.0.0"), (1u64, "128.0.0.0"), (20u64, "255.255.240.0"), (24u64, "255.255.255.0"), (32u64, "255.255.255.255")] { t.same_text("netmask of ${p.0}", net.pc_mask(p.0), p.1) }
+
+    // Our own address on a connection: of a server here.
+    let s = serve([Script { bytes: [] }])
+    t.same("own address: found", if net.pc_retrieve_ip(net.address([127, 0, 0, 1], s.port)) { 1 } else { 0 }, 1)
+    s.end()
+    t.same_text("own address", net.pc_get_text(net.PC_IP), "127.0.0.1")
+
+    for on in ["0", "1", "", "1x"] {
+        pc_setting(t, "BB_ONLINE", on)
+        let online = on.starts_with("1")
+        pc_ctl(mut t, "check, online `$on`", 0, 0, 0)
+        pc_ctl(mut t, "unregister, online `$on`", 1, 0, 0)
+        pc_ctl(mut t, "state, online `$on`", 2, 0, 0)
+        // 14 is our own address.
+        for code in 0u64..30 { if !(online && code == 14) { pc_ctl(mut t, "info $code, online `$on`", 3, code, 0xa5a5_a5a5) } }
+        pc_ctl(mut t, "info -1, online `$on`", 3, 0xffff_ffff, 0)
+    }
+    for i in 0..10 { pc_ctl(mut t, "callback $i", 4, 0x1000 + i, 0) }
+    pc_ctl(mut t, "no callback", 4, 0, 0)
+
+    let external = t.original("ref_pc_external")
+    for a in [0x0403_0201u32, 0xffff_ffff] {
+        net.pc_set_external(a)
+        t.same("outside address", net.pc_external().to_u64(), Ref.call(external, 1, a.to_u64(), 0, 0, 0) & 0xffff_ffff)
+        pc_ctl(mut t, "NAT, known outside", 5, 0, 16)
+        for size in [0u32, 15, 17, 0xffff_ffff] { pc_ctl(mut t, "NAT, size $size", 5, 0, size) }
+    }
+    t.same("NAT, no memory", net.ctl_nat(0).to_u64(), Ref.call(t.original("ref_ctl"), 5, 0, 0, 0, 0) & 0xffff_ffff)
+
+    // The port for other players, and what is said about it. The router itself is not asked: BB_UPNP stays off.
+    let hook = t.original("ref_pc_hook")
+    pc_setting(t, "BB_UPNP", "0")
+    for v in ["", "0", "1", "3700", "65535", "65536", "-1", " 12", "\t+13", "9x", "x9", "- 3", "99999999999999999999", "-99999999999999999999", "2147483648"] {
+        pc_setting(t, "BB_P2P_PORT", v)
+        let l = log_catch()
+        let ours = net.pc_p2p_port()
+        let said = log_caught(l)
+        let l2 = log_catch()
+        let theirs = Ref.call(hook, 0, 0, 0, 0, 0) & 0xffff
+        let said2 = log_caught(l2)
+        t.same("port `$v`", ours.to_u64(), theirs)
+        t.same_text("port `$v`: log", said, said2)
+    }
+    pc_setting(t, "BB_P2P_PORT", "")
+    for on in ["0", "1"] {
+        pc_setting(t, "BB_ONLINE", on)
+        let l = log_catch()
+        net.pc_p2p_started(3658)
+        net.pc_p2p_stopped(3658)
+        let said = log_caught(l)
+        let l2 = log_catch()
+        let _ = Ref.call(hook, 1, 3658, 0, 0, 0)
+        let _ = Ref.call(hook, 2, 3658, 0, 0, 0)
+        t.same_text("the port opens and closes, online $on", said, log_caught(l2))
+    }
+    t.same("public address", net.pc_public().to_u64(), Ref.call(hook, 3, 0, 0, 0, 0) & 0xffff_ffff)
+    net.pc_set_external(0)
+    pc_setting(t, "BB_ONLINE", "0")
+}

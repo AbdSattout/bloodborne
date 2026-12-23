@@ -1,0 +1,203 @@
+/// The check before a dispatch whose size the GPU reads from memory: a shader copies the counts to a slot of its own,
+/// zeros when they are too many, since a count of billions hangs the GPU (the C++ original: vk_indirect_guard.cpp; the
+/// commands are its header's). What was skipped comes back in a ring that `guard_poll` reads.
+///
+/// One thread, that which records dispatches. `g`: C++'s `IndirectGuard::Checker`.
+namespace gpu
+
+/// Slots for the counts, taken in turn: x, y, z and one unused.
+const GUARD_SLOTS: u32 = 1024
+const GUARD_SLOT_BYTES: u64 = 16
+/// The ring of reports: how many there were, 16 bytes; then a ticket, x, y, z for each.
+const GUARD_RING: u32 = 256
+const GUARD_RING_BYTES: u64 = 16 + 256 * 16
+/// The dispatches remembered for the reports: the ticket, the shader, the address of the counts, the frame.
+const GUARD_KNOWN: u64 = 4096
+const GUARD_KNOWN_BYTES: u64 = 32
+/// Groups in all that a dispatch may have. The game's own have some thousands.
+const GUARD_GROUPS: u32 = 1 << 20
+/// In VkPhysicalDeviceProperties.
+const LIMIT_GROUPS: u64 = 296 + 220
+const LIMIT_STORAGE_ALIGNMENT: u64 = 296 + 328
+
+/// BB_INDIRECT_GROUP_LIMIT, the groups in all; 0 turns the check off.
+priv fn guard_groups() -> u32 needs { RestSys } {
+    let at = DeviceCpp.env(b"BB_INDIRECT_GROUP_LIMIT\0")
+    if at == 0 { return GUARD_GROUPS }
+    // C's strtoull: spaces, a sign, digits.
+    let c = guest.r8(at)
+    while c == 0x20 || c >= 9 && c <= 13 { at += 1; c = guest.r8(at) }
+    let minus = c == 0x2d
+    if minus || c == 0x2b { at += 1; c = guest.r8(at) }
+    if c < 0x30 || c > 0x39 { return GUARD_GROUPS }
+    let n: u64 = 0
+    while c >= 0x30 && c <= 0x39 {
+        if n < 1 << 40 { n = n * 10 + (c - 0x30).to_u64() }
+        at += 1
+        c = guest.r8(at)
+    }
+    if n > 0xffff_ffff || minus && n != 0 { 0xffff_ffff } else { n.to_u32() }
+}
+
+/// All members but these are what C++ began them with. Off with BB_INDIRECT_GROUP_LIMIT=0 or when something cannot be made.
+pub fn guard_open(g: u64, instance: u64) needs { RestSys } {
+    let groups = guard_groups()
+    if groups == 0 {
+        device_print("Indirect dispatch check: off (BB_INDIRECT_GROUP_LIMIT=0)\n")
+        return
+    }
+    let _ = rest_timed()
+    let props = instance + INST_PROPERTIES
+    for i in 0u64..3 { guest.w32(g + GUARD_LIMITS + i * 4, guest.r32(props + LIMIT_GROUPS + i * 4)) }
+    guest.w32(g + GUARD_LIMITS + 12, groups)
+    guest.w64(g + GUARD_STORAGE_ALIGNMENT, std.num.max(guest.r64(props + LIMIT_STORAGE_ALIGNMENT), 4))
+    guest.w64(g + GUARD_ALLOCATOR, allocator())
+    if !guard_buffers(g) || !guard_pipeline(g) {
+        device_print("Indirect dispatch check: unavailable (its buffers or pipeline could not be made)\n")
+        guest.w64(g + GUARD_REPORTS, 0)
+        return
+    }
+    guest.w8(g + GUARD_ENABLED, 1)
+    let l = g + GUARD_LIMITS
+    device_print("Indirect dispatch check: on, at most $groups groups (${guest.r32(l)} x ${guest.r32(l + 4)} x ${guest.r32(l + 8)} per dimension)\n")
+}
+
+priv fn guard_buffers(g: u64) -> bool needs { RestSys } {
+    let s = device_scratch(1024)
+    let result = s.put(vk.VmaAllocationInfo {})
+    let buffer: [u64; 1] = [0u64]
+    let allocation: [u64; 1] = [0u64]
+    // The check writes the slots, the dispatch reads them.
+    let slots = s.put(vk.BufferCreateInfo { size: GUARD_SLOTS.to_u64() * GUARD_SLOT_BYTES, usage: vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_INDIRECT_BUFFER_BIT })
+    let made = vk.Vma.create_buffer(allocator(), slots, s.put(vk.VmaAllocationCreateInfo { usage: vk.VMA_AUTO_PREFER_DEVICE }), mut buffer, mut allocation, result)
+    if made != vk.SUCCESS { device_done(mut s); return false }
+    guest.w64(g + GUARD_SLOT_BUFFER, buffer[0])
+    guest.w64(g + GUARD_SLOT_ALLOCATION, allocation[0])
+    // The GPU writes the reports, the CPU reads them later.
+    let how = s.put(vk.VmaAllocationCreateInfo {
+        flags: vk.VMA_MAPPED | vk.VMA_HOST_RANDOM
+        usage: vk.VMA_AUTO_PREFER_HOST
+        required_flags: vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT
+    })
+    made = vk.Vma.create_buffer(allocator(), s.put(vk.BufferCreateInfo { size: GUARD_RING_BYTES, usage: vk.BUFFER_USAGE_STORAGE_BUFFER_BIT }), how, mut buffer, mut allocation, result)
+    let mapped = vk.get<vk.VmaAllocationInfo>(result).p_mapped_data
+    device_done(mut s)
+    if made != vk.SUCCESS { return false }
+    guest.w64(g + GUARD_REPORT_BUFFER, buffer[0])
+    guest.w64(g + GUARD_REPORT_ALLOCATION, allocation[0])
+    if mapped == 0 { return false }
+    let _ = guest.Kernel.fill(mapped, 0, GUARD_RING_BYTES)
+    guest.w64(g + GUARD_REPORTS, mapped)
+    true
+}
+
+/// The check's shader: where the counts are, the slots, the reports; and 32 bytes of constants.
+priv fn guard_pipeline(g: u64) -> bool needs { RestSys } {
+    let dev = device()
+    let s = device_scratch(1024)
+    let sets = g + GUARD_OBJECTS_SET_LAYOUT + UNIQUE_HANDLE
+    let layout = g + GUARD_OBJECTS_LAYOUT + UNIQUE_HANDLE
+    let one = vk.DescriptorSetLayoutBinding { descriptor_type: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptor_count: 1, stage_flags: vk.SHADER_STAGE_COMPUTE_BIT }
+    let bindings: [vk.DescriptorSetLayoutBinding; 3] = [one; 3]
+    bindings[1].binding = 1
+    bindings[2].binding = 2
+    let ci = s.put(vk.DescriptorSetLayoutCreateInfo { flags: vk.DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT, binding_count: 3, p_bindings: s.put_all(bindings) })
+    let good = vk.create_descriptor_set_layout(dev, ci, 0, sets) == vk.SUCCESS
+    let range = s.put(vk.PushConstantRange { stage_flags: vk.SHADER_STAGE_COMPUTE_BIT, offset: 0, size: 32 })
+    good = good && vk.create_pipeline_layout(dev, s.put(vk.PipelineLayoutCreateInfo { set_layout_count: 1, p_set_layouts: sets, push_constant_range_count: 1, p_push_constant_ranges: range }), 0, layout) == vk.SUCCESS
+    let at = s.room(16)
+    let code = RestCpp.guard_code(at)
+    good = good && vk.create_shader_module(dev, s.put(vk.ShaderModuleCreateInfo { code_size: guest.r64(at), p_code: code }), 0, at + 8) == vk.SUCCESS
+    if good {
+        guest.w64(at, 0x6e69616d) // "main"
+        let stage = vk.PipelineShaderStageCreateInfo { stage: vk.SHADER_STAGE_COMPUTE_BIT, r#module: guest.r64(at + 8), p_name: at }
+        good = vk.create_compute_pipelines(dev, 0, 1, s.put(vk.ComputePipelineCreateInfo { stage: stage, layout: guest.r64(layout) }), 0, g + GUARD_OBJECTS_PIPELINE + UNIQUE_HANDLE) == vk.SUCCESS
+        vk.destroy_shader_module(dev, guest.r64(at + 8), 0)
+    }
+    device_done(mut s)
+    good
+}
+
+pub fn guard_close(g: u64) needs { RestSys } {
+    let dev = device()
+    let pipeline = g + GUARD_OBJECTS_PIPELINE + UNIQUE_HANDLE
+    let layout = g + GUARD_OBJECTS_LAYOUT + UNIQUE_HANDLE
+    let sets = g + GUARD_OBJECTS_SET_LAYOUT + UNIQUE_HANDLE
+    if guest.r64(pipeline) != 0 { vk.destroy_pipeline(dev, guest.r64(pipeline), 0) }
+    if guest.r64(layout) != 0 { vk.destroy_pipeline_layout(dev, guest.r64(layout), 0) }
+    if guest.r64(sets) != 0 { vk.destroy_descriptor_set_layout(dev, guest.r64(sets), 0) }
+    // C++ would destroy them again.
+    guest.w64(pipeline, 0)
+    guest.w64(layout, 0)
+    guest.w64(sets, 0)
+    let own = guest.r64(g + GUARD_ALLOCATOR)
+    if guest.r64(g + GUARD_SLOT_BUFFER) != 0 { vk.Vma.destroy_buffer(own, guest.r64(g + GUARD_SLOT_BUFFER), guest.r64(g + GUARD_SLOT_ALLOCATION)) }
+    if guest.r64(g + GUARD_REPORT_BUFFER) != 0 { vk.Vma.destroy_buffer(own, guest.r64(g + GUARD_REPORT_BUFFER), guest.r64(g + GUARD_REPORT_ALLOCATION)) }
+}
+
+/// The dispatch of the shader `hash` with its counts at `offset` of `buffer`, the game's `address`: takes a slot, fills
+/// three VkDescriptorBufferInfo at `buffers` and the shader's constants at `push`. Returns where in the slots
+/// (`guard_slots`) the dispatch reads its counts.
+@overflow(wrap) pub fn guard_prepare(g: u64, buffer: u64, offset: u64, hash: u64, address: u64, buffers: u64, push: u64) -> u64 needs { RestSys } {
+    let bound = offset & (0 - guest.r64(g + GUARD_STORAGE_ALIGNMENT))
+    let slot = guest.r32(g + GUARD_NEXT_SLOT)
+    guest.w32(g + GUARD_NEXT_SLOT, (slot + 1) % GUARD_SLOTS)
+    // 0 is a report that is not written yet.
+    let ticket = guest.r32(g + GUARD_NEXT_TICKET) + 1
+    if ticket == 0 { ticket = 1 }
+    guest.w32(g + GUARD_NEXT_TICKET, ticket)
+    if ticket == 1 { device_print(format("Indirect dispatch check: first dispatch checked (shader %08llx)\n", [hash])) }
+    let known = g + GUARD_TICKETS + (ticket.to_u64() % GUARD_KNOWN) * GUARD_KNOWN_BYTES
+    guest.w32(known, ticket)
+    guest.w64(known + 8, hash)
+    guest.w64(known + 16, address)
+    guest.w64(known + 24, guest.r64(guest.r64(REST_FRAMES)))
+    let slots = guest.r64(g + GUARD_SLOT_BUFFER)
+    let info = [buffer, bound, offset - bound + 12, slots, 0, GUARD_SLOTS.to_u64() * GUARD_SLOT_BYTES, guest.r64(g + GUARD_REPORT_BUFFER), 0, GUARD_RING_BYTES]
+    for i in 0u64..9 { guest.w64(buffers + i * 8, info[i]) }
+    guest.w64(push, guest.r64(g + GUARD_LIMITS))
+    guest.w64(push + 8, guest.r64(g + GUARD_LIMITS + 8))
+    guest.w32(push + 16, ((offset - bound) / 4).to_u32())
+    guest.w32(push + 20, slot * 4)
+    guest.w32(push + 24, ticket)
+    guest.w32(push + 28, GUARD_RING)
+    slot.to_u64() * GUARD_SLOT_BYTES
+}
+@inline pub fn guard_slots(g: u64) -> u64 needs { std.Unsafe } { guest.r64(g + GUARD_SLOT_BUFFER) }
+
+/// Tells of the dispatches the GPU skipped since the last time.
+@inline pub fn guard_poll(g: u64) needs { RestSys } {
+    let ring = guest.r64(g + GUARD_REPORTS)
+    if ring != 0 && guest.load32(ring) != guest.r32(g + GUARD_LOGGED) { guard_read(g, ring) }
+}
+@cold @overflow(wrap) priv fn guard_read(g: u64, ring: u64) needs { RestSys } {
+    let count = guest.load32(ring)
+    let logged = guest.r32(g + GUARD_LOGGED)
+    let skipped = guest.r64(g + GUARD_SKIPPED)
+    if count - logged > GUARD_RING { // the oldest are gone
+        skipped += (count - logged - GUARD_RING).to_u64()
+        logged = count - GUARD_RING
+    }
+    while logged != count {
+        let entry = ring + 16 + (logged % GUARD_RING).to_u64() * 16
+        let ticket = guest.load32(entry)
+        if ticket == 0 { break }
+        let size = [guest.r32(entry + 4).to_u64(), guest.r32(entry + 8).to_u64(), guest.r32(entry + 12).to_u64()]
+        guest.store32(entry, 0)
+        logged += 1
+        skipped += 1
+        // The first eight, then the 16th, the 32nd and so on.
+        if skipped > 8 && skipped & (skipped - 1) != 0 { continue }
+        let most = guest.r32(g + GUARD_LIMITS + 12).to_u64()
+        let known = g + GUARD_TICKETS + (ticket.to_u64() % GUARD_KNOWN) * GUARD_KNOWN_BYTES
+        if guest.r32(known) == ticket {
+            device_print(format("Indirect dispatch check: skipped shader %08llx, %u x %u x %u groups read at %#llx (frame %llu; number %llu of this run; limit %u groups)\n",
+                [guest.r64(known + 8), size[0], size[1], size[2], guest.r64(known + 16), guest.r64(known + 24), skipped, most]))
+        } else {
+            device_print(format("Indirect dispatch check: skipped a dispatch with %u x %u x %u groups (number %llu of this run; limit %u groups)\n", [size[0], size[1], size[2], skipped, most]))
+        }
+        device_flush()
+    }
+    guest.w32(g + GUARD_LOGGED, logged)
+    guest.w64(g + GUARD_SKIPPED, skipped)
+}

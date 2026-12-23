@@ -1,0 +1,413 @@
+/// Names to addresses and back, for the game's `sceNetResolver...`: from net/net_resolver.cpp. A lookup may run on a
+/// thread of its own; who aborts or destroys the resolver meanwhile makes that thread's answer worthless, and the game's
+/// memory is not written any more.
+namespace net
+
+@target(os: "windows")
+pub shareable extern service ResolverOwn {
+    @c_symbol("bb_net_resolver_new") fn create() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_resolver_destroy") fn destroy() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_resolver_abort") fn abort() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_resolver_ntoa") fn ntoa() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_resolver_aton") fn aton() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_resolver_status") fn status() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_resolver_thread") fn work() -> std.ffi.CFn<u64>;
+
+    fn literal(family: i32, text: u64, mut address: u32) -> i32 = "inet_pton";
+    fn name_of(@ptr address: [u8], n: i32, host: u64, host_bytes: u32, service: u64, service_bytes: u32, flags: i32) -> i32 = "getnameinfo";
+    fn thread(security: u64, stack: u64, entry: std.ffi.CFn<u64>, argument: u64, flags: u32, id: u64) -> u64 = "CreateThread";
+
+    // The numbers of all net objects come from core/net/guest_net.cpp (host/ported_net/resolver.cpp).
+    fn number_new() -> i32 = "host_resolver_number";
+    fn number_free(id: i32) = "host_resolver_number_free";
+    fn number_done(id: i32, hangup: u32) = "host_resolver_number_done";
+}
+pub bundle ResolverSys = { ResolverOwn, SockSys }
+
+const RESOLVER_LOCK: u64 = V_RESOLVER + 0
+/// The first resolver.
+const RESOLVER_FIRST: u64 = V_RESOLVER + 8
+
+// A resolver. Lives until it is destroyed and nobody uses it any more.
+const RS_NEXT: u64 = 0
+const RS_ID: u64 = 8
+/// How many hold it: the list, and calls and threads. Under RESOLVER_LOCK.
+const RS_USERS: u64 = 12
+const RS_LOCK: u64 = 16
+const RS_RUNNING: u64 = 24
+const RS_DESTROYED: u64 = 28
+/// Counts lookups; a thread whose number is not this any more is an orphan.
+const RS_LOOKUP: u64 = 32
+const RS_STATUS: u64 = 40
+/// Whether the next lookup of names, or of addresses, fails as aborted.
+const RS_ABORTED: u64 = 44
+const RS_BYTES: u64 = 56
+
+// A lookup.
+const RJ_RESOLVER: u64 = 0
+const RJ_LOOKUP: u64 = 8
+/// RESOLVE_NAME or RESOLVE_ADDRESS.
+const RJ_KIND: u64 = 16
+/// Whether "1.2.3.4" is taken as it is.
+const RJ_LITERAL: u64 = 20
+/// The address to look up, or our copy of the name.
+const RJ_ADDRESS: u64 = 24
+const RJ_NAME: u64 = 32
+/// In the game's memory: an address or a list of them, or room for a name of RJ_ROOM bytes.
+const RJ_TO: u64 = 40
+const RJ_LIST: u64 = 48
+const RJ_ROOM: u64 = 56
+const RJ_BYTES: u64 = 64
+
+const RESOLVE_NAME: u32 = 0
+const RESOLVE_ADDRESS: u32 = 1
+
+const RESOLVER_NAME_MOST: u64 = 255
+const RESOLVER_MOST: u64 = 10
+
+// The original's error numbers, and as `sceNet` returns them.
+const RESOLVER_EBADF: u32 = 9
+const RESOLVER_E: u32 = 0x8041_0100
+const RESOLVER_EINTR: u32 = RESOLVER_E + 4
+const RESOLVER_EINVAL: u32 = RESOLVER_E + 22
+const RESOLVER_INTERNAL: u32 = RESOLVER_E + 220
+const RESOLVER_BUSY: u32 = RESOLVER_E + 221
+const RESOLVER_NO_SPACE: u32 = RESOLVER_E + 222
+const RESOLVER_NO_DNS: u32 = RESOLVER_E + 225
+const RESOLVER_TIMED_OUT: u32 = RESOLVER_E + 226
+const RESOLVER_SERVER_FAILURE: u32 = RESOLVER_E + 229
+const RESOLVER_NO_HOST: u32 = RESOLVER_E + 230
+const RESOLVER_NO_RECORD: u32 = RESOLVER_E + 233
+
+pub fn resolver_ports() -> Vec<guest.Port> needs { ResolverOwn } {
+    [
+        guest.Port { name: "net_resolver_new", at: ResolverOwn.create().raw() },
+        guest.Port { name: "net_resolver_destroy", at: ResolverOwn.destroy().raw() },
+        guest.Port { name: "net_resolver_abort", at: ResolverOwn.abort().raw() },
+        guest.Port { name: "net_resolver_ntoa", at: ResolverOwn.ntoa().raw() },
+        guest.Port { name: "net_resolver_aton", at: ResolverOwn.aton().raw() },
+        guest.Port { name: "net_resolver_status", at: ResolverOwn.status().raw() },
+    ]
+}
+
+@target(os: "windows")
+@c_fn("bb_net_resolver_new")
+pub fn resolver_new_c() -> i32 { provide { std.Unsafe } { provide { guest.Os, Sock, ResolverOwn } { resolver_new() } } }
+@target(os: "windows")
+@c_fn("bb_net_resolver_destroy")
+pub fn resolver_destroy_c(id: i32) -> u32 { provide { std.Unsafe } { provide { guest.Os, Sock, ResolverOwn } { resolver_destroy(id) } } }
+@target(os: "windows")
+@c_fn("bb_net_resolver_abort")
+pub fn resolver_abort_c(id: i32, flags: u32) -> u32 { provide { std.Unsafe } { provide { guest.Os, Sock, ResolverOwn } { resolver_abort(id, flags) } } }
+@target(os: "windows")
+@c_fn("bb_net_resolver_ntoa")
+pub fn resolver_ntoa_c(id: i32, name: u64, to: u64, list: u64, flags: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, ResolverOwn } { resolver_ntoa(id, name, to, list, flags & 1 != 0, flags & 2 == 0) } }
+}
+@target(os: "windows")
+@c_fn("bb_net_resolver_aton")
+pub fn resolver_aton_c(id: i32, address: u64, to: u64, room: i32, wait: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, ResolverOwn } { resolver_aton(id, address, to, room, wait == 0) } }
+}
+@target(os: "windows")
+@c_fn("bb_net_resolver_status")
+pub fn resolver_status_c(id: i32, to: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os, Sock, ResolverOwn } { resolver_status(id, to) } } }
+@target(os: "windows")
+@c_fn("bb_net_resolver_thread")
+pub fn resolver_thread(job: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, Sock, ResolverOwn } { resolver_run(job) } }
+    0
+}
+
+/// The number of a new resolver, or minus the original's `Core::Net::Host::Error`.
+pub fn resolver_new() -> i32 needs { ResolverSys } {
+    let id = ResolverOwn.number_new()
+    if id < 0 { return id }
+    let r = guest.Kernel.calloc(1, RS_BYTES)
+    guest.wi32(r + RS_ID, id)
+    guest.w32(r + RS_USERS, 1)
+    guest.Kernel.lock(RESOLVER_LOCK)
+    guest.w64(r + RS_NEXT, guest.r64(RESOLVER_FIRST))
+    guest.w64(RESOLVER_FIRST, r)
+    guest.Kernel.unlock(RESOLVER_LOCK)
+    id
+}
+
+/// The resolver, to be given back with `resolver_leave`, or 0. With `out` it leaves the list.
+priv fn resolver_enter(id: i32, out: bool) -> u64 needs { guest.Sys } {
+    guest.Kernel.lock(RESOLVER_LOCK)
+    defer { guest.Kernel.unlock(RESOLVER_LOCK) }
+    let link = RESOLVER_FIRST
+    while guest.r64(link) != 0 {
+        let r = guest.r64(link)
+        if guest.ri32(r + RS_ID) == id {
+            // Out of the list, the caller has the list's share.
+            if out { guest.w64(link, guest.r64(r + RS_NEXT)) } else { guest.w32(r + RS_USERS, guest.r32(r + RS_USERS) + 1) }
+            return r
+        }
+        link = r + RS_NEXT
+    }
+    0
+}
+priv fn resolver_leave(r: u64) needs { guest.Sys } {
+    guest.Kernel.lock(RESOLVER_LOCK)
+    let users = guest.r32(r + RS_USERS) - 1
+    guest.w32(r + RS_USERS, users)
+    guest.Kernel.unlock(RESOLVER_LOCK)
+    if users == 0 { guest.Kernel.free(r) }
+}
+
+pub fn resolver_destroy(id: i32) -> u32 needs { ResolverSys } {
+    let r = resolver_enter(id, true)
+    if r == 0 { return RESOLVER_EBADF }
+    guest.Kernel.lock(r + RS_LOCK)
+    guest.w32(r + RS_DESTROYED, 1)
+    guest.Kernel.unlock(r + RS_LOCK)
+    ResolverOwn.number_free(id)
+    resolver_leave(r)
+    0
+}
+
+/// Ends a running lookup. With none, `flags` (1 names, 2 addresses) say which kind fails the next time.
+pub fn resolver_abort(id: i32, flags: u32) -> u32 needs { ResolverSys } {
+    let r = resolver_enter(id, false)
+    if r == 0 { return RESOLVER_EBADF }
+    defer { resolver_leave(r) }
+    guest.Kernel.lock(r + RS_LOCK)
+    defer { guest.Kernel.unlock(r + RS_LOCK) }
+    if guest.r32(r + RS_RUNNING) != 0 {
+        guest.w64(r + RS_LOOKUP, guest.r64(r + RS_LOOKUP) + 1)
+        guest.w32(r + RS_RUNNING, 0)
+        guest.w32(r + RS_STATUS, RESOLVER_EINTR)
+        ResolverOwn.number_done(id, 1)
+        log(LOG_DEBUG, "Lib.Net", "net_resolver.cpp:179 AbortResolver", "resolver $id: running lookup aborted")
+        return 0
+    }
+    log(LOG_DEBUG, "Lib.Net", "net_resolver.cpp:182 AbortResolver", "resolver $id: abort with nothing running, flags 0x${std.text.fmt_hex_u64(flags.to_u64(), 1)}")
+    if flags & 1 != 0 { guest.w32(r + RS_ABORTED, 1) }
+    if flags & 2 != 0 { guest.w32(r + RS_ABORTED + 4, 1) }
+    0
+}
+
+pub fn resolver_status(id: i32, to: u64) -> u32 needs { guest.Sys } {
+    let r = resolver_enter(id, false)
+    if r == 0 { return RESOLVER_EBADF }
+    guest.Kernel.lock(r + RS_LOCK)
+    let status = guest.r32(r + RS_STATUS)
+    guest.Kernel.unlock(r + RS_LOCK)
+    resolver_leave(r)
+    guest.w32(to, status)
+    0
+}
+
+/// The addresses of a host: the first to `to`, all to `list`, each if it is not 0.
+pub fn resolver_ntoa(id: i32, name: u64, to: u64, list: u64, async: bool, literal: bool) -> u32 needs { ResolverSys } {
+    let r = resolver_enter(id, false)
+    if r == 0 { return RESOLVER_E + RESOLVER_EBADF }
+    let n: u64 = 0
+    if name != 0 && (to != 0 || list != 0) { while n <= RESOLVER_NAME_MOST && guest.r8(name + n) != 0 { n += 1 } }
+    if n == 0 || n > RESOLVER_NAME_MOST { resolver_leave(r); return RESOLVER_EINVAL }
+    let job = guest.Kernel.calloc(1, RJ_BYTES)
+    let copy = guest.Kernel.calloc(1, n + 1)
+    let _ = guest.Kernel.copy(copy, name, n)
+    guest.w64(job + RJ_NAME, copy)
+    guest.w32(job + RJ_LITERAL, if literal { 1 } else { 0 })
+    guest.w64(job + RJ_TO, to)
+    guest.w64(job + RJ_LIST, list)
+    resolver_start(r, job, RESOLVE_NAME, async)
+}
+
+/// The host of an address, with its end in the `room` bytes at `to`.
+pub fn resolver_aton(id: i32, address: u64, to: u64, room: i32, async: bool) -> u32 needs { ResolverSys } {
+    let r = resolver_enter(id, false)
+    if r == 0 { return RESOLVER_E + RESOLVER_EBADF }
+    if address == 0 || to == 0 || room <= 0 { resolver_leave(r); return RESOLVER_EINVAL }
+    let job = guest.Kernel.calloc(1, RJ_BYTES)
+    guest.w32(job + RJ_ADDRESS, guest.r32(address))
+    guest.w64(job + RJ_TO, to)
+    guest.w64(job + RJ_ROOM, room.to_u64())
+    resolver_start(r, job, RESOLVE_ADDRESS, async)
+}
+
+/// Runs the job, here or on a thread. Takes the caller's share of the resolver and the job.
+priv fn resolver_start(r: u64, job: u64, kind: u32, async: bool) -> u32 needs { ResolverSys } {
+    guest.w64(job + RJ_RESOLVER, r)
+    guest.w32(job + RJ_KIND, kind)
+    guest.Kernel.lock(r + RS_LOCK)
+    let refused: u32 = 0
+    let aborted = r + RS_ABORTED + kind.to_u64() * 4
+    if guest.r32(r + RS_RUNNING) != 0 {
+        refused = RESOLVER_BUSY
+    } else if guest.r32(aborted) != 0 {
+        guest.w32(aborted, 0)
+        log(LOG_DEBUG, "Lib.Net", "net_resolver.cpp:207 RunLookup", "resolver ${guest.ri32(r + RS_ID)}: lookup fails with a preserved abort")
+        refused = RESOLVER_EINTR
+        guest.w32(r + RS_STATUS, refused)
+    } else if async {
+        guest.w32(r + RS_RUNNING, 1)
+        guest.w32(r + RS_STATUS, 0)
+        guest.w64(r + RS_LOOKUP, guest.r64(r + RS_LOOKUP) + 1)
+        guest.w64(job + RJ_LOOKUP, guest.r64(r + RS_LOOKUP))
+    }
+    guest.Kernel.unlock(r + RS_LOCK)
+    if refused != 0 { resolver_end(job); return refused }
+    if async {
+        let t = ResolverOwn.thread(0, 0, ResolverOwn.work(), job, 0, 0)
+        // Without a thread the game waits for it here.
+        if t == 0 { resolver_run(job) } else { let _ = guest.Kernel.close(t) }
+        return 0
+    }
+    let found = resolver_look(job)
+    guest.Kernel.lock(r + RS_LOCK)
+    let status = resolver_deliver(job, found)
+    guest.w32(r + RS_STATUS, status)
+    guest.Kernel.unlock(r + RS_LOCK)
+    resolver_end(job)
+    status
+}
+/// The end of a job and its share of the resolver.
+priv fn resolver_end(job: u64) needs { guest.Sys } {
+    resolver_leave(guest.r64(job + RJ_RESOLVER))
+    guest.Kernel.free(guest.r64(job + RJ_NAME))
+    guest.Kernel.free(job)
+}
+
+/// A job on its own thread. What it found is for the one that still waits for it.
+priv fn resolver_run(job: u64) needs { ResolverSys } {
+    let r = guest.r64(job + RJ_RESOLVER)
+    let found = resolver_look(job)
+    guest.Kernel.lock(r + RS_LOCK)
+    if guest.r32(r + RS_DESTROYED) == 0 && guest.r64(r + RS_LOOKUP) == guest.r64(job + RJ_LOOKUP) {
+        guest.w32(r + RS_STATUS, resolver_deliver(job, found))
+        guest.w32(r + RS_RUNNING, 0)
+        ResolverOwn.number_done(guest.ri32(r + RS_ID), 0)
+    }
+    guest.Kernel.unlock(r + RS_LOCK)
+    resolver_end(job)
+}
+
+/// What a lookup found: `status` 0 and addresses or a name.
+priv struct Resolved { status: u32, addresses: Vec<u32>, name: Vec<u8> }
+
+priv fn resolver_look(job: u64) -> Resolved needs { ResolverSys } {
+    let at = "net_resolver.cpp"
+    if guest.r32(job + RJ_KIND) == RESOLVE_ADDRESS {
+        let address = guest.r32(job + RJ_ADDRESS)
+        let f = resolver_reverse(address)
+        log(LOG_INFO, "Lib.Net", "$at:323 operator()", "reverse lookup of ${pc_dotted(address)}: ${if f.status == 0 { std.text.from_utf8_lossy(f.name) } else { resolver_error(f.status) }}")
+        return f
+    }
+    let name = guest.r64(job + RJ_NAME)
+    // The lookup may shorten the name; the original's log line has the whole.
+    let host = guest.text(name)
+    let f = resolver_forward(name, guest.r32(job + RJ_LITERAL) != 0)
+    if f.status != 0 { log(LOG_INFO, "Lib.Net", "$at:299 operator()", "$host not resolved: ${resolver_error(f.status)}"); return f }
+    let list = ""
+    for a in f.addresses {
+        if list != "" { list.push(", ") }
+        list.push(pc_dotted(a))
+    }
+    log(LOG_INFO, "Lib.Net", "$at:297 operator()", "$host resolved to $list")
+    f
+}
+
+priv fn resolver_fails(status: u32) -> Resolved { Resolved { status: status, addresses: [], name: [] } }
+
+/// `name` is ours and may be changed. IPv4 only, at most RESOLVER_MOST addresses, each once.
+priv fn resolver_forward(name: u64, literal: bool) -> Resolved needs { ResolverSys } {
+    let n = guest.Kernel.strlen(name)
+    if n != 0 && guest.r8(name + n - 1) == '.' { guest.w8(name + n - 1, 0) }
+    if guest.text(name).starts_with("localhost") { return Resolved { status: 0, addresses: [0x0100_007f], name: [] } }
+    sock_start()
+    let one: u32 = 0
+    if literal && ResolverOwn.literal(AF_INET, name, mut one) == 1 { return Resolved { status: 0, addresses: [one], name: [] } }
+    if !online() { return resolver_fails(RESOLVER_NO_DNS) }
+    let hints: [u64; 6] = [0u64; 6]
+    hints[0] = AF_INET.to_u64() << 32
+    hints[1] = SOCK_STREAM.to_u64()
+    let found: u64 = 0
+    let failed = Sock.lookup(name, 0, hints[0..6], mut found)
+    if failed != 0 {
+        log(LOG_WARNING, "Lib.Net", "net_resolver.cpp:91 Lookup", "lookup of ${guest.text(name)} failed: $failed")
+        return resolver_fails(resolver_code(failed, true))
+    }
+    let all: Vec<u32> = []
+    let i = found
+    while i != 0 && all.len() < RESOLVER_MOST {
+        let a = guest.r64(i + 32)
+        if guest.ri32(i + 4) == AF_INET && a != 0 {
+            let address = guest.r32(a + 4)
+            let known = false
+            for x in all { if x == address { known = true } }
+            if !known { all.push(address) }
+        }
+        i = guest.r64(i + 40)
+    }
+    Sock.lookup_free(found)
+    if all.is_empty() { return resolver_fails(RESOLVER_NO_RECORD) }
+    Resolved { status: 0, addresses: move all, name: [] }
+}
+
+priv fn resolver_reverse(a: u32) -> Resolved needs { ResolverSys } {
+    if a == 0x0100_007f {
+        let here: Vec<u8> = std.bytes.of_str("localhost")
+        return Resolved { status: 0, addresses: [], name: move here }
+    }
+    if !online() { return resolver_fails(RESOLVER_NO_DNS) }
+    sock_start()
+    let who = address([(a & 255).to_u8(), ((a >> 8) & 255).to_u8(), ((a >> 16) & 255).to_u8(), (a >> 24).to_u8()], 0)
+    let host = guest.Kernel.calloc(1, 1026)
+    // 4: only a real name will do.
+    let failed = ResolverOwn.name_of(who[0..16], 16, host, 1025, 0, 0, 4)
+    let name = guest.bytes(host, guest.Kernel.strlen(host))
+    guest.Kernel.free(host)
+    if failed != 0 { return resolver_fails(resolver_code(failed, false)) }
+    Resolved { status: 0, addresses: [], name: move name }
+}
+
+/// Windows' reason. That a host has no address counts as no host, but only when a name was asked.
+priv fn resolver_code(failed: i32, name: bool) -> u32 {
+    match failed {
+        11001 => RESOLVER_NO_HOST,
+        11002 => RESOLVER_TIMED_OUT,
+        11003 => RESOLVER_SERVER_FAILURE,
+        11004 => if name { RESOLVER_NO_HOST } else { RESOLVER_INTERNAL },
+        _ => RESOLVER_INTERNAL,
+    }
+}
+/// As the original's log names them (net/net_log.cpp).
+priv fn resolver_error(e: u32) -> str {
+    match e & 255 {
+        220 => "RESOLVER_EINTERNAL",
+        225 => "RESOLVER_ENODNS",
+        226 => "RESOLVER_ETIMEDOUT",
+        229 => "RESOLVER_ESERVERFAILURE",
+        230 => "RESOLVER_ENOHOST",
+        233 => "RESOLVER_ENORECORD",
+        _ => "E${e & 255}",
+    }
+}
+
+/// Writes the answer to the game's memory. Returns the status.
+priv fn resolver_deliver(job: u64, f: Resolved) -> u32 needs { guest.Sys } {
+    if f.status != 0 { return f.status }
+    let to = guest.r64(job + RJ_TO)
+    if guest.r32(job + RJ_KIND) == RESOLVE_ADDRESS {
+        if f.name.len() + 1 > guest.r64(job + RJ_ROOM) { return RESOLVER_NO_SPACE }
+        guest.put_bytes(to, f.name)
+        guest.w8(to + f.name.len(), 0)
+        return 0
+    }
+    if to != 0 { guest.w32(to, f.addresses[0]) }
+    let list = guest.r64(job + RJ_LIST)
+    if list == 0 { return 0 }
+    let _ = guest.Kernel.fill(list, 0, NET_RESOLVER_INFO_BYTES)
+    for i in 0..f.addresses.len() {
+        let at = list + NET_RESOLVER_INFO_ADDRS + i * NET_RESOLVER_ADDR_BYTES
+        guest.w32(at + NET_RESOLVER_ADDR_U, f.addresses[i])
+        guest.w32(at + NET_RESOLVER_ADDR_AF, 2)
+    }
+    guest.w32(list + NET_RESOLVER_INFO_RECORDS, f.addresses.len().to_u32())
+    guest.w32(list + NET_RESOLVER_INFO_RECORDSV4, f.addresses.len().to_u32())
+    0
+}
