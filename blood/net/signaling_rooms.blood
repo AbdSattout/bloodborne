@@ -1,0 +1,338 @@
+/// Where signaling meets the rest of the online side: the rooms' members and what the game hears of them, our address as
+/// others see it, and threads that may call the game. From np/signaling_handler.cpp, the parts on matching's cache.
+///
+/// The tests of signaling run without all this: they put a table of functions in SG_WORLD, and what it has is asked in
+/// place of what is here.
+///
+/// Rows are 4 words. A peer's: context and transport, room, member with port and status above it, address and round
+/// trip. A target's: member and port, address, online ID.
+namespace net
+
+/// An established connection is told to the game only after this time.
+const ESTABLISH_US: u64 = 1_000_000
+
+/// Guest threads, and whether memory is the game's: the runtime's, by way of bbhost.dll.
+@target(os: "windows")
+pub shareable extern service GuestThreads {
+    fn spawn(out: u64, entry: u64, argument: u64, stack: u64, name: u64) -> i32 = "runtime_thread_spawn";
+    fn join(thread: u64, result: u64) -> i32 = "runtime_thread_join_spawned";
+    fn mapped(at: u64, n: u64) -> i32 = "runtime_memory_is_mapped";
+}
+
+/// The test's function, or 0.
+fn signaling_world(what: u64) -> u64 needs { guest.Sys } {
+    let w = guest.r64(SG_WORLD)
+    if w == 0 { 0 } else { guest.r64(w + what) }
+}
+
+// --- Guest threads ---------------------------------------------------------------------------------------------------
+
+/// The start of a guest thread for a function of ours, made once and kept at `slot`.
+pub fn np_thread_entry(slot: u64, function: u64) -> u64 needs { Online } {
+    let page = guest.r64(slot)
+    if page != 0 { return page }
+    page = guest.Kernel.alloc(0, 0x1000, 0x3000, 4)
+    if page == 0 { guest.halt("no memory for the start of a guest thread") }
+    guest.put_bytes(page, bridge.guest_to_host("i", function).bytes)
+    let old: u32 = 0
+    if guest.Kernel.protect(page, 0x1000, 0x20, mut old) == 0 { guest.halt("cannot protect the start of a guest thread") }
+    guest.w64(slot, page)
+    page
+}
+priv fn np_thread_log(at: str, message: str) needs { guest.Sys } { log(LOG_DEBUG, "Lib.NpCommon", "np_common.cpp:$at", message) }
+priv fn np_thread_error(e: i32) -> u32 { if e > 0 && e <= 0xffff { 0x8002_0000 | e.to_u32() } else { signaling_bits(e) } }
+@overflow(wrap) priv fn signaling_bits(v: i32) -> u32 { (v.to_i64() & 0xffff_ffff).to_u32() }
+
+/// `sceNpCreateThread`, for ourselves: priority and affinity do nothing. Its handle goes to `out`; the result is an error
+/// or 0.
+pub fn np_thread_start(out: u64, entry: u64, priority: str, stack: u64, affinity: u64, name: str) -> u32 needs { Online } {
+    let text = guest.cstr(name)
+    if log_on(LOG_DEBUG) {
+        np_thread_log("283 sceNpCreateThread", "thread=${room_x(out)} start=${room_x(entry)} arg=0x0 priority=$priority stack=${room_x(stack)} affinity=${room_x(affinity)} name=${room_x(text)}")
+    }
+    let r = GuestThreads.spawn(out, entry, 0, stack, text)
+    guest.Kernel.free(text)
+    np_thread_error(r)
+}
+pub fn np_thread_join(thread: u64) needs { Online } {
+    if log_on(LOG_DEBUG) { np_thread_log("322 sceNpJoinThread", "thread=${room_x(thread)} ret=0x0") }
+    let _ = GuestThreads.join(thread, 0)
+}
+
+// --- Contexts and peers ----------------------------------------------------------------------------------------------
+
+/// The owners of the contexts that are started, 2 words each; `names` has room for all. How many.
+fn signaling_room_owners(mut names: [u64]) -> u64 needs { Online } {
+    let f = signaling_world(WORLD_CONTEXTS)
+    if f != 0 { return SignalingOut.sg_contexts(f, mut names).to_u64() }
+    let n: u64 = 0
+    for id in 1..CONTEXTS_MOST + 1 {
+        let ctx = context_get(id)
+        if ctx == 0 { continue }
+        if guest.r8(ctx + MCTX_STARTED) != 0 {
+            names[n * 2] = guest.r64(ctx + MCTX_ONLINE_ID)
+            names[n * 2 + 1] = guest.r64(ctx + MCTX_ONLINE_ID + 8)
+            n += 1
+        }
+        context_release(ctx)
+    }
+    n
+}
+
+/// The first room that has the member, 0 for none.
+priv fn signaling_room_of(c: u64, member: u16) -> u64 needs { guest.Sys } {
+    let id: u64 = 0
+    let room = cache_room_next(c, 0, mut id)
+    while room != 0 {
+        if cache_member(room, member, ROOM_FIND) != 0 { return id }
+        if id == 0xffff_ffff_ffff_ffff { break }
+        room = cache_room_next(c, id + 1, mut id)
+    }
+    0
+}
+
+/// Every member of a room that has a transport. Under signaling's lock.
+fn signaling_room_peers() -> Vec<u64> needs { Online } {
+    let rows: Vec<u64> = []
+    let f = signaling_world(WORLD_PEERS)
+    if f != 0 {
+        let n = SignalingOut.sg_rows(f, mut rows, 0)
+        if n == 0 { return rows }
+        // Whoever joins in between is seen next time.
+        rows = [0u64 for _ in 0..n * 4]
+        n = std.num.min(n, SignalingOut.sg_rows(f, mut rows, n))
+        rows.truncate(n * 4)
+        return rows
+    }
+    for id in 1..CONTEXTS_MOST + 1 {
+        let ctx = context_get(id)
+        if ctx == 0 { continue }
+        if guest.r64(ctx + MCTX_SIGNALING_CALLBACK) != 0 {
+            let c = cache_lock(id)
+            let member: u64 = 0
+            let peer = cache_peer_next(c, 0, mut member)
+            while peer != 0 {
+                let transport = guest.r32(peer + PEER_CONN_ID)
+                let room = if transport == 0 { 0 } else { signaling_room_of(c, member.to_u16()) }
+                if room != 0 {
+                    rows.push(id.to_u64() | (transport.to_u64() << 32))
+                    rows.push(room)
+                    rows.push(member)
+                    rows.push(0)
+                }
+                peer = cache_peer_next(c, member + 1, mut member)
+            }
+            cache_unlock(c)
+        }
+        context_release(ctx)
+    }
+    rows
+}
+
+/// What signaling knows of a peer now. The game hears of an established one when it was that for a second; until then it
+/// counts as on its way.
+fn signaling_room_peer_is(row: [u64], now: u64) needs { Online } {
+    let f = signaling_world(WORLD_PEER_IS)
+    if f != 0 { SignalingOut.sg_peer_is(f, row, now); return }
+    let ctx = context_get((row[0] & 0xffff).to_u16())
+    if ctx == 0 { return }
+    defer context_release(ctx)
+    if guest.r64(ctx + MCTX_SIGNALING_CALLBACK) == 0 { return }
+    let id = guest.r16(ctx + MCTX_CTX_ID)
+    let c = cache_lock(id)
+    defer cache_unlock(c)
+    let peer = signaling_room_peer_put(c, row)
+    guest.w32(peer + PEER_PING_US, (row[3] >> 32).to_u32())
+    if guest.r32(peer + PEER_STATUS) != 2 { guest.w64(peer + PEER_ACTIVE_SINCE_US, 0); return }
+    if guest.r8(peer + PEER_SENT_ESTABLISHED) != 0 { return }
+    if guest.r64(peer + PEER_ACTIVE_SINCE_US) == 0 { guest.w64(peer + PEER_ACTIVE_SINCE_US, now) }
+    let since = guest.r64(peer + PEER_ACTIVE_SINCE_US)
+    if now < since || now - since < ESTABLISH_US { guest.w32(peer + PEER_STATUS, 1); return }
+    guest.w8(peer + PEER_SENT_ESTABLISHED, 1)
+    let member = (row[2] & 0xffff).to_u16()
+    event_signaling(ctx, row[1], member, M2_ESTABLISHED, 0)
+    if log_on(LOG_INFO) {
+        let at = "${room_x(row[3] & 0xffff_ffff)}:${room_port(((row[2] >> 16) & 0xffff).to_u32())}"
+        room_log(LOG_INFO, "signaling_handler.cpp:1258 SyncMatching2Peers", "Matching2 signaling established: ctx=$id room=${row[1]} member=$member addr=$at")
+    }
+}
+priv fn signaling_room_peer_put(c: u64, row: [u64]) -> u64 needs { guest.Sys } {
+    let member = (row[2] & 0xffff).to_u16()
+    let peer = cache_peer(c, member, ROOM_MAKE)
+    guest.w32(peer + PEER_CONN_ID, (row[0] >> 32).to_u32())
+    guest.w16(peer + PEER_MEMBER_ID, member)
+    guest.w32(peer + PEER_ADDR, (row[3] & 0xffff_ffff).to_u32())
+    guest.w16(peer + PEER_PORT, ((row[2] >> 16) & 0xffff).to_u16())
+    guest.w32(peer + PEER_STATUS, (row[2] >> 32).to_u32())
+    peer
+}
+/// A member has a transport now.
+fn signaling_room_peer_new(row: [u64]) needs { Online } {
+    let f = signaling_world(WORLD_PEER_NEW)
+    if f != 0 { SignalingOut.sg_peer_is(f, row, 0); return }
+    let c = cache_lock((row[0] & 0xffff).to_u16())
+    let _ = signaling_room_peer_put(c, row)
+    cache_unlock(c)
+}
+
+/// The transport has ended: so have the peers that use it, and the game is told.
+fn signaling_room_dead(transport: u32, error: u32) needs { Online } {
+    let f = signaling_world(WORLD_DEAD)
+    if f != 0 { SignalingOut.sg_dead(f, transport, error); return }
+    for id in 1..CONTEXTS_MOST + 1 {
+        let ctx = context_get(id)
+        if ctx == 0 { continue }
+        let c = cache_lock(id)
+        let member: u64 = 0
+        let peer = cache_peer_next(c, 0, mut member)
+        while peer != 0 {
+            if guest.r32(peer + PEER_CONN_ID) == transport {
+                guest.w32(peer + PEER_STATUS, 0)
+                guest.w8(peer + PEER_SENT_ESTABLISHED, 0)
+                guest.w64(peer + PEER_ACTIVE_SINCE_US, 0)
+                let room = signaling_room_of(c, member.to_u16())
+                if room != 0 { event_signaling(ctx, room, member.to_u16(), M2_DEAD, error) }
+            }
+            peer = cache_peer_next(c, member + 1, mut member)
+        }
+        cache_unlock(c)
+        context_release(ctx)
+    }
+}
+
+// --- Rooms -----------------------------------------------------------------------------------------------------------
+
+const ROOM_ALONE: u8 = 0
+const ROOM_STAR: u8 = 2
+/// In a star everybody connects to one member only.
+priv fn signaling_room_connects(room: u64, me: u16, peer: u16) -> bool needs { guest.Sys } {
+    let kind = guest.r8(room + RC_SIGNALING_TYPE)
+    let main = guest.r16(room + RC_SIGNALING_MAIN_MEMBER)
+    if peer == 0 || peer == me || kind == ROOM_ALONE { return false }
+    if kind == ROOM_STAR && main != 0 { return me == main || peer == main }
+    true
+}
+/// The members that this context shall connect to.
+fn signaling_room_targets(ctx: u64) -> Vec<u64> needs { Online } {
+    let f = signaling_world(WORLD_TARGETS)
+    if f != 0 { return signaling_room_rows(f, ctx, 0, 4) }
+    let rows: Vec<u64> = []
+    let me = guest.r16(ctx + MCTX_MY_MEMBER_ID)
+    let c = cache_lock(guest.r16(ctx + MCTX_CTX_ID))
+    let id: u64 = 0
+    let room = cache_room_next(c, 0, mut id)
+    while room != 0 {
+        let member: u64 = 0
+        let m = cache_member_next(room, 0, mut member)
+        while m != 0 {
+            if signaling_room_connects(room, me, member.to_u16()) {
+                rows.push(member | (guest.r16(m + MC_PORT).to_u64() << 16))
+                rows.push(guest.r32(m + MC_ADDR).to_u64())
+                rows.push(guest.r64(m + MC_NP_ID))
+                rows.push(guest.r64(m + MC_NP_ID + 8))
+            }
+            m = cache_member_next(room, member + 1, mut member)
+        }
+        if id == 0xffff_ffff_ffff_ffff { break }
+        room = cache_room_next(c, id + 1, mut id)
+    }
+    cache_unlock(c)
+    rows
+}
+/// The transports of a room's members, a word each.
+fn signaling_room_transports(context: u32, id: u64) -> Vec<u64> needs { Online } {
+    let f = signaling_world(WORLD_MEMBERS)
+    if f != 0 { return signaling_room_rows(f, context.to_u64(), id, 1) }
+    let rows: Vec<u64> = []
+    let c = cache_lock((context & 0xffff).to_u16())
+    let room = cache_room(c, id, ROOM_FIND)
+    if room != 0 {
+        let member: u64 = 0
+        while cache_member_next(room, member, mut member) != 0 {
+            let peer = cache_peer(c, member.to_u16(), ROOM_FIND)
+            if peer != 0 && guest.r32(peer + PEER_CONN_ID) != 0 { rows.push(guest.r32(peer + PEER_CONN_ID).to_u64()) }
+            member += 1
+        }
+    }
+    cache_unlock(c)
+    rows
+}
+priv fn signaling_room_rows(f: u64, a: u64, b: u64, words: u64) -> Vec<u64> needs { Online } {
+    let rows: Vec<u64> = []
+    let n = SignalingOut.sg_rows_of(f, a, b, mut rows, 0)
+    rows = [0u64 for _ in 0..n * words]
+    n = std.num.min(n, SignalingOut.sg_rows_of(f, a, b, mut rows, n))
+    rows.truncate(n * words)
+    rows
+}
+
+/// Connects the context's rooms, if the game wants to hear of it.
+pub fn signaling_rooms_meet(ctx: u64) needs { Online } {
+    if guest.r64(ctx + MCTX_SIGNALING_CALLBACK) != 0 { signaling_meet(ctx, guest.r16(ctx + MCTX_CTX_ID).to_u32(), ctx + MCTX_ONLINE_ID) }
+}
+pub fn signaling_rooms_leave(ctx: u64, error: u32) needs { Online } {
+    let context = guest.r16(ctx + MCTX_CTX_ID)
+    let all: Vec<u64> = []
+    let c = cache_lock(context)
+    let id: u64 = 0
+    while cache_room_next(c, id, mut id) != 0 {
+        all.push(id)
+        if id == 0xffff_ffff_ffff_ffff { break }
+        id += 1
+    }
+    cache_unlock(c)
+    for room in all { signaling_leave(context.to_u32(), room, error) }
+}
+
+// --- This PC ---------------------------------------------------------------------------------------------------------
+
+/// Our address as the server sees it.
+fn signaling_external() -> u32 needs { Online } {
+    let f = signaling_world(WORLD_EXTERNAL)
+    if f != 0 { SignalingOut.sg_get(f) } else { pc_external() }
+}
+fn signaling_external_is(address: u32) needs { Online } {
+    let f = signaling_world(WORLD_SET_EXTERNAL)
+    if f != 0 { SignalingOut.sg_put(f, address) } else { pc_set_external(address) }
+}
+fn signaling_through_server(address: u32) needs { Online } {
+    let f = signaling_world(WORLD_RELAY)
+    if f != 0 { SignalingOut.sg_put(f, address) } else { p2p_relay_for(address) }
+}
+fn signaling_sdk() -> u32 needs { Online } {
+    let f = signaling_world(WORLD_SDK)
+    if f != 0 { SignalingOut.sg_get(f) } else { np_sdk() }
+}
+fn signaling_mapped(at: u64, n: u64) -> bool needs { Online } {
+    let f = signaling_world(WORLD_MAPPED)
+    if f != 0 { SignalingCallsOwn.sgc_mapped(f, at, n) != 0 } else { GuestThreads.mapped(at, n) != 0 }
+}
+/// The thread's handle, 0 for none.
+fn signaling_thread(priority: u32, stack: u64, affinity: u64) -> u64 needs { Online } {
+    let f = signaling_world(WORLD_THREAD)
+    if f != 0 { return SignalingCallsOwn.sgc_thread(f, SignalingCallsOwn.sgc_dispatch(), priority, stack, affinity) }
+    let out = guest.Kernel.calloc(1, 8)
+    let level = if priority < 0x8000_0000 { "$priority" } else { "-${0x1_0000_0000u64 - priority.to_u64()}" }
+    let _ = np_thread_start(out, np_thread_entry(SG_EVENT_ENTRY, SignalingCallsOwn.sgc_dispatch().raw()), level, stack, affinity, "SceNpSignalingMain")
+    let thread = guest.r64(out)
+    guest.Kernel.free(out)
+    thread
+}
+fn signaling_thread_join(thread: u64) needs { Online } {
+    let f = signaling_world(WORLD_JOIN)
+    if f != 0 { SignalingCallsOwn.sgc_join(f, thread) } else { np_thread_join(thread) }
+}
+/// Makes a socket for the other players, and with it our UDP port, and asks it something of which only the result counts:
+/// that, above it 1 when there is no socket.
+fn signaling_echo_socket() -> u64 needs { Online } {
+    let f = signaling_world(WORLD_ECHO)
+    if f != 0 { return SignalingCallsOwn.sgc_echo(f) }
+    let at = guest.Kernel.calloc(1, 64)
+    defer guest.Kernel.free(at)
+    guest.put_bytes(at + 40, b"SceNpSignalingIoctl")
+    let s = net_socket(at + 40, 2, 6, 0)
+    if net_bad(s) { return s.to_u64() | (1u64 << 32) }
+    let result = net_ioctl(s.to_i32(), 0xc024_50ca, at)
+    let _ = net_close(s.to_i32())
+    result.to_u64()
+}

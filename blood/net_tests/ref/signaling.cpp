@@ -1,7 +1,7 @@
 // The original's doors for net_tests/signaling.blood: its signaling with a clock, a P2P socket, a server and rooms that
 // the test gives. The files are compiled here once more, so that their internal functions can be called one by one.
 #include "ref.h"
-#include "../../host/ported_net/signaling_world.h"
+#include "signaling_world.h"
 #include <array>
 #include <cctype>
 #include <chrono>
