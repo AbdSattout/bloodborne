@@ -1,0 +1,234 @@
+/// The connection to the shadNet server: the original's class and the same class with Blood behind it (host/ported_net)
+/// do the same things against the same script. What the server hears, what the callbacks get and the log must be equal.
+namespace net_tests
+
+/// Runs `letters` (ref/client.cpp) with one side. Gives what it said, its log and what the server heard. Threads write at
+/// different times: the log's lines are sorted, and what was said on the reader's thread comes first.
+priv fn client_run(mut t: Test, door: str, letters: str, port: u16) -> (str, str) needs { Os, std.Unsafe } {
+    let to = guest.Kernel.malloc(0x100_0000)
+    let l = log_catch()
+    let n = Ref.call(t.original(door), guest.cstr(letters), port.to_u64(), to, 0x100_0000, 0)
+    let lines = log_caught(l).replace(":$port ", ":PORT ").replace(":$port\r", ":PORT\r").lines()
+    lines.sort()
+    let all = std.text.from_utf8_lossy(guest.bytes(to, n)).lines()
+    guest.Kernel.free(to)
+    let said = ""
+    for reader in [true, false] { for line in all { if line.ends_with("(reader)") == reader { said.push(line); said.push("\n") } } }
+    (move said, std.text.join(lines, "\n"))
+}
+
+/// The parts that differ, line by line: whole ones are too long to read.
+priv fn client_same(mut t: Test, what: str, blood: str, original: str) needs { Os, std.Unsafe } {
+    let a = blood.lines()
+    let b = original.lines()
+    t.same("$what: lines", a.len(), b.len())
+    for i in 0..std.num.min(a.len(), b.len()) { t.same_text("$what, line $i", a[i], b[i]) }
+}
+
+priv fn client_both(mut t: Test, what: str, letters: str, script: Talk) needs { Os, std.Unsafe } {
+    let texts: Vec<str> = []
+    for door in ["glue_client_run", "ref_client_run"] {
+        let s = talk(script)
+        let (said, log) = client_run(mut t, door, letters, s.port)
+        let heard = ""
+        for c in s.end() {
+            heard.push("connection\n")
+            for p in c { heard.push("  ${p.kind} ${p.command} ${p.number} ${hex(p.body)}\n") }
+        }
+        texts.push(move said)
+        texts.push(move log)
+        texts.push(move heard)
+    }
+    client_same(mut t, "$what: said", texts[0], texts[3])
+    client_same(mut t, "$what: log", texts[1], texts[4])
+    client_same(mut t, "$what: heard", texts[2], texts[5])
+    if guest.env("BB_NET_TEST_SHOW") is .Some(_) { guest.say("---- $what\n${texts[0]}${texts[1]}\n${texts[2]}") }
+}
+
+/// The end of a script: `n` in the letters waits for it.
+priv fn client_over() -> Vec<u8> { net.packet(net.PACKET_REPLY, 999, 5, [0u8, 9]) }
+
+/// A sign-in, then `after` and the end.
+priv fn client_script(after: [u8]) -> Talk {
+    let answers = sign_in()
+    answers[3].after = after.to_vec()
+    answers[3].after.push_bytes(client_over())
+    Talk { answers: move answers }
+}
+/// The same with another answer to one of the sign-in's four questions.
+priv fn client_changed(i: u64, move a: Answer) -> Talk {
+    let s = client_script([])
+    a.command = s.answers[i].command
+    if i == 3 { a.after = s.answers[3].after.clone() }
+    s.answers[i] = a
+    s
+}
+
+priv fn client_event(kind: u16, body: [u8]) -> Vec<u8> { net.packet(net.PACKET_NOTIFICATION, kind, 0, body) }
+
+/// The kinds of notifications and their messages, as message_list.blood counts them. 9 is none.
+const CLIENT_KINDS: [(u16, u64); 10] = [(5, 7), (6, 8), (7, 9), (8, 10), (10, 75), (11, 76), (18, 11), (19, 12), (100, 64), (9, 7)]
+
+/// Random notifications of every kind, some cut short.
+priv fn client_events(mut r: Random, all: Vec<Vec<MessageField>>, n: u32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for _ in 0..n {
+        let k = r.below(13).to_u64()
+        if k >= 10 { b.push_bytes(client_event(17, client_web_event(mut r))); continue }
+        let m = message_random(all, CLIENT_KINDS[k].1, mut r, 0)
+        if r.below(8) == 0 && m.len() > 0 { m.truncate(r.below(m.len().to_u32()).to_u64()) }
+        let body = blob(m)
+        match r.below(20) {
+            0 => body.truncate(r.below(body.len().to_u32() + 1).to_u64()),
+            1 => body.push_bytes([1u8, 2, 3]),
+            2 => body.put_u32_le(0, body.len().to_u32() - 3),
+            _ => {},
+        }
+        b.push_bytes(client_event(CLIENT_KINDS[k].0, body))
+    }
+    b
+}
+
+/// Lengths may be wrong. But no byte is above 127, wherever a length is then read: the original takes one of 2 GB and more
+/// for a negative number and crashes.
+priv fn client_field(mut r: Random, mut b: Vec<u8>) {
+    let n = r.below(9)
+    b.push_u32_le(if r.below(25) == 0 { r.below(60) } else if r.below(60) == 0 { 0x7f7f_0000 } else { n })
+    for _ in 0..n { b.push((32 + r.below(95)).to_u8()) }
+}
+priv fn client_web_event(mut r: Random) -> Vec<u8> {
+    let b: Vec<u8> = []
+    client_field(mut r, mut b)
+    b.push_u32_le(r.next() & 0x7f7f_7f7f)
+    for _ in 0..4 { client_field(mut r, mut b) }
+    if r.below(4) != 0 {
+        let pairs = if r.below(12) == 0 { 240 + r.below(16) } else { r.below(4) }
+        b.push_u32_le(if r.below(12) == 0 { r.next() & 0x7f7f_7f7f } else { pairs })
+        for _ in 0..pairs * 2 { client_field(mut r, mut b) }
+        if r.below(3) != 0 { for _ in 0..4 { b.push_u32_le(r.next() & 0x7f7f_7f7f) } }
+    }
+    if r.below(5) == 0 { b.truncate(r.below(b.len().to_u32() + 1).to_u64()) }
+    b
+}
+
+pub fn client(mut t: Test) needs { Os, std.Unsafe } {
+    for p in net.ports() { let _ = Ref.call(t.original("glue_give"), guest.cstr(p.name), p.at, 0, 0, 0) }
+    let _ = Ref.call(t.original("ref_client_game"), guest.cstr("CUSA03173"), guest.cstr("Bloodborne™"), 0, 0, 0)
+
+    // Everything goes well, all requests are made; the last one's answer brings the end.
+    let s = client_script([])
+    s.answers[3].after = []
+    s.answers[0].body = blob(net.LoginReply {
+        avatar_url: "http://127.0.0.1/ä.png", user_id: 0xfedc_ba98_7654_3210,
+        friends: [net.FriendEntry { npid: "Bob", online: true }, net.FriendEntry { npid: "Eve" }],
+        friend_requests_sent: ["one", "two"], friend_requests_received: ["three"], blocked: ["four", "", "five"],
+    }.encode())
+    s.answers.push(Answer { command: 34, error: 27, body: [1, 2, 3] })
+    s.answers.push(Answer { command: 8, raw: true })
+    s.answers.push(Answer { command: 41, body: [0u8 for _ in 0..300_000] })
+    s.answers.push(Answer { command: 100, after: client_over() })
+    client_both(mut t, "all requests", "LoScagrngXg", s)
+    s.part = 11
+    s.answers[6].body = [7u8 for _ in 0..500]
+    client_both(mut t, "in small pieces", "LTcagrng", s)
+    let s = client_script([])
+    s.answers[3].after = []
+    s.answers.push(Answer { command: 40, after: client_over() })
+    client_both(mut t, "appear offline later", "LoOScaOn", s)
+
+    // The sign-in fails.
+    for e in [1u8, 5, 6, 7, 8, 9, 23, 200] { client_both(mut t, "login error $e", "LScadg", client_changed(0, Answer { command: 0, error: e, body: [1] })) }
+    client_both(mut t, "empty login reply", "LScadg", client_changed(0, Answer { command: 0, raw: true, close: true }))
+    let broken: [Vec<u8>; 6] = [[], [1u8, 0, 0], [0u8, 0, 0, 0], [9u8, 0, 0, 0, 1], blob([0xffu8, 0xff]), blob([10u8, 2, 0xc3, 0x28])]
+    for i in 0..6 { client_both(mut t, "broken login reply $i", "LScadg", client_changed(0, Answer { command: 0, body: broken[i].clone() })) }
+    for i in 0..6 { client_both(mut t, "broken token reply $i", "LScang", client_changed(1, Answer { command: 0, body: broken[i].clone() })) }
+    client_both(mut t, "empty token reply", "LScang", client_changed(1, Answer { command: 0, raw: true }))
+    client_both(mut t, "no token", "LScang", client_changed(1, Answer { command: 0, error: 2 }))
+    // Not the last: a field of the wrong kind is unknown to the original and an error for Blood. No encoder writes it.
+    for i in 0..5 { client_both(mut t, "broken features reply $i", "LScang", client_changed(2, Answer { command: 0, body: broken[i].clone() })) }
+    client_both(mut t, "empty features reply", "LScang", client_changed(2, Answer { command: 0, raw: true }))
+    client_both(mut t, "no features", "LScang", client_changed(2, Answer { command: 0, error: 2 }))
+    client_both(mut t, "only trophies", "LScang", client_changed(2, Answer { command: 0, body: blob(net.ServerFeaturesReply { trophies_enabled: true }.encode()) }))
+    client_both(mut t, "the server ends it", "LScadg", client_changed(0, Answer { command: 0, silent: true, close: true }))
+
+    // The greeting.
+    for g in [net.packet(net.PACKET_SERVER_INFO, 0, 0, [2u8, 1, 0, 0]), net.packet(net.PACKET_SERVER_INFO, 0, 0, [0u8, 0, 0, 0, 1])] {
+        client_both(mut t, "another version", "LScag", Talk { greeting: g.clone() })
+    }
+    let short = net.packet(net.PACKET_SERVER_INFO, 0, 0, [])
+    short.put_u32_le(3, 3)
+    for g in [net.packet(net.PACKET_SERVER_INFO, 0, 0, []), net.packet(net.PACKET_SERVER_INFO, 0, 0, [9u8, 9, 9]), move short,
+        net.packet(net.PACKET_SERVER_INFO, 0, 0, [1u8, 0, 0, 0, 5])] {
+        let s = client_script([])
+        s.greeting = g.clone()
+        client_both(mut t, "a greeting of ${g.len()} bytes", "LScang", s)
+    }
+
+    // What comes later.
+    let odd: Vec<u8> = []
+    odd.push_bytes(net.packet(net.PACKET_SERVER_INFO, 1, 2, [1u8, 0, 0, 0]))
+    odd.push_bytes(net.packet(net.PACKET_REQUEST, 1, 2, [1u8, 0, 0, 0]))
+    odd.push_bytes(net.packet(9, 1, 2, []))
+    odd.push_bytes(net.packet(net.PACKET_REPLY, 500, 0xffff_ffff_ffff_ffff, []))
+    odd.push_bytes(net.packet(net.PACKET_REPLY, 501, 0, [3u8]))
+    client_both(mut t, "odd packets", "LScang", client_script(odd))
+    let cut: [Vec<u8>; 5] = [net.packet(1, 2, 3, [1u8])[0..9].to_vec(), net.packet(1, 2, 3, [1u8, 2, 3])[0..17].to_vec(), net.packet(1, 2, 3, [1u8])[0..15].to_vec(),
+        net.packet(1, 2, 3, []), net.packet(1, 2, 3, [1u8, 2, 3])]
+    cut[3].put_u32_le(3, 14)
+    cut[4].put_u32_le(3, 0x80_0001)
+    for i in 0..5 {
+        let s = client_script([])
+        s.answers[3].after = cut[i].clone()
+        s.answers[3].close = i < 3
+        client_both(mut t, "cut packet $i", "LScdg", s)
+    }
+    let new = client_event(6, blob(net.NotifyFriendNew { npid: "Bob", online: true }.encode()))
+    let s = client_script(new)
+    s.answers[3].close = true
+    client_both(mut t, "no callbacks", "LuScadg", s)
+
+    let all: Vec<Vec<MessageField>> = []
+    for line in MESSAGE_FIELDS { all.push(message_fields(line)) }
+    let r = Random.new(21)
+    for i in 0..60 {
+        let s = client_script(client_events(mut r, all, 60))
+        if i % 10 == 0 { s.part = 1000 }
+        client_both(mut t, "events $i", "LScang", s)
+    }
+
+    // What the original does not survive: lengths of more than 2 GB. It is enough that Blood gets to the end.
+    let huge: Vec<u8> = []
+    for n in [0xffff_ffffu32, 0x8000_0000, 0xffff_fffc] {
+        let b: Vec<u8> = []
+        for i in 0..8 { b.push_u32_le(if i == 1 { 5 } else { n }) }
+        huge.push_bytes(client_event(17, b))
+        huge.push_bytes(client_event(6, b))
+    }
+    let s = talk(client_script(huge))
+    let (said, _) = client_run(mut t, "glue_client_run", "LScang", s.port)
+    let _ = s.end()
+    t.same("huge lengths: the end came", if said.contains("reply 999") { 1 } else { 0 }, 1)
+    t.same("huge lengths: events", said.split("push").len() - 1, 3)
+
+    // Stopped in the middle, 40 times with other pauses: it must end, and soon.
+    for i in 0..40 {
+        let s = talk(client_script([]))
+        let (_, _) = client_run(mut t, "glue_client_run", if i % 2 == 0 { "LSX" } else { "LScX" }, s.port)
+        let _ = s.end()
+    }
+}
+
+/// What takes minutes: a server that is not there, or says nothing. By name only: `net-tests bbnetref.dll client_slow`.
+pub fn client_slow(mut t: Test) needs { Os, std.Unsafe } {
+    for p in net.ports() { let _ = Ref.call(t.original("glue_give"), guest.cstr(p.name), p.at, 0, 0, 0) }
+    let _ = Ref.call(t.original("ref_client_game"), guest.cstr("CUSA03173"), guest.cstr("Bloodborne™"), 0, 0, 0)
+    client_both(mut t, "a wrong greeting", "LScag", Talk { greeting: net.packet(net.PACKET_REPLY, 0, 0, [1u8, 0, 0, 0]) })
+    client_both(mut t, "no such host", "LNcag", Talk {})
+    client_both(mut t, "no answer to the login", "LScag", client_changed(0, Answer { command: 0, silent: true }))
+    let (s, port) = loopback(net.SOCK_STREAM)
+    let (said, log) = client_run(mut t, "glue_client_run", "LScag", port)
+    let (said2, log2) = client_run(mut t, "ref_client_run", "LScag", port)
+    let _ = net.Sock.close(s)
+    client_same(mut t, "nobody listens: said", said, said2)
+    client_same(mut t, "nobody listens: log", log, log2)
+}

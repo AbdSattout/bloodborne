@@ -1,0 +1,460 @@
+/// The game's 14 functions for score boards: Blood and the original get the same calls with the same memory, in the same
+/// order, each connected to a server with the same script. What they return, what they write, their log and what the
+/// server hears must be equal. Requests and contexts are counted from 1 on both sides, so their numbers agree too.
+namespace net_tests
+
+/// The memory that the calls get, and where in it each thing goes.
+const SCORE_ROOM: u64 = 0x1_4000
+const AT_NAMES: u64 = 0
+const AT_RANKS: u64 = 0x2000
+const AT_COMMENTS: u64 = 0x6000
+const AT_INFOS: u64 = 0x8000
+const AT_DATE: u64 = 0xf000
+const AT_TOTAL: u64 = 0xf010
+const AT_TEXT: u64 = 0xf100
+const AT_TEXT_OUT: u64 = 0xf400
+const AT_DATA: u64 = 0x1_0000
+
+/// Arguments of this and more are offsets into the memory.
+const MEM: u64 = 0x7777_0000_0000_0000
+
+priv struct ScoreCall { name: str, args: Vec<u64> }
+/// `then` runs while the first call waits.
+priv struct ScoreStep { call: ScoreCall, put: Vec<(u64, Vec<u8>)> = [], then: Option<ScoreCall> = .None }
+priv struct ScoreSeen { result: u64, memory: Vec<u8>, log: str }
+
+priv struct ScorePlan {
+    steps: Vec<ScoreStep> = [],
+    answers: Vec<Answer> = sign_in(),
+    r: Random,
+    /// The numbers given out so far. They go on from plan to plan.
+    context: u64,
+    request: u64,
+}
+
+const SCORE_FUNCTIONS: [str; 14] = [
+    "CreateNpTitleCtx", "DeleteNpTitleCtx", "CreateRequest", "DeleteRequest", "AbortRequest", "SetPlayerCharacterId", "RecordScore",
+    "RecordGameData", "GetGameData", "GetBoardInfo", "GetRankingByRange", "GetRankingByNpIdPcId", "CensorComment", "SanitizeComment",
+]
+
+/// The call as the door takes it: name, Blood's function or 0, 14 arguments.
+priv fn score_pack(blood: bool, c: ScoreCall, memory: u64, to: u64) needs { Os, std.Unsafe } {
+    let full = if c.name == "end" { "end" } else { "sceNpScore${c.name}" }
+    guest.w64(to, guest.cstr(full))
+    guest.w64(to + 8, 0)
+    if blood { for i in net.score_imports() { if i.name == full { guest.w64(to + 8, i.at) } } }
+    for i in 0u64..14 {
+        let a = if i < c.args.len() { c.args[i] } else { 0 }
+        guest.w64(to + 16 + i * 8, if a >= MEM && a < MEM + SCORE_ROOM { memory + (a - MEM) } else { a })
+    }
+}
+
+priv fn score_run(mut t: Test, blood: bool, steps: [ScoreStep], memory: u64) -> Vec<ScoreSeen> needs { Os, std.Unsafe } {
+    let all: Vec<ScoreSeen> = []
+    let calls = guest.Kernel.calloc(2, 128)
+    for s in steps {
+        let _ = guest.Kernel.fill(memory, 0xcc, SCORE_ROOM)
+        for (at, b) in s.put { guest.put_bytes(memory + at, b) }
+        score_pack(blood, s.call, memory, calls)
+        let n: u64 = 1
+        if s.then is .Some(c) { score_pack(blood, c, memory, calls + 128); n = 2 }
+        let l = log_catch()
+        let result = Ref.call(t.original("ref_score_call"), calls, n, 0, 0, 0) & 0xffff_ffff
+        let lines = log_caught(l).lines()
+        // The reader's and the caller's lines have no order.
+        lines.sort()
+        all.push(ScoreSeen { result: result, memory: guest.bytes(memory, SCORE_ROOM), log: std.text.join(lines, "\n") })
+    }
+    all
+}
+
+/// How the user is while the plan runs.
+@derive(Eq)
+priv enum ScoreUser { SignedIn, NotSignedIn, Absent }
+
+priv fn score_both(mut t: Test, what: str, move p: ScorePlan, user: ScoreUser) needs { Os, std.Unsafe } {
+    p.steps.push(ScoreStep { call: ScoreCall { name: "end", args: [] } })
+    let memory = guest.Kernel.calloc(1, SCORE_ROOM + 1)
+    let seen: Vec<Vec<ScoreSeen>> = []
+    let heard: Vec<str> = []
+    let nobody: Vec<str> = []
+    for blood in [true, false] {
+        let s = talk(Talk { answers: p.answers.clone() })
+        let l = log_catch()
+        match user {
+            .SignedIn => t.same("$what: signed in", Ref.call(t.original("ref_score_connect"), s.port.to_u64(), if blood { 1 } else { 0 }, 0, 0, 0) & 0xffff, 0),
+            .NotSignedIn => { let _ = Ref.call(t.original("ref_score_connect"), 0, if blood { 1 } else { 0 }, 0, 0, 0) },
+            .Absent => {},
+        }
+        for line in log_caught(l).lines() { if line.contains("OnScoreReply") { nobody.push(line.clone()) } }
+        seen.push(score_run(mut t, blood, p.steps, memory))
+        let all = ""
+        for c in s.end() { for h in c { all.push("${h.kind} ${h.command} ${h.number} ${hex(h.body)}\n") } }
+        heard.push(all)
+    }
+    if user == .SignedIn { t.same_text("$what: an answer nobody asked for", nobody[0], nobody[1]) }
+    for i in 0..p.steps.len() {
+        let name = "$what: step $i, ${p.steps[i].call.name}"
+        let a = seen[0][i]
+        let b = seen[1][i]
+        t.same("$name: result", a.result, b.result)
+        t.same_text("$name: log", a.log, b.log)
+        let at: u64 = 0
+        while at < SCORE_ROOM && a.memory[at] == b.memory[at] { at += 1 }
+        let end = std.num.min(at + 16, SCORE_ROOM)
+        t.same_text("$name: memory", "$at ${hex(a.memory[at..end])}", "$at ${hex(b.memory[at..end])}")
+        if guest.env("BB_NET_TEST_SHOW") is .Some(_) { guest.say("---- $name ${a.result}\n${a.log}") }
+    }
+    let a = heard[0].lines()
+    let b = heard[1].lines()
+    t.same("$what: heard", a.len(), b.len())
+    for i in 0..std.num.min(a.len(), b.len()) { t.same_text("$what: packet $i", a[i], b[i]) }
+    guest.Kernel.free(memory)
+}
+
+// ---- making plans ----
+
+priv fn score_plan(seed: u64, context: u64, request: u64) -> ScorePlan { ScorePlan { r: Random.new(seed), context: context, request: request } }
+
+priv fn ScorePlan.call(mut p: ScorePlan, name: str, args: [u64]) { p.steps.push(ScoreStep { call: ScoreCall { name: name.clone(), args: args.to_vec() } }) }
+priv fn ScorePlan.new_context(mut p: ScorePlan, label: u64, name: str) -> u64 {
+    let b = std.bytes.of_str(name)
+    b.push(0)
+    p.steps.push(ScoreStep { call: ScoreCall { name: "CreateNpTitleCtx", args: [label, MEM + AT_NAMES] }, put: [(AT_NAMES, b)] })
+    p.context += 1
+    p.context
+}
+priv fn ScorePlan.new_request(mut p: ScorePlan, context: u64) -> u64 {
+    p.call("CreateRequest", [context])
+    p.request += 1
+    p.request
+}
+
+priv fn score_ascii(mut r: Random, n: u32) -> str {
+    let s = ""
+    for _ in 0..n { s.push(std.text.from_scalar(33 + r.below(94))) }
+    s
+}
+priv fn score_words(mut r: Random, n: u32) -> str {
+    let s = ""
+    for _ in 0..n { s.push(["a", "é", "狩", " ", "Z", "🌙"][r.below(6).to_u64()]) }
+    s
+}
+priv fn score_bytes(mut r: Random, n: u32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for _ in 0..n { b.push((r.next() & 255).to_u8()) }
+    b
+}
+priv fn score_number(mut r: Random) -> u64 {
+    match r.below(4) { 0 => 0, 1 => r.below(200).to_u64(), 2 => r.next().to_u64(), _ => (r.next().to_u64() << 32) | r.next().to_u64() }
+}
+
+priv fn score_signed(x: u64) -> i64 { if x >> 63 != 0 { -1 - (~x).to_i64() } else { x.to_i64() } }
+
+priv fn score_response(mut r: Random, asked: u32) -> Vec<u8> {
+    let n = match r.below(5) { 0 => r.below(asked + 3), 1 => asked + r.below(5), _ => asked }
+    let m = net.GetScoreResponse { lastSortDate: score_number(mut r), totalRecord: r.next() }
+    for i in 0..n {
+        m.rankArray.push(net.ScoreRankData {
+            npId: if r.below(6) == 0 { "" } else { let k = r.below(24); score_ascii(mut r, k) },
+            pcId: (r.next() & 0x7fff_ffff).to_i32() - 0x4000_0000, rank: i + r.below(3), score: score_signed(score_number(mut r)),
+            hasGameData: r.below(2) == 0, recordDate: score_number(mut r), accountId: r.next().to_i64(),
+        })
+    }
+    if r.below(4) != 0 { for _ in 0..(if r.below(4) == 0 { r.below(n + 1) } else { n }) { let k = r.below(40); m.commentArray.push(score_words(mut r, k)) } }
+    if r.below(4) != 0 { for _ in 0..(if r.below(4) == 0 { r.below(n + 1) } else { n }) { let k = r.below(250); m.infoArray.push(net.ScoreInfo { data: score_bytes(mut r, k) }) } }
+    m.encode()
+}
+
+/// The answer to a request: mostly good, sometimes an error, or cut, or with a wrong length.
+priv fn ScorePlan.answer(mut p: ScorePlan, command: u16, inside: [u8]) {
+    let body = blob(inside)
+    match p.r.below(16) {
+        0 => body.truncate(p.r.below(body.len().to_u32() + 1).to_u64()),
+        1 => body.push_bytes([1u8, 2, 3]),
+        2 => body.put_u32_le(0, [body.len().to_u32() - 3, 0x7fff_ffff, 0xffff_ffff, 0][p.r.below(4).to_u64()]),
+        3 => body = blob(inside[0..p.r.below(inside.len().to_u32() + 1).to_u64()]),
+        _ => {},
+    }
+    let error = if p.r.below(12) == 0 { p.r.below(36).to_u8() } else { 0 }
+    p.answers.push(Answer { command: command, error: error, body: move body })
+}
+
+/// One call with one request, and its answer. Sometimes an argument is spoiled; then the server may keep an answer that
+/// nobody asks for, which the next call gets. It does so on both sides.
+priv fn ScorePlan.random(mut p: ScorePlan, context: u64) {
+    let id = p.new_request(context)
+    if p.r.below(5) == 0 { let c = p.r.below(1000).to_u64(); p.call("SetPlayerCharacterId", [if p.r.below(2) == 0 { id } else { context }, c]) }
+    let board = score_number(mut p.r) & 0xffff_ffff
+    let put: Vec<(u64, Vec<u8>)> = []
+    let kind = p.r.below(8)
+    let n: u64 = if p.r.below(15) == 0 { 100 } else { 1 + p.r.below(12).to_u64() }
+    let comments = if p.r.below(4) == 0 { 0u64 } else { MEM + AT_COMMENTS }
+    let infos = if p.r.below(4) == 0 { 0u64 } else { MEM + AT_INFOS }
+    let date = if p.r.below(5) == 0 { 0u64 } else { MEM + AT_DATE }
+    let total = if p.r.below(5) == 0 { 0u64 } else { MEM + AT_TOTAL }
+    let (name, args): (str, Vec<u64>) = match kind {
+        0 => {
+            let k = p.r.below(30)
+            let text = std.bytes.of_str(score_words(mut p.r, k))
+            text.truncate(std.num.min(text.len(), 80))
+            while text.len() > 0 && std.text.from_utf8_lossy(text).contains("\u{fffd}") { text.truncate(text.len() - 1) }
+            text.push(0)
+            put.push((AT_TEXT, move text))
+            let size = p.r.below(191)
+            let info: Vec<u8> = []
+            info.push_u64_le(size.to_u64())
+            info.push_bytes(score_bytes(mut p.r, 189))
+            put.push((AT_INFOS, move info))
+            let k = p.r.below(9)
+            let rank = score_bytes(mut p.r, k)
+            let error = if p.r.below(4) == 0 { p.r.below(36).to_u8() } else { 0 }
+            p.answers.push(Answer { command: 31, error: error, body: move rank })
+            ("RecordScore", [id, board, score_number(mut p.r), if comments == 0 { 0 } else { MEM + AT_TEXT }, infos, total, date, 0])
+        },
+        1 => {
+            let k = 1 + p.r.below(3000)
+            put.push((AT_DATA, score_bytes(mut p.r, k)))
+            p.answers.push(Answer { command: 32, error: if p.r.below(4) == 0 { p.r.below(36).to_u8() } else { 0 } })
+            ("RecordGameData", [id, board, score_number(mut p.r), k.to_u64() + p.r.below(2).to_u64(), k.to_u64(), MEM + AT_DATA, 0])
+        },
+        2 => {
+            let k = p.r.below(20)
+            let who = std.bytes.of_str(score_ascii(mut p.r, k))
+            who.push(0)
+            put.push((AT_NAMES, move who))
+            let k = p.r.below(5000)
+            let b = score_bytes(mut p.r, k)
+            p.answer(33, b)
+            ("GetGameData", [id, board, MEM + AT_NAMES, total, p.r.below(5000).to_u64(), if date == 0 { 0 } else { MEM + AT_DATA }, 0])
+        },
+        3 => {
+            let m = net.BoardInfo { rankLimit: p.r.next(), updateMode: p.r.below(3), sortMode: p.r.below(2), uploadNumLimit: p.r.next(), uploadSizeLimit: score_number(mut p.r) }
+            p.answer(30, m.encode())
+            ("GetBoardInfo", [id, board, if p.r.below(8) == 0 { 0 } else { MEM + AT_DATA }, 0])
+        },
+        4 | 5 => {
+            let m = score_response(mut p.r, n.to_u32())
+            p.answer(34, m)
+            ("GetRankingByRange", [id, board, 1 + p.r.next().to_u64() % 0xffff_ffff, MEM + AT_RANKS, n * 128, comments, n * 64, infos, n * 200, n, date, total, 0])
+        },
+        _ => {
+            if n > 60 { n = 101 }
+            let names: Vec<u8> = []
+            for _ in 0..n {
+                let k = p.r.below(18)
+                let one = std.bytes.of_str(score_ascii(mut p.r, k))
+                while one.len() < 36 { one.push(0) }
+                one.push_u32_le(p.r.next() >> p.r.below(32))
+                one.push_u32_le(0)
+                names.push_bytes(one)
+            }
+            put.push((AT_NAMES, move names))
+            let m = score_response(mut p.r, n.to_u32())
+            p.answer(36, m)
+            ("GetRankingByNpIdPcId", [id, board, MEM + AT_NAMES, n * 44, MEM + AT_RANKS, n * 136, comments, n * 64, infos, n * 200, n, date, total, 0])
+        },
+    }
+    if p.r.below(8) == 0 {
+        // Not a size that would be believed: only addresses become 0, and sizes a little wrong.
+        let i = p.r.below(args.len().to_u32()).to_u64()
+        let last = args.len() - 1
+        let sizes = name.starts_with("GetRanking")
+        if i == last { args[i] = 1 } else if args[i] >= MEM { args[i] = 0 } else if i > 2 && sizes && args[i] != 0 { args[i] += 1 } else if i == 0 { args[0] = 0x8000_0000 + id }
+    }
+    p.steps.push(ScoreStep { call: ScoreCall { name: move name, args: move args }, put: move put })
+    if p.r.below(8) != 0 { p.call("DeleteRequest", [id]) } else { p.call("AbortRequest", [id]); p.call("DeleteRequest", [id]) }
+}
+
+/// A name for a range of one, and the call that asks for it.
+priv fn score_range_call(id: u64) -> ScoreCall {
+    ScoreCall { name: "GetRankingByRange", args: [id, 7, 1, MEM + AT_RANKS, 256, MEM + AT_COMMENTS, 128, MEM + AT_INFOS, 400, 2, MEM + AT_DATE, MEM + AT_TOTAL, 0] }
+}
+
+/// Every function once with a good request, for users who cannot send.
+priv fn ScorePlan.each(mut p: ScorePlan, context: u64) {
+    let text = std.bytes.of_str("Good Hunter\0")
+    for i in 0u64..6 {
+        let id = p.new_request(context)
+        let call = match i {
+            0 => ScoreCall { name: "RecordScore", args: [id, 1, 2, 0, 0, 0, 0, 0] },
+            1 => ScoreCall { name: "RecordGameData", args: [id, 1, 2, 12, 12, MEM + AT_TEXT, 0] },
+            2 => ScoreCall { name: "GetGameData", args: [id, 1, MEM + AT_TEXT, 0, 0, 0, 0] },
+            3 => ScoreCall { name: "GetBoardInfo", args: [id, 1, MEM + AT_DATA, 0] },
+            4 => score_range_call(id),
+            _ => ScoreCall { name: "GetRankingByNpIdPcId", args: [id, 1, MEM + AT_NAMES, 44, MEM + AT_RANKS, 136, 0, 0, 0, 0, 1, 0, 0, 0] },
+        }
+        p.steps.push(ScoreStep { call: move call, put: [(AT_TEXT, text.clone()), (AT_NAMES, text.clone())] })
+        p.call("DeleteRequest", [id])
+    }
+}
+
+pub fn score(mut t: Test) needs { Os, std.Unsafe } {
+    for p in net.ports() { let _ = Ref.call(t.original("glue_give"), guest.cstr(p.name), p.at, 0, 0, 0) }
+    let _ = Ref.call(t.original("ref_score_ids"), guest.cstr("NPWR05818_00,NPWR05819_00"), 0, 0, 0, 0)
+    let _ = Ref.call(t.original("ref_client_game"), guest.cstr("CUSA03173"), guest.cstr("Bloodborne™"), 0, 0, 0)
+    let _ = Ref.call(t.original("ref_score_open"), 0, 0, 0, 0, 0)
+
+    // Contexts, requests and characters; bad arguments.
+    let p = score_plan(1, 0, 0)
+    p.call("CreateRequest", [1])
+    p.call("CreateNpTitleCtx", [0xffff_ffff, MEM])
+    p.call("CreateNpTitleCtx", [0, 0])
+    let a = p.new_context(0, "Tester")
+    let b = p.new_context(1, "Nobody")
+    let c = p.new_context(0x8000_0005, "tester")
+    p.call("SetPlayerCharacterId", [a, 5])
+    let one = p.new_request(a)
+    for args in [[a, 0xffff_ffff], [99, 1], [0, 0], [one, 6]] { p.call("SetPlayerCharacterId", args) }
+    for id in [0u64, 99, 0xffff_ffff] { for name in ["DeleteNpTitleCtx", "CreateRequest", "DeleteRequest", "AbortRequest", "CensorComment"] { p.call(name, [id, MEM + 0x1_3fff, 0]) } }
+    // Comments: the longest, one more, none.
+    for n in [0u64, 11, 255, 256, 300] {
+        let text: Vec<u8> = [65u8 for _ in 0..n]
+        text.push(0)
+        for name in ["CensorComment", "SanitizeComment"] {
+            let id = p.new_request(a)
+            let args: Vec<u64> = if name == "CensorComment" { [id, MEM + AT_TEXT, 0] } else { [id, MEM + AT_TEXT, MEM + AT_TEXT_OUT, 0] }
+            p.steps.push(ScoreStep { call: ScoreCall { name: name.clone(), args: move args }, put: [(AT_TEXT, text.clone())] })
+            p.call("DeleteRequest", [id])
+        }
+    }
+    p.call("CensorComment", [one, 0, 0])
+    p.call("CensorComment", [one, 0, 5])
+    p.call("SanitizeComment", [one, 0, MEM, 0])
+    for args in [[one, MEM + AT_TEXT, 0, 0], [one, MEM + AT_TEXT, 0, 7]] { p.steps.push(ScoreStep { call: ScoreCall { name: "SanitizeComment", args: args.to_vec() }, put: [(AT_TEXT, [0u8])] }) }
+    // Each argument wrong in turn: (which, what instead).
+    for (i, x) in [(0u64, 0u64), (2, 0), (3, 0), (4, 255), (4, 257), (6, 0), (6, 1 << 63), (8, 401), (9, 0), (9, 1), (9, 101), (9, 1 << 58), (12, 1)] {
+        let c = score_range_call(one)
+        c.args[i] = x
+        p.steps.push(ScoreStep { call: move c })
+    }
+    for (i, x) in [(0u64, 0u64), (2, 0), (3, 0), (3, 89), (4, 0), (5, 1), (7, 0), (9, 1), (10, 0), (10, 102), (10, ~0u64), (13, 1)] {
+        let args: Vec<u64> = [one, 1, MEM + AT_NAMES, 88, MEM + AT_RANKS, 272, MEM + AT_COMMENTS, 128, MEM + AT_INFOS, 400, 2, 0, 0, 0]
+        args[i] = x
+        p.call("GetRankingByNpIdPcId", args)
+    }
+    for (i, x) in [(0u64, 0u64), (4, 0), (5, 0), (6, 9)] {
+        let args: Vec<u64> = [one, 1, 2, 3, 4, MEM + AT_DATA, 0]
+        args[i] = x
+        p.call("RecordGameData", args)
+    }
+    for (i, x) in [(0u64, 0u64), (2, 0), (2, MEM + AT_TEXT), (6, 9)] {
+        let args: Vec<u64> = [one, 1, MEM + AT_NAMES, 0, 0, 0, 0]
+        args[i] = x
+        p.steps.push(ScoreStep { call: ScoreCall { name: "GetGameData", args: move args }, put: [(AT_TEXT, [0u8])] })
+    }
+    p.call("GetBoardInfo", [one, 1, MEM, 3])
+    for size in [190u64, ~0u64] {
+        let info: Vec<u8> = []
+        info.push_u64_le(size)
+        p.steps.push(ScoreStep { call: ScoreCall { name: "RecordScore", args: [one, 1, 2, 0, MEM + AT_INFOS, 0, 0, 0] }, put: [(AT_INFOS, move info)] })
+    }
+    // Too many of both; the end of a context is the end of its requests.
+    for i in 0u64..31 { if i < 29 { let _ = p.new_context(i, "Tester") } else { p.call("CreateNpTitleCtx", [i, MEM]) } }
+    for i in 0u64..33 { if i < 31 { let _ = p.new_request(b) } else { p.call("CreateRequest", [b]) } }
+    p.call("DeleteNpTitleCtx", [b])
+    p.call("AbortRequest", [p.request])
+    p.call("AbortRequest", [one])
+    p.steps.push(ScoreStep { call: score_range_call(one) })
+    p.call("DeleteRequest", [one])
+    for i in 4..p.context + 1 { p.call("DeleteNpTitleCtx", [i]) }
+    let (contexts, requests) = (p.context, p.request)
+    score_both(mut t, "contexts", p, .NotSignedIn)
+
+    // Everything that sends, with every kind of answer. Labels: the first id, and one that there is none for.
+    for seed in 1u64..5 {
+        let p = score_plan(seed * 77, contexts, requests)
+        for _ in 0..150 { let context = if p.r.below(4) == 0 { c } else { a }; p.random(context) }
+        requests = p.request
+        score_both(mut t, "answers $seed", p, .SignedIn)
+    }
+
+    // Every error of the server; answers of no bytes at all.
+    let p = score_plan(5, contexts, requests)
+    for e in 1u8..40 { p.answers.push(Answer { command: 34, error: e }) }
+    p.answers.push(Answer { command: 34 })
+    for _ in 1..41 {
+        let id = p.new_request(a)
+        p.steps.push(ScoreStep { call: score_range_call(id) })
+        p.call("DeleteRequest", [id])
+    }
+    requests = p.request
+    score_both(mut t, "errors", p, .SignedIn)
+
+    // A call that waits ends with its request, with its context, or with the connection.
+    for how in ["AbortRequest", "DeleteRequest", "DeleteNpTitleCtx", "end"] {
+        let p = score_plan(6, contexts, requests)
+        p.answers.push(Answer { command: 34, silent: true })
+        let context = p.new_context(1, "Tester")
+        let id = p.new_request(context)
+        p.steps.push(ScoreStep { call: score_range_call(id), then: .Some(ScoreCall { name: how.clone(), args: [if how == "DeleteNpTitleCtx" { context } else { id }] }) })
+        p.call("DeleteRequest", [id])
+        p.call("DeleteNpTitleCtx", [context])
+        contexts = p.context
+        requests = p.request
+        score_both(mut t, "waiting, $how", p, .SignedIn)
+    }
+
+    // Users who cannot send; a game without an id, or with a blank or a short or a long one.
+    for user in [ScoreUser.NotSignedIn, .Absent] {
+        let p = score_plan(7, contexts, requests)
+        p.each(a)
+        requests = p.request
+        score_both(mut t, "no user", p, user)
+    }
+    for ids in ["", ",", "NPWR1", "NPWR05818_00_and_more"] {
+        let _ = Ref.call(t.original("ref_score_ids"), guest.cstr(ids), 0, 0, 0, 0)
+        let p = score_plan(8, contexts, requests)
+        for command in [30u16, 31, 32, 33, 34, 36] { p.answers.push(Answer { command: command, body: blob([]) }) }
+        p.each(a)
+        requests = p.request
+        score_both(mut t, "ids '$ids'", p, .SignedIn)
+    }
+    let _ = Ref.call(t.original("ref_score_ids"), guest.cstr("NPWR05818_00"), 0, 0, 0, 0)
+
+    score_alone(mut t, a)
+}
+
+/// What the original would not survive, or does wrong: Blood alone.
+priv fn score_alone(mut t: Test, context: u64) needs { Os, std.Unsafe } {
+    let memory = guest.Kernel.calloc(1, SCORE_ROOM + 1)
+    let made = score_run(mut t, true, [ScoreStep { call: ScoreCall { name: "CreateRequest", args: [context] } }, ScoreStep { call: ScoreCall { name: "CreateRequest", args: [context] } }], memory)
+    let (first, second) = (made[0].result, made[1].result)
+    let answer: Vec<u8> = [0]
+    answer.push_bytes(blob(net.GetScoreResponse { rankArray: [net.ScoreRankData { npId: "Late", rank: 1 }], totalRecord: 1 }.encode()))
+    let answers = sign_in()
+    answers.push(Answer { command: 34, silent: true })
+    answers.push(Answer { command: 34, silent: true, after: net.packet(net.PACKET_REPLY, 31, 6, answer) })
+    let s = talk(Talk { answers: move answers })
+    let _ = Ref.call(t.original("ref_score_connect"), s.port.to_u64(), 1, 0, 0, 0)
+
+    // An answer to a request that was given up: nothing is written any more.
+    let step = ScoreStep { call: score_range_call(first), then: .Some(ScoreCall { name: "AbortRequest", args: [first] }) }
+    let seen = score_run(mut t, true, [step], memory)
+    t.same("given up", seen[0].result, 0x8055_0707)
+    let l = log_catch()
+    s.push(0, net.packet(net.PACKET_REPLY, 34, 5, answer))
+    guest.Kernel.sleep(300)
+    let log = log_caught(l)
+    t.same_text("given up: log", if log.contains("GetScoreRange user_id=1 pkt_id=5 found=1/2 totalRecord=1") { "as it should be" } else { log }, "as it should be")
+    t.same_bytes("given up: memory", guest.bytes(memory, SCORE_ROOM), seen[0].memory)
+
+    // An answer to another question than the one that was asked.
+    let seen = score_run(mut t, true, [ScoreStep { call: score_range_call(second) }], memory)
+    t.same("another question", seen[0].result, 0x8055_0708)
+    t.same_text("another question: log", if seen[0].log.contains("unexpected cmd=31 pkt_id=6") { "as it should be" } else { seen[0].log }, "as it should be")
+
+    // A newer game must give a place for the board's data; a size nobody could mean.
+    let _ = Ref.call(net.score_ports()[0].at, net.V_SCORE + 24, 0x450_0000, 0, 0, 0)
+    let seen = score_run(mut t, true, [
+        ScoreStep { call: ScoreCall { name: "GetBoardInfo", args: [second, 1, 0, 0] } },
+        ScoreStep { call: ScoreCall { name: "RecordGameData", args: [second, 1, 0, 1 << 60, 1 << 60, MEM, 0] } },
+        ScoreStep { call: ScoreCall { name: "DeleteRequest", args: [first] } },
+        ScoreStep { call: ScoreCall { name: "DeleteRequest", args: [second] } },
+        ScoreStep { call: ScoreCall { name: "end", args: [] } },
+    ], memory)
+    t.same("no place for the board", seen[0].result, 0x8055_070c)
+    t.same("a size nobody means", seen[1].result, 0x8055_0709)
+    let _ = s.end()
+    guest.Kernel.free(memory)
+}
