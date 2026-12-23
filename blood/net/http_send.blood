@@ -1,0 +1,526 @@
+/// Sends a request of net/http.blood and gets its answer, over WinHTTP: Windows' own certificates decide whom to
+/// trust, and it keeps connections open for the next request. Redirects are followed here, by Sony's rules.
+/// The original's client was cpp-httplib: its error numbers and texts are in the log, and what it writes in a request
+/// is written here as well.
+namespace net
+
+@target(os: "windows")
+pub shareable extern service HttpWin {
+    fn thread(security: u64, stack: u64, start: std.ffi.CFn<u64>, argument: u64, flags: u32, id: u64) -> u64 = "CreateThread";
+    fn open_file(@ptr path: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn read_file(file: u64, @ptr mut to: [u8], n: u32, mut done: u32, overlapped: u64) -> i32 = "ReadFile";
+    fn file_length(file: u64, mut bytes: u64) -> i32 = "GetFileSizeEx";
+    fn current_dir(n: u32, @ptr mut out: [u16]) -> u32 = "GetCurrentDirectoryW";
+
+    fn session(agent: u64, access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen";
+    fn connect(session: u64, @ptr host: [u16], port: u32, reserved: u32) -> u64 = "WinHttpConnect";
+    fn request(connect: u64, @ptr verb: [u16], @ptr path: [u16], version: u64, referer: u64, accept: u64, flags: u32) -> u64 = "WinHttpOpenRequest";
+    fn set_option(handle: u64, option: u32, @ptr value: [u32], bytes: u32) -> i32 = "WinHttpSetOption";
+    fn set_option_text(handle: u64, option: u32, @ptr value: [u16], units: u32) -> i32 = "WinHttpSetOption";
+    fn set_option_none(handle: u64, option: u32, value: u64, bytes: u32) -> i32 = "WinHttpSetOption";
+    fn set_timeouts(handle: u64, resolve: i32, connect: i32, send: i32, receive: i32) -> i32 = "WinHttpSetTimeouts";
+    fn add_header(request: u64, @ptr line: [u16], units: u32, how: u32) -> i32 = "WinHttpAddRequestHeaders";
+    fn send(request: u64, headers: u64, headers_units: u32, body: u64, n: u32, total: u32, context: u64) -> i32 = "WinHttpSendRequest";
+    fn receive(request: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse";
+    fn status(request: u64, what: u32, name: u64, mut out: u32, mut bytes: u32, index: u64) -> i32 = "WinHttpQueryHeaders";
+    fn headers(request: u64, what: u32, name: u64, @ptr mut out: [u16], mut bytes: u32, index: u64) -> i32 = "WinHttpQueryHeaders";
+    fn read(request: u64, @ptr mut to: [u8], n: u32, mut got: u32) -> i32 = "WinHttpReadData";
+    fn close(handle: u64) -> i32 = "WinHttpCloseHandle";
+}
+
+/// A request, all that its thread needs. `body` is an address with `size` bytes.
+pub struct HttpPlan {
+    pub method: u32, pub place: HttpPlace, pub path: Vec<u8>, pub headers: Vec<HttpHeader>, pub body: u64, pub size: u64,
+    pub ssl: u32, pub connect_us: u32, pub context: u32,
+}
+/// `error` is Sony's, 0 when a server answered. `head` is the status line and the headers.
+pub struct HttpAnswer { pub error: u32, pub status: u32, pub body: Vec<u8>, pub head: Vec<u8> }
+
+/// `failed` is one of cpp-httplib's errors, 0 for none.
+priv struct HttpReply { failed: u32, status: u32, headers: Vec<HttpHeader>, body: Vec<u8> }
+
+// cpp-httplib's errors that can still happen.
+const HTTP_F_UNKNOWN: u32 = 1
+const HTTP_F_CONNECTION: u32 = 2
+const HTTP_F_READ: u32 = 4
+const HTTP_F_WRITE: u32 = 5
+const HTTP_F_TLS: u32 = 8
+const HTTP_F_CERTIFICATE: u32 = 10
+const HTTP_F_TIMEOUT: u32 = 14
+const HTTP_F_HEADERS: u32 = 26
+
+priv fn http_failure_text(f: u32) -> str {
+    match f {
+        2 => "Could not establish connection",
+        4 => "Failed to read connection",
+        5 => "Failed to write connection",
+        8 => "SSL connection failed",
+        10 => "SSL server verification failed",
+        14 => "Connection timed out",
+        26 => "Invalid headers",
+        _ => "Unknown",
+    }
+}
+/// The game's error for it.
+priv fn http_failure(f: u32) -> u32 {
+    match f {
+        2 => 0x8043_6007,
+        4 | 5 => 0x8043_1085,
+        8 | 10 => 0x8043_1075,
+        14 => 0x8043_1068,
+        _ => 0x8043_1081,
+    }
+}
+
+const HTTPS_VERIFY: u32 = 1
+const HTTP_GET: u32 = 0
+const HTTP_POST: u32 = 1
+const HTTP_HEAD: u32 = 2
+const HTTP_OPTIONS: u32 = 3
+const HTTP_PATCH: u32 = 8
+const HTTP_REDIRECTS: u32 = 5
+
+// Redirects that a server called permanent: a list of addresses.
+const HTTP_MOVED: u64 = V_HTTP + 0x130
+const HTTP_M_CONTEXT: u64 = 0
+const HTTP_M_SECURE: u64 = 4
+const HTTP_M_PORT: u64 = 8
+/// Blocks: `scheme://host:port/path` of the request; where it is now.
+const HTTP_M_KEY: u64 = 16
+const HTTP_M_HOST: u64 = 32
+const HTTP_M_PATH: u64 = 48
+const HTTP_M_BYTES: u64 = 64
+
+priv fn http_moved_key(p: HttpPlace, path: [u8]) -> Vec<u8> {
+    let k = std.bytes.of_str("${http_scheme(p.secure)}://")
+    k.push_bytes(p.host)
+    k.push_str(":${p.port}")
+    k.push_bytes(path)
+    k
+}
+/// The entry, or 0. Under the lock, like the next two.
+priv fn http_moved_find(context: u32, key: [u8]) -> u64 needs { guest.Sys } {
+    for i in 0..http_list_len(HTTP_MOVED) {
+        let m = http_list_at(HTTP_MOVED, i)
+        if guest.r32(m + HTTP_M_CONTEXT) == context && http_get(m + HTTP_M_KEY).view_of().eq(key) { return m }
+    }
+    0
+}
+priv fn http_moved_note(context: u32, key: [u8], to: HttpPlace, path: [u8]) needs { guest.Sys } {
+    let m = http_moved_find(context, key)
+    if m == 0 {
+        m = http_zeroed(HTTP_M_BYTES)
+        guest.w32(m + HTTP_M_CONTEXT, context)
+        http_put(m + HTTP_M_KEY, key)
+        http_list_add(HTTP_MOVED, m)
+    }
+    guest.w32(m + HTTP_M_SECURE, if to.secure { 1 } else { 0 })
+    guest.w32(m + HTTP_M_PORT, to.port)
+    http_put(m + HTTP_M_HOST, to.host)
+    http_put(m + HTTP_M_PATH, path)
+}
+/// Those of a context, or all for 0.
+priv fn http_forget_moved(context: u32) needs { guest.Sys } {
+    let i: u64 = 0
+    while i < http_list_len(HTTP_MOVED) {
+        let m = http_list_at(HTTP_MOVED, i)
+        if context != 0 && guest.r32(m + HTTP_M_CONTEXT) != context { i += 1; continue }
+        let _ = http_list_take(HTTP_MOVED, i)
+        for f in [HTTP_M_KEY, HTTP_M_HOST, HTTP_M_PATH] { guest.Kernel.free(guest.r64(m + f)) }
+        guest.Kernel.free(m)
+    }
+}
+
+/// The first header of this name, empty when there is none.
+priv fn http_value(all: [HttpHeader], name: [u8]) -> Vec<u8> {
+    for h in all { if http_same(h.name, name) { return h.value.clone() } }
+    []
+}
+priv fn http_has(all: [HttpHeader], name: [u8]) -> bool {
+    for h in all { if http_same(h.name, name) { return true } }
+    false
+}
+
+/// The request goes elsewhere. A `Host` that the game gave follows.
+priv fn http_go(mut p: HttpPlan, move to: HttpPlace, move path: Vec<u8>) {
+    if !p.place.host.view_of().eq(to.host) || p.place.port != to.port {
+        let host = to.host.clone()
+        if to.port != (if to.secure { 443 } else { 80 }) { host.push_str(":${to.port}") }
+        for i in 0..p.headers.len() { if http_same(p.headers[i].name, b"Host") { p.headers[i].value = host.clone() } }
+    }
+    p.place = move to
+    p.path = move path
+}
+/// `scheme://host:port/path` for the log.
+priv fn http_where(p: HttpPlan) -> str { "${http_scheme(p.place.secure)}://${http_show(p.place.host)}:${p.place.port}${http_show(p.path)}" }
+
+pub fn http_fetch(move p: HttpPlan) -> HttpAnswer needs { HttpSys } {
+    let me = "RunRealHttpRequest"
+    let answer = HttpAnswer { error: 0, status: 0, body: [], head: [] }
+    for depth in 0..HTTP_REDIRECTS + 1 {
+        if depth < HTTP_REDIRECTS && http_go_moved(mut p, depth) { continue }
+        // The port is there unless it is the scheme's own.
+        let base = "${http_scheme(p.place.secure)}://${http_show(p.place.host)}"
+        if p.place.port != (if p.place.secure { 443 } else { 80 }) { base.push(":${p.place.port}") }
+        let check = !http_unchecked() && p.ssl & HTTPS_VERIFY != 0
+        if p.place.secure && !check {
+            let bare = "https://${http_show(p.place.host)}"
+            if http_unchecked() { http_log(LOG_INFO, 994, me, "$bare: server cert verification disabled by configuration") } else {
+                http_log(LOG_INFO, 997, me, "$bare: server cert verification disabled (ssl_flags=${http_hex(p.ssl.to_u64())})")
+            }
+        }
+        if p.method > HTTP_PATCH || p.method == 6 || p.method == 7 { http_log(LOG_ERROR, 1039, "operator()", "Unsupported method ${http_signed(p.method)}; using GET") }
+        let r = http_exchange(p, check)
+        if r.failed != 0 {
+            http_log(LOG_ERROR, 1048, me, "cpp-httplib failed for ${http_method_name(p.method, "?")} $base${http_show(p.path)}: error=${r.failed} (${http_failure_text(r.failed)})")
+            return HttpAnswer { error: http_failure(r.failed), status: 0, body: [], head: [] }
+        }
+        answer.status = r.status
+        answer.head = http_head(r.status, r.headers)
+        let location = http_value(r.headers, b"Location")
+        let zipped = http_same(http_value(r.headers, b"Content-Encoding"), b"gzip")
+        answer.body = r.body
+        if zipped {
+            if http_unzip(answer.body) is .Some(b) { answer.body = move b } else {
+                http_log(LOG_ERROR, 1076, me, "${http_scheme(p.place.secure)}://${http_show(p.place.host)}${http_show(p.path)}: Content-Encoding: gzip but body failed to inflate; returning raw bytes")
+            }
+        }
+
+        let status = answer.status
+        if depth == HTTP_REDIRECTS { http_log(LOG_INFO, 1103, me, "redirect depth limit ($HTTP_REDIRECTS) reached; returning final response status=$status"); break }
+        if (status < 300 || status > 303) && status != 307 || p.method == HTTP_POST && status != 303 { break }
+        if location.is_empty() { http_log(LOG_INFO, 1119, me, "$status response without Location header; returning as-is"); break }
+        let .Some((to, path)) = http_resolve(p.place, location) else {
+            http_log(LOG_INFO, 1127, me, "$status response Location='${http_show(location)}' unresolvable (relative or malformed); returning as-is")
+            break
+        }
+        if status == 301 {
+            http_lock()
+            http_moved_note(p.context, http_moved_key(p.place, p.path), to, path)
+            http_unlock()
+        }
+        let before = p.method
+        http_go(mut p, move to, move path)
+        if status == 303 && before != HTTP_HEAD {
+            p.method = HTTP_GET
+            p.size = 0
+            let kept: Vec<HttpHeader> = []
+            for h in p.headers { if !http_same(h.name, b"Content-Type") && !http_same(h.name, b"Content-Length") { kept.push(HttpHeader { name: h.name.clone(), value: h.value.clone() }) } }
+            p.headers = move kept
+        }
+        http_log(LOG_INFO, 1184, me, "redirect: depth=$depth status=$status ${http_method_name(before, "?")} -> ${http_method_name(p.method, "?")} ${http_where(p)}")
+    }
+    answer
+}
+
+/// To where a server said for ever, if one did.
+priv fn http_go_moved(mut p: HttpPlan, depth: u32) -> bool needs { HttpSys } {
+    let key = http_moved_key(p.place, p.path)
+    http_lock()
+    let m = http_moved_find(p.context, key)
+    if m == 0 { http_unlock(); return false }
+    let to = HttpPlace { secure: guest.r32(m + HTTP_M_SECURE) != 0, host: http_get(m + HTTP_M_HOST), port: guest.r32(m + HTTP_M_PORT) }
+    let path = http_get(m + HTTP_M_PATH)
+    http_unlock()
+    let before = http_where(p)
+    http_go(mut p, move to, move path)
+    http_log(LOG_INFO, 922, "RunRealHttpRequest", "redirect: depth=$depth cached 301 $before -> ${http_where(p)}")
+    true
+}
+
+/// The status line, with a name only for the statuses that the original names, and the headers.
+priv fn http_head(status: u32, headers: [HttpHeader]) -> Vec<u8> {
+    let name = http_status_name(status)
+    let b = std.bytes.of_str("HTTP/1.1 $status ${if name == "" { "$status" } else { name }}\r\n")
+    for h in headers {
+        b.push_bytes(h.name)
+        b.push_str(": ")
+        b.push_bytes(h.value)
+        b.push_str("\r\n")
+    }
+    b.push_str("\r\n")
+    b
+}
+
+/// More than any answer to the game, so that a small one cannot fill the memory.
+const HTTP_UNZIPPED: u64 = 0x2000_0000
+
+/// What is in a gzip file, or nothing when it is broken. Bytes after it do not matter; no bytes at all are fine.
+priv fn http_unzip(b: [u8]) -> Option<Vec<u8>> {
+    if b.is_empty() { return .Some([]) }
+    if b.len() < 18 || b[0] != 0x1f || b[1] != 0x8b || b[2] != 8 || b[3] >= 0x20 { return .None }
+    let flags = b[3]
+    let at: u64 = 10
+    if flags & 4 != 0 { at += 2 + b[10].to_u64() + b[11].to_u64() * 256 }
+    // The file's name and a remark, each with a zero.
+    for bit in [8u8, 16] { if flags & bit != 0 {
+        if at >= b.len() { return .None }
+        at = std.bytes.find_byte(b, at, b.len(), 0) + 1
+    } }
+    if flags & 2 != 0 {
+        if at + 2 > b.len() || (std.hash.crc32(b[0..at]) & 0xffff) != b[at].to_u32() + b[at + 1].to_u32() * 256 { return .None }
+        at += 2
+    }
+    if at >= b.len() { return .None }
+    let hint = std.num.min(b.len() * 3, HTTP_UNZIPPED)
+    let r = std.compress.deflate.inflate_consumed(b[at..b.len()], std.compress.deflate.Options { max_out: HTTP_UNZIPPED, size_hint: hint }, 0x8000) catch { _ => return .None }
+    at += r.consumed
+    if at + 8 > b.len() { return .None }
+    let crc: u32 = 0
+    let n: u32 = 0
+    for i in 0u64..4 {
+        crc |= b[at + i].to_u32() << (i * 8).to_u32()
+        n |= b[at + 4 + i].to_u32() << (i * 8).to_u32()
+    }
+    if crc != std.hash.crc32(r.bytes) || n.to_u64() != r.bytes.len() { return .None }
+    .Some(r.bytes)
+}
+
+// WinHTTP.
+
+/// Sessions: one that checks certificates, one that does not; a connection is never used by both.
+const HTTP_SESSIONS: u64 = V_HTTP + 0x150
+/// The player's other addresses for hosts, once they are read: headers of name and address, by name.
+const HTTP_ROUTES: u64 = V_HTTP + 0x160
+const HTTP_ROUTES_READ: u64 = V_HTTP + 0x178
+
+const WINHTTP_CONNECT_RETRIES: u32 = 4
+const WINHTTP_RESPONSE_TIMEOUT: u32 = 7
+const WINHTTP_SECURITY: u32 = 31
+const WINHTTP_CLIENT_CERTIFICATE: u32 = 47
+const WINHTTP_WITHOUT: u32 = 63
+const WINHTTP_PROTOCOLS: u32 = 84
+const WINHTTP_HEAD_BYTES: u32 = 91
+const WINHTTP_RESOLUTION_HOST: u32 = 165
+
+/// 0 when Windows has none.
+priv fn http_session(check: bool) -> u64 needs { HttpSys } {
+    let at = HTTP_SESSIONS + (if check { 0 } else { 8 })
+    guest.Kernel.lock(HTTP_SETUP_LOCK)
+    defer { guest.Kernel.unlock(HTTP_SETUP_LOCK) }
+    let s = guest.r64(at)
+    if s != 0 { return s }
+    // No proxy, as in the original.
+    s = HttpWin.session(0, 1, 0, 0, 0)
+    if s == 0 { return 0 }
+    // TLS 1.2 and 1.3, or 1.2 alone where Windows has no 1.3.
+    if HttpWin.set_option(s, WINHTTP_PROTOCOLS, [0x2800u32], 4) == 0 { let _ = HttpWin.set_option(s, WINHTTP_PROTOCOLS, [0x800u32], 4) }
+    guest.w64(at, s)
+    s
+}
+
+/// BB_HOST_ROUTES="host=address,host=address" (the launcher's Russia route): the connection to such a host goes to
+/// that address, a relay to the server, while the name in TLS, its certificate's check and `Host` stay the host's.
+/// For players whose network blocks the server's own address.
+priv fn http_route(host: [u8]) -> Vec<u8> needs { HttpSys } {
+    guest.Kernel.lock(HTTP_SETUP_LOCK)
+    defer { guest.Kernel.unlock(HTTP_SETUP_LOCK) }
+    if guest.r32(HTTP_ROUTES_READ) == 0 {
+        guest.w32(HTTP_ROUTES_READ, 1)
+        http_read_routes(std.bytes.of_str(guest.env("BB_HOST_ROUTES") ?? ""))
+    }
+    for i in 0..http_list_len(HTTP_ROUTES) {
+        let h = http_list_at(HTTP_ROUTES, i)
+        if http_get(h).view_of().eq(host) { return http_get(h + 16) }
+    }
+    []
+}
+priv fn http_read_routes(text: [u8]) needs { HttpSys } {
+    let all: Vec<HttpHeader> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let end = std.bytes.find_byte(text, from, text.len(), ',')
+        let equals = std.bytes.find_byte(text, from, end, '=')
+        if equals > from && equals + 1 < end {
+            // By name; the first of two counts.
+            let name = text[from..equals]
+            let i: u64 = 0
+            while i < all.len() && http_less(all[i].name, name) { i += 1 }
+            if i == all.len() || !all[i].name.view_of().eq(name) {
+                let h = HttpHeader { name: [], value: [] }
+                h.name.push_bytes(name)
+                h.value.push_bytes(text[equals + 1..end])
+                all.insert(i, move h) catch { _ => {} }
+            }
+        }
+        from = end + 1
+    }
+    for h in all {
+        http_log(LOG_INFO, 820, "operator()", "HTTP: ${http_show(h.name)} goes through ${http_show(h.value)}")
+        http_header_add(HTTP_ROUTES, h.name, h.value)
+    }
+}
+
+/// Bytes as WinHTTP wants them: it makes UTF-8 of the 16 bits again.
+priv fn http_units(b: [u8]) -> Vec<u16> { guest.wide(http_show(b)) }
+
+/// The game's microseconds in whole seconds, as milliseconds. 0 is the original's 30 seconds.
+priv fn http_connect_ms(us: u32) -> i32 { if us == 0 { 30_000 } else { ((us.to_u64() + 999_999) / 1_000_000 * 1000).to_i32() } }
+/// For each piece that is sent or received.
+const HTTP_PATIENCE_MS: i32 = 120_000
+
+priv fn http_name_ok(b: [u8]) -> bool {
+    for x in b { if !http_alnum(x) && std.bytes.find_byte(b"!#$%&'*+-.^_`|~", 0, 15, x) == 15 { return false } }
+    !b.is_empty()
+}
+priv fn http_value_ok(b: [u8]) -> bool {
+    let n = b.len()
+    for i in 0..n {
+        let inside = i > 0 && i + 1 < n && n > 2
+        if b[i] > 32 && b[i] != 127 || inside && (b[i] == ' ' || b[i] == 9) { continue }
+        return false
+    }
+    true
+}
+
+/// What goes over the wire: the game's headers and those that the original's client added to them.
+priv fn http_wire_headers(p: HttpPlan, sends: bool) -> Vec<HttpHeader> {
+    let all: Vec<HttpHeader> = []
+    // The length is WinHTTP's, which is the one of what is sent.
+    for h in p.headers { if !http_same(h.name, b"Content-Length") { all.push(HttpHeader { name: h.name.clone(), value: h.value.clone() }) } }
+    if !http_has(all, b"Accept") { all.push(HttpHeader { name: std.bytes.of_str("Accept"), value: std.bytes.of_str("*/*") }) }
+    if !http_has(all, b"Accept-Encoding") { all.push(HttpHeader { name: std.bytes.of_str("Accept-Encoding"), value: std.bytes.of_str("gzip, deflate") }) }
+    // WinHTTP says this by itself for the others that may have a body.
+    if p.method == HTTP_PATCH && !sends { all.push(HttpHeader { name: std.bytes.of_str("Content-Length"), value: std.bytes.of_str("0") }) }
+    if sends && !http_has(all, b"Content-Type") { all.push(HttpHeader { name: std.bytes.of_str("Content-Type"), value: std.bytes.of_str("text/plain") }) }
+    all
+}
+
+priv fn http_failed(f: u32) -> HttpReply { HttpReply { failed: f, status: 0, headers: [], body: [] } }
+/// cpp-httplib's error for one of WinHTTP's.
+priv fn http_failed_by(code: u32, connecting: bool) -> HttpReply {
+    http_failed(match code {
+        12007 | 12029 => HTTP_F_CONNECTION,
+        12002 => if connecting { HTTP_F_TIMEOUT } else { HTTP_F_READ },
+        12030 | 12152 => HTTP_F_READ,
+        12157 => HTTP_F_TLS,
+        12037 | 12038 | 12045 | 12057 | 12169 | 12170 | 12175 | 12179 => HTTP_F_CERTIFICATE,
+        _ => HTTP_F_UNKNOWN,
+    })
+}
+
+/// One request and its answer.
+priv fn http_exchange(p: HttpPlan, check: bool) -> HttpReply needs { HttpSys } {
+    // What is after a slash was no part of the host for the original's client either, and hid the port.
+    let host: Vec<u8> = []
+    let cut: u64 = 0
+    while cut < p.place.host.len() && std.bytes.find_byte(b":/?#", 0, 4, p.place.host[cut]) == 4 { cut += 1 }
+    host.push_bytes(p.place.host[0..cut])
+    let port = p.place.port
+    if cut < p.place.host.len() {
+        if p.place.host[cut] == ':' { return http_failed(HTTP_F_CONNECTION) }
+        port = if p.place.secure { 443 } else { 80 }
+    }
+    if host.is_empty() || port == 0 { return http_failed(HTTP_F_CONNECTION) }
+    let sends = p.size > 0 && p.method != HTTP_GET && p.method != HTTP_HEAD && p.method != HTTP_OPTIONS && p.method != 6 && p.method <= HTTP_PATCH
+    if sends && p.size > 0xffff_fff0 { return http_failed(HTTP_F_WRITE) }
+    let headers = http_wire_headers(p, sends)
+    for h in headers { if !http_name_ok(h.name) || !http_value_ok(h.value) { return http_failed(HTTP_F_HEADERS) } }
+
+    let session = http_session(check)
+    if session == 0 { return http_failed(HTTP_F_UNKNOWN) }
+    let to = http_route(p.place.host)
+    let by_name = !to.is_empty()
+    let connect = HttpWin.connect(session, http_units(host), port, 0)
+    if connect == 0 { return http_failed(HTTP_F_CONNECTION) }
+    defer { let _ = HttpWin.close(connect) }
+    let verb = if p.method == HTTP_PATCH { "PATCH" } else if p.method > HTTP_PATCH || p.method == 6 { "GET" } else { http_method_name(p.method, "GET") }
+    // The path as it is.
+    let flags: u32 = 0xc0 | (if p.place.secure { 0x80_0000 } else { 0 })
+    let request = HttpWin.request(connect, guest.wide(verb), http_units(http_target(p.path)), 0, 0, 0, flags)
+    if request == 0 { return http_failed_by(guest.Kernel.last_error(), true) }
+    defer { let _ = HttpWin.close(request) }
+    let _ = HttpWin.set_timeouts(request, 0, http_connect_ms(p.connect_us), HTTP_PATIENCE_MS, HTTP_PATIENCE_MS)
+    let _ = HttpWin.set_option(request, WINHTTP_RESPONSE_TIMEOUT, [HTTP_PATIENCE_MS.to_u32()], 4)
+    let _ = HttpWin.set_option(request, WINHTTP_CONNECT_RETRIES, [1u32], 4)
+    // No cookies, no redirects, no logging in: all that is the game's own business.
+    let _ = HttpWin.set_option(request, WINHTTP_WITHOUT, [7u32], 4)
+    let _ = HttpWin.set_option(request, WINHTTP_HEAD_BYTES, [0x10_0000u32], 4)
+    if p.place.secure {
+        let _ = HttpWin.set_option_none(request, WINHTTP_CLIENT_CERTIFICATE, 0, 0)
+        if !check { let _ = HttpWin.set_option(request, WINHTTP_SECURITY, [0x3300u32], 4) }
+    }
+    if by_name {
+        let address = http_units(to)
+        if HttpWin.set_option_text(request, WINHTTP_RESOLUTION_HOST, address, address.len().to_u32() - 1) == 0 {
+            // Before Windows 10 21H1.
+            log(LOG_ERROR, "Lib.Http", "http_send.blood", "this Windows cannot reach ${http_show(host)} through ${http_show(to)}: error ${guest.Kernel.last_error()}")
+        }
+    }
+    for h in headers {
+        let line: Vec<u8> = []
+        line.push_bytes(h.name)
+        line.push_str(": ")
+        line.push_bytes(h.value)
+        line.push_str("\r\n")
+        let units = http_units(line)
+        // Added, also when there is one of that name.
+        if HttpWin.add_header(request, units, units.len().to_u32() - 1, 0x2000_0000) == 0 { return http_failed(HTTP_F_HEADERS) }
+    }
+    let n: u32 = if sends { p.size.to_u32() } else { 0 }
+    if HttpWin.send(request, 0, 0, if sends { p.body } else { 0 }, n, n, 0) == 0 { return http_failed_by(guest.Kernel.last_error(), true) }
+    if HttpWin.receive(request, 0) == 0 { return http_failed_by(guest.Kernel.last_error(), false) }
+    http_reply(request, p.method == HTTP_HEAD)
+}
+
+/// As much of an answer as the original took.
+const HTTP_BODY: u64 = 100 * 1024 * 1024
+
+priv fn http_reply(request: u64, no_body: bool) -> HttpReply needs { HttpSys } {
+    let status: u32 = 0
+    let bytes: u32 = 4
+    if HttpWin.status(request, 0x2000_0013, 0, mut status, mut bytes, 0) == 0 { return http_failed(HTTP_F_READ) }
+    let .Some(headers) = http_reply_headers(request) else { return http_failed(HTTP_F_READ) }
+    // Lengths that do not agree are a trick.
+    let length = http_value(headers, b"Content-Length")
+    for h in headers { if http_same(h.name, b"Content-Length") && !h.value.view_of().eq(length) { return http_failed(HTTP_F_READ) } }
+    let r = HttpReply { failed: 0, status: status, headers: move headers, body: [] }
+    if no_body || status == 204 || status == 304 { return r }
+    let piece: Vec<u8> = Vec.zeroed_u8(0x1_0000)
+    loop {
+        let got: u32 = 0
+        if HttpWin.read(request, mut piece, 0x1_0000, mut got) == 0 { return http_failed_by(guest.Kernel.last_error(), false) }
+        if got == 0 { break }
+        if r.body.len() + got.to_u64() > HTTP_BODY { return http_failed(HTTP_F_READ) }
+        r.body.push_bytes(piece[0..got.to_u64()])
+    }
+    // A connection that ended too early.
+    if !http_has(r.headers, b"Transfer-Encoding") && http_has(r.headers, b"Content-Length") && !length.view_of().eq(std.bytes.of_str("${r.body.len()}")) { return http_failed(HTTP_F_READ) }
+    r
+}
+
+const HTTP_LINES: u64 = 100
+const HTTP_LINE: u64 = 8192
+
+/// The headers in their order, or nothing when they are more than the original took.
+priv fn http_reply_headers(request: u64) -> Option<Vec<HttpHeader>> needs { HttpSys } {
+    let bytes: u32 = 0
+    let none: [u16; 1] = [0u16]
+    // WINHTTP_QUERY_RAW_HEADERS_CRLF, first for the room it needs.
+    let _ = HttpWin.headers(request, 22, 0, mut none[0..1], mut bytes, 0)
+    if bytes == 0 || bytes > 0x80_0000 { return .None }
+    let units: Vec<u16> = [0u16 for _ in 0..bytes.to_u64() / 2 + 1]
+    if HttpWin.headers(request, 22, 0, mut units, mut bytes, 0) == 0 { return .None }
+    // It read them as UTF-8.
+    let text = std.bytes.of_str(guest.narrow(units[0..std.num.min(bytes.to_u64() / 2, units.len())]))
+    let all: Vec<HttpHeader> = []
+    let at = std.bytes.find(text, 0, text.len(), b"\r\n") + 2
+    while at < text.len() {
+        let end = std.bytes.find(text, at, text.len(), b"\r\n")
+        let from = at
+        at = end + 2
+        if end == from { continue }
+        let colon = std.bytes.find_byte(text, from, end, ':')
+        if colon == end { continue }
+        if all.len() == HTTP_LINES || end - from > HTTP_LINE { return .None }
+        let a = colon + 1
+        let b = end
+        while a < b && (text[a] == ' ' || text[a] == 9) { a += 1 }
+        while b > a && (text[b - 1] == ' ' || text[b - 1] == 9) { b -= 1 }
+        let h = HttpHeader { name: [], value: [] }
+        h.name.push_bytes(text[from..colon])
+        h.value.push_bytes(text[a..b])
+        all.push(move h)
+    }
+    .Some(move all)
+}
