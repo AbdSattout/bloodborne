@@ -1,0 +1,297 @@
+/// Saves: the same series on two folders. Every step ends with what is on the disk.
+namespace tests
+
+const S_INIT: str = "ZkZhskCPXFw#O#P"
+const S_TERM: str = "yKDy8S5yLA0#O#P"
+const S_MOUNT: str = "32HQAQdwM2o#O#P"
+const S_UMOUNT: str = "BMR4F-Uek3E#O#P"
+const S_PARAM: str = "85zul--eGXs#O#P"
+const S_ICON: str = "c88Yy54Mx0w#O#P"
+const S_DELETE: str = "S1GkePI17zQ#O#P"
+const S_SEARCH: str = "dyIhnXq-0SM#O#P"
+const S_SETUP: str = "v7AAAMo0Lz4#O#P"
+const S_GET: str = "7Bt5pBC-Aco#O#P"
+const S_SET: str = "h3YURzXGSVQ#O#P"
+
+/// The start of what a mount, a deletion or a search is asked with. "-" for no title or name.
+priv fn save_asked(user: i32, title: str, name: str) -> u64 needs { Os, std.Unsafe } {
+    let at = guest.Kernel.calloc(1, 96)
+    guest.wi32(at, user)
+    if title != "-" { guest.w64(at + 8, guest.cstr(title)) }
+    // As the game has it: 32 bytes.
+    if name != "-" { let n = guest.Kernel.calloc(1, 64); guest.put_bytes(n, std.bytes.of_str(name)); guest.w64(at + 16, n) }
+    at
+}
+
+priv fn Side.mount(mut s: Side, user: i32, title: str, name: str, mode: u32) -> u64 needs { Os, std.Unsafe } {
+    let ask = save_asked(user, title, name)
+    guest.w64(ask + 32, 96)
+    guest.w32(ask + 40, mode)
+    let out = guest.Kernel.malloc(80)
+    let _ = guest.Kernel.fill(out, 0xcc, 80)
+    let r = s.sce(S_MOUNT, [ask, out])
+    s.note("mount $user $title '$name' $mode = $r ${hex(hash(out, 80))} ${if r == "0" { "${guest.text(out)} status ${guest.r32(out + 28)}" } else { "" }}, ${s.host("runtime_savedata_mounted", []) & 0xffff_ffff} mounted")
+    out
+}
+
+priv fn Side.umount(mut s: Side, point: str) needs { Os, std.Unsafe } {
+    s.note("umount '$point' = ${s.sce(S_UMOUNT, [guest.cstr(point)])}, ${s.host("runtime_savedata_mounted", []) & 0xffff_ffff} mounted")
+}
+
+priv fn Side.param(mut s: Side, kind: u64, text: str, size: u64) needs { Os, std.Unsafe } {
+    let room = guest.Kernel.calloc(1, 4096)
+    guest.put_bytes(room, std.bytes.of_str(text))
+    s.note("param $kind '${if text.len() > 20 { "long" } else { text }}' ${hex(size)} = ${s.sce(S_PARAM, [guest.cstr("/savedata0"), kind, room, size])}")
+}
+
+priv fn Side.icon(mut s: Side, point: str, at: u64, size: u64) needs { Os, std.Unsafe } {
+    let icon = guest.Kernel.calloc(1, 56)
+    guest.w64(icon, at)
+    guest.w64(icon + 8, size)
+    guest.w64(icon + 16, size)
+    s.note("icon $size on $point = ${s.sce(S_ICON, [guest.cstr(point), icon])}")
+}
+
+priv fn Side.search(mut s: Side, title: str, pattern: str, key: u32, order: u32, room: u32) needs { Os, std.Unsafe } {
+    let ask = save_asked(1, title, pattern)
+    guest.w32(ask + 24, key)
+    guest.w32(ask + 28, order)
+    let out = guest.Kernel.calloc(1, 56)
+    let names = guest.Kernel.calloc(room.to_u64() + 1, 32)
+    let params = guest.Kernel.calloc(room.to_u64() + 1, 1328)
+    let infos = guest.Kernel.malloc((room.to_u64() + 1) * 48)
+    let _ = guest.Kernel.fill(infos, 0xcc, (room.to_u64() + 1) * 48)
+    guest.w64(out + 8, names)
+    guest.w32(out + 16, room)
+    guest.w64(out + 24, params)
+    guest.w64(out + 32, infos)
+    let r = s.sce(S_SEARCH, [ask, out])
+    s.note("search $title '$pattern' by $key $order, room for $room = $r: ${guest.r32(out)} hits, ${guest.r32(out + 20)} set, infos ${hex(hash(infos, (room.to_u64() + 1) * 48))}")
+    for i in 0..guest.r32(out + 20).to_u64() {
+        let p = params + i * 1328
+        let time = guest.r64(p + 1288)
+        guest.w64(p + 1288, 0)
+        s.note("  ${guest.text(names + i * 32)} '${guest.text(p)}' ${guest.r32(p + 1280)} ${if time < 1_700_001_000 { "$time" } else if time < runtime.unix_us() / 1_000_000 + 2 { "just now" } else { "bad time" }} ${hex(hash(p, 1328))}")
+    }
+}
+
+priv fn Side.memory(mut s: Side, name: str, at: u64, size: u64, offset: u64) needs { Os, std.Unsafe } {
+    s.note("${if name == S_GET { "get" } else { "set" }} ${hex(size)} at ${hex(offset)} = ${s.sce(name, [1, at, size, offset])} ${if at != 0 { hex(hash(at, 8192)) } else { "" }}")
+}
+
+/// Sets when a file was last written, in seconds since 1970.
+priv fn age(path: str, seconds: u64) needs { Os, std.Unsafe } {
+    let h = runtime.file_open_host(path, 2).to_i32()
+    let time: [u64; 1] = [(seconds + 11_644_473_600) * 10_000_000]
+    if Ref.set_file_time(runtime.FileC.handle(h), 0, 0, time[0..1]) == 0 { guest.halt("cannot set a file's time") }
+    let _ = runtime.FileC.close(h)
+}
+
+pub fn savedata(mut s: Side) needs { Os, std.Unsafe } {
+    let root = s.folder("savedata")
+    let user = "$root/user"
+    let saves = "$user/savedata"
+    let _ = s.host("runtime_file_configure", [guest.cstr(root), guest.cstr(user)])
+
+    // The sound flag, before anything is initialized.
+    for d in ["", "/1", "/1/CUSA00900", "/1/CUSA00900/SPRJ0005", "/2", "/2/CUSA00900", "/2/CUSA00900/SPRJ0005", "/3", "/3/CUSA00900", "/3/CUSA00900/SPRJ0005", "/.4"] { let _ = runtime.FileC.make_dir(guest.wide("$saves$d")) }
+    let long = "0123456789abcdef"
+    for _ in 0..10 { long = "$long$long" }
+    put_file("$saves/1/CUSA00900/SPRJ0005/userdata0010", long)
+    put_file("$saves/2/CUSA00900/SPRJ0005/userdata0010", "too short")
+    put_file("$saves/3/CUSA00900/SPRJ0005/userdata0010", "${long[0..0x204e]}\x01${long[0x204f..0x3000]}")
+    s.snapshot(saves, "before")
+    for title in ["", "CUSA12345", "CUSA00900", "CUSA00900"] {
+        let _ = s.host("runtime_savedata_configure", [guest.cstr(title)])
+        s.snapshot(saves, "title '$title'")
+    }
+    let _ = s.host("runtime_savedata_configure", [0])
+
+    let block = guest.Kernel.calloc(1, 0x4_0000)
+    for i in 0..0x4_0000u64 { guest.w8(block + i, (i * 7 % 251).to_u8()) }
+
+    // Before the start.
+    s.note("terminate ${s.sce(S_TERM, [])}")
+    let _ = s.mount(1, "-", "SPRJ0005", 2)
+    s.umount("/savedata0")
+    s.param(1, "x", 1)
+    s.icon("/savedata0", block, 10)
+    s.note("delete ${s.sce(S_DELETE, [save_asked(1, "-", "SPRJ0005")])} search ${s.sce(S_SEARCH, [save_asked(1, "-", "-"), block])}")
+    s.note("memory ${s.sce(S_SETUP, [1, 64, 0])} ${s.sce(S_GET, [1, block, 1, 0])} ${s.sce(S_SET, [1, block, 1, 0])}")
+    s.note("nothing ${s.sce(S_MOUNT, [0, 0])}")
+    s.note("initialize ${s.sce(S_INIT, [0])} ${s.sce(S_INIT, [0])}")
+    s.note("nothing ${s.sce(S_MOUNT, [0, 0])} ${s.sce(S_MOUNT, [save_asked(1, "-", "A"), 0])} ${s.sce(S_DELETE, [0])} ${s.sce(S_SEARCH, [0, 0])} ${s.sce(S_UMOUNT, [0])}")
+    s.memory(S_GET, block, 1, 0)
+
+    // Names and modes.
+    for name in ["-", "", ".", "..", ".a", "a..b", "a/b", "a\\b", "a.b", "0123456789012345678901234567890", "01234567890123456789012345678901", "no", "ä ö"] { let _ = s.mount(1, "-", name, 2) }
+    let _ = s.mount(-1, "-", "A", 4)
+    let _ = s.mount(1, "-", "SPRJ0005", 4)
+    let _ = s.mount(1, "-", "SPRJ0005", 1)
+    let _ = s.mount(1, "-", "SPRJ0005", 2)
+    s.param(1, "a title", 8)
+    s.snapshot(user, "old without parameters")
+    s.umount("/savedata0")
+    s.umount("/savedata0")
+
+    // A new save: files, parameters, a picture.
+    let _ = s.mount(1, "-", "NEW é", 6)
+    let _ = s.mount(1, "-", "NEW é", 2)
+    let _ = s.mount(1, "-", "NEW é", 36)
+    s.snapshot(user, "new")
+    let fd = s.open("/savedata0/userdata", 0x602)
+    s.put(fd, "the save")
+    s.shut(fd)
+    s.param(1, "Bloodborne ü", 128)
+    s.param(2, "Subtitle", 4)
+    s.param(2, "A longer one, cut at three", 3)
+    s.param(3, "detail", 0xffff_ffff)
+    s.param(3, long[0..2000], 1024)
+    s.param(1, long[0..200], 200)
+    s.param(1, "", 0)
+    s.param(1, long[0..60], 0x1_0000_0005)
+    s.param(4, "\x01\x02\x03\x04\x05", 4)
+    s.param(4, "\x01\x02", 3)
+    s.param(5, "x", 1)
+    s.param(0, "x", 1327)
+    s.note("no text ${s.sce(S_PARAM, [guest.cstr("/savedata0"), 1, 0, 5])}")
+    s.snapshot(user, "parameters")
+    s.note("all ${s.sce(S_PARAM, [guest.cstr("/savedata0"), 0, block + 5, 1328])}")
+    s.snapshot(user, "all parameters")
+    s.icon("/savedata0", block, 100_000)
+    s.snapshot(user, "icon")
+    s.icon("/savedata0", block + 1, 500)
+    s.icon("/savedata5", block + 1, 100)
+    s.icon("/savedata0", 0, 100)
+    s.note("no icon ${s.sce(S_ICON, [guest.cstr("/savedata0"), 0])}")
+    s.snapshot(user, "shorter icon")
+    s.icon("/savedata0", block, 0)
+    s.snapshot(user, "empty icon")
+    // An older save's parameters may be shorter.
+    put_file("$saves/1/CUSA00900/NEW é.sce_sys/param.bin", "short")
+    s.param(2, "after", 5)
+    s.snapshot(user, "from short parameters")
+    for p in ["/savedata", "/savedata1", "/savedata16", "/savedata-1", "/app0", "", "/savedata99999999999"] { s.umount(p) }
+    let _ = s.mount(1, "-", "NEW é", 2)
+    s.umount("/savedata00")
+    let _ = s.mount(1, "-", "NEW é", 1)
+    s.umount("/savedata 0")
+    let _ = s.open("/savedata0/userdata", 0)
+
+    // All places taken, then one in the middle free.
+    for i in 0..17 { let _ = s.mount(1, "CUSA77777", "S$i", 4) }
+    s.umount("/savedata7")
+    s.umount("/savedata3")
+    let _ = s.mount(3, "", "third", 32)
+    let _ = s.mount(3, "", "third", 32)
+    for i in 0..16 { s.umount("/savedata$i") }
+    s.snapshot(user, "many")
+
+    // Searches: titles, numbers and times that differ and some that are equal.
+    let numbers = [5u32, 3, 9, 3, 7, 0x8000_0000, 3, 1, 2, 5, 11, 3]
+    for i in 0..12 {
+        let _ = s.mount(1, "CUSA88888", "Slot${if i < 6 { "" } else { "_" }}${i * 5 % 12}", 4)
+        guest.w32(block, numbers[i])
+        let _ = s.sce(S_PARAM, [guest.cstr("/savedata0"), 4, block, 4])
+        s.param(1, "title $i", 16)
+        s.umount("/savedata0")
+        age("$saves/1/CUSA88888/Slot${if i < 6 { "" } else { "_" }}${i * 5 % 12}.sce_sys/param.bin", 1_700_000_000 + numbers[11 - i].to_u64() % 100)
+    }
+    put_file("$saves/1/CUSA88888/a file", "x")
+    let _ = runtime.FileC.make_dir(guest.wide("$saves/1/CUSA88888/.hidden"))
+    let _ = runtime.FileC.make_dir(guest.wide("$saves/1/CUSA88888/a name of thirty-two characters.."))
+    let _ = runtime.FileC.make_dir(guest.wide("$saves/1/CUSA88888/a name that has more than 32 characters"))
+    for key in 0..5u32 { for order in 0..2u32 { s.search("CUSA88888", "-", key, order, 20) } }
+    for pattern in ["", "%", "Slot%", "Slot_", "Slot__", "%1%", "%%2", "slot%", "S%t%_1", "Slot1", "_", "%_%_%", "x%"] { s.search("CUSA88888", pattern, 0, 0, 20) }
+    for room in [0u32, 1, 5] { s.search("CUSA88888", "Slot%", 1, 0, room) }
+    s.search("CUSA77777", "S1%", 0, 1, 8)
+    s.search("CUSA00000", "%", 0, 0, 8)
+
+    // Deleting.
+    let _ = runtime.FileC.make_dir(guest.wide("$saves/1/CUSA00900/NEW é/deep"))
+    put_file("$saves/1/CUSA00900/NEW é/deep/file", "x")
+    for name in ["NEW é", "NEW é", "../2", "", "none"] { s.note("delete '$name' = ${s.sce(S_DELETE, [save_asked(1, "-", name)])}") }
+    s.note("delete of another title ${s.sce(S_DELETE, [save_asked(1, "CUSA77777", "S3")])} ${s.sce(S_DELETE, [save_asked(1, "CUSA77777", "-")])}")
+    s.snapshot(user, "deleted")
+
+    // The block of memory.
+    s.note("setup ${s.sce(S_SETUP, [1, 0, 0])} ${s.sce(S_SETUP, [1, 8192, 0])}")
+    s.snapshot("$saves/1/CUSA00900.memory", "memory")
+    s.memory(S_SET, block, 8192, 0)
+    s.memory(S_SET, block, 5000, 3192)
+    s.memory(S_SET, block, 5001, 3192)
+    s.memory(S_SET, block, 1, 0xffff_ffff_ffff_ffff)
+    s.memory(S_SET, block, 0, 8192)
+    s.memory(S_SET, block, 1, 8192)
+    s.memory(S_SET, 0, 1, 0)
+    s.snapshot("$saves/1/CUSA00900.memory", "memory written")
+    let back = guest.Kernel.calloc(1, 8192)
+    s.memory(S_GET, back, 100, 3190)
+    s.memory(S_GET, back, 8192, 0)
+    s.memory(S_GET, back, 8192, 1)
+    // Another size keeps what is there.
+    for size in [4096u64, 20_000] {
+        s.note("setup $size ${s.sce(S_SETUP, [1, size, block + 9])}")
+        s.memory(S_GET, back, 4096, 0)
+        s.memory(S_GET, back, 4096, 4096)
+        s.snapshot("$saves/1/CUSA00900.memory", "memory of $size")
+    }
+    s.note("setup of another ${s.sce(S_SETUP, [2, 100, 0])}")
+    s.memory(S_GET, back, 100, 0)
+    // The game started again finds it.
+    s.note("terminate ${s.sce(S_TERM, [])} ${s.sce(S_TERM, [])} ${s.sce(S_INIT, [0])}")
+    s.note("setup again ${s.sce(S_SETUP, [1, 20_000, 0])}")
+    s.memory(S_GET, back, 8192, 0)
+    s.snapshot(user, "end")
+    let _ = s.host("runtime_savedata_report", [])
+}
+
+/// Blood's alone: a write that fails leaves the old file. The original empties it first.
+pub fn savedata_safe(mut s: Side) needs { Os, std.Unsafe } {
+    if !s.blood { return }
+    let root = s.folder("safe")
+    let _ = s.host("runtime_file_configure", [guest.cstr(root), guest.cstr("$root/user")])
+    let _ = s.sce(S_INIT, [0])
+    let _ = s.mount(1, "CUSA00001", "A", 4)
+    let block = guest.Kernel.calloc(1, 4096)
+    s.param(1, "good", 4)
+    s.icon("/savedata0", block, 4096)
+    let meta = "$root/user/savedata/1/CUSA00001/A.sce_sys"
+    let before = "${read_all("$meta/param.bin")} ${read_all("$meta/icon0.png")}"
+    // The new file cannot be made, as on a full or protected disk.
+    let _ = runtime.FileC.make_dir(guest.wide("$meta/param.bin.bbtmp"))
+    let _ = runtime.FileC.make_dir(guest.wide("$meta/icon0.png.bbtmp"))
+    s.param(1, "bad", 3)
+    s.icon("/savedata0", block, 9)
+    let _ = runtime.FileC.remove_dir(guest.wide("$meta/param.bin.bbtmp"))
+    let _ = runtime.FileC.remove_dir(guest.wide("$meta/icon0.png.bbtmp"))
+    // The old one is held open by a program that does not share it.
+    let held = runtime.file_open_host("$meta/icon0.png", 0)
+    s.icon("/savedata0", block, 9)
+    let _ = runtime.FileC.close(held.to_i32())
+    // The picture's address is wrong in the middle.
+    let edge = guest.Kernel.alloc(0, 0x2000, 0x2000, 4)
+    let _ = guest.Kernel.alloc(edge, 0x1000, 0x1000, 4)
+    s.icon("/savedata0", edge, 0x2000)
+    let after = "${read_all("$meta/param.bin")} ${read_all("$meta/icon0.png")}"
+    if before != after { guest.halt("a failed write changed a save") }
+    if runtime.file_list(meta) is .Some(all) { if all.len() != 4 { guest.halt("a failed write left something") } }
+    s.icon("/savedata0", block, 9)
+    s.param(1, "new", 3)
+    if after == "${read_all("$meta/param.bin")} ${read_all("$meta/icon0.png")}" { guest.halt("a good write did nothing") }
+    s.umount("/savedata0")
+    for l in s.lines { guest.say("  $l") }
+    s.lines.clear()
+    guest.say("  failed writes left the old files")
+}
+
+priv fn read_all(path: str) -> str needs { Os, std.Unsafe } {
+    let h = runtime.file_open_host(path, 0).to_i32()
+    let n = runtime.FileC.length(h).to_u64()
+    let at = guest.Kernel.malloc(n + 1)
+    let _ = runtime.FileC.read_stream(h, at, n.to_u32())
+    let _ = runtime.FileC.close(h)
+    let r = "$n:${hex(hash(at, n))}"
+    guest.Kernel.free(at)
+    r
+}
