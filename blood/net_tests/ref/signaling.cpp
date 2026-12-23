@@ -70,6 +70,41 @@ int RefClose(OrbisNetId s) {
     return 0;
 }
 } // namespace Libraries::Net
+namespace {
+const void *given_frame, *given_caller;
+s32 given_sdk;
+bool given_mapped = true, run_threads;
+std::atomic<u32> told;
+} // namespace
+namespace Libraries::Kernel {
+s32 RefSdk(s32* version) {
+    *version = given_sdk;
+    return given_sdk == -1 ? -1 : 0;
+}
+} // namespace Libraries::Kernel
+namespace Libraries::Np::NpCommon {
+s32 RefThread(Kernel::PthreadT* thread, NpThreadEntry main, void* arg, s32 priority, u64 stack, u64 affinity, const char* name) {
+    Trace("thread {} priority {} stack {:x} affinity {:x}", name, priority, stack, affinity);
+    *thread = run_threads ? new std::thread([=] { main(arg); }) : new std::thread();
+    return 0;
+}
+s32 RefJoin(Kernel::PthreadT thread, void**) {
+    auto* t = static_cast<std::thread*>(thread);
+    Trace("join {}", t->joinable());
+    if (t->joinable()) t->join();
+    delete t;
+    return 0;
+}
+} // namespace Libraries::Np::NpCommon
+namespace Core {
+struct RefMemory {
+    static RefMemory* Instance() {
+        static RefMemory m;
+        return &m;
+    }
+    bool IsValidMapping(u64, u64) { return given_mapped; }
+};
+} // namespace Core
 
 // Every line of the log, whatever its level.
 #undef LOG_DEBUG
@@ -81,6 +116,12 @@ int RefClose(OrbisNetId s) {
 #define sceNetSocketClose RefClose
 #define sceNetSocket RefSocket
 #define sceNetIoctl RefIoctl
+#define sceKernelGetCompiledSdkVersion RefSdk
+#define sceNpCreateThread RefThread
+#define sceNpJoinThread RefJoin
+#define Memory RefMemory
+#define __builtin_return_address(level) given_caller
+#define __builtin_frame_address(level) given_frame
 #include "core/libraries/np/np_signaling/np_signaling_transport.cpp"
 #include "core/libraries/np/np_signaling/np_signaling_state.cpp"
 #include "core/libraries/np/signaling_handler.cpp"
@@ -91,6 +132,12 @@ int RefClose(OrbisNetId s) {
 #undef sceNetSocketClose
 #undef sceNetSocket
 #undef sceNetIoctl
+#undef sceKernelGetCompiledSdkVersion
+#undef sceNpCreateThread
+#undef sceNpJoinThread
+#undef Memory
+#undef __builtin_return_address
+#undef __builtin_frame_address
 
 using namespace Libraries;
 using namespace Libraries::Np;
@@ -162,6 +209,7 @@ bool Resolve(std::string_view name, u32* addr, u16* port) {
 
 PS4_SYSV_ABI void OnEvent(u32 ctx, u32 conn, s32 event, s32 error, void* arg) {
     Trace("event {} {} {} {:x} {:x}", ctx, conn, event, u32(error), u64(arg));
+    ++told;
 }
 PS4_SYSV_ABI void OnMatching(NpMatching2::OrbisNpMatching2ContextId, NpMatching2::OrbisNpMatching2RoomId,
                              NpMatching2::OrbisNpMatching2RoomMemberId, NpMatching2::OrbisNpMatching2Event, s32, void*) {}
@@ -172,7 +220,25 @@ OrbisNpId NpIdOf(const char* name) {
     return id;
 }
 struct World : BbSignalingWorld::SignalingWorld {
-    World() { relay = Net::RefRelayFor; }
+    World() {
+        relay = Net::RefRelayFor;
+        sdk = [] { return given_sdk == -1 ? 0 : u32(given_sdk); };
+        mapped = [](u64, u64) { return given_mapped; };
+        thread = [](void (*entry)(), s32 priority, u64 stack, u64 affinity) {
+            Kernel::PthreadT t{};
+            NpCommon::RefThread(&t, BbSignalingWorld::ThreadMain, reinterpret_cast<void*>(entry), priority, stack, affinity, "SceNpSignalingMain");
+            return reinterpret_cast<u64>(t);
+        };
+        join = [](u64 t) { NpCommon::RefJoin(reinterpret_cast<Kernel::PthreadT>(t), nullptr); };
+        echo = []() -> u64 {
+            const auto s = Net::RefSocket("SceNpSignalingIoctl", Net::ORBIS_NET_AF_INET, Net::ORBIS_NET_SOCK_DGRAM_P2P, 0);
+            if (s < 0) return u32(s) | 1ull << 32;
+            u8 data[36];
+            const u32 r = Net::RefIoctl(s, 0xc02450ca, data);
+            Net::RefClose(s);
+            return r;
+        };
+    }
 } world;
 } // namespace
 
@@ -320,6 +386,52 @@ REF void ref_sig_meet(u32 id) { Run::StartMatching2(*BbSignalingWorld::Context(i
 REF void ref_sig_leave(u32 id, u64 room, u32 error) { Run::StopMatching2(*BbSignalingWorld::Context(id), room, s32(error)); }
 REF void ref_sig_leave_peer(u32 transport) { Run::StopMatching2Peer(s32(transport)); }
 REF u32 ref_sig_ipv4(const char* s, u64 n) { return Sig::ParseIpv4Nbo(std::string(s, n)); }
+
+// ---- The game's functions -------------------------------------------------------------------------------------------
+// The library as before its start, with the runtime's threads counted as running.
+REF void ref_sig_unused() {
+    auto& s = State();
+    s.initialized = false;
+    s.connection_id_seed = 1;
+    s.context_refs = 1000;
+    if (!s.runtime_thread.joinable()) s.runtime_thread = std::thread([] {});
+    Net::echo_socket = 7;
+    Net::echo_ioctl = 0;
+    told = 0;
+}
+REF void ref_sig_used() {
+    auto& s = State();
+    s.context_refs = 0;
+    if (s.runtime_thread.joinable()) s.runtime_thread.join();
+    run_threads = false;
+    Sig::Helpers::ShutdownRuntime();
+    Sig::Helpers::ShutdownSignalingHeap();
+    s.dispatch_stop = false;
+}
+REF void ref_sig_given(u32 what, u64 value) {
+    switch (what) {
+    case 0: Net::echo_socket = int(value); break;
+    case 1: Net::echo_ioctl = int(value); break;
+    case 2: given_sdk = s32(value); break;
+    case 3: given_mapped = value; break;
+    case 4: run_threads = value; break;
+    case 5: State().connection_id_seed = u32(value); break;
+    }
+}
+REF u32 ref_sig_told() { return told; }
+REF u32 ref_sig_initialize(u64 memory, s32 priority, s32 affinity, u64 stack) { return Sig::sceNpSignalingInitialize(memory, priority, affinity, stack); }
+REF u32 ref_sig_terminate() { return Sig::sceNpSignalingTerminate(); }
+REF u32 ref_sig_create(const void* npid, void* callback, void* arg, s32* out) { return Sig::sceNpSignalingCreateContext(npid, callback, arg, out); }
+REF u32 ref_sig_delete(s32 ctx) { return Sig::sceNpSignalingDeleteContext(ctx); }
+// The arguments are below the frame, as in the adapter for Blood.
+REF u32 ref_sig_activate_call(const u64* frame) {
+    given_frame = frame;
+    given_caller = reinterpret_cast<const void*>(frame[1]);
+    return Sig::sceNpSignalingActivateConnection(s32(frame[-1]), reinterpret_cast<const void*>(frame[-2]), reinterpret_cast<s32*>(frame[-3]));
+}
+REF u32 ref_sig_deactivate(s32 ctx, s32 conn) { return Sig::sceNpSignalingDeactivateConnection(ctx, conn); }
+REF u32 ref_sig_status(s32 ctx, s32 conn, u32* status, u32* addr, u16* port) { return Sig::sceNpSignalingGetConnectionStatus(ctx, conn, status, addr, port); }
+
 // Contexts, connections and transports in order of their ids, what waits for an address, and the queued events.
 REF u64 ref_sig_state(char* out, u64 most) {
     auto& st = State();

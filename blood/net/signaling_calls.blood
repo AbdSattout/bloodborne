@@ -1,0 +1,378 @@
+/// Signaling as the game sees it: `sceNpSignaling`, and the thread that calls the game back. From
+/// np_signaling/np_signaling.cpp and np_signaling_helpers.cpp. signaling.blood does the work.
+///
+/// The game makes a context with a callback, activates a connection to a player it has found, and waits for the event
+/// that says it is up. The other 17 functions of the library are not among its imports.
+///
+/// Nothing of ours is locked while the callback runs: the game calls these functions from there.
+namespace net
+
+const SG_ALREADY_INITIALIZED: u32 = 0x8055_2702
+const SG_NO_CONTEXT_LEFT: u32 = 0x8055_2704
+const SG_CONNECTION_NOT_FOUND: u32 = 0x8055_270e
+
+// The rest of `SignalingWorld`.
+const WORLD_SDK: u64 = 80
+const WORLD_MAPPED: u64 = 88
+const WORLD_THREAD: u64 = 96
+const WORLD_JOIN: u64 = 104
+const WORLD_ECHO: u64 = 112
+/// In what `WORLD_ECHO` returns: there was no socket.
+const ECHO_NO_SOCKET: u64 = 0x1_0000_0000
+
+@target(os: "windows")
+pub shareable extern service SignalingCallsOwn {
+    @c_symbol("bb_net_signaling_initialize") fn sgc_initialize() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_terminate") fn sgc_terminate() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_create_context") fn sgc_create_context() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_delete_context") fn sgc_delete_context() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_activate") fn sgc_activate() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_deactivate") fn sgc_deactivate() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_connection_status") fn sgc_connection_status() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_signaling_dispatch") fn sgc_dispatch() -> std.ffi.CFn<u64>;
+    @indirect fn sgc_mapped(fp: u64, at: u64, n: u64) -> u8;
+    @indirect fn sgc_thread(fp: u64, entry: std.ffi.CFn<u64>, priority: u32, stack: u64, affinity: u64) -> u64;
+    @indirect fn sgc_join(fp: u64, thread: u64);
+    @indirect fn sgc_echo(fp: u64) -> u64;
+}
+
+pub fn signaling_imports() -> Vec<guest.Import> needs { SignalingCallsOwn } {
+    [
+        guest.Import { name: "sceNpSignalingInitialize", sig: "iiii", at: SignalingCallsOwn.sgc_initialize().raw() }
+        guest.Import { name: "sceNpSignalingTerminate", sig: "", at: SignalingCallsOwn.sgc_terminate().raw() }
+        guest.Import { name: "sceNpSignalingCreateContext", sig: "iiii", at: SignalingCallsOwn.sgc_create_context().raw() }
+        guest.Import { name: "sceNpSignalingDeleteContext", sig: "i", at: SignalingCallsOwn.sgc_delete_context().raw() }
+        // Its log says who called.
+        guest.Import { name: "sceNpSignalingActivateConnection", sig: "*", at: SignalingCallsOwn.sgc_activate().raw() }
+        guest.Import { name: "sceNpSignalingDeactivateConnection", sig: "ii", at: SignalingCallsOwn.sgc_deactivate().raw() }
+        guest.Import { name: "sceNpSignalingGetConnectionStatus", sig: "iiiii", at: SignalingCallsOwn.sgc_connection_status().raw() }
+    ]
+}
+
+priv fn signaling_say(at: str, message: str) needs { guest.Sys } { log(LOG_INFO, "Lib.NpSignaling", "np_signaling.cpp:$at", message) }
+priv fn signaling_help(level: u32, at: str, message: str) needs { guest.Sys } { log(level, "Lib.NpSignaling", "np_signaling_helpers.cpp:$at", message) }
+priv fn signaling_ms() -> u64 needs { guest.Sys } { signaling_now() / 1000 }
+priv fn signaling_wide(v: u64) -> str { "0x${std.text.fmt_hex_u64(v, 1)}" }
+priv fn signaling_signed(v: u32) -> str { if v < 0x8000_0000 { "$v" } else { "-${(v ^ 0xffff_ffff) + 1}" } }
+priv fn signaling_signed_wide(v: u64) -> str { if v < 0x8000_0000_0000_0000 { "$v" } else { "-${(v ^ 0xffff_ffff_ffff_ffff) + 1}" } }
+/// The original writes its errors as negative numbers.
+priv fn signaling_error(v: u32) -> str { if v < 0x8000_0000 { signaling_hex(v) } else { "-${signaling_hex((v ^ 0xffff_ffff) + 1)}" } }
+priv fn signaling_is_ready() -> bool needs { guest.Sys } {
+    guest.Kernel.lock(SG_LOCK)
+    defer guest.Kernel.unlock(SG_LOCK)
+    guest.r32(SG_READY) != 0
+}
+
+// --- The library -----------------------------------------------------------------------------------------------------
+
+/// The original also takes `memory` bytes, which nothing uses.
+@target(os: "windows")
+@c_fn("bb_net_signaling_initialize")
+pub fn signaling_initialize(memory: u64, priority: u32, affinity: u32, stack: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, SignalingOut, SignalingOwn, SignalingCallsOwn } {
+        guest.Kernel.lock(SG_LOCK)
+        let was = guest.r32(SG_READY)
+        guest.w32(SG_READY, 1)
+        guest.Kernel.unlock(SG_LOCK)
+        if was != 0 { return SG_ALREADY_INITIALIZED }
+        let level = if priority == 0 { 700 } else { priority }
+        let stack_bytes = if stack == 0 { 0x4000 } else { stack }
+        let pool = signaling_signed_wide(if memory == 0 { 0x2_0000 } else { memory })
+        let how = signaling_signed(level)
+        let cpus = signaling_signed(affinity)
+        let bytes = signaling_signed_wide(stack_bytes)
+        signaling_say("55 sceNpSignalingInitialize", "memorySize=$pool threadPriority=$how cpuAffinityMask=$cpus threadStackSize=$bytes")
+        signaling_help(LOG_DEBUG, "163 InitSignalingHeap", "pool_size=$pool")
+        signaling_help(LOG_DEBUG, "63 SetAppTypeMarker", "marker=0x245a")
+        signaling_help(LOG_DEBUG, "221 StartMainRuntime", "thread_priority=$how cpu_affinity_mask=$cpus thread_stack_size=$bytes")
+        guest.Kernel.lock(SG_EVENT_LOCK)
+        guest.w32(SG_EVENT_STOP, 0)
+        if guest.r64(SG_EVENT_THREAD) == 0 {
+            guest.w64(SG_EVENT_THREAD, SignalingCallsOwn.sgc_thread(signaling_world(WORLD_THREAD), SignalingCallsOwn.sgc_dispatch(), level, stack_bytes, affinity.to_u64()))
+        }
+        guest.Kernel.unlock(SG_EVENT_LOCK)
+        // A P2P socket: makes our UDP port, which signaling needs too.
+        signaling_help(LOG_DEBUG, "238 StartEchoRuntime", "thread_priority=$how cpu_affinity_mask=$cpus")
+        let r = SignalingCallsOwn.sgc_echo(signaling_world(WORLD_ECHO))
+        let code = (r & 0xffff_ffff).to_u32()
+        if (r & ECHO_NO_SOCKET) != 0 {
+            signaling_help(LOG_WARNING, "248 StartEchoRuntime", "P2P socket for the echo probe failed: ${signaling_hex(code)}")
+            return 0
+        }
+        if code < 0x8000_0000 { return 0 }
+        guest.Kernel.lock(SG_LOCK)
+        guest.w32(SG_READY, 0)
+        guest.Kernel.unlock(SG_LOCK)
+        signaling_dispatch_stop()
+        code
+    } }
+}
+
+/// Transports stay: matching has some too.
+@target(os: "windows")
+@c_fn("bb_net_signaling_terminate")
+pub fn signaling_terminate() -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, SignalingOut, SignalingOwn, SignalingCallsOwn } {
+        guest.Kernel.lock(SG_LOCK)
+        let was = guest.r32(SG_READY)
+        guest.w32(SG_READY, 0)
+        guest.Kernel.unlock(SG_LOCK)
+        if was == 0 { return SG_NOT_INITIALIZED }
+        signaling_dispatch_stop()
+        guest.Kernel.lock(SG_LOCK)
+        let n: u32 = 0
+        let x = guest.r64(SG_CONTEXTS)
+        while x != 0 { n += 1; x = guest.r64(x) }
+        signaling_forget()
+        guest.Kernel.unlock(SG_LOCK)
+        for _ in 0..n { signaling_end_user() }
+        signaling_say("114 sceNpSignalingTerminate", "cleared all state")
+        0
+    } }
+}
+
+// --- Contexts --------------------------------------------------------------------------------------------------------
+
+@target(os: "windows")
+@c_fn("bb_net_signaling_create_context")
+pub fn signaling_create_context(npid: u64, callback: u64, arg: u64, out: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, SignalingOut, SignalingOwn, SignalingCallsOwn } {
+        if !signaling_is_ready() { return SG_NOT_INITIALIZED }
+        if npid == 0 || out == 0 || !signaling_valid(npid) { return SG_INVALID_ARGUMENT }
+        let _ = signaling_ensure()
+        let sdk = SignalingOut.sg_get(signaling_world(WORLD_SDK))
+        let port = signaling_bound_port()
+        guest.Kernel.lock(SG_LOCK)
+        let ready = guest.r32(SG_READY) != 0
+        let id = if ready { signaling_context_new(npid, callback, arg, sdk) } else { 0 }
+        if id != 0 { guest.w32(out, id) }
+        guest.Kernel.unlock(SG_LOCK)
+        if !ready { return SG_NOT_INITIALIZED }
+        if id == 0 { return SG_NO_CONTEXT_LEFT }
+        if log_on(LOG_INFO) {
+            signaling_say("165 sceNpSignalingCreateContext", "ctxId=$id owner='${SignalingName.at(npid).text()}' callback=${signaling_wide(callback)} arg=${signaling_wide(arg)} sdk=${signaling_hex(sdk)} p2p_port=$port")
+        }
+        signaling_add_user()
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_net_signaling_delete_context")
+pub fn signaling_delete_context(id: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, SignalingOut, SignalingOwn } {
+        if !signaling_is_ready() { return SG_NOT_INITIALIZED }
+        signaling_say("243 sceNpSignalingDeleteContext", "ctxId=${signaling_signed(id)}")
+        let live: Vec<u32> = []
+        guest.Kernel.lock(SG_LOCK)
+        let c = guest.r64(SG_CONNECTIONS)
+        while c != 0 {
+            if guest.r32(c + C_CONTEXT) == id && guest.r32(c + C_STATUS) != 0 { live.push(guest.r32(c + C_ID)) }
+            c = guest.r64(c)
+        }
+        guest.Kernel.unlock(SG_LOCK)
+        for c in live { signaling_end(c, false) }
+        guest.Kernel.lock(SG_LOCK)
+        signaling_context_drop(id)
+        guest.Kernel.unlock(SG_LOCK)
+        // As the original: also when there was no such context.
+        signaling_end_user()
+        0
+    } }
+}
+
+/// Whether an NP ID has a good online ID: 3 to 16 letters and digits, `_` and `-` but not first, then a zero. The log
+/// says what is wrong.
+priv fn signaling_valid(npid: u64) -> bool needs { guest.Sys } {
+    let b = guest.bytes(npid, NPID_BYTES)
+    let n: u64 = 0
+    while n < 16 && b[n] != 0 { n += 1 }
+    let why = if b[16] != 0 { "term_nonzero" } else if n < 3 { "length_below_minimum" } else if !signaling_is_letter(b[0]) { "first_character_invalid" } else { "" }
+    if why == "" {
+        for i in 1..n { if !signaling_is_letter(b[i]) && b[i] != 0x5f && b[i] != 0x2d { why = "character_invalid" } }
+    }
+    if why == "" { return true }
+    if log_on(LOG_INFO) {
+        let hex = "handle_hex=${signaling_bytes(b[0..16], "")} term=0x${std.text.fmt_hex_u64(b[16].to_u64(), 2)} dummy_hex=${signaling_bytes(b[17..20], "")}"
+        let rest = "opt_hex=${signaling_bytes(b[20..28], "")} reserved_hex=${signaling_bytes(b[28..36], "")} raw_hex=${signaling_bytes(b[0..36], "")}"
+        log(LOG_INFO, "Lib.NpSignaling", "np_signaling_state.cpp:135 NormalizeNpId", "rejected: reason=$why handle_ascii='${signaling_plain(b[0..16])}' $hex $rest")
+    }
+    false
+}
+priv fn signaling_is_letter(c: u8) -> bool { (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) }
+priv fn signaling_bytes(b: [u8], between: str) -> str {
+    let s = ""
+    for i in 0..b.len() {
+        if i != 0 { s.push(between) }
+        s.push(std.text.fmt_hex_u64(b[i].to_u64(), 2))
+    }
+    s
+}
+/// Text with a dot for what cannot be shown.
+priv fn signaling_plain(b: [u8]) -> str {
+    let all: Vec<u8> = []
+    for c in b { all.push(if c >= 0x20 && c < 0x7f { c } else { 0x2e }) }
+    std.text.from_utf8_lossy(all)
+}
+
+// --- Connections -----------------------------------------------------------------------------------------------------
+
+/// `(context, npid, out)`, by the frame of the game's call.
+@target(os: "windows")
+@c_fn("bb_net_signaling_activate")
+pub fn signaling_activate_call(frame: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, SignalingOut, SignalingOwn, SignalingCallsOwn } {
+        let context = guest.r32(frame - 8)
+        let npid = guest.r64(frame - 16)
+        let out = guest.r64(frame - 24)
+        let ms = signaling_ms()
+        let who = "t=$ms ctxId=${signaling_signed(context)}"
+        signaling_say("278 sceNpSignalingActivateConnection", "$who peerNpId=${signaling_wide(npid)} outConnId=${signaling_wide(out)}")
+        if !signaling_is_ready() {
+            signaling_say("286 sceNpSignalingActivateConnection", "result: $who peer='<unresolved>' rc=${signaling_error(SG_NOT_INITIALIZED)}")
+            return SG_NOT_INITIALIZED
+        }
+        if npid == 0 || out == 0 {
+            signaling_say("294 sceNpSignalingActivateConnection", "result: $who peer='<unresolved>' rc=${signaling_error(SG_INVALID_ARGUMENT)}")
+            return SG_INVALID_ARGUMENT
+        }
+        if !signaling_valid(npid) {
+            if log_on(LOG_INFO) { signaling_dump_call(ms, npid, out, guest.r64(frame + 8), frame) }
+            signaling_say("306 sceNpSignalingActivateConnection", "result: $who peer='<invalid>' rc=${signaling_error(SG_INVALID_ARGUMENT)}")
+            return SG_INVALID_ARGUMENT
+        }
+        let peer = SignalingName.at(npid).text()
+        let r = signaling_activate(context, npid, out)
+        if r == 0 { signaling_say("316 sceNpSignalingActivateConnection", "result: $who peer='$peer' rc=0x0 connId=${signaling_signed(guest.r32(out))}") }
+        else { signaling_say("319 sceNpSignalingActivateConnection", "result: $who peer='$peer' rc=${signaling_error(r)}") }
+        r
+    } }
+}
+
+/// The game has called with an NP ID that is none: what is around it, on the stack and at the caller.
+priv fn signaling_dump_call(ms: u64, npid: u64, out: u64, caller: u64, frame: u64) needs { guest.Sys, SignalingSys, SignalingCallsOwn } {
+    signaling_help(LOG_INFO, "133 LogInvalidActivationContext", "Invalid activation context: t=$ms caller=${signaling_wide(caller)} frame=${signaling_wide(frame)} peerNpId=${signaling_wide(npid)} outConnId=${signaling_wide(out)} peer_to_out_delta=${signaling_signed_wide(out.wrapping_sub(npid))}")
+    signaling_dump("peer", npid, NPID_BYTES, 0x100, 0x200)
+    signaling_dump("stack", frame, 16, 0x100, 0x100)
+    signaling_dump("caller_code", caller, 1, 0x40, 0x40)
+}
+/// Not beyond the page of `at`: the next one may not be there.
+priv fn signaling_dump(what: str, at: u64, n: u64, before: u64, after: u64) needs { guest.Sys, SignalingSys, SignalingCallsOwn } {
+    if at == 0 { signaling_help(LOG_INFO, "92 LogMemoryWindow", "Invalid activation dump $what: unavailable (null focus)"); return }
+    let page = at & 0xffff_ffff_ffff_f000
+    let start = std.num.max(page, at - std.num.min(before, at))
+    let end = std.num.min(page.wrapping_add(0x1000), at.wrapping_add(n + after))
+    let bytes = if end > start { end - start } else { 0 }
+    if bytes == 0 || SignalingCallsOwn.sgc_mapped(signaling_world(WORLD_MAPPED), start, bytes) == 0 {
+        signaling_help(LOG_INFO, "108 LogMemoryWindow", "Invalid activation dump $what: unavailable start=${signaling_wide(start)} size=${signaling_wide(bytes)} focus=${signaling_wide(at)}")
+        return
+    }
+    signaling_help(LOG_INFO, "115 LogMemoryWindow", "Invalid activation dump $what: start=${signaling_wide(start)} size=${signaling_wide(bytes)} focus=${signaling_wide(at)} focus_offset=${signaling_wide(at - start)} focus_size=${signaling_wide(n)}")
+    let from: u64 = 0
+    while from < bytes {
+        let row = guest.bytes(start + from, std.num.min(32, bytes - from))
+        signaling_help(LOG_INFO, "121 LogMemoryWindow", "Invalid activation dump $what ${signaling_wide(start + from)} +0x${std.text.fmt_hex_u64(from, 3)}: ${signaling_bytes(row, " ")} |${signaling_plain(row)}|")
+        from += 32
+    }
+}
+
+@target(os: "windows")
+@c_fn("bb_net_signaling_deactivate")
+pub fn signaling_deactivate(context: u32, id: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, SignalingOut, SignalingOwn } {
+        let r = signaling_deactivate_check(context, id)
+        if r == 0 { signaling_end(id, true) }
+        r
+    } }
+}
+priv fn signaling_deactivate_check(context: u32, id: u32) -> u32 needs { guest.Sys } {
+    guest.Kernel.lock(SG_LOCK)
+    defer guest.Kernel.unlock(SG_LOCK)
+    if guest.r32(SG_READY) == 0 { return SG_NOT_INITIALIZED }
+    if signaling_find(SG_CONTEXTS, context) == 0 { return SG_CONTEXT_NOT_FOUND }
+    let c = signaling_find(SG_CONNECTIONS, id)
+    if c == 0 || guest.r32(c + C_CONTEXT) != context { return SG_CONNECTION_NOT_FOUND }
+    if log_on(LOG_INFO) { signaling_say("396 sceNpSignalingDeactivateConnection", "t=${signaling_ms()} ctxId=$context connId=$id peer='${SignalingName.at(c + C_NPID).text()}' status=${guest.r32(c + C_STATUS)}") }
+    0
+}
+
+/// `address` and `port` may be 0, and are only written when the connection is up.
+@target(os: "windows")
+@c_fn("bb_net_signaling_connection_status")
+pub fn signaling_connection_status(context: u32, id: u32, status: u64, address: u64, port: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        guest.Kernel.lock(SG_LOCK)
+        defer guest.Kernel.unlock(SG_LOCK)
+        if guest.r32(SG_READY) == 0 { return SG_NOT_INITIALIZED }
+        if status == 0 { return SG_INVALID_ARGUMENT }
+        if signaling_find(SG_CONTEXTS, context) == 0 { return SG_CONTEXT_NOT_FOUND }
+        let c = signaling_find(SG_CONNECTIONS, id)
+        if c == 0 || guest.r32(c + C_CONTEXT) != context { guest.w32(status, 0); return 0 }
+        let is = guest.r32(c + C_STATUS)
+        guest.w32(status, is)
+        let t = signaling_find(SG_TRANSPORTS, guest.r32(c + C_TRANSPORT))
+        if is == 2 && t != 0 {
+            if address != 0 { guest.w32(address, guest.r32(t + T_ADDRESS)) }
+            if port != 0 { guest.w16(port, guest.r16(t + T_PORT)) }
+        }
+        if log_on(LOG_INFO) { signaling_say("471 sceNpSignalingGetConnectionStatus", "t=${signaling_ms()} ctxId=$context connId=$id peer='${SignalingName.at(c + C_NPID).text()}' status=$is") }
+        0
+    } }
+}
+
+// --- The thread that calls the game back -----------------------------------------------------------------------------
+
+/// A guest thread, "SceNpSignalingMain": one event after the other, in the order they came.
+@target(os: "windows")
+@c_fn("bb_net_signaling_dispatch")
+pub fn signaling_dispatch() {
+    provide { std.Unsafe } { provide { guest.Os } {
+        while signaling_dispatch_wait() is .Some(e) {
+            if e == 0 { continue }
+            let context = guest.r32(e + E_CONTEXT)
+            let connection = guest.r32(e + E_CONNECTION)
+            let event = guest.r32(e + E_EVENT)
+            let error = guest.r32(e + E_ERROR)
+            let callback = guest.r64(e + E_CALLBACK)
+            let arg = guest.r64(e + E_ARG)
+            guest.Kernel.free(e)
+            if log_on(LOG_INFO) {
+                let what = "ctxId=$context connId=$connection event=$event(${signaling_event_name(event)})"
+                signaling_help(LOG_INFO, "321 DispatchThreadMain", "t=${signaling_ms()} $what delay=0ms")
+                signaling_help(LOG_DEBUG, "327 DispatchThreadMain", "INVOKE signaling_cb=${signaling_wide(callback)} $what errorCode=$error arg=${signaling_wide(arg)}")
+            }
+            let _ = guest.enter(callback, [context.to_u64(), connection.to_u64(), event.to_u64(), error.to_u64(), arg])
+        }
+    } }
+}
+/// The next event, 0 when none came for a second, nothing when the thread shall end.
+priv fn signaling_dispatch_wait() -> Option<u64> needs { guest.Sys } {
+    guest.Kernel.lock(SG_EVENT_LOCK)
+    defer guest.Kernel.unlock(SG_EVENT_LOCK)
+    if guest.r32(SG_EVENT_STOP) == 0 && guest.r64(SG_EVENTS) == 0 { let _ = guest.Kernel.sleep_on(SG_EVENT_CAME, SG_EVENT_LOCK, 1000, 0) }
+    if guest.r32(SG_EVENT_STOP) != 0 { return .None }
+    let e = guest.r64(SG_EVENTS)
+    if e != 0 { guest.w64(SG_EVENTS, guest.r64(e)) }
+    .Some(e)
+}
+/// What has not been told yet is dropped, and nothing more is queued.
+priv fn signaling_dispatch_stop() needs { SignalingSys, SignalingCallsOwn } {
+    guest.Kernel.lock(SG_EVENT_LOCK)
+    guest.w32(SG_EVENT_STOP, 1)
+    signaling_clear(SG_EVENTS)
+    let thread = guest.r64(SG_EVENT_THREAD)
+    guest.w64(SG_EVENT_THREAD, 0)
+    guest.Kernel.unlock(SG_EVENT_LOCK)
+    guest.Kernel.wake_all(SG_EVENT_CAME)
+    if thread != 0 { SignalingCallsOwn.sgc_join(signaling_world(WORLD_JOIN), thread) }
+}
+priv fn signaling_event_name(event: u32) -> str {
+    match event {
+        SIGNALING_DEAD => "DEAD",
+        SIGNALING_ESTABLISHED => "ESTABLISHED",
+        SIGNALING_PEER_ACTIVATED => "PEER_ACTIVATED",
+        SIGNALING_PEER_DEACTIVATED => "PEER_DEACTIVATED",
+        SIGNALING_MUTUAL_ACTIVATED => "MUTUAL_ACTIVATED",
+        _ => "UNKNOWN",
+    }
+}

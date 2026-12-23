@@ -344,6 +344,179 @@ priv fn sig_alive(mut t: Test) needs { Os, std.Unsafe } {
     t.same("with threads: C++ was told", if theirs.contains("queued 1 1 1 0\n") { 1 } else { 0 }, 1)
 }
 
+/// The game's function of this name, by `net.imports()` as in the loader.
+priv fn sig_game(name: str, args: [u64]) -> u64 needs { Os, std.Unsafe } {
+    let a: [u64; 5] = [0u64; 5]
+    for i in 0..args.len() { a[i] = args[i] }
+    for p in net.imports() { if p.name == "sceNpSignaling$name" { return Ref.call(p.at, a[0], a[1], a[2], a[3], a[4]) & 0xffff_ffff } }
+    guest.halt("no sceNpSignaling$name")
+    0
+}
+priv fn sig_either(t: Test, blood: bool, ours: str, theirs: str, args: [u64]) -> u64 needs { Os, std.Unsafe } {
+    if blood { sig_game(ours, args) } else { sig_door(t, theirs, args) & 0xffff_ffff }
+}
+
+/// Memory for the game's side of the calls, the same for both: a stack, code, NP IDs, results.
+struct SigGame { stack: u64, code: u64, ids: u64, out: u64 }
+
+/// An NP ID, good or not.
+priv fn sig_any_npid(g: SigGame, mut r: Random) -> u64 needs { Os, std.Unsafe } {
+    let at = g.ids + 0x40 * (1 + r.below(120).to_u64())
+    let _ = guest.Kernel.fill(at, 0, 0x40)
+    let names = ["ann", "bob_the-builder9", "carl", "dora", "hunter_1", "moon-side", "eve", "ann"]
+    guest.put_bytes(at, std.bytes.of_str(names[r.below(8).to_u64()]))
+    match r.below(16) {
+        0 => guest.w8(at + 16, 1 + r.below(255).to_u8()),
+        // Not after a name's end: the original sends such bytes to the peer, Blood zeros.
+        1 => guest.w8(at + (if r.below(3) == 0 { 16 + r.below(4) } else { r.below(3) }).to_u64(), (r.next() & 255).to_u8()),
+        2 => { let _ = guest.Kernel.fill(at + 2, 0, 14) },
+        3 => guest.w8(at + r.below(3).to_u64(), 0x5f),
+        4 => guest.w8(at + 20 + r.below(16).to_u64(), (r.next() & 255).to_u8()),
+        5 => return if r.below(2) == 0 { 0 } else { at },
+        _ => {},
+    }
+    at
+}
+
+/// The game's calls in any order, with peers that answer. With `threads` the dispatcher runs; without, what it would
+/// tell is part of the state.
+priv fn sig_calls(t: Test, g: SigGame, blood: bool, seed: u64, n: u64, threads: bool) -> Vec<str> needs { Os, std.Unsafe } {
+    let r = Random.new(seed)
+    let now: u64 = 70_000_000
+    let lines: Vec<str> = []
+    sig_reset(t)
+    let _ = sig_door(t, "ref_sig_unused", [])
+    let _ = sig_door(t, "ref_sig_given", [4, if threads { 1 } else { 0 }])
+    let _ = sig_door(t, "ref_sig_clock", [now])
+    net.signaling_ready(false)
+    guest.w64(net.SG_CLOCK, now)
+    guest.w32(net.SG_USERS, 1000)
+    guest.w64(net.SG_STEPPER, 1)
+    // The same memory for both: addresses are in the log.
+    let _ = guest.Kernel.fill(g.ids, 0, 0x3000)
+    for i in 0u64..0x400 { guest.w64(g.stack + i * 8, i * 0x0123_4567_89ab); guest.w64(g.code + i * 8, i * 0x4142_0143) }
+    let callback = sig_door(t, "ref_sig_callback", [])
+    let ids: u64 = 1
+    for step in 0..n {
+        // A dispatcher's lines have the time.
+        if !threads {
+            now += (if r.below(9) == 0 { r.below(6_500_000) } else { r.below(30_000) }).to_u64()
+            let _ = sig_door(t, "ref_sig_clock", [now])
+            guest.w64(net.SG_CLOCK, now)
+        }
+        let what = if step == 0 { 0u32 } else if threads && step + 1 == n { 1 } else { r.below(40) }
+        let context = r.below(5).to_u64()
+        let id = ids - std.num.min(ids - 1, r.below(4).to_u64())
+        let _ = guest.Kernel.fill(g.out, 0x77, 0x40)
+        let done: u64 = 0
+        let l = log_catch()
+        match what {
+            0 | 2 => {
+                let odd = !threads && step != 0
+                let _ = sig_door(t, "ref_sig_given", [0, if odd && r.below(5) == 0 { 0x8041_0130 } else { 7 }])
+                let _ = sig_door(t, "ref_sig_given", [1, if odd && r.below(5) == 0 { 0x8041_0116 } else { r.below(3).to_u64() }])
+                let some = r.below(3) == 0
+                done = sig_either(t, blood, "Initialize", "ref_sig_initialize", [if some { 0 } else { 0x2_0000 }, if some { 0 } else { 256 + r.below(500).to_u64() }, if r.below(4) == 0 { 0xffff_ffff } else { 0x3f }, if some { 0 } else { 0x1_0000 }])
+            },
+            1 | 3 => {
+                // With the dispatcher: all it had to tell first.
+                if threads && step + 1 != n { done = 1 } else if threads || r.below(3) == 0 {
+                    if threads { sig_wait_told(t) }
+                    done = sig_either(t, blood, "Terminate", "ref_sig_terminate", [])
+                    // Instead of a random first id.
+                    let _ = sig_door(t, "ref_sig_given", [5, 1])
+                    guest.w32(net.SG_CONNECTION_NEXT, 1)
+                }
+            },
+            4 | 5 | 6 | 7 => {
+                let _ = sig_door(t, "ref_sig_given", [2, match r.below(4) { 0 => 0x100_0000, 1 => 0xffff_ffff, _ => 0x250_0001 }])
+                let npid = sig_any_npid(g, mut r)
+                done = sig_either(t, blood, "CreateContext", "ref_sig_create", [npid, if r.below(6) == 0 { 0 } else { callback }, step, if r.below(12) == 0 { 0 } else { g.out }])
+            },
+            8 => { if r.below(2) == 0 { done = sig_either(t, blood, "DeleteContext", "ref_sig_delete", [if r.below(5) == 0 { 0xffff_fffe } else { context }]) } },
+            9 | 10 | 11 | 12 | 13 | 14 | 15 => {
+                let _ = sig_door(t, "ref_sig_given", [3, r.below(3).to_u64()])
+                let frame = g.stack + 0x40 + r.below(0x1f0).to_u64() * 8
+                guest.w64(frame - 8, if r.below(20) == 0 { 0xffff_ffff } else { context })
+                guest.w64(frame - 16, sig_any_npid(g, mut r))
+                guest.w64(frame - 24, if r.below(20) == 0 { 0 } else { g.out })
+                guest.w64(frame + 8, if r.below(9) == 0 { 0 } else { g.code + r.below(0x1000).to_u64() })
+                done = sig_either(t, blood, "ActivateConnection", "ref_sig_activate_call", [frame])
+                if done == 0 { ids = std.num.max(ids, guest.r32(g.out).to_u64()) }
+            },
+            16 | 17 => done = sig_either(t, blood, "DeactivateConnection", "ref_sig_deactivate", [context, id]),
+            18 | 19 | 20 | 21 | 22 => {
+                done = sig_either(t, blood, "GetConnectionStatus", "ref_sig_status", [context, id, if r.below(20) == 0 { 0 } else { g.out }, if r.below(5) == 0 { 0 } else { g.out + 8 }, if r.below(5) == 0 { 0 } else { g.out + 16 }])
+            },
+            23 | 24 => { let (a, p) = sig_address(mut r); let _ = sig_door(t, "ref_sig_know", [guest.cstr(SIG_PEERS[r.below(7).to_u64()]), a.to_u64(), p.to_u64()]) },
+            25 | 26 | 27 | 28 | 29 | 30 | 31 | 32 | 33 => {
+                for _ in 0..1 + r.below(4) {
+                    let b = sig_packet(mut r, now)
+                    let (a, p) = sig_address(mut r)
+                    let at = guest.Kernel.calloc(1, b.len() + 1)
+                    guest.put_bytes(at, b)
+                    let _ = sig_door(t, "ref_sig_arrive", [r.below(2).to_u64(), at, b.len(), a.to_u64(), p.to_u64()])
+                    guest.Kernel.free(at)
+                }
+                sig_run(t, blood, 0)
+            },
+            34 | 35 | 36 => sig_run(t, blood, 5),
+            _ => sig_run(t, blood, 1),
+        }
+        // For what the dispatcher writes.
+        if threads { guest.Kernel.sleep(5) }
+        let logged = log_caught(l)
+        let out = hex(guest.bytes(g.out, 0x20))
+        let state = if threads { "" } else if blood { sig_state() } else { sig_text(t, "ref_sig_state") }
+        lines.push("call $step at $now: $what gives ${hex_of(done)} $out\n$logged${if threads { "" } else { sig_text(t, "ref_sig_trace") }}$state")
+    }
+    if threads { lines.push(sig_text(t, "ref_sig_trace")) }
+    let _ = sig_door(t, "ref_sig_used", [])
+    guest.w32(net.SG_USERS, 0)
+    guest.w64(net.SG_STEPPER, 0)
+    lines
+}
+/// Until the dispatcher has told nothing more for 0.3 s.
+priv fn sig_wait_told(t: Test) needs { Os, std.Unsafe } {
+    let told: u64 = 0
+    let quiet: u32 = 0
+    while quiet < 6 {
+        guest.Kernel.sleep(50)
+        let n = sig_door(t, "ref_sig_told", []) & 0xffff_ffff
+        quiet = if n == told { quiet + 1 } else { 0 }
+        told = n
+    }
+}
+/// Only the lines with one of these words, in their order.
+priv fn sig_only(all: [str], words: [str]) -> str {
+    let s = ""
+    for l in all { for line in l.split("\n") { for w in words { if line.contains(w) { s.push(line); s.push("\n"); break } } } }
+    s
+}
+priv fn sig_differ(mut t: Test, what: str, ours: [str], theirs: [str]) needs { Os, std.Unsafe } {
+    for i in 0..ours.len() {
+        if ours[i] != theirs[i] {
+            if t.bad == 0 { guest.say("--- before\n${if i > 0 { ours[i - 1].clone() } else { "" }}--- Blood\n${ours[i]}--- C++\n${theirs[i]}") }
+            t.same("$what, step $i", 0, 1)
+            break
+        }
+        t.checks += 1
+    }
+}
+
+/// The game's 7 functions; then the thread that calls the game back.
+priv fn sig_library(mut t: Test) needs { Os, std.Unsafe } {
+    let page = (guest.Kernel.calloc(1, 0x1_0000) + 0xfff) & 0xffff_ffff_ffff_f000
+    let g = SigGame { stack: page, code: page + 0x3000, ids: page + 0x6000, out: page + 0x9000 }
+    for seed in 1u64..121 { sig_differ(mut t, "calls $seed", sig_calls(t, g, true, seed * 104_729, 200, false), sig_calls(t, g, false, seed * 104_729, 200, false)) }
+    for seed in 1u64..7 {
+        let theirs = sig_calls(t, g, false, seed * 7907, 150, true)
+        let ours = sig_calls(t, g, true, seed * 7907, 150, true)
+        t.same_text("thread $seed: what the game is told", sig_only(ours, ["event ", "thread ", "join "]), sig_only(theirs, ["event ", "thread ", "join "]))
+        t.same_text("thread $seed: its log", sig_only(ours, ["DispatchThreadMain"]), sig_only(theirs, ["DispatchThreadMain"]))
+    }
+}
+
 pub fn signaling(mut t: Test) needs { Os, std.Unsafe } {
     let level = guest.r32(net.V_COMMON)
     guest.w32(net.V_COMMON, net.LOG_DEBUG + 1)
@@ -354,17 +527,11 @@ pub fn signaling(mut t: Test) needs { Os, std.Unsafe } {
     for seed in 1u64..121 {
         let ours = sig_day(t, true, seed * 7919, 250)
         let theirs = sig_day(t, false, seed * 7919, 250)
-        for i in 0..ours.len() {
-            if ours[i] != theirs[i] {
-                if t.bad == 0 { guest.say("--- before\n${if i > 0 { ours[i - 1].clone() } else { "" }}--- Blood\n${ours[i]}--- C++\n${theirs[i]}") }
-                t.same("day $seed, step $i", 0, 1)
-                break
-            }
-            t.checks += 1
-        }
+        sig_differ(mut t, "day $seed", ours, theirs)
     }
     for loss in [0u32, 10, 20, 30, 40, 50, 60, 30, 40, 50] { sig_meet(mut t, loss, true); sig_meet(mut t, loss, false) }
     sig_alive(mut t)
+    sig_library(mut t)
     sig_reset(t)
     guest.w32(net.V_COMMON, level)
 }

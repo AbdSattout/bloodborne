@@ -6,13 +6,16 @@
 #include <algorithm>
 #include "common/logging/log.h"
 #include "common/singleton.h"
+#include "core/libraries/kernel/process.h"
 #include "core/libraries/net/net.h"
 #include "core/libraries/net/net_p2p.h"
 #include "core/libraries/net/net_util.h"
+#include "core/libraries/np/np_common.h"
 #include "core/libraries/np/np_error.h"
 #include "core/libraries/np/np_handler/np_handler.h"
 #include "core/libraries/np/np_matching2/np_matching2_internal.h"
 #include "core/libraries/np/np_matching2/np_matching2_signaling.h"
+#include "core/memory.h"
 
 namespace BbSignalingWorld {
 using namespace Libraries;
@@ -202,7 +205,37 @@ inline u64 Members(u64 ctx_id, OrbisNpMatching2RoomId room_id, u64* rows, u64 mo
 
 inline NetUtil::NetUtilInternal& Pc() { return *Common::Singleton<NetUtil::NetUtilInternal>::Instance(); }
 
-// WORLD_... in net/signaling.blood.
+inline u32 Sdk() {
+    s32 version = 0;
+    return Kernel::sceKernelGetCompiledSdkVersion(&version) < 0 ? 0 : u32(version);
+}
+inline bool Mapped(u64 at, u64 n) { return Core::Memory::Instance()->IsValidMapping(at, n); }
+
+// A guest thread, which may call the game, for a function of Blood's.
+inline PS4_SYSV_ABI void* ThreadMain(void* entry) {
+    reinterpret_cast<void (*)()>(entry)();
+    return nullptr;
+}
+inline u64 Thread(void (*entry)(), s32 priority, u64 stack, u64 affinity) {
+    Kernel::PthreadT thread{};
+    NpCommon::sceNpCreateThread(&thread, ThreadMain, reinterpret_cast<void*>(entry), priority, stack, affinity, "SceNpSignalingMain");
+    return reinterpret_cast<u64>(thread);
+}
+inline void Join(u64 thread) { NpCommon::sceNpJoinThread(reinterpret_cast<Kernel::PthreadT>(thread), nullptr); }
+
+// Makes a P2P socket and with it our UDP port, and asks it something of which only the result counts.
+inline u64 Echo() {
+    const auto s = Net::sceNetSocket("SceNpSignalingIoctl", Net::ORBIS_NET_AF_INET, Net::ORBIS_NET_SOCK_DGRAM_P2P, 0);
+    if (s < 0) {
+        return u32(s) | 1ull << 32;
+    }
+    u8 data[36]{};
+    const u32 result = Net::sceNetIoctl(s, 0xc02450ca, data);
+    Net::sceNetSocketClose(s);
+    return result;
+}
+
+// WORLD_... in net/signaling.blood and signaling_calls.blood.
 struct SignalingWorld {
     u32 (*contexts)(char*) = Contexts;
     u64 (*peers)(u64*, u64) = Peers;
@@ -214,5 +247,10 @@ struct SignalingWorld {
     u32 (*external)() = [] { return Pc().GetExternalIp(); };
     void (*set_external)(u32) = [](u32 address) { Pc().SetExternalIp(address); };
     void (*relay)(u32) = Net::UseP2PRelayFor;
+    u32 (*sdk)() = Sdk;
+    bool (*mapped)(u64, u64) = Mapped;
+    u64 (*thread)(void (*)(), s32, u64, u64) = Thread;
+    void (*join)(u64) = Join;
+    u64 (*echo)() = Echo;
 };
 } // namespace BbSignalingWorld
