@@ -1,0 +1,503 @@
+/// The settings: `bbport.ini` (BB_CONFIG gives another path), what the environment overrides, and which upscaler and
+/// frame generation the PC can do. From shim/bbport_settings.cpp.
+///
+/// The values are at one place that C++ and Blood both read at any time (`SETTINGS`, a BbSettings::Values).
+namespace gpu
+
+const SETTINGS_VARS: u64 = V_CACHE_STORAGE + 0x8000
+pub const SETTINGS: u64 = SETTINGS_VARS
+/// The last text of each kind of problem.
+const SETTINGS_TEXTS: u64 = SETTINGS_VARS + 0x400
+/// Names as C strings: presets, upscalers, frame generation; and the name BB_RENDER_RES in UTF-16.
+const SETTINGS_NAMES: u64 = SETTINGS_VARS + 0x500
+const SETTINGS_RENDER_RES: u64 = SETTINGS_VARS + 0x600
+
+pub const UPSCALER_OFF: i32 = 0
+pub const UPSCALER_FSR3: i32 = 1
+pub const UPSCALER_FSR4: i32 = 2
+pub const UPSCALER_FSR411: i32 = 3
+pub const UPSCALER_TAA: i32 = 4
+pub const UPSCALER_DLSS: i32 = 5
+pub const UPSCALER_FSR412: i32 = 6
+pub const UPSCALERS: [str; 7] = ["off", "fsr3", "fsr4", "fsr411", "taa", "dlss", "fsr412"]
+pub const FRAME_GEN_OFF: i32 = 0
+pub const FRAME_GEN_FSR3: i32 = 1
+pub const FRAME_GEN_DLSS: i32 = 2
+pub const FRAME_GEN_FSR401: i32 = 3
+pub const FRAME_GEN_FSR402: i32 = 4
+pub const FRAME_GENS: [str; 5] = ["off", "fsr3", "dlss", "fsr401", "fsr402"]
+pub const PRESETS: [str; 5] = ["Native AA", "Quality", "Balanced", "Performance", "Ultra Performance"]
+const PRESET_SCALES: [f32; 5] = [1.0, 1.5, 1.7, 2.0, 3.0]
+const SETTINGS_FPS_MODES: [str; 4] = ["30", "60", "90", "uncap"]
+const SETTINGS_PROMPTS: [str; 5] = ["auto", "playstation", "keyboard", "xbox", "switch"]
+const OUTPUT_WIDTHS: [i32; 10] = [1280, 1920, 2560, 3840, 2560, 3440, 3840, 5120, 3840, 5120]
+const OUTPUT_HEIGHTS: [i32; 10] = [720, 1080, 1440, 2160, 1080, 1440, 1600, 2160, 1080, 1440]
+/// The game's effects that patches.py switches at start, and whether they are on when the file says nothing.
+pub const EFFECTS: [str; 25] = ["effect_chromatic_aberration", "effect_dof", "effect_motion_blur", "effect_ssao", "effect_game_aa",
+    "effect_dynamic_shadows", "effect_ssr", "skip_intro", "debug_camera", "debug_menu", "cheat_no_death", "cheat_stealth",
+    "cheat_silent", "cheat_rally_no_decay", "cheat_enemy_control", "tweak_no_rally", "tweak_camera_distance",
+    "tweak_no_camera_rotation", "tweak_easy_run", "tweak_ragdoll", "tweak_circle_confirm", "quit_to_desktop", "pc_menu", "rebirth", "steady_cloth"]
+pub const EFFECTS_ON: [bool; 25] = [true, true, true, true, true, true, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, false, false, true, true, true, true]
+/// The counter's readouts, in the menu's order.
+const READOUTS: [str; 9] = ["show_fps", "show_frame_times", "show_latency", "show_vram", "show_gpu", "show_cpu", "show_ram", "show_fps_graph", "counter_colors"]
+const READOUTS_AT: [u64; 9] = [SETTINGS_SHOW_FPS, SETTINGS_SHOW_FRAME_TIMES, SETTINGS_SHOW_LATENCY, SETTINGS_SHOW_VRAM, SETTINGS_SHOW_GPU,
+    SETTINGS_SHOW_CPU, SETTINGS_SHOW_RAM, SETTINGS_SHOW_FPS_GRAPH, SETTINGS_COUNTER_COLORS]
+
+@target(os: "windows")
+pub shareable extern service SettingsWin {
+    fn integer(@ptr text: [u8]) -> i32 = "atoi";
+    fn env_size(name: u64, to: u64, n: u32) -> u32 = "GetEnvironmentVariableW";
+}
+pub bundle SettingsSys = { FilesSys, SettingsWin }
+
+// A value, by its place in the structure.
+@inline pub fn set_i(at: u64) -> i32 needs { std.Unsafe } { guest.ri32(SETTINGS + at) }
+@inline pub fn set_b(at: u64) -> bool needs { std.Unsafe } { guest.r8(SETTINGS + at) != 0 }
+@inline pub fn set_f(at: u64) -> f32 needs { std.Unsafe } { guest.rf32(SETTINGS + at) }
+@inline pub fn put_i(at: u64, v: i32) needs { std.Unsafe } { guest.wi32(SETTINGS + at, v) }
+@inline pub fn put_b(at: u64, v: bool) needs { std.Unsafe } { guest.w8(SETTINGS + at, if v { 1 } else { 0 }) }
+@inline pub fn put_f(at: u64, v: f32) needs { std.Unsafe } { guest.wf32(SETTINGS + at, v) }
+@inline pub fn put_text(at: u64, v: u64) needs { std.Unsafe } { guest.w64(SETTINGS + at, v) }
+
+pub fn set_clamp(v: i32, lo: i32, hi: i32) -> i32 { if v < lo { lo } else if v > hi { hi } else { v } }
+/// What is no number stays that.
+priv fn set_clamp_f(v: f32, lo: f32, hi: f32) -> f32 { if v < lo { lo } else if hi < v { hi } else { v } }
+priv fn set_digit(at: u64) -> str needs { std.Unsafe } { if set_b(at) { "1" } else { "0" } }
+
+pub fn is_fsr4(upscaler: i32) -> bool { upscaler == UPSCALER_FSR4 || upscaler == UPSCALER_FSR411 || upscaler == UPSCALER_FSR412 }
+pub fn is_ml_frame_gen(p: i32) -> bool { p == FRAME_GEN_FSR401 || p == FRAME_GEN_FSR402 }
+
+/// Makes the values as C++ has them at first. Once, before anything reads them.
+pub fn settings_open() needs { guest.Sys } {
+    settings_defaults(SETTINGS)
+    let at = SETTINGS_NAMES
+    for n in PRESETS { guest.w64(at, guest.cstr(n)); at += 8 }
+    for n in UPSCALERS { guest.w64(at, guest.cstr(n)); at += 8 }
+    for n in FRAME_GENS { guest.w64(at, guest.cstr(n)); at += 8 }
+    let _ = files_put(SETTINGS_RENDER_RES, std.utf16.utf8_to_utf16("BB_RENDER_RES"))
+}
+pub fn settings_defaults(at: u64) needs { std.Unsafe } {
+    for i in 0..SETTINGS_BYTES / 8 { guest.w64(at + i * 8, 0) }
+    for b in [SETTINGS_SHARPEN, SETTINGS_JITTER, SETTINGS_OBJECT_MOTION, SETTINGS_COUNTER_COLORS, SETTINGS_FSR4_AUTO_EXPOSURE, SETTINGS_STARTUP_OBJECT_MOTION] {
+        guest.w8(at + b, 1)
+    }
+    for i in [SETTINGS_FSR4_FALLBACK_SOURCE, SETTINGS_FRAME_CAP, SETTINGS_FG401_FALLBACK, SETTINGS_FG401_FALLBACK_SOURCE, SETTINGS_STARTUP_FRAME_CAP] {
+        guest.wi32(at + i, -1)
+    }
+    for i in [SETTINGS_UPSCALER, SETTINGS_OUTPUT_RES, SETTINGS_DLSSG_MAX_MULTIPLIER, SETTINGS_STARTUP_UPSCALER, SETTINGS_STARTUP_OUTPUT_RES] { guest.wi32(at + i, 1) }
+    for i in [SETTINGS_HUD_POSITION, SETTINGS_STARTUP_HUD_POSITION] { guest.wi32(at + i, 100) }
+    for i in [SETTINGS_FOV, SETTINGS_STARTUP_FOV] { guest.wi32(at + i, 43) }
+    for i in [SETTINGS_FPS_MODE, SETTINGS_STARTUP_FPS_MODE] { guest.wi32(at + i, 3) }
+    for i in 0u64..4 { guest.wi32(at + SETTINGS_FSR41_STATUS + i * 4, 5) }
+    guest.wi32(at + SETTINGS_FSR41_VERSION, UPSCALER_FSR412)
+    guest.wi32(at + SETTINGS_ACTIVE_RENDER_WIDTH, 1920)
+    guest.wi32(at + SETTINGS_ACTIVE_RENDER_HEIGHT, 1080)
+    guest.wi32(at + SETTINGS_FRAME_GEN_MULTIPLIER, 2)
+    guest.wf32(at + SETTINGS_SHARPNESS, 0.3)
+    guest.wf32(at + SETTINGS_REACTIVE_SCALE, 1.0)
+    guest.wf32(at + SETTINGS_REACTIVE_THRESHOLD, 0.2)
+    guest.wf32(at + SETTINGS_REACTIVE_MAX, 0.9)
+}
+
+// Reading.
+
+/// Where `value` is among `names`.
+priv fn settings_find(names: [str], value: str) -> Option<u64> {
+    for i in 0..names.len() { if value == names[i] { return .Some(i) } }
+    .None
+}
+priv fn settings_choose(at: u64, names: [str], value: str) needs { std.Unsafe } {
+    if settings_find(names, value) is .Some(i) { put_i(at, i.to_i32()) }
+}
+
+/// One line of the file. What is not known changes nothing.
+priv fn settings_set(key: str, value: str) needs { SettingsSys } {
+    if settings_find(READOUTS, key) is .Some(r) { put_b(READOUTS_AT[r], value != "0"); return }
+    let text = std.bytes.of_str("$value\0")
+    let i = SettingsWin.integer(text)
+    let f = FilesWin.float(text).to_f32()
+    match key {
+        "upscaler" => settings_choose(SETTINGS_UPSCALER, UPSCALERS, value),
+        "frame_gen" => settings_choose(SETTINGS_FRAME_GEN, FRAME_GENS, value),
+        "frame_gen_multiplier" => put_i(SETTINGS_FRAME_GEN_MULTIPLIER, set_clamp(i, 2, 4)),
+        "frame_gen_fit_display" => put_b(SETTINGS_FRAME_GEN_FIT_DISPLAY, i != 0),
+        "preset" => put_i(SETTINGS_PRESET, set_clamp(i, 0, 4)),
+        "sharpen" => put_b(SETTINGS_SHARPEN, i != 0),
+        "sharpness" => put_f(SETTINGS_SHARPNESS, set_clamp_f(f, 0.0, 2.0)),
+        "jitter" => put_b(SETTINGS_JITTER, i != 0),
+        "reactive" => put_b(SETTINGS_REACTIVE, i != 0),
+        "object_motion" => put_b(SETTINGS_OBJECT_MOTION, i != 0),
+        "fsr411_backend" => put_i(SETTINGS_FSR411_BACKEND, if value == "dx12" { 1 } else { 0 }),
+        "fsr41_version" => put_i(SETTINGS_FSR41_VERSION, if value == "fsr411" { UPSCALER_FSR411 } else { UPSCALER_FSR412 }),
+        "object_motion_cache" => put_b(SETTINGS_OBJECT_MOTION_CACHE, value == "1"),
+        "fsr_compatibility_options" => put_b(SETTINGS_FSR_COMPATIBILITY_OPTIONS, value == "1"),
+        "reactive_scale" => put_f(SETTINGS_REACTIVE_SCALE, set_clamp_f(f, 0.0, 16.0)),
+        "reactive_threshold" => put_f(SETTINGS_REACTIVE_THRESHOLD, set_clamp_f(f, 0.0, 1.0)),
+        "reactive_max" => put_f(SETTINGS_REACTIVE_MAX, set_clamp_f(f, 0.0, 1.0)),
+        "debug_view" => put_i(SETTINGS_DEBUG_VIEW, set_clamp(i, 0, 2)),
+        "mute_unfocused" => put_b(SETTINGS_MUTE_UNFOCUSED, i != 0),
+        "button_prompts" => { put_i(SETTINGS_BUTTON_PROMPTS, 0); settings_choose(SETTINGS_BUTTON_PROMPTS, SETTINGS_PROMPTS, value) }
+        "fsr4_auto_exposure" => put_b(SETTINGS_FSR4_AUTO_EXPOSURE, i != 0),
+        "fsr4_invert_jitter" => put_b(SETTINGS_FSR4_INVERT_JITTER, i != 0),
+        "model_lod" => put_i(SETTINGS_MODEL_LOD, set_clamp(i, -2, 2)),
+        "live_resolution" => put_i(SETTINGS_LIVE_RESOLUTION, if value == "auto" { -1 } else { set_clamp(i, 0, 1) }),
+        "hud_position" => put_i(SETTINGS_HUD_POSITION, set_clamp(i, 0, 100)),
+        "sharp_ui" => put_b(SETTINGS_SHARP_UI, i != 0),
+        "fov" => put_i(SETTINGS_FOV, set_clamp(i, 30, 90)),
+        "fps_mode" => settings_choose(SETTINGS_FPS_MODE, SETTINGS_FPS_MODES, value),
+        "frame_cap" => put_i(SETTINGS_FRAME_CAP, if value == "" { -1 } else if i < 0 { 0 } else { i }),
+        "output_res" => { for r in 0..OUTPUT_WIDTHS.len() { if value == "${OUTPUT_WIDTHS[r]}x${OUTPUT_HEIGHTS[r]}" { put_i(SETTINGS_OUTPUT_RES, r.to_i32()) } } }
+        _ => { if settings_find(EFFECTS, key) is .Some(e) { put_b(SETTINGS_EFFECTS + e, i != 0) } }
+    }
+}
+
+priv fn settings_path() -> Vec<u16> needs { guest.Sys } {
+    let path = files_env("BB_CONFIG") ?? []
+    if path.len() == 0 { std.utf16.utf8_to_utf16("bbport.ini") } else { path }
+}
+
+/// The file's bytes, or nothing when it cannot be opened.
+priv fn settings_file(path: [u16]) -> Option<Vec<u8>> needs { FilesSys } {
+    let file = FilesWin.create(files_z(path), 0x8000_0000, 3, 0, 3, 0x80, 0)
+    if file == std.u64.MAX { return .None }
+    let size: u64 = 0
+    if FilesWin.length(file, mut size) == 0 || size > 0x100_0000 { size = 0 }
+    let at = guest.Kernel.malloc(size + 1)
+    let bytes = guest.bytes(at, files_read(file, at, size) ?? 0)
+    guest.Kernel.free(at)
+    let _ = guest.Kernel.close(file)
+    .Some(bytes)
+}
+
+/// Lines as the C library gives them for 256 bytes: "\r\n" is one end, byte 26 ends the file, a zero the line.
+priv fn settings_lines(bytes: [u8]) needs { SettingsSys } {
+    let line: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() && bytes[i] != 26 {
+        let c = bytes[i]
+        i += 1
+        if c == 13 && i < bytes.len() && bytes[i] == 10 { c = 10; i += 1 }
+        line.push(c)
+        if c == 10 || line.len() == 255 { settings_line(line); line.clear() }
+    }
+    if line.len() != 0 { settings_line(line) }
+}
+priv fn settings_line(line: [u8]) needs { SettingsSys } {
+    let n: u64 = 0
+    while n < line.len() && line[n] != 0 { n += 1 }
+    while n != 0 && (line[n - 1] == ' ' || line[n - 1] == 9 || line[n - 1] == 10 || line[n - 1] == 13) { n -= 1 }
+    if n == 0 || line[0] == '#' { return }
+    for e in 0..n {
+        if line[e] == '=' {
+            settings_set(std.text.from_utf8_lossy(line[0..e]), std.text.from_utf8_lossy(line[e + 1..n]))
+            return
+        }
+    }
+}
+
+/// Reads the file, then what the environment says. Once at the start.
+pub fn settings_load() needs { SettingsSys } {
+    for i in [SETTINGS_FSR4_FALLBACK_SOURCE, SETTINGS_FG401_FALLBACK, SETTINGS_FG401_FALLBACK_SOURCE] { put_i(i, -1) }
+    for p in [SETTINGS_FSR4_PROBLEM, SETTINGS_FRAME_GEN_PROBLEM, SETTINGS_FG401_PROBLEM, SETTINGS_FG402_PROBLEM, SETTINGS_FSR4_METHOD_PROBLEM] { put_text(p, 0) }
+    for b in [SETTINGS_FRAME_GEN_HDR, SETTINGS_OBJECT_MOTION_CACHE, SETTINGS_FSR_COMPATIBILITY_OPTIONS] { put_b(b, false) }
+    put_i(SETTINGS_UPSCALER_REQUEST, 0)
+    put_i(SETTINGS_FSR411_BACKEND, 0)
+    put_i(SETTINGS_FSR41_VERSION, UPSCALER_FSR412)
+    for e in 0..EFFECTS_ON.len() { put_b(SETTINGS_EFFECTS + e, EFFECTS_ON[e]) }
+    // Before the file: what the launcher started the game with. Older files have neither of these.
+    if files_env_text("BB_FPS") is .Some(v) { settings_set("fps_mode", v) }
+    if files_env_text("BB_FPS_LIMIT") is .Some(v) { settings_set("frame_cap", v) }
+    let path = settings_path()
+    if settings_file(path) is .Some(bytes) {
+        settings_lines(bytes)
+        guest.say("Settings: ${guest.narrow(path)}")
+    }
+    if files_env_text("BB_UPSCALER") is .Some(v) {
+        put_i(SETTINGS_UPSCALER, UPSCALER_OFF)
+        settings_set("upscaler", v)
+    }
+    let names = ["BB_FSR_SHARPNESS", "BB_JITTER", "BB_REACTIVE", "BB_REACTIVE_SCALE", "BB_REACTIVE_THRESHOLD", "BB_REACTIVE_MAX",
+        "BB_UPSCALE_PRESET", "BB_OBJECT_MOTION", "BB_FRAME_GEN", "BB_FRAME_GEN_MULTIPLIER", "BB_FRAME_GEN_FIT_DISPLAY"]
+    let keys = ["sharpness", "jitter", "reactive", "reactive_scale", "reactive_threshold", "reactive_max",
+        "preset", "object_motion", "frame_gen", "frame_gen_multiplier", "frame_gen_fit_display"]
+    for i in 0..names.len() { if files_env_text(names[i]) is .Some(v) { settings_set(keys[i], v) } }
+    // The launcher's own starts take these from the file (run.py), also after a restart from the menu.
+    if (files_env_text("BB_SHARED_GRAPHICS_CONFIG") ?? "") != "1" {
+        if files_env_text("BB_FSR411_NATIVE") is .Some(v) { put_i(SETTINGS_FSR411_BACKEND, if v.starts_with("1") { 1 } else { 0 }) }
+        if files_env_text("BB_FSR411_BACKEND") is .Some(v) { settings_set("fsr411_backend", v) }
+        if files_env_text("BB_OBJECT_MOTION_CACHE") is .Some(v) { settings_set("object_motion_cache", v) }
+    }
+    let upscaler = set_i(SETTINGS_UPSCALER)
+    if upscaler == UPSCALER_FSR411 || upscaler == UPSCALER_FSR412 { put_i(SETTINGS_FSR41_VERSION, upscaler) }
+    put_i(SETTINGS_ACTIVE_FSR411_BACKEND, set_i(SETTINGS_FSR411_BACKEND))
+    // What the game was started with.
+    let from = [SETTINGS_PRESET, SETTINGS_UPSCALER, SETTINGS_FSR411_BACKEND, SETTINGS_MODEL_LOD, SETTINGS_OUTPUT_RES, SETTINGS_HUD_POSITION,
+        SETTINGS_FOV, SETTINGS_FPS_MODE, SETTINGS_FRAME_CAP, SETTINGS_LIVE_RESOLUTION]
+    let to = [SETTINGS_STARTUP_PRESET, SETTINGS_STARTUP_UPSCALER, SETTINGS_STARTUP_FSR411_BACKEND, SETTINGS_STARTUP_MODEL_LOD, SETTINGS_STARTUP_OUTPUT_RES,
+        SETTINGS_STARTUP_HUD_POSITION, SETTINGS_STARTUP_FOV, SETTINGS_STARTUP_FPS_MODE, SETTINGS_STARTUP_FRAME_CAP, SETTINGS_STARTUP_LIVE_RESOLUTION]
+    for i in 0..from.len() { put_i(to[i], set_i(from[i])) }
+    put_b(SETTINGS_STARTUP_OBJECT_MOTION, set_b(SETTINGS_OBJECT_MOTION))
+    put_b(SETTINGS_STARTUP_OBJECT_MOTION_CACHE, set_b(SETTINGS_OBJECT_MOTION_CACHE))
+    for e in 0..EFFECTS.len() { put_b(SETTINGS_STARTUP_EFFECTS + e, set_b(SETTINGS_EFFECTS + e)) }
+}
+
+// Writing.
+
+/// `%.2f`: a hundred times a float is exact as a double, and a half goes to the even neighbour.
+priv fn settings_number(at: u64) -> str needs { std.Unsafe } {
+    let v = set_f(at)
+    if v != v { return "nan" }
+    let sign = if guest.r32(SETTINGS + at) >> 31 != 0 { "-" } else { "" }
+    // No setting comes near the limit.
+    let x = std.f64.min(if sign == "" { v.to_f64() } else { 0.0 - v.to_f64() }, 1.0e12) * 100.0
+    let n = x.to_u64()
+    let rest = x - n.to_f64()
+    if rest > 0.5 || rest == 0.5 && n % 2 == 1 { n += 1 }
+    "$sign${n / 100}.${n / 10 % 10}${n % 10}"
+}
+priv fn settings_name(names: [str], at: u64) -> str needs { std.Unsafe } { names[set_clamp(set_i(at), 0, names.len().to_i32() - 1).to_u64()].clone() }
+
+priv fn settings_text() -> str needs { SettingsSys } {
+    let o: Vec<str> = ["# bbport settings (in-game menu: Insert / L3+R3)"]
+    o.push("upscaler=${settings_name(UPSCALERS, SETTINGS_UPSCALER)}")
+    o.push("preset=${set_i(SETTINGS_PRESET)}")
+    o.push("sharpen=${set_digit(SETTINGS_SHARPEN)}")
+    o.push("sharpness=${settings_number(SETTINGS_SHARPNESS)}")
+    o.push("jitter=${set_digit(SETTINGS_JITTER)}")
+    o.push("reactive=${set_digit(SETTINGS_REACTIVE)}")
+    o.push("object_motion=${set_digit(SETTINGS_OBJECT_MOTION)}")
+    o.push("reactive_scale=${settings_number(SETTINGS_REACTIVE_SCALE)}")
+    o.push("reactive_threshold=${settings_number(SETTINGS_REACTIVE_THRESHOLD)}")
+    o.push("reactive_max=${settings_number(SETTINGS_REACTIVE_MAX)}")
+    o.push("debug_view=${set_i(SETTINGS_DEBUG_VIEW)}")
+    o.push("fsr4_auto_exposure=${set_digit(SETTINGS_FSR4_AUTO_EXPOSURE)}")
+    o.push("fsr4_invert_jitter=${set_digit(SETTINGS_FSR4_INVERT_JITTER)}")
+    let readouts = READOUTS
+    for r in 0..readouts.len() { o.push("${readouts[r]}=${set_digit(READOUTS_AT[r])}") }
+    o.push("fsr411_backend=${if set_i(SETTINGS_FSR411_BACKEND) == 1 { "dx12" } else { "vk" }}")
+    o.push("object_motion_cache=${set_digit(SETTINGS_OBJECT_MOTION_CACHE)}")
+    o.push("fsr_compatibility_options=${set_digit(SETTINGS_FSR_COMPATIBILITY_OPTIONS)}")
+    o.push("fsr41_version=${if set_i(SETTINGS_FSR41_VERSION) == UPSCALER_FSR411 { "fsr411" } else { "fsr412" }}")
+    // patches.py and run.py read these at the start.
+    let effects = EFFECTS
+    for e in 0..effects.len() { o.push("${effects[e]}=${set_digit(SETTINGS_EFFECTS + e)}") }
+    o.push("frame_gen=${settings_name(FRAME_GENS, SETTINGS_FRAME_GEN)}")
+    o.push("frame_gen_multiplier=${set_i(SETTINGS_FRAME_GEN_MULTIPLIER)}")
+    o.push("frame_gen_fit_display=${set_digit(SETTINGS_FRAME_GEN_FIT_DISPLAY)}")
+    o.push("model_lod=${set_i(SETTINGS_MODEL_LOD)}")
+    let r = set_clamp(set_i(SETTINGS_OUTPUT_RES), 0, 9).to_u64()
+    o.push("output_res=${OUTPUT_WIDTHS[r]}x${OUTPUT_HEIGHTS[r]}")
+    o.push("mute_unfocused=${set_digit(SETTINGS_MUTE_UNFOCUSED)}")
+    o.push("button_prompts=${settings_name(SETTINGS_PROMPTS, SETTINGS_BUTTON_PROMPTS)}")
+    o.push("hud_position=${set_i(SETTINGS_HUD_POSITION)}")
+    o.push("sharp_ui=${set_digit(SETTINGS_SHARP_UI)}")
+    o.push("fov=${set_i(SETTINGS_FOV)}")
+    o.push("fps_mode=${settings_name(SETTINGS_FPS_MODES, SETTINGS_FPS_MODE)}")
+    let cap = set_i(SETTINGS_FRAME_CAP)
+    o.push(if cap < 0 { "frame_cap=" } else { "frame_cap=$cap" })
+    let live = set_i(SETTINGS_LIVE_RESOLUTION)
+    o.push("live_resolution=${if live < 0 { "auto" } else if live != 0 { "1" } else { "0" }}")
+    let all = ""
+    for l in o { all = "$all$l\r\n" }
+    all
+}
+
+/// Writes the file, over the old one and at once: a game that ends here does not leave it empty.
+pub fn settings_save() needs { SettingsSys } {
+    let path = settings_path()
+    let file = FilesWin.create(files_z(path), 0x4000_0000, 3, 0, 4, 0x80, 0)
+    if file == std.u64.MAX { guest.say("Settings: cannot write ${guest.narrow(path)}"); return }
+    let text = std.bytes.of_str(settings_text())
+    let done: u32 = 0
+    if guest.Kernel.write_file(file, text, text.len().to_u32(), mut done, 0) != 0 { let _ = FilesWin.end_here(file) }
+    let _ = guest.Kernel.close(file)
+}
+
+// What the PC can do. A choice it cannot is replaced for this run; the file keeps it.
+
+const TEXT_METHOD: u64 = 0
+const TEXT_FSR4: u64 = 1
+const TEXT_REPLAY: u64 = 2
+const TEXT_FRAME_GEN: u64 = 3
+const TEXT_FG401: u64 = 4
+const TEXT_FG402: u64 = 5
+const TEXT_DLSS: u64 = 6
+
+/// Keeps a text for C++ to read at any time: the one before stays too, somebody may be reading it.
+priv fn settings_keep(kind: u64, text: str) -> u64 needs { guest.Sys } {
+    let slot = SETTINGS_TEXTS + kind * 8
+    if guest.r64(slot) == 0 || guest.text(guest.r64(slot)) != text { guest.w64(slot, guest.cstr(text)) }
+    guest.r64(slot)
+}
+/// The same, or 0 when there is nothing to say.
+priv fn settings_problem(kind: u64, text: str) -> u64 needs { guest.Sys } { if text == "" { 0 } else { settings_keep(kind, text) } }
+priv fn settings_given(at: u64, other: str) -> str needs { guest.Sys } { if at == 0 { other } else { guest.text(at) } }
+
+priv fn settings_unavailable(provider: i32, why: str) needs { guest.Sys } {
+    guest.say("Upscaler: ${UPSCALERS[provider.to_u64()]} unavailable: $why; falling back to FSR 3.1 before the first frame")
+    put_text(SETTINGS_FSR4_PROBLEM, settings_keep(TEXT_FSR4, "$why; using FSR 3.1"))
+    upscaler_failure(provider)
+}
+
+pub fn upscaler_support(fsr4: bool, fsr411: bool, problem: u64) needs { guest.Sys } {
+    put_b(SETTINGS_FSR4_SUPPORTED, fsr4)
+    put_b(SETTINGS_FSR411_SUPPORTED, fsr411)
+    put_text(SETTINGS_FSR411_PROBLEM, if fsr411 { 0 } else { settings_problem(TEXT_METHOD, settings_given(problem, "GPU/driver does not support the selected FSR 4.1.1 method")) })
+    let wanted = set_i(SETTINGS_UPSCALER)
+    let other = "GPU/driver does not support the selected FSR 4 shaders"
+    if wanted == UPSCALER_FSR4 && !fsr4 { settings_unavailable(wanted, other) }
+    if wanted == UPSCALER_FSR411 && !fsr411 { settings_unavailable(wanted, settings_given(problem, other)) }
+}
+
+/// Linux: whether the recorded FSR 4.1.2 can run.
+pub fn replay_support(supported: bool, problem: u64) needs { guest.Sys } {
+    let why = settings_given(problem, "FSR 4.1.2 replay unavailable")
+    put_text(SETTINGS_FSR412_PROBLEM, if supported { 0 } else { settings_keep(TEXT_REPLAY, why) })
+    put_b(SETTINGS_FSR412_REPLAY_SUPPORTED, supported)
+    if set_i(SETTINGS_UPSCALER) == UPSCALER_FSR412 && !supported { settings_unavailable(UPSCALER_FSR412, why) }
+}
+
+/// The player's choice, or another try of the same after it failed.
+pub fn upscaler_select(wanted: i32) needs { guest.Sys } {
+    let provider = set_clamp(wanted, 0, 6)
+    let again = set_i(SETTINGS_UPSCALER) != provider || set_i(SETTINGS_FSR4_FALLBACK_SOURCE) >= 0
+    put_i(SETTINGS_UPSCALER, provider)
+    if again {
+        put_i(SETTINGS_FSR4_FALLBACK_SOURCE, -1)
+        let _ = guest.add32(SETTINGS + SETTINGS_UPSCALER_REQUEST, 1)
+    }
+}
+pub fn upscaler_failure(provider: i32) needs { std.Unsafe } {
+    if is_fsr4(provider) && set_i(SETTINGS_UPSCALER) == provider { put_i(SETTINGS_FSR4_FALLBACK_SOURCE, provider) }
+}
+/// FSR 4 failed in this run, and FSR 3.1 takes its place.
+pub fn upscaler_fallback_active() -> bool needs { std.Unsafe } {
+    let u = set_i(SETTINGS_UPSCALER)
+    is_fsr4(u) && set_i(SETTINGS_FSR4_FALLBACK_SOURCE) == u
+}
+
+pub fn ml_frame_gen_support(available: bool, problem: u64, provider: i32) needs { guest.Sys } {
+    let second = provider == FRAME_GEN_FSR402
+    put_b(if second { SETTINGS_FG402_SUPPORTED } else { SETTINGS_FG401_SUPPORTED }, available)
+    let text = if available { 0u64 } else { settings_problem(if second { TEXT_FG402 } else { TEXT_FG401 }, settings_given(problem, "")) }
+    put_text(if second { SETTINGS_FG402_PROBLEM } else { SETTINGS_FG401_PROBLEM }, text)
+}
+pub fn frame_gen_select(provider: i32) needs { std.Unsafe } {
+    put_i(SETTINGS_FRAME_GEN, provider)
+    put_i(SETTINGS_FG401_FALLBACK, -1)
+    put_i(SETTINGS_FG401_FALLBACK_SOURCE, -1)
+    put_text(SETTINGS_FRAME_GEN_PROBLEM, 0)
+}
+pub fn frame_gen_failure(provider: i32, problem: u64) needs { guest.Sys } {
+    let now = set_i(SETTINGS_FRAME_GEN)
+    if is_ml_frame_gen(provider) {
+        ml_frame_gen_support(false, problem, provider)
+        put_i(SETTINGS_FG401_FALLBACK_SOURCE, provider)
+        put_i(SETTINGS_FG401_FALLBACK, FRAME_GEN_FSR3)
+        put_text(SETTINGS_FRAME_GEN_PROBLEM, settings_keep(TEXT_FRAME_GEN, "ML-FG failed; FSR 3.1 FG active."))
+    } else if is_ml_frame_gen(now) {
+        put_i(SETTINGS_FG401_FALLBACK_SOURCE, now)
+        put_i(SETTINGS_FG401_FALLBACK, FRAME_GEN_OFF)
+        put_text(SETTINGS_FRAME_GEN_PROBLEM, settings_keep(TEXT_FRAME_GEN, "Frame generation unavailable; FG off."))
+    } else {
+        put_text(SETTINGS_FRAME_GEN_PROBLEM, settings_keep(TEXT_FRAME_GEN, settings_given(problem, "Frame generation failed.")))
+        put_i(SETTINGS_FRAME_GEN, if provider == FRAME_GEN_DLSS { FRAME_GEN_FSR3 } else { FRAME_GEN_OFF })
+    }
+}
+pub fn dlss_support(available: bool, problem: u64) needs { guest.Sys } {
+    put_b(SETTINGS_DLSS_SUPPORTED, available)
+    let why = settings_given(problem, "")
+    put_text(SETTINGS_DLSS_PROBLEM, if available { 0 } else { settings_problem(TEXT_DLSS, why) })
+    if set_i(SETTINGS_UPSCALER) == UPSCALER_DLSS && !available {
+        guest.say("Upscaler: DLSS unavailable (${if why == "" { "bbport_dlss.dll or nvngx_dlss.dll missing" } else { why }}); falling back to FSR 3.1")
+        put_i(SETTINGS_UPSCALER, UPSCALER_FSR3)
+    }
+}
+
+// What the settings mean now. Asked in every frame: nothing here allocates.
+
+/// The start's patches have fixed the scene's size (BB_RENDER_RES).
+pub fn fixed_render_session() -> bool needs { SettingsWin } { SettingsWin.env_size(SETTINGS_RENDER_RES, 0, 0) > 1 }
+
+pub fn render_preset() -> i32 needs { SettingsWin, std.Unsafe } {
+    if fixed_render_session() { set_i(SETTINGS_STARTUP_PRESET) } else if set_i(SETTINGS_UPSCALER) == UPSCALER_TAA { 0 } else { set_i(SETTINGS_PRESET) }
+}
+
+/// Wider than 16:9: the camera and the HUD are patched at the start.
+priv fn settings_ultrawide(output: i32) -> bool { let o = set_clamp(output, 0, 9).to_u64(); OUTPUT_WIDTHS[o] * 9 > OUTPUT_HEIGHTS[o] * 16 }
+
+pub fn resolution_needs_restart() -> bool needs { SettingsWin, std.Unsafe } {
+    let output = set_i(SETTINGS_OUTPUT_RES)
+    let wide = settings_ultrawide(output)
+    if wide != settings_ultrawide(set_i(SETTINGS_STARTUP_OUTPUT_RES)) { return true }
+    if wide && set_i(SETTINGS_HUD_POSITION) != set_i(SETTINGS_STARTUP_HUD_POSITION) { return true }
+    let u = set_i(SETTINGS_UPSCALER)
+    let s = set_i(SETTINGS_STARTUP_UPSCALER)
+    fixed_render_session() && (set_i(SETTINGS_PRESET) != set_i(SETTINGS_STARTUP_PRESET) || output != set_i(SETTINGS_STARTUP_OUTPUT_RES)
+        || (u == UPSCALER_OFF) != (s == UPSCALER_OFF) || (u == UPSCALER_TAA) != (s == UPSCALER_TAA))
+}
+
+/// The motion cache keeps to how it started.
+pub fn fsr_needs_restart() -> bool needs { std.Unsafe } {
+    let u = set_i(SETTINGS_UPSCALER)
+    let s = set_i(SETTINGS_STARTUP_UPSCALER)
+    let now = (u == UPSCALER_FSR3 || is_fsr4(u)) && set_b(SETTINGS_OBJECT_MOTION)
+    let start = (s == UPSCALER_FSR3 || is_fsr4(s)) && set_b(SETTINGS_STARTUP_OBJECT_MOTION)
+    let cache = set_b(SETTINGS_OBJECT_MOTION_CACHE)
+    cache != set_b(SETTINGS_STARTUP_OBJECT_MOTION_CACHE) || cache && now != start
+}
+
+pub fn preset_scale(preset: i32) -> f32 { PRESET_SCALES[set_clamp(preset, 0, 4).to_u64()] }
+
+priv fn settings_name_at(i: i32, first: u64, count: i32) -> u64 needs { std.Unsafe } {
+    guest.r64(SETTINGS_NAMES + (first + set_clamp(i, 0, count - 1).to_u64()) * 8)
+}
+priv fn settings_yes(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+/// For C++: function `what`, as host/ported_gpu/bbport_settings.cpp numbers them. `i` is a provider or a preset.
+@target(os: "windows")
+@c_fn("bb_gpu_settings")
+pub fn settings_c(what: u32, i: i32, a: u64, b: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, FilesWin, SettingsWin } {
+        match what {
+            0 => { settings_load(); 0 }
+            1 => { settings_save(); 0 }
+            2 => { upscaler_support(i != 0, a != 0, b); 0 }
+            3 => { replay_support(i != 0, a); 0 }
+            4 => { upscaler_select(i); 0 }
+            5 => { upscaler_failure(i); 0 }
+            6 => { ml_frame_gen_support(a != 0, b, i); 0 }
+            7 => { frame_gen_select(i); 0 }
+            8 => { frame_gen_failure(i, a); 0 }
+            9 => { dlss_support(i != 0, a); 0 }
+            10 => settings_yes(fixed_render_session()),
+            // Never negative: read through `settings_set`, or set from a list.
+            11 => set_clamp(render_preset(), 0, 4).to_u64(),
+            12 => settings_yes(resolution_needs_restart()),
+            13 => settings_yes(fsr_needs_restart()),
+            14 => settings_name_at(i, 0, 5),
+            15 => settings_name_at(i, 5, 7),
+            _ => settings_name_at(i, 12, 5),
+        }
+    } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_preset_scale")
+pub fn preset_scale_c(preset: i32) -> f32 { preset_scale(preset) }
+
+@target(os: "windows")
+pub shareable extern service SettingsFns {
+    @c_symbol("bb_gpu_settings") fn settings() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_preset_scale") fn scale() -> std.ffi.CFn<u64>;
+}
+pub bundle SettingsOwn = { SettingsWin, SettingsFns }
+
+pub fn settings_ports() -> Vec<guest.Port> needs { SettingsOwn, guest.Sys } {
+    settings_open()
+    [
+        guest.Port { name: "gpu_settings", at: SettingsFns.settings().raw() }
+        guest.Port { name: "gpu_preset_scale", at: SettingsFns.scale().raw() }
+        guest.Port { name: "gpu_settings_values", at: SETTINGS }
+    ]
+}
