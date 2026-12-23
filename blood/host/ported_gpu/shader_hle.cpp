@@ -13,6 +13,10 @@
 namespace Vulkan {
 BLOOD(u32, gpu_hle_execute, (const CopyJob *job))
 BLOOD(void, gpu_hle_dispatch, (void *at, VkCommandBuffer cmdbuf))
+BLOOD(void, gpu_hle_ranges, ())
+BLOOD(void, gpu_hle_batch, ())
+BLOOD(void, gpu_hle_place, ())
+BLOOD(void, gpu_hle_regions, ())
 
 static Rasterizer &R(void *r) { return *static_cast<Rasterizer *>(r); }
 static const VideoCore::Buffer *B(u64 buffer) { return reinterpret_cast<const VideoCore::Buffer *>(buffer); }
@@ -55,6 +59,10 @@ bool ExecuteShaderHLE(const Shader::Info &info, const AmdGpu::Regs &, const AmdG
         .code_bytes = sizeof(BUFFER_MULTI_COPY_COMP),
         .scheduler = &rasterizer.GetRuntime().GetScheduler(),
         .record = {RecordRoom, RecordRun, gpu_hle_dispatch},
+        .ranges = (void *)gpu_hle_ranges,
+        .batch = (void *)gpu_hle_batch,
+        .place = (void *)gpu_hle_place,
+        .regions = (void *)gpu_hle_regions,
     };
     const CopyJob job = MakeCopyJob(info, program, &rasterizer, &doors);
     return gpu_hle_execute(&job) != 0;

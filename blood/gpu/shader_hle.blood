@@ -38,6 +38,11 @@ const DOOR_SCHEDULER: u64 = 128
 const DOOR_ROOM: u64 = 136
 const DOOR_RECORD: u64 = 144
 const DOOR_RUN: u64 = 152
+// The four loops here, by way of C++.
+const DOOR_RANGES: u64 = 160
+const DOOR_BATCH: u64 = 168
+const DOOR_PLACE: u64 = 176
+const DOOR_REGIONS: u64 = 184
 
 pub shareable extern service HleC {
     @indirect fn mapped(fp: u64, address: u64, size: u64) -> u64;
@@ -56,9 +61,9 @@ pub shareable extern service HleC {
     @indirect fn ranges(fp: u64, control: u64, records: u64, copies: u64, room: u64, stride: u64, src_records: u64, dst_records: u64, mut cut: u32) -> u64;
     @indirect fn batch(fp: u64, copies: u64, n: u64, merge: u64, bounds: u64, four: u64) -> u64;
     @indirect fn place(fp: u64, copies: u64, n: u64, src_move: u64, dst_move: u64) -> u64;
-    @indirect fn regions(fp: u64, copies: u64, n: u64, to: u64, room: u64, src_from: u64, dst_from: u64);
+    @indirect fn regions(fp: u64, copies: u64, n: u64, to: u64, room: u64, src_from: u64, dst_from: u64) -> u64;
 }
-pub bundle HleSys = { PipelineSys, HleC, HleOwn }
+pub bundle HleSys = { PipelineSys, HleC }
 
 // This half of the pipelines' variables: the shader's objects, then two lists that only grow, with their sizes in bytes.
 const HLE_PIPELINE: u64 = V_PIPELINES + 0x800
@@ -178,7 +183,7 @@ priv fn hle_text(v: u64) -> str needs { std.Unsafe } { "0x${std.text.fmt_hex_u64
     }
     let copies = hle_list(HLE_COPIES, records.to_u64(), COPY_BYTES)
     let cut: u32 = 0
-    let n = HleC.ranges(HleOwn.ranges().raw(), control, records.to_u64(), copies, records.to_u64(), stride.to_u64(), hle_records(HLE_SOURCE).to_u64(), hle_records(HLE_DESTINATION).to_u64(), mut cut)
+    let n = HleC.ranges(guest.r64(doors + DOOR_RANGES), control, records.to_u64(), copies, records.to_u64(), stride.to_u64(), hle_records(HLE_SOURCE).to_u64(), hle_records(HLE_DESTINATION).to_u64(), mut cut)
     cut += dim_x - records
     if cut != 0 { hle_report(job, COPY_CUT, cut) }
 
@@ -190,7 +195,7 @@ priv fn hle_text(v: u64) -> str needs { std.Unsafe } { "0x${std.text.fmt_hex_u64
     let done: u64 = 0
     while done < n {
         let first = copies + done * COPY_BYTES
-        let count = HleC.batch(HleOwn.batch().raw(), first, n - done, merge, HLE_BOUNDS, 4)
+        let count = HleC.batch(guest.r64(doors + DOOR_BATCH), first, n - done, merge, HLE_BOUNDS, 4)
         done += count
         let b = std.ffi.Ptr.from_raw<[u64; 4]>(HLE_BOUNDS).read()
         let src_size = b[1] - b[0]
@@ -205,7 +210,7 @@ priv fn hle_text(v: u64) -> str needs { std.Unsafe } { "0x${std.text.fmt_hex_u64
         let src_at = guest.r64(HLE_OUT)
         let dst = HleC.obtain(obtain, r, destination + b[2], dst_size.to_u32(), 1, HLE_OUT)
         let dst_at = guest.r64(HLE_OUT)
-        let bits = HleC.place(HleOwn.place().raw(), first, count, src_at - b[0], dst_at - b[2])
+        let bits = HleC.place(guest.r64(doors + DOOR_PLACE), first, count, src_at - b[0], dst_at - b[2])
         // One dispatch for all, but not for few of them, nor for ones that are not of whole words.
         if count < 8 || bits & 3 != 0 || HleC.enabled(guest.r64(doors + DOOR_ENABLED)) == 0 { HleC.copy(guest.r64(doors + DOOR_COPY), r, src, dst, first, count) }
         else { hle_multi_copy(doors, r, src, dst, first, count, src_at, src_at + src_size, dst_at, dst_at + dst_size) }
@@ -281,13 +286,14 @@ priv fn hle_text(v: u64) -> str needs { std.Unsafe } { "0x${std.text.fmt_hex_u64
 }
 
 /// The shader's table: from, to and size of each copy in words.
-@overflow(wrap) priv fn hle_regions(copies: [[u64; 3]], mut to: [[u32; 4]], src_from: u64, dst_from: u64) {
+@overflow(wrap) priv fn hle_regions(copies: [[u64; 3]], mut to: [[u32; 4]], src_from: u64, dst_from: u64) -> u64 {
     let i: u64 = 0
     while i < copies.len() {
         let c = copies[i]
         to[i] = [((c[0] - src_from) >> 2).to_u32(), ((c[1] - dst_from) >> 2).to_u32(), (c[2] >> 2).to_u32(), 0]
         i += 1
     }
+    i
 }
 
 /// BB_COPY_MERGE_KB, 64 if it is not set.
@@ -322,7 +328,7 @@ const DISPATCH_BYTES: u64 = DISPATCH_BUFFERS + 3 * 24
     let dst_from = dst_at - dst_at % align
     if guest.r64(HLE_PIPELINE) == 0 { hle_make_pipeline(doors) }
     let regions = hle_list(HLE_REGIONS, n, REGION_BYTES)
-    HleC.regions(HleOwn.regions().raw(), copies, n, regions, n, src_from, dst_from)
+    let _ = HleC.regions(guest.r64(doors + DOOR_REGIONS), copies, n, regions, n, src_from, dst_from)
     let table_bytes = n * REGION_BYTES
     let table_at = HleC.table(guest.r64(doors + DOOR_TABLE), r, regions, table_bytes, align, HLE_OUT)
     let table = guest.r64(HLE_OUT)
@@ -398,7 +404,7 @@ priv fn hle_check(result: i32) needs { guest.Sys } {
 
 @target(os: "windows")
 @c_fn("bb_gpu_hle_execute")
-pub fn hle_execute_c(job: u64) -> u32 { provide { std.Unsafe } { provide { vk.Api, guest.Os, PipelinesC, HleC, HleOwn } { pipeline_bool(hle_execute(job)) } } }
+pub fn hle_execute_c(job: u64) -> u32 { provide { std.Unsafe } { provide { vk.Api, guest.Os, PipelinesC, HleC } { pipeline_bool(hle_execute(job)) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_hle_dispatch")
 pub fn hle_dispatch_c(at: u64, cmdbuf: u64) { provide { std.Unsafe } { provide { vk.Api } { hle_dispatch(at, cmdbuf) } } }
@@ -415,7 +421,7 @@ pub fn hle_batch_c(copies: [[u64; 3]], merge: u64, mut bounds: [u64]) -> u64 { h
 pub fn hle_place_c(mut copies: [[u64; 3]], src_move: u64, dst_move: u64) -> u64 { hle_place(mut copies, src_move, dst_move) }
 @target(os: "windows")
 @c_fn("bb_gpu_hle_regions")
-pub fn hle_regions_c(copies: [[u64; 3]], mut to: [[u32; 4]], src_from: u64, dst_from: u64) { hle_regions(copies, mut to, src_from, dst_from) }
+pub fn hle_regions_c(copies: [[u64; 3]], mut to: [[u32; 4]], src_from: u64, dst_from: u64) -> u64 { hle_regions(copies, mut to, src_from, dst_from) }
 
 @target(os: "windows")
 pub shareable extern service HleOwn {
@@ -431,5 +437,9 @@ pub fn hle_ports() -> Vec<guest.Port> needs { HleOwn } {
     [
         guest.Port { name: "gpu_hle_execute", at: HleOwn.execute().raw() }
         guest.Port { name: "gpu_hle_dispatch", at: HleOwn.dispatch().raw() }
+        guest.Port { name: "gpu_hle_ranges", at: HleOwn.ranges().raw() }
+        guest.Port { name: "gpu_hle_batch", at: HleOwn.batch().raw() }
+        guest.Port { name: "gpu_hle_place", at: HleOwn.place().raw() }
+        guest.Port { name: "gpu_hle_regions", at: HleOwn.regions().raw() }
     ]
 }

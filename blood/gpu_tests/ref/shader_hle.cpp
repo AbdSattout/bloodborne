@@ -155,6 +155,7 @@ using namespace Vulkan;
 static struct {
     u32 (*execute)(const CopyJob *);
     void (*dispatch)(void *, VkCommandBuffer);
+    void *ranges, *batch, *place, *regions;
 } blood;
 
 static FakeRasterizer rasterizer;
@@ -195,6 +196,10 @@ static bool Ported(const Shader::Info &info, const AmdGpu::ComputeProgram &progr
         .code_bytes = sizeof(BUFFER_MULTI_COPY_COMP),
         .scheduler = &SharePipelines().scheduler,
         .record = {RecordRoom, RecordRun, blood.dispatch},
+        .ranges = blood.ranges,
+        .batch = blood.batch,
+        .place = blood.place,
+        .regions = blood.regions,
     };
     const CopyJob job = MakeCopyJob(info, program, &rasterizer, &doors);
     return blood.execute(&job) != 0;
@@ -208,8 +213,10 @@ struct HleRandom {
 
 static constexpr u64 Far = 0x30'0000'0000ull, FarSize = 0x400'0000;
 static constexpr u32 MostRecords = 0x5555;
+// Memory below the 40 bits of a descriptor, outside the game's range, which the test has taken.
 static u32 *Control() {
-    static auto *at = static_cast<u32 *>(VirtualAlloc(reinterpret_cast<void *>(0x20'0000'0000ull), 0x50000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    static u32 *at;
+    for (u64 from = 0xf0'0000'0000ull; !at; from -= 0x1'0000'0000ull) at = static_cast<u32 *>(VirtualAlloc(reinterpret_cast<void *>(from), 0x50000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     return at;
 }
 

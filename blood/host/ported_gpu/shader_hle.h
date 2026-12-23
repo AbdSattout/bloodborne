@@ -24,6 +24,7 @@ struct CopyDoors { // DOOR_... in gpu/shader_hle.blood
     u64 code_bytes;
     void *scheduler;
     RecordDoors record;
+    void *ranges, *batch, *place, *regions; // Blood's own loops: called as C calls them, they get slices
 };
 struct CopyJob { // HLE_... in gpu/shader_hle.blood
     const void *info;
@@ -36,7 +37,7 @@ struct CopyJob { // HLE_... in gpu/shader_hle.blood
     void *rasterizer;
     const CopyDoors *doors;
 };
-static_assert(sizeof(CopyDoors) == 160 && sizeof(CopyJob) == 80);
+static_assert(sizeof(CopyDoors) == 192 && sizeof(CopyJob) == 80);
 
 inline CopyJob MakeCopyJob(const Shader::Info &info, const AmdGpu::ComputeProgram &program, void *rasterizer, const CopyDoors *doors) {
     const auto user = info.UserData();

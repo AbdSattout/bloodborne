@@ -15,6 +15,7 @@ awk '/^build bbhost.dll/{on=1} on && /LINK_LIBRARIES =/{sub(/.*LINK_LIBRARIES = 
 # The copy with debug information stays in out/host.
 mkdir -p out/bin guest/lib && llvm-strip --strip-debug -o out/bin/bbhost.dll out/host/bbhost.dll
 llvm-dlltool -m i386:x86-64 -d host/bbhost.def -l guest/lib/bbhost.lib
+cp -u /clang64/lib/libSDL3.dll.a guest/lib/SDL3.lib
 # The MSYS2 DLLs it needs, beside it. The Vulkan loader is the graphics driver's own.
 todo=(out/bin/bbhost.dll); declare -A seen=([vulkan-1.dll]=1)
 while ((${#todo[@]})); do

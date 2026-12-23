@@ -1,0 +1,157 @@
+/// BB_FRAME_STATS=1: the rate of the game's flips and how even they are, every 5 seconds. Three lines that people and
+/// tools read, "Frame stats", "GPU tick waits by caller" and "Frame pacing". From VideoOutDriver::Flip; what it prints
+/// about single long frames needs the command thread's clock, which Windows does not have, and is left out.
+namespace gpu
+
+/// 1 when it is on.
+const STATS: u64 = V_VIDEO_OUT + 0x6000
+const STATS_START: u64 = V_VIDEO_OUT + 0x6008
+const STATS_LAST: u64 = V_VIDEO_OUT + 0x6010
+/// The intervals since `STATS_START`, in milliseconds.
+const STATS_INTERVALS: u64 = V_VIDEO_OUT + 0x6018
+const STATS_FRAMES: u64 = V_VIDEO_OUT + 0x6020
+const STATS_DRAWS: u64 = V_VIDEO_OUT + 0x6028
+const STATS_GPU_US: u64 = V_VIDEO_OUT + 0x6030
+/// Room for 13,000 FPS.
+const STATS_ROOM: u64 = 65536
+
+// The table of addresses in host/ported_gpu/video_out.cpp.
+const C_COMPILES: u64 = 0
+const C_COMPILE_NS: u64 = 1
+const C_DIRECT_RECORDINGS: u64 = 2
+const C_TRACKER_FAULTS: u64 = 3
+const C_HOT_PAGES: u64 = 4
+const C_DRAWS: u64 = 5
+const C_GPU_USER_US: u64 = 6
+const C_GPU_SYS_US: u64 = 7
+const C_GPU_IDLE_NS: u64 = 8
+const C_SYNC_RECORDING_NS: u64 = 9
+const C_HOST_COPIES_WAIT_NS: u64 = 10
+const C_HOST_COPY_WAITS: u64 = 11
+const C_HOST_COPIES_HELPED: u64 = 12
+const C_COPY_THREADS_WAIT_NS: u64 = 13
+const C_TICK_WAIT_NS: u64 = 14
+const C_REDUCED_DRAWS: u64 = 15
+const C_SCENE_DRAWS: u64 = 16
+const C_WAIT_SITES: u64 = 17
+const WAIT_SITES: u64 = 64
+
+priv fn stats_open() needs { guest.Sys } {
+    if guest.r64(STATS) != 0 || !vo_flag("BB_FRAME_STATS", false) { return }
+    guest.w64(STATS_INTERVALS, guest.Kernel.calloc(STATS_ROOM, 8))
+    guest.w64(STATS, if guest.r64(STATS_INTERVALS) != 0 { 1 } else { 0 })
+}
+
+@inline priv fn stats_flip() needs { Vo } { if guest.r64(STATS) != 0 { stats_note() } }
+
+priv fn stats_note() needs { Vo } {
+    if guest.r64(STATS_START) == 0 {
+        let start = world(W_NOW)
+        guest.w64(STATS_START, start)
+        guest.w64(STATS_LAST, start)
+    }
+    let now = world(W_NOW)
+    let n = guest.r64(STATS_FRAMES)
+    let ms = (now - guest.r64(STATS_LAST)).to_f64() / 1e6
+    if n < STATS_ROOM { guest.w64(guest.r64(STATS_INTERVALS) + n * 8, real(ms)) }
+    guest.w64(STATS_LAST, now)
+    guest.w64(STATS_FRAMES, n + 1)
+    let window = (now - guest.r64(STATS_START)).to_f64() / 1e9
+    if window < 5.0 { return }
+    stats_print(window)
+    guest.w64(STATS_FRAMES, 0)
+    guest.w64(STATS_START, now)
+}
+
+@overflow(wrap) priv fn stats_print(window: f64) needs { Vo } {
+    let c = world(W_COUNTERS)
+    let frames = guest.r64(STATS_FRAMES)
+    let kept = std.num.min(frames, STATS_ROOM)
+    let intervals = guest.r64(STATS_INTERVALS)
+    let sorted: Vec<f64> = Vec.with_capacity(kept)
+    let sum = 0.0f64
+    let squares = 0.0f64
+    for i in 0..kept {
+        let ms = std.f64.from_bits(guest.r64(intervals + i * 8))
+        sorted.push(ms)
+        sum += ms
+        squares += ms * ms
+    }
+    sorted.sort_by { (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+    // The command thread's time for a draw: comparable between builds even when the scene differs a little.
+    let draws = guest.load64(guest.r64(c + C_DRAWS * 8))
+    let gpu_us = guest.load64(guest.r64(c + C_GPU_USER_US * 8)) + guest.load64(guest.r64(c + C_GPU_SYS_US * 8))
+    let new_draws = draws - guest.r64(STATS_DRAWS)
+    let us_per_draw = if new_draws != 0 { (gpu_us - guest.r64(STATS_GPU_US)).to_f64() / new_draws.to_f64() } else { 0.0 }
+    guest.w64(STATS_DRAWS, draws)
+    guest.w64(STATS_GPU_US, gpu_us)
+    let f = frames.to_f64()
+    let percent = window * 1e7
+    guest.say(format("Frame stats: %.1f FPS, worst frame %.1f ms (vblank %u Hz); %u shader/pipeline compiles, %.1f ms; %llu recorder syncs; %.0f write faults/s, %lld hot pages; GPU thread %.2f us/draw, %.0f draws/frame, idle %.1f%%; blocked: recorder %.1f%%, host copies %.1f%% (%.0f/frame, %.0f copies/frame run while waiting), copy threads %.1f%%, GPU ticks %.1f%%; reduced-size draws %.0f/frame of %.0f in the scene", [
+        real(f / window), real(if kept > 0 { std.f64.max(sorted[kept - 1], 0.0) } else { 0.0 }), world(W_VBLANK_HZ),
+        guest.swap32(guest.r64(c + C_COMPILES * 8), 0).to_u64(), real(stats_take(c, C_COMPILE_NS) / 1e6),
+        guest.swap64(guest.r64(c + C_DIRECT_RECORDINGS * 8), 0), real(stats_take(c, C_TRACKER_FAULTS) / window),
+        guest.load64(guest.r64(c + C_HOT_PAGES * 8)), real(us_per_draw), real(new_draws.to_f64() / f),
+        real(stats_take(c, C_GPU_IDLE_NS) / percent), real(stats_take(c, C_SYNC_RECORDING_NS) / percent),
+        real(stats_take(c, C_HOST_COPIES_WAIT_NS) / percent), real(stats_take(c, C_HOST_COPY_WAITS) / f),
+        real(stats_take(c, C_HOST_COPIES_HELPED) / f), real(stats_take(c, C_COPY_THREADS_WAIT_NS) / percent),
+        real(stats_take(c, C_TICK_WAIT_NS) / percent), real(stats_take(c, C_REDUCED_DRAWS) / f), real(stats_take(c, C_SCENE_DRAWS) / f),
+    ]))
+    stats_waits(guest.r64(c + C_WAIT_SITES * 8), window)
+    if kept <= 2 { return }
+    let median = sorted[kept / 2]
+    let spikes: u64 = 0
+    for ms in sorted { if ms > 1.5 * median { spikes += 1 } }
+    let mean = sum / kept.to_f64()
+    let spread = std.f64.sqrt(std.f64.max(0.0, squares / kept.to_f64() - mean * mean))
+    guest.say(format("Frame pacing: median %.2f ms, stddev %.2f ms, min %.2f ms, p1 %.2f ms, p99 %.2f ms, %u frames over 1.5x median",
+        [real(median), real(spread), real(sorted[0]), real(sorted[kept / 100]), real(sorted[std.num.min(kept - 1, kept * 99 / 100)]), spikes]))
+}
+
+/// The counter, which starts again at 0.
+priv fn stats_take(counters: u64, which: u64) -> f64 needs { guest.Sys } { guest.swap64(guest.r64(counters + which * 8), 0).to_f64() }
+
+priv struct Waited { site: u64, ns: u64, calls: u64 }
+
+/// Who waited for the GPU (Scheduler::Wait), longest first: those over 0.2% of the time.
+priv fn stats_waits(sites: u64, window: f64) needs { Vo } {
+    let seen: Vec<Waited> = []
+    for i in 0..WAIT_SITES {
+        let site = sites + i * WAIT_SITE_BYTES
+        let key = guest.load64(site + WAIT_SITE_KEY)
+        if key == 0 || key == 0xffff_ffff_ffff_ffff { continue }
+        let ns = guest.swap64(site + WAIT_SITE_NS, 0)
+        let calls = guest.swap64(site + WAIT_SITE_CALLS, 0)
+        if ns.to_f64() > window * 2e6 { seen.push(Waited { site, ns, calls }) }
+    }
+    if seen.is_empty() { return }
+    seen.sort_by { (a: Waited, b: Waited) -> Ordering => b.ns.cmp(a.ns) }
+    let line = "GPU tick waits by caller:"
+    for i in 0..std.num.min(seen.len(), 8) {
+        let site = seen[i].site
+        let path = guest.text(guest.r64(site + WAIT_SITE_FILE)).replace("\\", "/")
+        let parts = path.split("/")
+        let thread = guest.load32(site + WAIT_SITE_THREAD)
+        let numbers = format("%.1f%% %.0f/s;", [real(seen[i].ns.to_f64() / (window * 1e7)), real(seen[i].calls.to_f64() / window)])
+        line.push(" ${parts[parts.len() - 1]}:${guest.r32(site + WAIT_SITE_LINE)} (${stats_thread_name(thread)} $thread) $numbers")
+    }
+    guest.say(line)
+}
+
+priv fn stats_thread_name(id: u32) -> str needs { Vo } {
+    // 0x800: THREAD_QUERY_LIMITED_INFORMATION.
+    let thread = VoOs.open_thread(0x800, 0, id)
+    if thread == 0 { return "thread" }
+    let at: u64 = 0
+    let name = "thread"
+    if VoOs.description(thread, mut at) >= 0 && at != 0 {
+        let units: Vec<u16> = []
+        // The original's room was 64 bytes.
+        while units.len() < 63 && guest.r16(at + units.len() * 2) != 0 { units.push(guest.r16(at + units.len() * 2)) }
+        if units.len() != 0 { name = guest.narrow(units) }
+        let _ = VoOs.local_free(at)
+    }
+    let _ = guest.Kernel.close(thread)
+    name
+}
