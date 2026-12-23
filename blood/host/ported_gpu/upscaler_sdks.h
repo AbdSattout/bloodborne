@@ -16,7 +16,6 @@
 #include "video_core/host_shaders/upscale_motion_debug_comp.h"
 #include "video_core/host_shaders/upscale_reactive_comp.h"
 #include "video_core/renderer_vulkan/vk_frame_generation.h"
-#include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
@@ -34,18 +33,6 @@ static_assert(offsetof(FrameGenCamera, view_to_clip) == 64 && offsetof(FrameGenC
 static_assert(sizeof(FfxVkPortableDeviceInfo) == 104 && sizeof(FfxVkPortableUpscaleCreateInfo) == 24);
 static_assert(sizeof(FfxVkPortableImage) == 48 && sizeof(FfxVkPortableUpscaleDispatchInfo) == 432);
 
-// What a command recorded later brings with it.
-using Words = std::array<u64, 12>;
-inline Words Take(const u64 *words) {
-    Words all;
-    std::memcpy(all.data(), words, sizeof(all));
-    return all;
-}
-
-inline void DeferPriority(Scheduler *s, void (*f)(const u64 *), const u64 *words) {
-    s->DeferPriorityOperation([f, all = Take(words)] { f(all.data()); });
-}
-
 // ---- instance
 inline u32 Int8(const Instance *i) { return i->IsFsr4Int8Supported(); }
 inline u32 Fsr411Method(const Instance *i) { return i->IsFsr411Supported(); }
@@ -58,13 +45,6 @@ inline void Facts(const Instance *i, u64 *out) {
     out[2] = i->GetGraphicsQueueFamilyIndex();
     out[3] = i->IsShaderFloat16Enabled();
     out[4] = i->IsSubgroupSizeControlEnabled();
-}
-
-// `hashed`: one key for each label.
-inline void Mark(u64 key, const char *label, u32 hashed) {
-    if (auto *profiler = GpuProfiler::Get()) {
-        profiler->Mark(hashed ? key ^ std::hash<std::string_view>{}(label) : key, [label] { return std::string{label}; });
-    }
 }
 
 
@@ -103,10 +83,8 @@ inline void GenHudless(FrameGenerator *g, VkCommandBuffer cmdbuf, const u64 *pic
 inline void Sdks(u64 (&doors)[75]) {
 #define SHADER(code) u64(std::data(code)), u64(std::size(code) * sizeof(u32))
     doors[0] = u64(&runtime_disabled_optimizations);
-    doors[7] = u64(&DeferPriority);
     u64 *at = doors + 14;
     for (u64 door : {u64(&Int8), u64(&Fsr411Method), u64(&Fsr411Why), u64(&WritesWithoutFormat), u64(&Facts)}) *at++ = door;
-    doors[33] = u64(&Mark);
     at = doors + 34;
     for (u64 door : {
         u64(&Fsr4New), u64(&Fsr4Free), u64(&Fsr4Record), u64(&Fsr4Release), u64(&Fsr4Problem), u64(&Fsr4Fatal),

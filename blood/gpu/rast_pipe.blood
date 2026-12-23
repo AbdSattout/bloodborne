@@ -1,5 +1,5 @@
 /// How the renderer hands draws to the recording thread and what it does around submissions (the C++ original: parts of
-/// vk_rasterizer.cpp). `r` is a `Vulkan::Rasterizer`, whose members stay C++'s.
+/// vk_rasterizer.cpp). `r` is the rasterizer (world.blood).
 ///
 /// Stage A, the thread that reads the game's packets, chooses a draw's pipeline and writes a packet: the registers that
 /// changed since the last one and the shaders' user data. Stage B, the recording thread, does the rest with its own copy
@@ -14,18 +14,14 @@ const V_REST: u64 = V_RASTERIZER + 0x8000
 const REST_STATS: u64 = V_REST + 0
 const REST_EARLY: u64 = V_REST + 56
 const REST_LAG: u64 = V_REST + 68
-/// The thread that runs packets, and where its C++ thread variables are.
+/// The thread that runs packets, and what it has of the draw or dispatch at hand: registers, those of a dispatch, its
+/// queue, and the shaders' user data (REST_SHADERS), as many as REST_B_NUM_SHADERS.
 const REST_B_TID: u64 = V_REST + 8
-const REST_B_REGS: u64 = V_REST + 16 // Rasterizer::stage_regs
-const REST_B_CS: u64 = V_REST + 24 // Rasterizer::stage_cs
-const REST_B_QUEUE: u64 = V_REST + 32 // Rasterizer::stage_queue
-const REST_B_SHADERS: u64 = V_REST + 40 // Shader::Info::ud_snapshots
+const REST_B_REGS: u64 = V_REST + 16
+const REST_B_CS: u64 = V_REST + 24
+const REST_B_QUEUE: u64 = V_REST + 32
 const REST_B_NUM_SHADERS: u64 = V_REST + 48
 const REST_VERIFY_REPORTS: u64 = V_REST + 72 // tables, then registers
-/// Whether C++ counts times (BbStats::enabled) as a setting, and counters of C++.
-const REST_TIMED: u64 = V_REST + 80
-const REST_FRAMES: u64 = V_REST + 88
-const REST_FAULT_TIME: u64 = V_REST + 96
 /// The submissions whose prepared draws stage B may still read: a ring of (position in the pipe, block).
 const REST_KEPT: u64 = V_REST + 0xc0
 /// For the lines of BB_FRAME_STATS: the time, cycles, packets, drains, cycles of drains, busy cycles of the last one.
@@ -36,14 +32,10 @@ const REST_SITES: u64 = V_REST + 0x480
 const REST_SITE_BYTES: u64 = 24
 const REST_SITES_MOST: u64 = 64
 
-/// C++'s part (host/ported_gpu/vk_rasterizer_rest.cpp).
 @target(os: "windows")
 pub shareable extern service RestCpp {
-    fn tls(to: u64) = "bb_gpu_rest_tls";
-    fn stats(to: u64) -> u32 = "bb_gpu_rest_stats";
-    fn walk(walker: u64, user: u64, flat: u64) -> u32 = "bb_gpu_rest_walk";
-    fn description(to: u64) -> u32 = "bb_gpu_rest_description";
-    fn label(profiler: u64, key: u64, @ptr text: [u8], bytes: u64) -> u32 = "bb_gpu_rest_label";
+    /// Reads a shader's tables again; 0 after a fault, which C's setjmp comes back from (host/ported_gpu/core_doors.cpp).
+    fn walk(walker: u64, user: u64, flat: u64) -> u32 = "bb_gpu_walk";
     @indirect fn task(fp: u64, r: u64, data: u64);
 }
 pub bundle RestOs = { AllOs }
@@ -60,11 +52,6 @@ pub bundle RestSys = { RestOs, std.Unsafe }
     v == 2
 }
 @inline priv fn rest_stats() -> bool needs { RestSys } { rest_setting(REST_STATS, b"BB_FRAME_STATS\0", 0) }
-/// Whether C++ counts times; from then on REST_FRAMES and REST_FAULT_TIME are known.
-@inline priv fn rest_timed() -> bool needs { RestSys } {
-    if guest.r32(REST_TIMED) == 0 { guest.w32(REST_TIMED, RestCpp.stats(REST_FRAMES) + 1) }
-    guest.r32(REST_TIMED) == 2
-}
 
 // ---- threads and registers ----
 
@@ -84,7 +71,7 @@ pub fn rast_gpu_side_tid(r: u64, tid: u32) -> bool needs { guest.Sys } {
 
 /// The registers of the draw being recorded: on stage B its own copy, once it had a draw.
 @inline pub fn rast_regs(r: u64) -> u64 needs { guest.Sys } {
-    let own = if guest.Kernel.thread_id() == guest.r32(REST_B_TID) { guest.r64(guest.r64(REST_B_REGS)) } else { 0 }
+    let own = if guest.Kernel.thread_id() == guest.r32(REST_B_TID) { guest.r64(REST_B_REGS) } else { 0 }
     if own != 0 { own } else { guest.r64(r + RAS_LIVERPOOL) + CP_REGS }
 }
 /// The sizes in use of the render targets, a word each, and the depth buffer's.
@@ -96,7 +83,7 @@ priv fn rest_depth_extent(r: u64, regs: u64) -> u32 needs { std.Unsafe } {
 }
 /// The registers of the dispatch being recorded.
 priv fn rest_cs_regs(r: u64) -> u64 needs { guest.Sys } {
-    let own = if guest.Kernel.thread_id() == guest.r32(REST_B_TID) { guest.r64(guest.r64(REST_B_CS)) } else { 0 }
+    let own = if guest.Kernel.thread_id() == guest.r32(REST_B_TID) { guest.r64(REST_B_CS) } else { 0 }
     if own != 0 { return own }
     let cp = guest.r64(r + RAS_LIVERPOOL)
     cp + CP_MAPPED_QUEUES + guest.r32(cp + CP_CURR_QID).to_u64() * CP_QUEUE_BYTES + CP_QUEUE_CS_STATE
@@ -357,6 +344,7 @@ const REST_SHADER_FLAT: u64 = 24
 const REST_SHADER_FLAT_SIZE: u64 = 32
 const REST_SHADER_BASE: u64 = 40
 const REST_SHADERS_MOST: u32 = 6
+const REST_SHADERS: u64 = V_REST + 0x1800
 
 @inline @overflow(wrap) priv fn rest_align(n: u64) -> u64 { (n + 7) & 0xffff_ffff_ffff_fff8 }
 
@@ -388,7 +376,9 @@ const REST_SHADERS_MOST: u32 = 6
     }
     let me = guest.Kernel.thread_id()
     if guest.r32(REST_B_TID) != me {
-        RestCpp.tls(REST_B_REGS)
+        guest.w64(REST_B_REGS, 0)
+        guest.w64(REST_B_CS, 0)
+        guest.w32(REST_B_NUM_SHADERS, 0)
         guest.w32(REST_B_TID, me)
     }
     let regs = r + RAS_PIPE_REGS
@@ -401,7 +391,7 @@ const REST_SHADERS_MOST: u32 = 6
 
     let stages = guest.r32(at + REST_PACKET_STAGES)
     if stages > REST_SHADERS_MOST { assert_failed("vk_rasterizer.cpp:747 RunDrawPacket", "") }
-    let shaders = guest.r64(REST_B_SHADERS)
+    let shaders = REST_SHADERS
     for i in 0..stages.to_u64() {
         let user = guest.r32(next + REST_STAGE_USER)
         let flat = guest.r32(next + REST_STAGE_FLAT)
@@ -420,7 +410,7 @@ const REST_SHADERS_MOST: u32 = 6
         guest.w64(s + REST_SHADER_BASE, guest.r64(next + 8))
         next = words + rest_align((user + flat).to_u64() * 4)
     }
-    guest.w32(guest.r64(REST_B_NUM_SHADERS), stages)
+    guest.w32(REST_B_NUM_SHADERS, stages)
     guest.w32(r + RAS_NUM_RING_STAGES, stages)
     let cs: u64 = 0
     if kind == REST_DISPATCH || kind == REST_INDIRECT_DISPATCH {
@@ -438,7 +428,7 @@ const REST_SHADERS_MOST: u32 = 6
     }
     if next - at != size.to_u64() { assert_failed("vk_rasterizer.cpp:828 RunDrawPacket", "") }
 
-    guest.w64(guest.r64(REST_B_REGS), regs)
+    guest.w64(REST_B_REGS, regs)
     for i in 0u64..4 { guest.w64(r + RAS_PIPE_CB_EXTENT + i * 8, guest.r64(at + REST_PACKET_CB + i * 8)) }
     guest.w32(r + RAS_PIPE_DB_EXTENT, guest.r32(at + REST_PACKET_DB))
     let pipeline = guest.r64(at + REST_PACKET_PIPELINE)
@@ -447,14 +437,14 @@ const REST_SHADERS_MOST: u32 = 6
         sched_pop(guest.r64(r + RAS_SCHEDULER))
         let _ = ras_is_draw(ras_here(r))
     } else if cs != 0 {
-        guest.w64(guest.r64(REST_B_CS), cs)
-        guest.w32(guest.r64(REST_B_QUEUE), guest.r32(at + REST_PACKET_QUEUE))
+        guest.w64(REST_B_CS, cs)
+        guest.w32(REST_B_QUEUE, guest.r32(at + REST_PACKET_QUEUE))
         if indirect != 0 { ras_record_dispatch_indirect(ras_here(r), pipeline, guest.r64(indirect + INDIRECT_ARGS), guest.r32(indirect + INDIRECT_STRIDE)) }
         else { ras_record_dispatch(ras_here(r), pipeline) }
-        guest.w64(guest.r64(REST_B_CS), 0)
+        guest.w64(REST_B_CS, 0)
     } else if indirect != 0 { ras_record_indirect(ras_here(r), pipeline, indexed, indirect) }
     else { ras_record_draw(ras_here(r), pipeline, guest.r64(at + REST_PACKET_PREPARED), indexed, guest.r32(at + REST_PACKET_FIRST)) }
-    guest.w32(guest.r64(REST_B_NUM_SHADERS), 0)
+    guest.w32(REST_B_NUM_SHADERS, 0)
     guest.w32(r + RAS_NUM_RING_STAGES, 0)
     let ring = guest.r64(r + RAS_CONSTANT_RING)
     if ring != 0 { ring_stamp(ring, guest.r64(at + REST_PACKET_RING)) }
@@ -589,8 +579,7 @@ const REST_LAG_COUNTS: u64 = V_REST + 0xb80
 @overflow(wrap) pub fn rast_note_frame(r: u64) needs { RestSys } {
     let profiler = guest.r64(PROF_OBJECT)
     if profiler != 0 { prof_frame(profiler) }
-    let _ = rest_timed()
-    let frame = guest.add64(guest.r64(REST_FRAMES), 1) + 1
+    let frame = guest.add64(counter(N_FRAMES), 1) + 1
     if !rest_setting(REST_LAG, b"BB_BUFFER_STATS\0", 0x31) { return }
     let s = guest.r64(r + RAS_SCHEDULER)
     let lag: u64 = 0

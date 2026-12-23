@@ -132,10 +132,9 @@ void bb_device_dlss_off(s32 result) {
         dlss->Disable(fmt::format("the Vulkan device failed with its extensions: {} (update or reinstall the NVIDIA "
                                   "driver)", vk::to_string(vk::Result(result))));
 }
-// 4 reflection shading rate, 5 SDK 2.4's Vulkan runtime, 6 fsr4vk's files; 7 frame generation 4.0.1 can run.
+// 5 SDK 2.4's Vulkan runtime, 6 fsr4vk's files; 7 frame generation 4.0.1 can run.
 u32 bb_device_wanted(u32 bit) {
     switch (bit) {
-    case 4: return ReflectionShadingRateWanted();
     case 5: return FsrSdk24::VulkanRuntimePresent();
     case 6: return Fsr4Vk::FilesPresent();
     default: return Fg401WindowsSupported() && NativeFg401::Available();

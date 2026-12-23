@@ -1,5 +1,4 @@
-// The part of the rasterizer that is gpu/rast_state, rast_pipe, rast_memory and rast_clears.blood: its functions for the
-// C++ that calls them, and what Blood asks of C++ (RestCpp). The rest of the class is vk_rasterizer.cpp here.
+// The rasterizer's functions, which are Blood, for the tests that call them as C++ does.
 #include "port_gpu.h"
 #include <csetjmp>
 #include <source_location>
@@ -38,6 +37,17 @@ BLOOD(void, gpu_rast_unmap, (Rasterizer * self, u64 address, u64 bytes))
 BLOOD(u32, gpu_rast_pass, (Rasterizer * self, u32 what, const Pipeline *pipeline))
 BLOOD(void, gpu_rast_marker, (Rasterizer * self, u32 what, const char *label, u32 color, u32 game))
 BLOOD(void, gpu_rast_mark_pass, (Rasterizer * self, const GraphicsPipeline *pipeline, const RenderState *state))
+
+BLOOD(void, gpu_ras_draw, (Rasterizer * self, u32 indexed, u32 first, const PreparedDraw *prepared))
+BLOOD(void, gpu_ras_draw_indirect, (Rasterizer * self, u32 indexed, u64 args, u64 count, u32 stride, u32 most, u64 sgprs))
+BLOOD(void, gpu_ras_dispatch, (Rasterizer * self))
+BLOOD(void, gpu_ras_dispatch_indirect, (Rasterizer * self, u64 address, u32 size))
+BLOOD(void, gpu_ras_post, (Rasterizer * self, const Pipeline *pipeline, const PreparedDraw *prepared, u32 indexed, u32 first, const void *cs, const void *indirect))
+BLOOD(void, gpu_ras_record_draw, (Rasterizer * self, const GraphicsPipeline *pipeline, const PreparedDraw *prepared, u32 indexed, u32 first))
+BLOOD(void, gpu_ras_record_indirect, (Rasterizer * self, const GraphicsPipeline *pipeline, u32 indexed, const void *indirect))
+BLOOD(void, gpu_ras_record_dispatch, (Rasterizer * self, const ComputePipeline *pipeline))
+BLOOD(void, gpu_ras_record_dispatch_indirect, (Rasterizer * self, const ComputePipeline *pipeline, u64 address, u32 size))
+BLOOD(void, gpu_rast_update_state, (const Rasterizer *self, const GraphicsPipeline *pipeline, u32 indexed))
 
 bool Rasterizer::DrawPipeWanted() { return gpu_rast_ask(nullptr, 0, 0); }
 bool Rasterizer::UseDrawPipe() const { return gpu_rast_ask(this, 1, 0); }
@@ -96,51 +106,23 @@ void Rasterizer::ScopedMarkerInsertColor(const std::string_view &str, const u32 
 }
 std::thread::id Rasterizer::GetGpuCommandProcessorThread() { return liverpool->GetGpuCommandProcessorThread(); }
 u32 Rasterizer::GetGpuCommandProcessorThreadId() { return liverpool->GetGpuCommandProcessorThreadId(); }
+void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw *prepared) { gpu_ras_draw(this, is_indexed, index_offset, prepared); }
+void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride, u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
+                              u16 instance_sgpr_offset) {
+    gpu_ras_draw_indirect(this, is_indexed, arg_address + offset, count_address, stride, max_count, vertex_sgpr_offset | u64(instance_sgpr_offset) << 32);
+}
+void Rasterizer::DispatchDirect() { gpu_ras_dispatch(this); }
+void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) { gpu_ras_dispatch_indirect(this, address + offset, size); }
+
+// Only gpu_tests/ref/rasterizer.cpp calls these; Blood calls its own.
+void Rasterizer::PostDraw(const Pipeline *pipeline, const PreparedDraw *prepared, bool is_indexed, u32 index_offset, const AmdGpu::ComputeProgram *cs, const IndirectDraw *indirect) {
+    gpu_ras_post(this, pipeline, prepared, is_indexed, index_offset, cs, indirect);
+}
+void Rasterizer::DrawRecord(const GraphicsPipeline *pipeline, const PreparedDraw *prepared, bool is_indexed, u32 index_offset) {
+    gpu_ras_record_draw(this, pipeline, prepared, is_indexed, index_offset);
+}
+void Rasterizer::DrawIndirectRecord(const GraphicsPipeline *pipeline, bool is_indexed, const IndirectDraw &indirect) { gpu_ras_record_indirect(this, pipeline, is_indexed, &indirect); }
+void Rasterizer::DispatchRecord(const ComputePipeline *pipeline) { gpu_ras_record_dispatch(this, pipeline); }
+void Rasterizer::DispatchIndirectRecord(const ComputePipeline *pipeline, VAddr args, u32 size) { gpu_ras_record_dispatch_indirect(this, pipeline, args, size); }
+void Rasterizer::UpdateDynamicState(const GraphicsPipeline *pipeline, const bool is_indexed) const { gpu_rast_update_state(this, pipeline, is_indexed); }
 } // namespace Vulkan
-
-// ---- What Blood asks. No exception leaves here: Blood's frames cannot be unwound, and the original ended the game too.
-using namespace Vulkan;
-using VideoCore::BufferCache;
-extern "C" {
-// Where this thread has the variables of the draw it records.
-void bb_gpu_rest_tls(const void **out) noexcept {
-    out[0] = &Rasterizer::stage_regs;
-    out[1] = &Rasterizer::stage_cs;
-    out[2] = &Rasterizer::stage_queue;
-    out[3] = &Shader::Info::ud_snapshots;
-    out[4] = &Shader::Info::num_ud_snapshots;
-}
-// Whether times are counted; the frames' counter and the time spent in the buffer cache for faults.
-u32 bb_gpu_rest_stats(const void **out) noexcept {
-    out[0] = &BbStats::gpu_frames;
-    out[1] = &BbStats::t_fault_buffer;
-    return BbStats::enabled;
-}
-
-// Reads a shader's tables again; 0 after a fault, which comes back here (BB_PIPE_VERIFY).
-u32 bb_gpu_rest_walk(Shader::PFN_SrtWalker walker, const u32 *user, u32 *flat) noexcept {
-    sigjmp_buf recover;
-    if (sigsetjmp(recover, 0)) {
-        runtime_fault_recover = nullptr;
-        return 0;
-    }
-    runtime_fault_recover = &recover;
-    walker(user, flat);
-    runtime_fault_recover = nullptr;
-    return 1;
-}
-
-// An empty ImageDesc; whether the emulator is a PS4 Pro.
-u32 bb_gpu_rest_description(void *out) noexcept {
-    static_assert(std::is_trivially_copyable_v<VideoCore::TextureCache::ImageDesc>);
-    std::memset(out, 0, sizeof(VideoCore::TextureCache::ImageDesc));
-    new (out) VideoCore::TextureCache::ImageDesc{};
-    return Libraries::Kernel::sceKernelIsNeoMode() != 0;
-}
-
-// Whether the profile knows a label; with a text it does from then on.
-u32 bb_gpu_rest_label(GpuProfiler *profiler, u64 key, const char *text, u64 bytes) noexcept {
-    if (bytes) profiler->described.emplace(key, std::string(text, bytes));
-    return profiler->described.contains(key);
-}
-}

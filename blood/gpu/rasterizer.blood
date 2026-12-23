@@ -10,7 +10,7 @@ namespace gpu
 /// `Draw`
 fn ras_draw(x: Ras, indexed: bool, first: u32, prepared: u64) needs { RasSys } {
     rast_maybe_submit(x.r)
-    ras_count(RASD_S_DRAWS)
+    ras_count(N_DRAWS)
     let piped = rast_uses_pipe(x.r)
     let passes = piped && rast_filter_passes(x.regs)
     if piped && !passes && !ras_off(RAS_OFF_MEMORY_WRITES) {
@@ -70,7 +70,7 @@ const RAS_ARGS_BYTES: u64 = 24
 
 /// `DispatchDirect`
 fn ras_dispatch(x: Ras) needs { RasSys } {
-    ras_count(RASD_S_DISPATCHES)
+    ras_count(N_DISPATCHES)
     let piped = rast_uses_pipe(x.r) && !ras_off(RAS_OFF_DISPATCH)
     if !piped { rast_drain(x.r, PIPE_REASON_RASTERIZER, 1331) }
     let pipeline = pcache_compute()
@@ -169,7 +169,7 @@ fn ras_post(x: Ras, pipeline: u64, prepared: u64, indexed: bool, first: u32, cs:
     let (stages, bytes) = if pipeline != 0 { ras_collect(x, pipeline, prepared) } else { (0u64, 0u64) }
     let size = RASP_BYTES + ras_round(blocks * 2) + blocks * RAS_BLOCK_BYTES + bytes + (if cs != 0 { ras_round(RAS_CS_BYTES) } else { 0 }) + (if arguments != 0 { RAS_ARGS_BYTES } else { 0 })
     let pipe = guest.r64(x.r + RAS_DRAW_PIPE)
-    let every = ras_door(RASD_VERIFY)
+    let every = guest.r64(RAS_VERIFY)
     let verify = every != 0 && guest.r64(pipe + PIPE_PACKETS) % every == 0
     if verify { size += RAS_REGS_BYTES }
     let packet = pipe_begin(pipe, size)
@@ -330,10 +330,10 @@ priv fn ras_collect_constants(x: Ras, info: u64, prepared: u64, list: u64) needs
 /// `source`: memory of ours, or 0 for `address` in the game's. A full ring leaves it to the recording thread.
 priv fn ras_keep_constants(x: Ras, list: u64, index: u64, source: u64, address: u64, size: u64) needs { RasSys } {
     let ring = guest.r64(x.r + RAS_CONSTANT_RING)
-    let offset = ring_allocate(ring, size, ras_door(RASD_RING_ALIGN))
+    let offset = ring_allocate(ring, size, guest.r64(RAS_RING_ALIGN))
     if offset == RING_FULL { return }
     let to = ring_data(ring, offset)
-    if source != 0 { let _ = guest.Kernel.copy(to, source, size) } else { let _ = ras_call(RASD_COPY_SPARSE, address, to, size) }
+    if source != 0 { let _ = guest.Kernel.copy(to, source, size) } else { game_copy_sparse(address, to, size) }
     ring_flush(ring, offset, size)
     let at = ras_push(list, 40, RING_BINDING_BYTES)
     guest.w64(at + RING_BINDING_INDEX, index | size << 32)
@@ -413,10 +413,19 @@ priv fn ras_new_frame(x: Ras) needs { RasSys } {
     }
     guest.w64(camera + CAM_PREVIOUS_JITTER, guest.r64(camera + CAM_JITTER))
     guest.w64(camera + CAM_JITTER, ras_jitter_now(u))
-    object_frame(objects, ras_door(RASD_STATS) != 0)
+    object_frame(objects, counting())
     pcache_note_frame()
     rast_note_frame(x.r)
-    if guest.r8(RASV_SCENE_DEBUG) != 0 { let _ = ras_call(RASD_SCENE_FRAME, x.r) }
+    if guest.r8(RASV_SCENE_DEBUG) != 0 { ras_scene_frame(x) }
+}
+/// BB_SCENE_DEBUG: a file that is there makes this frame tell of its passes, and goes.
+@cold priv fn ras_scene_frame(x: Ras) needs { RasSys } {
+    let file = guest.env("BB_SCENE_DEBUG") ?? ""
+    let path = std.bytes.of_str(file)
+    path.push(0)
+    let on = file != "" && RasCpp.remove(path) == 0
+    ras_set(x, RAS_SCENE_DEBUG_FRAME, on)
+    guest.w8(ras_scene(x) + SCENE_DEBUG, if on { 1 } else { 0 })
 }
 /// `TemporalUpscaler::Jitter`: two floats.
 @inline priv fn ras_jitter_now(u: u64) -> u64 needs { std.Unsafe } { if guest.r8(u + TU_DONE_THIS_FRAME) != 0 { 0 } else { guest.r64(u + TU_JITTER) } }
@@ -478,8 +487,8 @@ priv fn ras_draw_offsets(x: Ras, pipeline: u64) -> (u32, u32) needs { std.Unsafe
 }
 
 @inline priv fn ras_shader_hash(info: u64) -> u64 needs { std.Unsafe } { if info == 0 { 0 } else { guest.r64(info + SHADER_PGM_HASH) } }
-/// `Checkpoints::Note`; `what` counts the glue's list of names.
-@inline priv fn ras_note(what: u64, a: u64, b: u64, c: u64) -> u32 needs { RasSys } { checks_note(guest.r64(ras_door(RASD_WHATS) + what * 8), a, b, c) }
+/// `Checkpoints::Note`.
+@inline priv fn ras_note(what: u64, a: u64, b: u64, c: u64) -> u32 needs { RasSys } { checks_note(guest.r64(RAS_NOTES + what * 8), a, b, c) }
 const RAS_NOTE_DRAW: u64 = 0
 const RAS_NOTE_INDIRECT: u64 = 1
 const RAS_NOTE_DISPATCH: u64 = 2
@@ -693,7 +702,7 @@ fn ras_run_indirect(c: u64, cmdbuf: u64) needs { guest.Os, vk.Sys } {
     let hash = guest.r64(info + SHADER_PGM_HASH)
     if ras_upscaling(ras_upscaler(x)) { upscaler_dispatch(ras_upscaler(x), hash) }
     // Some shaders the emulator does by other means.
-    if ras_yes(RASD_HLE, x.r, info, x.regs, x.cs) { return }
+    if hash == HLE_COPY_SHADER && hle_run(x.r, info, x.cs) { return }
     if !ras_bind_resources(x, pipeline, true) { return }
     if ras_flag(x, RAS_NEEDS_BARRIER) { runtime_flush_barriers(ras_runtime(x)) }
     sched_end_rendering(s)
@@ -797,9 +806,9 @@ fn ras_run_guard(c: u64, cmdbuf: u64) needs { guest.Os, vk.Sys } {
 @cold priv fn ras_mark_dispatch(x: Ras, hash: u64) needs { RasSys } {
     let profiler = guest.r64(PROF_OBJECT)
     let key = hash ^ 0xd15a
-    if RestCpp.label(profiler, key, b"", 0) == 0 {
+    if !prof_named(key) {
         let line = "dispatch cs ${std.text.fmt_hex_u64(hash, 16)} (${guest.r32(x.cs + 4)}x${guest.r32(x.cs + 8)}x${guest.r32(x.cs + 12)} groups)"
-        let _ = RestCpp.label(profiler, key, std.bytes.of_str(line), line.len())
+        prof_name(key, line)
     }
     prof_write(profiler, key)
 }
@@ -817,9 +826,9 @@ fn ras_run_dispatch(c: u64, cmdbuf: u64) needs { guest.Os, vk.Sys } {
 
 @target(os: "windows")
 @c_fn("bb_gpu_ras_open")
-pub fn ras_open_c(r: u64, doors: u64) {
+pub fn ras_open_c(r: u64) {
     provide { std.Unsafe } { provide { guest.Os } {
-        ras_open(doors)
+        ras_open(guest.r64(r + RAS_INSTANCE))
         sched_serve(guest.r64(r + RAS_SCHEDULER), r)
     } }
 }

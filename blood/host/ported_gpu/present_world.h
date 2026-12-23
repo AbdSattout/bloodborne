@@ -63,8 +63,6 @@ struct PresentWorld {
     void (*yield)();
     // In the game only.
     const void *instance, *window_object, *rasterizer;
-    /// `later` with `at_once`.
-    void (*later_at_once)(void *scheduler, void (*function)(const u64 *words), const u64 *words);
 };
 struct PresentGenerate {
     VkCommandBuffer commands; // may be another one afterwards

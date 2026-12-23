@@ -24,8 +24,9 @@ static PortSlot *ports;
 void host_port_add(PortSlot *slot) { slot->next = ports; ports = slot; }
 /* 0 when no C code wants a function of this name. */
 int host_set_port(const char *name, void *function) {
-    for (PortSlot *p = ports; p; p = p->next) if (!strcmp(p->name, name)) { *p->at = function; return 1; }
-    return 0;
+    int found = 0; /* several files may want the same one */
+    for (PortSlot *p = ports; p; p = p->next) if (!strcmp(p->name, name)) { *p->at = function; found = 1; }
+    return found;
 }
 /* The first function without an address, or NULL. */
 const char *host_port_missing(void) {

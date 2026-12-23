@@ -22,14 +22,17 @@ extern "C" int bbgpu_handle_fault(void *context, void *address) { return Core::S
 namespace Libraries::Kernel { s32 PS4_SYSV_ABI sceKernelIsNeoMode() { return 0; } }
 
 namespace Core {
+BLOOD(u32, gpu_rast_invalidate, (Vulkan::Rasterizer * self, u64 address, u64 bytes, u32 held))
+BLOOD(void, gpu_rast_map, (u64 address, u64 bytes))
+BLOOD(void, gpu_rast_unmap, (Vulkan::Rasterizer * self, u64 address, u64 bytes))
 void MemoryManager::SetRasterizer(Vulkan::Rasterizer *value) {
     rasterizer = value;
     // The runtime repeats what the game has mapped so far.
     static Vulkan::Rasterizer *r;
     r = value;
-    runtime_memory_set_gpu_hooks([](uintptr_t address, u64 size) { r->RegisterMemory(address, size); r->MapMemory(address, size); },
-        [](uintptr_t address, u64 size) { r->UnmapMemory(address, size); },
-        [](uintptr_t address, u64 size) { r->InvalidateMemory(address, size); });
+    runtime_memory_set_gpu_hooks([](uintptr_t address, u64 size) { gpu_rast_map(address, size); },
+        [](uintptr_t address, u64 size) { gpu_rast_unmap(r, address, size); },
+        [](uintptr_t address, u64 size) { gpu_rast_invalidate(r, address, size, 0); });
 }
 u64 MemoryManager::ClampRangeSize(VAddr address, u64 size) { return runtime_memory_clamp(address, size); }
 static void CopyPart(VAddr from, u8 *to, u64 size) {
