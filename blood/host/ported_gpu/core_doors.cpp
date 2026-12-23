@@ -15,6 +15,9 @@
 #include "video_core/host_shaders/fs_tri_vert.h"
 #include "video_core/host_shaders/fsr_easu_comp.h"
 #include "video_core/host_shaders/fsr_rcas_comp.h"
+#include "video_core/host_shaders/frame_gen_fused_ui_comp.h"
+#include "video_core/host_shaders/frame_gen_inputs_comp.h"
+#include "video_core/host_shaders/frame_gen_ui_comp.h"
 #include "video_core/host_shaders/post_process_frag.h"
 #include "video_core/host_shaders/indirect_dispatch_guard_comp.h"
 #include "video_core/host_shaders/ms_image_blit_frag.h"
@@ -73,12 +76,15 @@ const u32 *bb_gpu_shader_code(u32 which, u64 *bytes) noexcept {
         TILING_MICRO_8_COMP, TILING_MICRO_16_COMP, TILING_MICRO_32_COMP, TILING_MICRO_64_COMP, TILING_MICRO_96_COMP, TILING_MICRO_128_COMP,
         TILING_MACRO_8_COMP, TILING_MACRO_16_COMP, TILING_MACRO_32_COMP, TILING_MACRO_64_COMP, TILING_MACRO_96_COMP, TILING_MACRO_128_COMP,
         INDIRECT_DISPATCH_GUARD_COMP, FAULT_BUFFER_PROCESS_COMP, BUFFER_MULTI_COPY_COMP, CAMERA_MOTION_COMP, CAMERA_MOTION_DEBUG_COMP,
-        DEPTH_RESAMPLE_FRAG, DEPTH_STENCIL_RESAMPLE_FRAG, DEPTH_STENCIL_BITS_FRAG, POST_PROCESS_FRAG, FSR_EASU_COMP, FSR_RCAS_COMP};
+        DEPTH_RESAMPLE_FRAG, DEPTH_STENCIL_RESAMPLE_FRAG, DEPTH_STENCIL_BITS_FRAG, POST_PROCESS_FRAG, FSR_EASU_COMP, FSR_RCAS_COMP,
+        FRAME_GEN_INPUTS_COMP, FRAME_GEN_UI_COMP, FRAME_GEN_FUSED_UI_COMP};
     *bytes = all[which].size_bytes();
     return all[which].data();
 }
 // Memory of the game that may not be there: 0 then, and `to` is empty.
 u32 bb_gpu_guest_read(void *to, u64 from, u64 bytes) noexcept { return BbGuest::Read(to, from, bytes); }
+// When the program ends by itself, after the other threads: also with _exit, which leaves out the program's own atexit.
+void bb_gpu_at_end(void (*f)()) noexcept { std::atexit(f); }
 const char *bb_gpu_shader_build() noexcept { return BB_SHADER_BUILD; }
 // Lets a shader's walker read its tables where they may be gone: a fault comes back here (src/probe.c), 0 then. A walker
 // keeps nothing that would have to be cleaned up.

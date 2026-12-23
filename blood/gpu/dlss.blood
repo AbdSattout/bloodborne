@@ -1,0 +1,373 @@
+/// NVIDIA's DLSS and DLSS Frame Generation, through the optional bbport_dlss.dll (gpu/dlss_bridge) and NVIDIA's
+/// nvngx_dlss.dll beside the program. Nothing of NVIDIA is in the port; without the DLLs, on other GPUs or with
+/// BB_DLSS=0 nothing changes. The whole of vk_dlss.cpp.
+namespace gpu
+
+const DLSS: u64 = V_FRAMES
+/// 0 until someone asks; then 1 without DLSS on this PC, 2 with it.
+const DLSS_ASKED: u64 = DLSS + 0
+/// The bridge's `BbDlssApi`, or 0.
+const DLSS_API: u64 = DLSS + 8
+/// Why it cannot run, a C string; 0 while it can.
+const DLSS_WHY: u64 = DLSS + 16
+/// No reason against it so far.
+const DLSS_ELIGIBLE: u64 = DLSS + 24
+const DLSS_INSTANCE_READY: u64 = DLSS + 25
+const DLSS_DEVICE_READY: u64 = DLSS + 26
+const DLSS_INITIALIZED: u64 = DLSS + 27
+const DLSS_AVAILABLE: u64 = DLSS + 28
+const DLSS_HAS_FEATURE: u64 = DLSS + 29
+const DLSS_HAS_GEN: u64 = DLSS + 30
+/// Frames the GPU can generate between two: 0 none, 1 (2x), 3 (4x, RTX 50).
+const DLSS_GEN_MAX: u64 = DLSS + 32
+/// The UpDlssFeature and the DlssGenFeature that are made.
+const DLSS_FEATURE: u64 = DLSS + 40
+const DLSS_GEN_FEATURE: u64 = DLSS + 64
+
+/// Bridges of version 1 have no frame generation.
+const DLSS_ABI: u32 = 2
+// The functions in `BbDlssApi`.
+const DLSS_CONFIGURE: u64 = 8
+const DLSS_INSTANCE_EXTENSIONS: u64 = 16
+const DLSS_DEVICE_EXTENSIONS: u64 = 24
+const DLSS_INITIALIZE: u64 = 32
+const DLSS_CREATE: u64 = 40
+const DLSS_EVALUATE: u64 = 48
+const DLSS_RELEASE: u64 = 56
+const DLSS_SHUTDOWN: u64 = 64
+const DLSS_GEN_MAX_COUNT: u64 = 72
+const DLSS_GEN_CREATE: u64 = 80
+const DLSS_GEN_EVALUATE: u64 = 88
+const DLSS_GEN_RELEASE: u64 = 96
+
+const DLSS_NVIDIA: u32 = 0x10de
+const DLSS_EXTENSION_BYTES: u64 = 260
+
+@repr(C) @derive(Copy)
+struct BridgeImage {
+    image: u64 = 0
+    view: u64 = 0
+    range: vk.ImageSubresourceRange = vk.ImageSubresourceRange {}
+    format: u32 = 0
+    width: u32 = 0
+    height: u32 = 0
+}
+@repr(C) @derive(Copy)
+struct BridgeFeature {
+    width: u32
+    height: u32
+    out_width: u32
+    out_height: u32
+    quality: i32
+    depth_inverted: i32 = 0
+    preset: u32 = 0
+    hdr: i32
+}
+@repr(C) @derive(Copy)
+struct BridgeFrame {
+    color: BridgeImage
+    depth: BridgeImage
+    motion: BridgeImage
+    output: BridgeImage
+    jitter: [f32; 2]
+    reset: i32
+    frame_ms: f32
+    sharpness: f32
+}
+/// The frame's size and format; depth and motion have the render size.
+@repr(C) @derive(Copy)
+struct DlssGenFeature { width: u32, height: u32, format: u32, render_width: u32, render_height: u32 }
+/// `hudless`: the frame before its UI, with no image if there is none. The matrices are for row vectors; without
+/// them a camera that stood still is assumed. `index` goes from 1 to `count`.
+@repr(C) @derive(Copy)
+struct DlssGenFrame {
+    frame: BridgeImage
+    depth: BridgeImage
+    motion: BridgeImage
+    output: BridgeImage
+    hudless: BridgeImage
+    jitter: [f32; 2]
+    near: f32
+    far: f32
+    vertical_fov: f32
+    depth_inverted: i32
+    reset: i32
+    count: u32
+    index: u32
+    has_matrices: i32
+    view_to_clip: [f32; 16]
+    clip_to_prev_clip: [f32; 16]
+    prev_clip_to_clip: [f32; 16]
+}
+
+/// DLLs that are looked for while the program runs, and their functions.
+@target(os: "windows")
+pub shareable extern service DllOs {
+    fn load(@ptr path: [u16]) -> u64 = "LoadLibraryW";
+    fn load_with(@ptr path: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW";
+    fn free(module: u64) -> i32 = "FreeLibrary";
+    fn proc(module: u64, @ptr name: [u8]) -> u64 = "GetProcAddress";
+    fn named(@ptr name: [u16]) -> u64 = "GetModuleHandleW";
+    /// 0: the program itself.
+    fn file(module: u64, @ptr mut out: [u16], n: u32) -> u32 = "GetModuleFileNameW";
+    @indirect fn call(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i32;
+    /// Runs `f` when the program ends by itself, after the other threads.
+    fn at_end(f: u64) = "bb_gpu_at_end";
+    @c_symbol("bb_gpu_dlss_log") fn dlss_log() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_dlss_end") fn dlss_end() -> std.ffi.CFn<u64>;
+}
+
+/// The folder of a module's file.
+fn dll_folder(module: u64) -> Vec<u16> needs { DllOs } {
+    let path: Vec<u16> = [0u16 for _ in 0..32_768]
+    let n = DllOs.file(module, mut path, 32_768).to_u64()
+    while n != 0 && path[n - 1] != '\\' && path[n - 1] != '/' { n -= 1 }
+    path.truncate(if n != 0 { n - 1 } else { 0 })
+    path
+}
+fn dll_is_file(path: [u16]) -> bool needs { FilesWin } {
+    let a = FilesWin.attributes(files_z(path))
+    a != 0xffff_ffff && a & 0x10 == 0
+}
+
+@inline priv fn dlss_is(at: u64) -> bool needs { std.Unsafe } { guest.r8(at) != 0 }
+@inline priv fn dlss_set(at: u64, v: bool) needs { std.Unsafe } { guest.w8(at, if v { 1 } else { 0 }) }
+priv fn dlss_call(f: u64, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0) -> i32 needs { UpSys } {
+    DllOs.call(guest.r64(guest.r64(DLSS_API) + f), a, b, c, d, e)
+}
+
+/// DLSS stays off this run.
+fn dlss_disable(why: str) needs { UpSys } {
+    dlss_set(DLSS_ELIGIBLE, false)
+    dlss_set(DLSS_AVAILABLE, false)
+    guest.w64(DLSS_WHY, guest.cstr(why))
+    guest.say("DLSS: unavailable ($why)")
+}
+
+/// Whether the DLLs are there and BB_DLSS is not 0. The first call loads the bridge.
+fn dlss_there() -> bool needs { UpSys } {
+    if guest.r32(DLSS_ASKED) == 0 { guest.w32(DLSS_ASKED, if dlss_open() { 2 } else { 1 }) }
+    guest.r32(DLSS_ASKED) == 2
+}
+priv fn dlss_open() -> bool needs { UpSys } {
+    if std.text.starts_with(guest.env("BB_DLSS") ?? "", "0") { return false }
+    let folder = dll_folder(0)
+    let bridge = files_join(folder, "bbport_dlss.dll")
+    if !dll_is_file(bridge) || !dll_is_file(files_join(folder, "nvngx_dlss.dll")) { return false }
+    dlss_set(DLSS_ELIGIBLE, true)
+    let module = DllOs.load(files_z(bridge))
+    let get = if module != 0 { DllOs.proc(module, b"BbDlssGetApi\0") } else { 0u64 }
+    let api = if get != 0 { UpscalerOs.call(get, 0, 0, 0, 0, 0, 0) } else { 0u64 }
+    guest.w64(DLSS_API, api)
+    if api == 0 || guest.r32(api) < 1 || guest.r32(api) > DLSS_ABI {
+        dlss_disable("bbport_dlss.dll is missing or from another version")
+    } else {
+        // NGX writes its logs and model updates there, beside the saves and shader caches.
+        let user = files_env("BB_GPU_USER_DIR") ?? []
+        let data = files_join(if user.len() != 0 { user } else { folder }, "dlss")
+        let _ = files_make_dirs(data)
+        let from = files_keep(folder)
+        let to = files_keep(data)
+        if dlss_call(DLSS_CONFIGURE, from, to, DllOs.dlss_log().raw()) == 0 { dlss_disable("bridge configuration failed") }
+        guest.Kernel.free(from)
+        guest.Kernel.free(to)
+    }
+    DllOs.at_end(DllOs.dlss_end().raw())
+    true
+}
+
+/// Adds the extensions the bridge asks for to a list of `n` names with room for `room`: the instance's without a
+/// physical device, else the device's. Returns how many names there are then.
+fn dlss_extensions(instance: u64, physical: u64, names: u64, n: u32, room: u32) -> u32 needs { UpSys } {
+    if !dlss_there() || !dlss_is(DLSS_ELIGIBLE) || (physical != 0 && !dlss_is(DLSS_INSTANCE_READY)) { return n }
+    let s = vk.Scratch.new(1024)
+    let count = s.room(8)
+    let list = s.room(8)
+    let known: Vec<vk.ExtensionProperties> = []
+    let why = ""
+    let kind = "device"
+    if physical == 0 {
+        kind = "instance"
+        if dlss_call(DLSS_INSTANCE_EXTENSIONS, count, list) == 0 { why = "instance extension query failed" }
+    } else {
+        let properties = s.room(std.mem.size_of<vk.PhysicalDeviceProperties>())
+        vk.get_physical_device_properties(physical, properties)
+        if guest.r32(properties + 8) != DLSS_NVIDIA {
+            why = "not an NVIDIA GPU"
+        } else if dlss_call(DLSS_DEVICE_EXTENSIONS, instance, physical, count, list) == 0 {
+            why = "this GPU or driver does not support DLSS (GeForce RTX needed)"
+        }
+    }
+    let total = n
+    if why == "" {
+        match dlss_collect(physical, guest.r64(list), guest.r32(count).to_u64()) {
+            .None => { why = "required Vulkan $kind extensions are missing" }
+            .Some(more) => {
+                for name in more {
+                    let twice = false
+                    for i in 0..total.to_u64() { if guest.Kernel.strcmp(guest.r64(names + i * 8), name) == 0 { twice = true } }
+                    if !twice && total < room { guest.w64(names + total.to_u64() * 8, name); total += 1 }
+                }
+            }
+        }
+    }
+    s.reset()
+    guest.Kernel.free(s.room(0))
+    if why != "" { dlss_disable(why); return n }
+    dlss_set(if physical == 0 { DLSS_INSTANCE_READY } else { DLSS_DEVICE_READY }, true)
+    total
+}
+/// Copies of the names, if Vulkan has them all in the versions that are asked for.
+priv fn dlss_collect(physical: u64, wanted: u64, count: u64) -> Option<Vec<u64>> needs { UpSys } {
+    let n = guest.Kernel.calloc(1, 8)
+    let result = dlss_vulkan_has(physical, n, 0)
+    let all = guest.Kernel.calloc(guest.r32(n).to_u64() + 1, DLSS_EXTENSION_BYTES)
+    if result == vk.SUCCESS { result = dlss_vulkan_has(physical, n, all) }
+    let have = guest.r32(n).to_u64()
+    guest.Kernel.free(n)
+    let names: Vec<u64> = []
+    let missing = result != vk.SUCCESS
+    for i in 0..(if missing { 0 } else { count }) {
+        let e = wanted + i * DLSS_EXTENSION_BYTES
+        let found = false
+        for k in 0..have {
+            let h = all + k * DLSS_EXTENSION_BYTES
+            if guest.Kernel.strcmp(h, e) == 0 && guest.r32(h + 256) >= guest.r32(e + 256) { found = true; break }
+        }
+        if !found {
+            guest.say("DLSS: missing Vulkan extension ${guest.text(e)}")
+            missing = true
+            break
+        }
+        names.push(guest.cstr(guest.text(e)))
+    }
+    guest.Kernel.free(all)
+    if missing { .None } else { .Some(names) }
+}
+priv fn dlss_vulkan_has(physical: u64, count: u64, all: u64) -> i32 needs { UpSys } {
+    if physical == 0 { vk.enumerate_instance_extension_properties(0, count, all) } else { vk.enumerate_device_extension_properties(physical, 0, count, all) }
+}
+
+/// After the device is made.
+fn dlss_initialize(instance: u64, physical: u64, device: u64) needs { UpSys } {
+    if !dlss_there() || !dlss_is(DLSS_ELIGIBLE) || !dlss_is(DLSS_DEVICE_READY) || dlss_is(DLSS_INITIALIZED) { return }
+    dlss_set(DLSS_INITIALIZED, true)
+    if dlss_call(DLSS_INITIALIZE, instance, physical, device, guest.r64(vk.TABLE + vk.AT_GET_INSTANCE_PROC_ADDR * 8), guest.r64(vk.TABLE + vk.AT_GET_DEVICE_PROC_ADDR * 8)) == 0 {
+        dlss_disable("NVIDIA NGX initialization failed (update the GPU driver)")
+        return
+    }
+    dlss_set(DLSS_AVAILABLE, true)
+    if guest.r32(guest.r64(DLSS_API)) >= 2 {
+        guest.wi32(DLSS_GEN_MAX, std.num.max(0, dlss_call(DLSS_GEN_MAX_COUNT)))
+    } else {
+        guest.say("DLSS: bbport_dlss.dll predates Frame Generation (rebuild it with packaging/windows/build_dlss.sh)")
+    }
+    guest.say("DLSS: ready")
+}
+fn dlss_available() -> bool needs { UpSys } { dlss_there() && dlss_is(DLSS_AVAILABLE) }
+
+/// DLSS's mode for how much larger the output is: 0 DLAA, only for equal sizes, to 4 Ultra Performance.
+fn dlss_quality(scale: f32) -> i32 {
+    if scale >= 2.9 { 4 } else if scale >= 1.95 { 3 } else if scale >= 1.65 { 2 } else if scale > 1.01 { 1 } else { 0 }
+}
+fn dlss_has(f: UpDlssFeature) -> bool needs { std.Unsafe } {
+    let made = vk.get<UpDlssFeature>(DLSS_FEATURE)
+    dlss_is(DLSS_HAS_FEATURE) && made.width == f.width && made.height == f.height && made.out_width == f.out_width && made.out_height == f.out_height
+        && made.quality == f.quality && made.hdr == f.hdr
+}
+/// Records its creation. The GPU must be done with the one before.
+fn dlss_create(cmd: u64, f: UpDlssFeature) -> bool needs { UpSys } {
+    if !dlss_available() { return false }
+    dlss_set(DLSS_HAS_FEATURE, false)
+    let s = vk.Scratch.new(64)
+    let ok = dlss_call(DLSS_CREATE, cmd, s.put(BridgeFeature { width: f.width, height: f.height, out_width: f.out_width, out_height: f.out_height, quality: f.quality, hdr: f.hdr.to_i32() })) != 0
+    up_done(mut s)
+    if ok {
+        std.ffi.MutPtr.from_raw<UpDlssFeature>(DLSS_FEATURE).write(f)
+        dlss_set(DLSS_HAS_FEATURE, true)
+    }
+    ok
+}
+fn dlss_image(i: UpDlssImage) -> BridgeImage {
+    BridgeImage { image: i.image, view: i.view, range: up_range(i.aspect), format: i.format, width: i.width, height: i.height }
+}
+fn dlss_evaluate(cmd: u64, f: UpDlssFrame) -> bool needs { UpSys } {
+    if !dlss_available() || !dlss_is(DLSS_HAS_FEATURE) { return false }
+    let s = vk.Scratch.new(256)
+    let ok = dlss_call(DLSS_EVALUATE, cmd, s.put(BridgeFrame {
+        color: dlss_image(f.color), depth: dlss_image(f.depth), motion: dlss_image(f.motion), output: dlss_image(f.output),
+        jitter: f.jitter, reset: f.reset.to_i32(), frame_ms: f.frame_ms, sharpness: f.sharpness,
+    })) != 0
+    up_done(mut s)
+    ok
+}
+fn dlss_release() needs { UpSys } {
+    dlss_set(DLSS_HAS_FEATURE, false)
+    if guest.r64(DLSS_API) != 0 { let _ = dlss_call(DLSS_RELEASE) }
+}
+
+// ---- frame generation (nvngx_dlssg.dll, GeForce RTX 40 and newer)
+
+fn dlss_gen_max() -> i32 needs { UpSys } { if dlss_available() { guest.ri32(DLSS_GEN_MAX) } else { 0 } }
+fn dlss_gen_has(f: DlssGenFeature) -> bool needs { std.Unsafe } {
+    let made = vk.get<DlssGenFeature>(DLSS_GEN_FEATURE)
+    dlss_is(DLSS_HAS_GEN) && made.width == f.width && made.height == f.height && made.format == f.format && made.render_width == f.render_width
+        && made.render_height == f.render_height
+}
+/// Records its creation. The GPU must be done with the one before.
+fn dlss_gen_create(cmd: u64, f: DlssGenFeature) -> bool needs { UpSys } {
+    if dlss_gen_max() < 1 { return false }
+    dlss_set(DLSS_HAS_GEN, false)
+    std.ffi.MutPtr.from_raw<DlssGenFeature>(DLSS_GEN_FEATURE).write(f)
+    let ok = dlss_call(DLSS_GEN_CREATE, cmd, DLSS_GEN_FEATURE) != 0
+    dlss_set(DLSS_HAS_GEN, ok)
+    ok
+}
+fn dlss_gen_evaluate(cmd: u64, mut s: vk.Scratch, f: DlssGenFrame) -> bool needs { UpSys } {
+    if !dlss_is(DLSS_HAS_GEN) { return false }
+    s.reset()
+    dlss_call(DLSS_GEN_EVALUATE, cmd, s.put(f)) != 0
+}
+fn dlss_gen_release() needs { UpSys } {
+    if !dlss_there() { return }
+    dlss_set(DLSS_HAS_GEN, false)
+    if guest.r64(DLSS_API) != 0 && guest.r32(guest.r64(DLSS_API)) >= 2 { let _ = dlss_call(DLSS_GEN_RELEASE) }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_dlss_log")
+pub fn dlss_log_c(warning: i32, message: u64) {
+    provide { std.Unsafe } { provide { guest.Os } { guest.say("DLSS: ${if warning != 0 { "warning: " } else { "" }}${guest.text(message)}") } }
+}
+/// NGX goes before the driver, if it can.
+@target(os: "windows")
+@c_fn("bb_gpu_dlss_end")
+pub fn dlss_end_c() {
+    provide { std.Unsafe } { provide { AllOs } {
+        dlss_set(DLSS_AVAILABLE, false)
+        dlss_set(DLSS_HAS_FEATURE, false)
+        dlss_set(DLSS_HAS_GEN, false)
+        if guest.r64(DLSS_API) != 0 && dlss_is(DLSS_INITIALIZED) {
+            let _ = dlss_call(DLSS_SHUTDOWN)
+            dlss_set(DLSS_INITIALIZED, false)
+        }
+    } }
+}
+
+// ---- what the upscaler asks: of the above, or of C++'s in gpu_tests
+
+fn up_dlss_there() -> bool needs { UpSys } { if up_own(UP_DLSS_GET) { dlss_there() } else { up_call(UP_DLSS_GET, 0) != 0 } }
+fn up_dlss_available() -> bool needs { UpSys } { if up_own(UP_DLSS_AVAILABLE) { dlss_available() } else { up_yes(UP_DLSS_AVAILABLE, up_call(UP_DLSS_GET, 0)) } }
+fn up_dlss_quality(scale: f32) -> i32 needs { UpSys } { if up_own(UP_DLSS_QUALITY) { dlss_quality(scale) } else { UpscalerOs.of_real(up_door(UP_DLSS_QUALITY), scale) } }
+fn up_dlss_has(f: UpDlssFeature) -> bool needs { UpSys } { if up_own(UP_DLSS_HAS) { dlss_has(f) } else { up_dlss_ask(UP_DLSS_HAS, 0, f) } }
+fn up_dlss_create(cmd: u64, f: UpDlssFeature) -> bool needs { UpSys } { if up_own(UP_DLSS_CREATE) { dlss_create(cmd, f) } else { up_dlss_ask(UP_DLSS_CREATE, cmd, f) } }
+fn up_dlss_evaluate(cmd: u64, f: UpDlssFrame) -> bool needs { UpSys } { if up_own(UP_DLSS_EVALUATE) { dlss_evaluate(cmd, f) } else { up_dlss_ask(UP_DLSS_EVALUATE, cmd, f) } }
+fn up_dlss_release() needs { UpSys } { if up_own(UP_DLSS_RELEASE) { dlss_release() } else { let _ = up_call(UP_DLSS_RELEASE, up_call(UP_DLSS_GET, 0)) } }
+priv fn up_dlss_ask<T: std.Copy>(door: u64, cmd: u64, move about: T) -> bool needs { UpSys } {
+    let s = up_scratch()
+    let at = s.put(move about)
+    let dlss = up_call(UP_DLSS_GET, 0)
+    let yes = if cmd == 0 { up_yes(door, dlss, at) } else { up_yes(door, dlss, cmd, at) }
+    up_done(mut s)
+    yes
+}

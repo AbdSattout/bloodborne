@@ -1,0 +1,475 @@
+/// AMD's ML frame generation in DirectX 12: device, queue, the images it reads and writes, and its FidelityFX context.
+/// It knows nothing of Vulkan: colour, motion and the result are shared textures, the depth goes through a shared
+/// buffer (all of them where Vulkan cannot take the textures), and two shared fences say when each side is done. The
+/// whole of native_fg401.cpp, without the synchronous way that nothing asks for.
+namespace gpu
+
+// The object.
+const FD_WIDTH: u64 = 0 // of depth and motion
+const FD_HEIGHT: u64 = 4
+const FD_OUT_WIDTH: u64 = 8
+const FD_OUT_HEIGHT: u64 = 12
+/// A bit for each image that is a shared texture.
+const FD_SHARED: u64 = 16
+/// 4.0.2, not 4.0.1.
+const FD_SECOND: u64 = 20
+const FD_LUID: u64 = 24
+const FD_API: u64 = 32
+const FD_CONTEXT: u64 = FD_API + FG_API_BYTES
+const FD_FRAME: u64 = FD_CONTEXT + 8
+/// Descriptions the context was made with.
+const FD_BACKEND: u64 = FD_FRAME + 8
+const FD_OVERRIDE: u64 = FD_BACKEND + 24
+const FD_VERSION: u64 = FD_OVERRIDE + 24
+const FD_CREATE: u64 = FD_VERSION + 24
+const FD_FACTORY: u64 = FD_CREATE + 40
+const FD_ADAPTER: u64 = FD_FACTORY + 8
+const FD_DEVICE: u64 = FD_ADAPTER + 8
+const FD_QUEUE: u64 = FD_DEVICE + 8
+/// Three times allocator, list, and the fence's value when the GPU is done with them.
+const FD_SLOTS: u64 = FD_QUEUE + 8
+const FD_SLOT_BYTES: u64 = 24
+const FD_SLOT: u64 = FD_SLOTS + 3 * FD_SLOT_BYTES
+/// What AMD's work ends with, and what it waits for.
+const FD_OUT_FENCE: u64 = FD_SLOT + 8
+const FD_IN_FENCE: u64 = FD_OUT_FENCE + 8
+const FD_EVENT: u64 = FD_IN_FENCE + 8
+const FD_BUFFER_HANDLE: u64 = FD_EVENT + 8
+const FD_IN_HANDLE: u64 = FD_BUFFER_HANDLE + 8
+const FD_OUT_HANDLE: u64 = FD_IN_HANDLE + 8
+const FD_FENCE_VALUE: u64 = FD_OUT_HANDLE + 8
+const FD_BUFFER_SIZE: u64 = FD_FENCE_VALUE + 8
+const FD_BUFFER: u64 = FD_BUFFER_SIZE + 8
+/// Colour, depth, motion and result.
+const FD_TEXTURES: u64 = FD_BUFFER + 8
+const FD_TEXTURE_HANDLES: u64 = FD_TEXTURES + 4 * 8
+/// Where each is in the buffer: D3D12_PLACED_SUBRESOURCE_FOOTPRINT, and the bytes of its pixels.
+const FD_FOOTPRINTS: u64 = FD_TEXTURE_HANDLES + 4 * 8
+const FD_PIXELS: u64 = FD_FOOTPRINTS + 4 * FD_FOOTPRINT_BYTES
+const FD_FOOTPRINT_BYTES: u64 = 32
+const FD_READY: u64 = FD_PIXELS + 16
+const FD_DISPATCHED: u64 = FD_READY + 1
+const FD_BYTES: u64 = FD_READY + 8
+
+// Methods, by their number in the object's table.
+const FG_FACTORY_BY_LUID: u64 = 26
+const FG_FACTORY_ADAPTERS: u64 = 12
+const FG_ADAPTER_FACTS: u64 = 10
+const FG_DEVICE_QUEUE: u64 = 8
+const FG_DEVICE_ALLOCATOR: u64 = 9
+const FG_DEVICE_LIST: u64 = 12
+const FG_DEVICE_CHECK: u64 = 13
+const FG_DEVICE_RESOURCE: u64 = 27
+const FG_DEVICE_SHARE: u64 = 31
+const FG_DEVICE_FENCE: u64 = 36
+const FG_DEVICE_REMOVED: u64 = 37
+const FG_DEVICE_FOOTPRINTS: u64 = 38
+const FG_QUEUE_EXECUTE: u64 = 10
+const FG_QUEUE_SIGNAL: u64 = 14
+const FG_QUEUE_WAIT: u64 = 15
+const FG_FENCE_VALUE: u64 = 8
+const FG_FENCE_EVENT: u64 = 9
+const FG_ALLOCATOR_RESET: u64 = 8
+const FG_LIST_CLOSE: u64 = 9
+const FG_LIST_RESET: u64 = 10
+const FG_LIST_COPY: u64 = 16
+const FG_LIST_BARRIER: u64 = 26
+
+/// D3D12_COMMAND_LIST_TYPE_COMPUTE.
+const FD_COMPUTE: u32 = 2
+/// D3D12_RESOURCE_STATES.
+const FD_COMMON: u32 = 0
+const FD_WRITE: u32 = 8
+const FD_READ: u32 = 0x40
+const FD_COPY_TO: u32 = 0x400
+const FD_COPY_FROM: u32 = 0x800
+const FD_GENERIC_ALL: u64 = 0x1000_0000
+const FD_EVERY: u32 = 0xffff_ffff
+
+/// By image: DXGI_FORMAT and FfxApiSurfaceFormat. The presenter's frames are always RGBA8, the depth R32F.
+const FD_FORMATS: [u32; 4] = [0x1c, 0x29, 0x22, 0x1c]
+const FD_AMD_FORMATS: [u32; 4] = [0xa, 0x1c, 0x12, 0xa]
+
+/// D3D12_RESOURCE_DESC.
+@repr(C) @derive(Copy)
+struct FgResource {
+    dimension: u32
+    alignment: u64 = 0
+    width: u64
+    height: u32
+    depth: u16 = 1
+    mips: u16 = 1
+    format: u32 = 0
+    samples: u32 = 1
+    quality: u32 = 0
+    layout: u32 = 0
+    flags: u32 = 0
+}
+/// D3D12_RESOURCE_BARRIER for a transition.
+@repr(C) @derive(Copy)
+struct FgChange { r#type: u32 = 0, flags: u32 = 0, resource: u64, part: u32 = FD_EVERY, before: u32, after: u32 }
+/// D3D12_TEXTURE_COPY_LOCATION: an image's first level, or a part of the buffer.
+@repr(C) @derive(Copy)
+struct FgPlace { resource: u64, in_buffer: u32 = 0, footprint: [u64; 4] = [0u64; 4] }
+
+// FidelityFX's descriptions.
+@repr(C) @derive(Copy)
+struct FgAmdImage { resource: u64 = 0, r#type: u32 = 0, format: u32 = 0, width: u32 = 0, height: u32 = 0, depth: u32 = 0, mips: u32 = 0, flags: u32 = 0, usage: u32 = 0, state: u32 = 0 }
+@repr(C) @derive(Copy)
+struct FgCreate { r#type: u64 = FG_TYPE_CREATE, next: u64, flags: u32, display: [u32; 2], render: [u32; 2], format: u32 }
+/// The rectangle is all of the frame.
+@repr(C) @derive(Copy)
+struct FgConfigure {
+    r#type: u64 = 0x2_0002
+    next: u64 = 0
+    swapchain: u64 = 0
+    present: u64 = 0
+    present_context: u64 = 0
+    generate: u64 = 0
+    generate_context: u64 = 0
+    enabled: u8 = 1
+    overlap: u8 = 1
+    hudless: FgAmdImage = FgAmdImage {}
+    flags: u32 = FG_NO_SWAPCHAIN
+    only_generated: u8 = 0
+    rect: [i32; 4]
+    frame: u64
+}
+const FG_NO_SWAPCHAIN: u32 = 8
+@repr(C) @derive(Copy)
+struct FgPrepare {
+    r#type: u64 = 0x2_000c
+    next: u64 = 0
+    frame: u64
+    flags: u32 = FG_NO_SWAPCHAIN
+    list: u64
+    render: [u32; 2]
+    jitter: [f32; 2]
+    motion_scale: [f32; 2] = [1.0f32; 2]
+    frame_ms: f32
+    reset: u8
+    near: f32
+    far: f32
+    vertical_fov: f32
+    to_meters: f32 = 1.0
+    depth: FgAmdImage
+    motion: FgAmdImage
+    position: [f32; 3]
+    up: [f32; 3]
+    right: [f32; 3]
+    forward: [f32; 3]
+}
+@repr(C) @derive(Copy)
+struct FgDispatch {
+    r#type: u64 = 0x2_0003
+    next: u64 = 0
+    list: u64
+    color: FgAmdImage
+    output: FgAmdImage
+    more: [FgAmdImage; 3] = [FgAmdImage {}, FgAmdImage {}, FgAmdImage {}]
+    count: u32 = 1
+    reset: u8
+    transfer: u32 = 0
+    luminance: [f32; 2] = [0.0f32, 1000.0f32]
+    rect: [i32; 4]
+    frame: u64
+}
+
+fn fd_check(result: u64, what: str) needs { UpSys } fails { FgFail } {
+    if fg_failed(result) { fail FgFail { why: format("%s: HRESULT 0x%08lx", [guest.cstr(what), result & 0xffff_ffff]) } }
+}
+@inline fn fd_is_shared(d: u64, i: u64) -> bool needs { std.Unsafe } { guest.r32(d + FD_SHARED) >> i.to_u32() & 1 != 0 }
+@inline fn fd_texture(d: u64, i: u64) -> u64 needs { std.Unsafe } { guest.r64(d + FD_TEXTURES + i * 8) }
+@inline fn fd_texture_handle(d: u64, i: u64) -> u64 needs { std.Unsafe } { guest.r64(d + FD_TEXTURE_HANDLES + i * 8) }
+@inline priv fn fd_slot(d: u64) -> u64 needs { std.Unsafe } { d + FD_SLOTS + guest.r64(d + FD_SLOT) * FD_SLOT_BYTES }
+@inline priv fn fd_list(d: u64) -> u64 needs { std.Unsafe } { guest.r64(fd_slot(d) + 8) }
+/// Width and height of an image, and in the buffer its offset, the pixels of a row, and rows.
+@derive(Copy)
+struct FgPlane { width: u32, height: u32, offset: u64, row: u32 }
+fn fd_plane(d: u64, i: u64) -> FgPlane needs { std.Unsafe } {
+    let f = d + FD_FOOTPRINTS + i * FD_FOOTPRINT_BYTES
+    FgPlane { width: guest.r32(f + 12), height: guest.r32(f + 16), offset: guest.r64(f), row: guest.r32(f + 24) / guest.r32(d + FD_PIXELS + i * 4) }
+}
+
+/// The object for these sizes. Whether it works is what `fd_open` says; it is to be freed in any case.
+fn fd_new(w: u32, h: u32, out_w: u32, out_h: u32, shared: u32, second: bool, luid: [u8; 8]) -> u64 needs { UpSys } {
+    let d = guest.Kernel.calloc(1, FD_BYTES)
+    guest.w32(d + FD_WIDTH, w)
+    guest.w32(d + FD_HEIGHT, h)
+    guest.w32(d + FD_OUT_WIDTH, out_w)
+    guest.w32(d + FD_OUT_HEIGHT, out_h)
+    guest.w32(d + FD_SHARED, shared)
+    guest.w32(d + FD_SECOND, if second { 1 } else { 0 })
+    std.ffi.MutPtr.from_raw<[u8; 8]>(d + FD_LUID).write(luid)
+    d
+}
+fn fd_open(d: u64) needs { UpSys } fails { FgFail } {
+    let s = up_scratch()
+    let why = try { fd_make(d, mut s)?; "" } catch { FgFail { why } => why }
+    up_done(mut s)
+    if why != "" { fail FgFail { why } }
+    guest.w8(d + FD_READY, 1)
+}
+priv fn fd_make(d: u64, mut s: vk.Scratch) needs { UpSys } fails { FgFail } {
+    let second = guest.r32(d + FD_SECOND) != 0
+    let api = d + FD_API
+    if second {
+        let _ = guest.Kernel.copy(api, fg_sdk()?, FG_API_BYTES)
+        // That module stays loaded.
+        guest.w64(api + FG_API_MODULE, 0)
+    } else {
+        let module = DllOs.load_with(files_z(files_join(dll_folder(0), FG_DLL)), 0, FG_LOAD_FLAGS)
+        if module == 0 { fail FgFail { why: "$FG_DLL is missing or cannot be loaded" } }
+        if !fg_api(api, module) { fail FgFail { why: "AMD FG DLL does not export the FidelityFX API" } }
+    }
+    fd_check(fg_make_factory(mut s, d + FD_FACTORY), "Create DXGI factory")?
+    let factory = guest.r64(d + FD_FACTORY)
+    if guest.r64(d + FD_LUID) != 0 {
+        fd_check(fg_com(factory, FG_FACTORY_BY_LUID, guest.r64(d + FD_LUID), fg_id(mut s, FG_ID_ADAPTER), d + FD_ADAPTER), "Match Vulkan adapter LUID")?
+    } else {
+        fd_check(fg_com(factory, FG_FACTORY_ADAPTERS, 0, d + FD_ADAPTER), "Enumerate DXGI adapter")?
+    }
+    let facts = s.room(FG_ADAPTER_BYTES)
+    let _ = fg_com(guest.r64(d + FD_ADAPTER), FG_ADAPTER_FACTS, facts)
+    guest.say("AMD FG native: DXGI adapter ${fg_wide(facts)}")
+    fd_check(fg_make_device(mut s, guest.r64(d + FD_ADAPTER), d + FD_DEVICE), "Create D3D12 device")?
+    let device = guest.r64(d + FD_DEVICE)
+    s.reset()
+    guest.say("AMD FG native: COMPUTE (overlap) queue")
+    fd_check(fg_com(device, FG_DEVICE_QUEUE, s.put([FD_COMPUTE, 0u32, 0u32, 0u32]), fg_id(mut s, FG_ID_QUEUE), d + FD_QUEUE), "Create D3D12 queue")?
+    for i in 0u64..3 {
+        let slot = d + FD_SLOTS + i * FD_SLOT_BYTES
+        fd_check(fg_com(device, FG_DEVICE_ALLOCATOR, FD_COMPUTE.to_u64(), fg_id(mut s, FG_ID_ALLOCATOR), slot), "Create command allocator")?
+        fd_check(fg_com(device, FG_DEVICE_LIST, 0, FD_COMPUTE.to_u64(), guest.r64(slot), 0, fg_id(mut s, FG_ID_LIST), slot + 8), "Create command list")?
+        if i != 0 { fd_check(fg_com(guest.r64(slot + 8), FG_LIST_CLOSE), "Close idle command list")? }
+    }
+    // Both shared.
+    fd_check(fg_com(device, FG_DEVICE_FENCE, 0, 1, fg_id(mut s, FG_ID_FENCE), d + FD_OUT_FENCE), "Create output fence")?
+    fd_check(fg_com(device, FG_DEVICE_FENCE, 0, 1, fg_id(mut s, FG_ID_FENCE), d + FD_IN_FENCE), "Create input fence")?
+    fd_share(d, guest.r64(d + FD_OUT_FENCE), d + FD_OUT_HANDLE, "Share output fence")?
+    fd_share(d, guest.r64(d + FD_IN_FENCE), d + FD_IN_HANDLE, "Share input fence")?
+    guest.w64(d + FD_EVENT, FgOs.event(0, 0, 0, 0))
+    if guest.r64(d + FD_EVENT) == 0 { fail FgFail { why: "Create fence event failed" } }
+    s.reset()
+    fd_make_context(d, mut s, second)?
+    fd_make_images(d, mut s)?
+}
+priv fn fd_share(d: u64, what: u64, out: u64, name: str) needs { UpSys } fails { FgFail } {
+    fd_check(fg_com(guest.r64(d + FD_DEVICE), FG_DEVICE_SHARE, what, 0, FD_GENERIC_ALL, 0, out), name)?
+}
+
+priv fn fd_make_context(d: u64, mut s: vk.Scratch, second: bool) needs { UpSys } fails { FgFail } {
+    let api = d + FD_API
+    let device = guest.r64(d + FD_DEVICE)
+    let chosen: u64 = 0
+    if second {
+        chosen = fg_sdk_select(api, device)?.id
+    } else {
+        let (wrong, all) = fg_ask_providers(api, device)
+        if wrong == 3 { fail FgFail { why: "AMD FG provider enumeration changed" } }
+        if wrong != 0 { fail FgFail { why: "AMD provider enumeration failed" } }
+        for v in all {
+            guest.say("AMD FG native: provider ${if v.name != 0 { guest.text(v.name) } else { "null" }}")
+            if fg_is_401(v.id) { chosen = v.id }
+        }
+        if chosen == 0 { fail FgFail { why: "Required FG provider unavailable: ${fg_name(false)}" } }
+    }
+    // Each says where the next one is: the device, the provider, the interface's version, and what is wanted.
+    guest.w64(d + FD_BACKEND, 2)
+    guest.w64(d + FD_BACKEND + 16, device)
+    guest.w64(d + FD_OVERRIDE, 5)
+    guest.w64(d + FD_OVERRIDE + 8, d + FD_BACKEND)
+    guest.w64(d + FD_OVERRIDE + 16, chosen)
+    guest.w64(d + FD_VERSION, 0x2_000e)
+    guest.w64(d + FD_VERSION + 8, d + FD_OVERRIDE)
+    guest.w32(d + FD_VERSION + 16, if second { FG_402 } else { FG_401 })
+    let w = guest.r32(d + FD_WIDTH)
+    let h = guest.r32(d + FD_HEIGHT)
+    let ow = guest.r32(d + FD_OUT_WIDTH)
+    let oh = guest.r32(d + FD_OUT_HEIGHT)
+    // 1: it may overlap with other work; 0x40: checks.
+    let flags: u32 = if second && fg_sdk_checks() { 0x41 } else { 1 }
+    std.ffi.MutPtr.from_raw<FgCreate>(d + FD_CREATE).write(FgCreate { next: d + FD_VERSION, flags, display: [ow, oh], render: [w, h], format: FD_AMD_FORMATS[0] })
+    if second { fg_sdk_diagnostics(api, mut s) }
+    let failed = fg_call(api, FG_API_CREATE, d + FD_CONTEXT, d + FD_CREATE)
+    if failed != 0 { fail FgFail { why: "FG context creation returned $failed" } }
+    let about = s.put(FgProvider {})
+    if fg_call(api, FG_API_QUERY, d + FD_CONTEXT, about) != 0 || vk.get<FgProvider>(about).name == 0 || vk.get<FgProvider>(about).id != chosen {
+        fail FgFail { why: "FG context selected an unexpected provider" }
+    }
+    if second {
+        fg_sdk_verify(api, d + FD_CONTEXT, mut s, chosen)?
+        fg_sdk_memory(api, d + FD_CONTEXT, mut s)
+        guest.say("AMD FG native: SDK 2.4 public API; runtime fsr24/$FG_DLL")
+    }
+    guest.say("AMD FG native: ACTIVE ${guest.text(vk.get<FgProvider>(about).name)}, ${ow}x$oh output, ${w}x$h depth/motion")
+}
+
+priv fn fd_make_images(d: u64, mut s: vk.Scratch) needs { UpSys } fails { FgFail } {
+    let device = guest.r64(d + FD_DEVICE)
+    let size: u64 = 0
+    for i in 0u64..4 {
+        s.reset()
+        let shown = i == 0 || i == 3
+        let shared = fd_is_shared(d, i)
+        let w = guest.r32(d + if shown { FD_OUT_WIDTH } else { FD_WIDTH }).to_u64()
+        let what = s.put(FgResource {
+            dimension: 3, width: w, height: guest.r32(d + if shown { FD_OUT_HEIGHT } else { FD_HEIGHT }), format: FD_FORMATS[i], flags: if i == 3 { 4 } else { 0 },
+        })
+        let state = if shared { FD_COMMON } else if i == 3 { FD_WRITE } else { FD_COPY_TO }
+        fd_make_resource(d, mut s, what, shared, state, d + FD_TEXTURES + i * 8, "Create FSR texture")?
+        if shared { fd_share(d, fd_texture(d, i), d + FD_TEXTURE_HANDLES + i * 8, "Share D3D12 texture")? }
+        // Shared textures have no part of the buffer.
+        let offset = if shared { 0 } else { (size + 511) & 0xffff_ffff_ffff_fe00 }
+        let print = d + FD_FOOTPRINTS + i * FD_FOOTPRINT_BYTES
+        let rows = s.room(8)
+        let row_bytes = s.room(8)
+        let bytes = s.room(8)
+        let _ = fg_com(device, FG_DEVICE_FOOTPRINTS, what, 0, 1, offset, print, rows, row_bytes, bytes)
+        guest.w32(d + FD_PIXELS + i * 4, (guest.r64(row_bytes) / w).to_u32())
+        if !shared { size = guest.r64(print) + guest.r32(print + 24).to_u64() * guest.r32(rows).to_u64() }
+    }
+    size = std.num.max(65536, (size + 65535) & 0xffff_ffff_ffff_0000)
+    guest.w64(d + FD_BUFFER_SIZE, size)
+    s.reset()
+    let flat = s.put(FgResource { dimension: 1, width: size, height: 1, layout: 1 })
+    fd_make_resource(d, mut s, flat, true, FD_COMMON, d + FD_BUFFER, "Create buffer")?
+    fd_share(d, guest.r64(d + FD_BUFFER), d + FD_BUFFER_HANDLE, "Share D3D12 buffer")?
+}
+/// In the GPU's own memory.
+priv fn fd_make_resource(d: u64, mut s: vk.Scratch, what: u64, shared: bool, state: u32, out: u64, name: str) needs { UpSys } fails { FgFail } {
+    let heap = s.put([1u32, 0u32, 0u32, 0u32, 0u32])
+    fd_check(fg_com(guest.r64(d + FD_DEVICE), FG_DEVICE_RESOURCE, heap, if shared { 1 } else { 0 }, what, state.to_u64(), 0, fg_id(mut s, FG_ID_RESOURCE), out), name)?
+}
+
+fn fd_free(d: u64) needs { UpSys } {
+    let why = try { fd_wait(d, guest.r64(d + FD_FENCE_VALUE))?; "" } catch { FgFail { why } => why }
+    if why != "" { guest.complain("FG401 teardown: $why") }
+    if guest.r64(d + FD_CONTEXT) != 0 && guest.r64(d + FD_API + FG_API_DESTROY) != 0 { let _ = fg_call(d + FD_API, FG_API_DESTROY, d + FD_CONTEXT, 0) }
+    for i in 0u64..4 { fg_let_go(d + FD_TEXTURES + i * 8) }
+    for i in 0u64..4 { fd_close(fd_texture_handle(d, i)) }
+    fg_let_go(d + FD_BUFFER)
+    fd_close(guest.r64(d + FD_BUFFER_HANDLE))
+    for i in 0u64..3 {
+        fg_let_go(d + FD_SLOTS + i * FD_SLOT_BYTES + 8)
+        fg_let_go(d + FD_SLOTS + i * FD_SLOT_BYTES)
+    }
+    fd_close(guest.r64(d + FD_IN_HANDLE))
+    fd_close(guest.r64(d + FD_OUT_HANDLE))
+    for at in [FD_IN_FENCE, FD_OUT_FENCE, FD_QUEUE, FD_DEVICE, FD_ADAPTER, FD_FACTORY] { fg_let_go(d + at) }
+    fd_close(guest.r64(d + FD_EVENT))
+    if guest.r64(d + FD_API + FG_API_MODULE) != 0 { let _ = DllOs.free(guest.r64(d + FD_API + FG_API_MODULE)) }
+    guest.Kernel.free(d)
+}
+priv fn fd_close(handle: u64) needs { guest.Sys } { if handle != 0 { let _ = guest.Kernel.close(handle) } }
+
+/// Until AMD's work with this value is done.
+priv fn fd_wait(d: u64, value: u64) needs { UpSys } fails { FgFail } {
+    let fence = guest.r64(d + FD_OUT_FENCE)
+    if value == 0 || fence == 0 { return }
+    fd_check(fg_com(guest.r64(d + FD_DEVICE), FG_DEVICE_REMOVED), "D3D12 device")?
+    if fg_com(fence, FG_FENCE_VALUE) >= value { return }
+    fd_check(fg_com(fence, FG_FENCE_EVENT, value, guest.r64(d + FD_EVENT)), "Set D3D12 fence event")?
+    if guest.Kernel.wait(guest.r64(d + FD_EVENT), 30000) != 0 { fail FgFail { why: "AMD FG D3D12 GPU wait timed out" } }
+    fd_check(fg_com(guest.r64(d + FD_DEVICE), FG_DEVICE_REMOVED), "D3D12 device")?
+}
+
+// ---- a frame
+
+/// Where the camera is and looks.
+@derive(Copy)
+struct FgCamera { near: f32, far: f32, vertical_fov: f32, position: [f32; 3], up: [f32; 3], right: [f32; 3], forward: [f32; 3] }
+
+/// Generates a frame once the input fence has `value`. Returns the output fence's value that says it is there.
+fn fd_generate(d: u64, value: u64, jitter: [f32; 2], frame_ms: f32, reset: bool, camera: FgCamera) -> u64 needs { UpSys } fails { FgFail } {
+    if guest.r8(d + FD_READY) == 0 { fail FgFail { why: "AMD FG stopped after an error" } }
+    let s = up_scratch()
+    let why = try { fd_record(d, mut s, jitter, frame_ms, reset, camera)?; fd_submit(d, mut s, value)?; "" } catch { FgFail { why } => why }
+    up_done(mut s)
+    if why != "" {
+        guest.w8(d + FD_READY, 0)
+        fail FgFail { why }
+    }
+    if guest.r8(d + FD_DISPATCHED) == 0 { guest.say("AMD FG native: first AMD FG dispatch submitted (GPU fences)") }
+    guest.w8(d + FD_DISPATCHED, 1)
+    guest.r64(d + FD_FENCE_VALUE)
+}
+priv fn fd_change(d: u64, mut s: vk.Scratch, resource: u64, before: u32, after: u32) needs { UpSys } {
+    s.reset()
+    if before != after { let _ = fg_com(fd_list(d), FG_LIST_BARRIER, 1, s.put(FgChange { resource, before, after })) }
+}
+priv fn fd_copy(d: u64, mut s: vk.Scratch, i: u64, to_buffer: bool) needs { UpSys } {
+    s.reset()
+    let image = s.put(FgPlace { resource: fd_texture(d, i) })
+    let buffer = s.put(FgPlace { resource: guest.r64(d + FD_BUFFER), in_buffer: 1, footprint: vk.get<[u64; 4]>(d + FD_FOOTPRINTS + i * FD_FOOTPRINT_BYTES) })
+    let _ = fg_com(fd_list(d), FG_LIST_COPY, if to_buffer { buffer } else { image }, 0, 0, 0, if to_buffer { image } else { buffer }, 0)
+}
+priv fn fd_image(d: u64, i: u64) -> FgAmdImage needs { std.Unsafe } {
+    let p = fd_plane(d, i)
+    let output = i == 3
+    FgAmdImage {
+        resource: fd_texture(d, i), r#type: 2, format: FD_AMD_FORMATS[i], width: p.width, height: p.height, depth: 1, mips: 1,
+        usage: if output { 2 } else { 0 }, state: if output { 2 } else { 4 },
+    }
+}
+priv fn fd_record(d: u64, mut s: vk.Scratch, jitter: [f32; 2], frame_ms: f32, reset: bool, camera: FgCamera) needs { UpSys } fails { FgFail } {
+    let buffer = guest.r64(d + FD_BUFFER)
+    let api = d + FD_API
+    let context = d + FD_CONTEXT
+    fd_change(d, mut s, buffer, FD_COMMON, FD_COPY_FROM)
+    for i in 0u64..3 {
+        let shared = fd_is_shared(d, i)
+        if !shared { fd_copy(d, mut s, i, false) }
+        fd_change(d, mut s, fd_texture(d, i), if shared { FD_COMMON } else { FD_COPY_TO }, FD_READ)
+    }
+    let output = fd_texture(d, 3)
+    let direct = fd_is_shared(d, 3)
+    if direct { fd_change(d, mut s, output, FD_COMMON, FD_WRITE) }
+
+    let id = guest.r64(d + FD_FRAME)
+    guest.w64(d + FD_FRAME, id + 1)
+    let rect = [0i32, 0i32, guest.ri32(d + FD_OUT_WIDTH), guest.ri32(d + FD_OUT_HEIGHT)]
+    let anew: u8 = if reset { 1 } else { 0 }
+    s.reset()
+    let failed = fg_call(api, FG_API_CONFIGURE, context, s.put(FgConfigure { rect, frame: id }))
+    if failed != 0 { fail FgFail { why: "FG configure returned $failed" } }
+    failed = fg_call(api, FG_API_DISPATCH, context, s.put(FgPrepare {
+        frame: id, list: fd_list(d), render: [guest.r32(d + FD_WIDTH), guest.r32(d + FD_HEIGHT)], jitter, frame_ms, reset: anew,
+        near: camera.near, far: camera.far, vertical_fov: camera.vertical_fov, depth: fd_image(d, 1), motion: fd_image(d, 2),
+        position: camera.position, up: camera.up, right: camera.right, forward: camera.forward,
+    }))
+    if failed != 0 { fail FgFail { why: "FG prepare returned $failed" } }
+    failed = fg_call(api, FG_API_DISPATCH, context, s.put(FgDispatch { list: fd_list(d), color: fd_image(d, 0), output: fd_image(d, 3), reset: anew, rect, frame: id }))
+    if failed != 0 { fail FgFail { why: "FG generation returned $failed" } }
+
+    if direct {
+        fd_change(d, mut s, buffer, FD_COPY_FROM, FD_COMMON)
+        fd_change(d, mut s, output, FD_WRITE, FD_COMMON)
+    } else {
+        fd_change(d, mut s, buffer, FD_COPY_FROM, FD_COPY_TO)
+        fd_change(d, mut s, output, FD_WRITE, FD_COPY_FROM)
+        fd_copy(d, mut s, 3, true)
+        fd_change(d, mut s, buffer, FD_COPY_TO, FD_COMMON)
+        fd_change(d, mut s, output, FD_COPY_FROM, FD_WRITE)
+    }
+    for i in 0u64..3 { fd_change(d, mut s, fd_texture(d, i), FD_READ, if fd_is_shared(d, i) { FD_COMMON } else { FD_COPY_TO }) }
+}
+/// The GPU waits for the input fence, the PC only for the oldest of the three lists: its memory and AMD's are used
+/// again.
+priv fn fd_submit(d: u64, mut s: vk.Scratch, value: u64) needs { UpSys } fails { FgFail } {
+    let queue = guest.r64(d + FD_QUEUE)
+    let list = fd_list(d)
+    fd_check(fg_com(list, FG_LIST_CLOSE), "Close command list")?
+    fd_check(fg_com(queue, FG_QUEUE_WAIT, guest.r64(d + FD_IN_FENCE), value), "Queue Vulkan input wait")?
+    s.reset()
+    let _ = fg_com(queue, FG_QUEUE_EXECUTE, 1, s.put(list))
+    let done = guest.r64(d + FD_FENCE_VALUE) + 1
+    guest.w64(d + FD_FENCE_VALUE, done)
+    fd_check(fg_com(queue, FG_QUEUE_SIGNAL, guest.r64(d + FD_OUT_FENCE), done), "Signal D3D12 fence")?
+    guest.w64(fd_slot(d) + 16, done)
+    guest.w64(d + FD_SLOT, (guest.r64(d + FD_SLOT) + 1) % 3)
+    let next = fd_slot(d)
+    fd_wait(d, guest.r64(next + 16))?
+    fd_check(fg_com(guest.r64(next), FG_ALLOCATOR_RESET), "Reset allocator")?
+    fd_check(fg_com(guest.r64(next + 8), FG_LIST_RESET, guest.r64(next), 0), "Reset command list")?
+}

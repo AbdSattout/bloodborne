@@ -1,0 +1,345 @@
+/// AMD's ML frame generation for the Vulkan renderer: the images shared with DirectX 12 (fg401_dx12.blood), who owns
+/// them when, and one frame through it. The inputs are copied on the drawing queue and submitted, AMD's work waits for
+/// that on the GPU, and what follows it is recorded for the other queue: drawing never waits for it. The whole of
+/// vk_fg401_native.cpp and fused_fg_ui.cpp (the pipeline is in frame_gen_make.blood), without the ways nothing asks for.
+namespace gpu
+
+// The object.
+const FV_INSTANCE: u64 = 0
+const FV_SCHEDULER: u64 = 8
+/// The other queue's scheduler, once a frame was asked for.
+const FV_OTHER: u64 = 16
+/// The shared images are free again when this semaphore has its value.
+const FV_FREE: u64 = 24
+const FV_FREE_TICK: u64 = 32
+/// The DirectX 12 side.
+const FV_DX: u64 = 40
+const FV_BUFFER: u64 = 48
+const FV_MEMORY: u64 = 56
+/// Colour, depth, motion and result; 0 for one that goes through the buffer.
+const FV_IMAGES: u64 = 64
+const FV_IMAGE_MEMORY: u64 = 96
+const FV_OUTPUT_VIEW: u64 = 128
+/// The fences, as timeline semaphores, and the last value given for the input.
+const FV_IN_READY: u64 = 136
+const FV_OUT_READY: u64 = 144
+const FV_IN_VALUE: u64 = 152
+/// The images were written before; Vulkan has the result now.
+const FV_USED: u64 = 160
+const FV_LEASED: u64 = 161
+const FV_BYTES: u64 = 168
+
+const FG_AT_CLOSE_OTHER: u64 = 0
+const FG_AT_CLOSE: u64 = 1
+const FG_AT_SIZE_OTHER: u64 = 2
+const FG_AT_SIZE: u64 = 3
+/// VK_QUEUE_FAMILY_EXTERNAL and _IGNORED.
+const FG_OUTSIDE: u32 = 0xffff_fffe
+const FG_NO_FAMILY: u32 = 0xffff_ffff
+const FG_D3D12_RESOURCE: u32 = vk.EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT
+const FG_D3D12_FENCE: u32 = 8
+const FG_FORMATS: [u32; 4] = [vk.FORMAT_R8G8B8A8_UNORM, vk.FORMAT_R32_SFLOAT, vk.FORMAT_R16G16_SFLOAT, vk.FORMAT_R8G8B8A8_UNORM]
+
+/// What `fg_record` gets, and changes: the commands to go on with, and where the result is, in the general layout.
+/// `world`: the camera, 3 rows of right, up, forward and position.
+@derive(Copy)
+struct FgFrame {
+    commands: u64
+    color: UpImage
+    depth: UpImage
+    motion: UpImage
+    output: UpImage
+    jitter: [f32; 2]
+    frame_ms: f32
+    near: f32
+    far: f32
+    vertical_fov: f32
+    reset: bool
+    world: [f32; 12]
+}
+
+/// VkMemoryWin32HandlePropertiesKHR and VkImportSemaphoreWin32HandleInfoKHR.
+@repr(C) @derive(Copy)
+struct FgHandleFacts { s_type: u32 = 1000073002, p_next: u64 = 0, memory_type_bits: u32 = 0 }
+@repr(C) @derive(Copy)
+struct FgImportFence { s_type: u32 = 1000078000, p_next: u64 = 0, semaphore: u64, flags: u32 = 0, handle_type: u32 = FG_D3D12_FENCE, handle: u64, name: u64 = 0 }
+
+priv fn fg_vk(result: i32, what: str) needs { UpSys } fails { FgFail } {
+    if result != vk.SUCCESS { fail FgFail { why: "$what: ${device_result(result)}" } }
+}
+@inline priv fn fg_at(m: u64, i: u64) -> u64 needs { std.Unsafe } { guest.r64(m + FV_IMAGES + i * 8) }
+
+fn fg_new(instance: u64, scheduler: u64) -> u64 needs { UpSys } {
+    let m = guest.Kernel.calloc(1, FV_BYTES)
+    guest.w64(m + FV_INSTANCE, instance)
+    guest.w64(m + FV_SCHEDULER, scheduler)
+    let file = "gpu/fg401_dx12/vk_fg401_native.cpp"
+    wait_place(FG_PLACES, file, "Vulkan::Fg401Native::Impl::~Impl()", 130, 23)
+    wait_place(FG_PLACES + PLACE_BYTES, file, "Vulkan::Fg401Native::Impl::~Impl()", 133, 23)
+    wait_place(FG_PLACES + 2 * PLACE_BYTES, file, "void Vulkan::Fg401Native::Impl::Ensure(Fsr4Upscaler::Frame &)", 191, 27)
+    wait_place(FG_PLACES + 3 * PLACE_BYTES, file, "void Vulkan::Fg401Native::Impl::Ensure(Fsr4Upscaler::Frame &)", 192, 23)
+    m
+}
+priv fn fg_finish(scheduler: u64, at: u64) needs { UpSys } { if scheduler != 0 { sched_finish(scheduler, FG_PLACES + at * PLACE_BYTES) } }
+fn fg_free(m: u64) needs { UpSys } {
+    fg_finish(guest.r64(m + FV_OTHER), FG_AT_CLOSE_OTHER)
+    fg_give_back(m, sched_command_buffer(guest.r64(m + FV_SCHEDULER)))
+    if guest.r64(m + FV_BUFFER) != 0 { fg_finish(guest.r64(m + FV_SCHEDULER), FG_AT_CLOSE) }
+    fg_drop(m)
+    guest.Kernel.free(m)
+}
+/// Everything shared goes; the GPU must be done with it.
+priv fn fg_drop(m: u64) needs { UpSys } {
+    let d = device()
+    for at in [FV_IN_READY, FV_OUT_READY] { if guest.r64(m + at) != 0 { vk.destroy_semaphore(d, guest.r64(m + at), 0) } }
+    if guest.r64(m + FV_OUTPUT_VIEW) != 0 { vk.destroy_image_view(d, guest.r64(m + FV_OUTPUT_VIEW), 0) }
+    for i in 0u64..4 { if fg_at(m, i) != 0 { vk.destroy_image(d, fg_at(m, i), 0) } }
+    for i in 0u64..4 { if guest.r64(m + FV_IMAGE_MEMORY + i * 8) != 0 { vk.free_memory(d, guest.r64(m + FV_IMAGE_MEMORY + i * 8), 0) } }
+    if guest.r64(m + FV_BUFFER) != 0 { vk.destroy_buffer(d, guest.r64(m + FV_BUFFER), 0) }
+    if guest.r64(m + FV_MEMORY) != 0 { vk.free_memory(d, guest.r64(m + FV_MEMORY), 0) }
+    if guest.r64(m + FV_DX) != 0 { fd_free(guest.r64(m + FV_DX)) }
+    let _ = guest.Kernel.fill(m + FV_FREE, 0, FV_BYTES - FV_FREE)
+}
+
+// ---- sharing
+
+priv fn fg_usage(i: u64) -> u32 {
+    vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | if i == 3 { vk.IMAGE_USAGE_STORAGE_BIT } else { 0u32 }
+}
+/// Whether Vulkan can take such a texture of DirectX 12.
+priv fn fg_takes(mut s: vk.Scratch, i: u64, w: u32, h: u32) -> bool needs { UpSys } {
+    s.reset()
+    let outside = s.put(vk.PhysicalDeviceExternalImageFormatInfo { handle_type: FG_D3D12_RESOURCE })
+    let info = s.put(vk.PhysicalDeviceImageFormatInfo2 { p_next: outside, format: FG_FORMATS[i], r#type: vk.IMAGE_TYPE_2D, tiling: vk.IMAGE_TILING_OPTIMAL, usage: fg_usage(i) })
+    let support = s.put(vk.ExternalImageFormatProperties {})
+    let properties = s.put(vk.ImageFormatProperties2 { p_next: support })
+    if vk.get_physical_device_image_format_properties2(physical_device(), info, properties) != vk.SUCCESS { return false }
+    let can = vk.get<vk.ExternalImageFormatProperties>(support).external_memory_properties
+    let most = vk.get<vk.ImageFormatProperties2>(properties).image_format_properties.max_extent
+    can.external_memory_features & vk.EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT != 0 && can.compatible_handle_types & FG_D3D12_RESOURCE != 0 && w <= most.width && h <= most.height
+}
+/// Makes everything for the frame's sizes, unless it is there; then the history begins anew.
+priv fn fg_ensure(m: u64, mut s: vk.Scratch, mut f: FgFrame, second: bool) needs { UpSys } fails { FgFail } {
+    let i = guest.r64(m + FV_INSTANCE)
+    if guest.r8(i + INST_NATIVE_FSR411_ASYNC) == 0 { fail FgFail { why: "ML-FG requires Win32 memory/fence interop" } }
+    let w = f.depth.width
+    let h = f.depth.height
+    let ow = f.output.width
+    let oh = f.output.height
+    let old = guest.r64(m + FV_DX)
+    if old != 0 && guest.r8(old + FD_READY) != 0 && guest.r32(old + FD_WIDTH) == w && guest.r32(old + FD_HEIGHT) == h && guest.r32(old + FD_OUT_WIDTH) == ow && guest.r32(old + FD_OUT_HEIGHT) == oh
+        && guest.r32(old + FD_SECOND) != 0 == second { return }
+    // The depth goes through the buffer. So does all where the driver cannot take the textures, and in tests.
+    let shared: u32 = if std.text.starts_with(guest.env("BB_FG401_SHARED_TEXTURES") ?? "", "0") { 0 } else { 0b1101 }
+    for k in [0u64, 2, 3] { if !fg_takes(mut s, k, if k == 2 { w } else { ow }, if k == 2 { h } else { oh }) { shared = 0 } }
+    let ids = fg_adapter(mut s)
+    if ids.device_luid_valid == 0 { fail FgFail { why: "Vulkan adapter has no DXGI LUID" } }
+    if old != 0 || guest.r64(m + FV_BUFFER) != 0 {
+        let scheduler = guest.r64(m + FV_SCHEDULER)
+        fg_finish(guest.r64(m + FV_OTHER), FG_AT_SIZE_OTHER)
+        fg_finish(scheduler, FG_AT_SIZE)
+        f.commands = sched_command_buffer(scheduler)
+        fg_drop(m)
+    }
+    f.reset = true
+    let dx = fd_new(w, h, ow, oh, shared, second, ids.device_luid)
+    guest.w64(m + FV_DX, dx)
+    fd_open(dx)?
+    fg_take_buffer(m, mut s, dx)?
+    for k in 0u64..4 { if fd_texture_handle(dx, k) != 0 { fg_take_image(m, mut s, dx, k)? } }
+    guest.say(if fg_at(m, 3) != 0 { "AMD FG native: shared color/motion textures, direct shared output, buffer for depth" } else { "AMD FG native: shared-buffer compatibility path" })
+    for (at, handle) in [(FV_IN_READY, FD_IN_HANDLE), (FV_OUT_READY, FD_OUT_HANDLE)] {
+        s.reset()
+        let kind = s.put(vk.SemaphoreTypeCreateInfo { semaphore_type: vk.SEMAPHORE_TYPE_TIMELINE })
+        fg_vk(vk.create_semaphore(device(), s.put(vk.SemaphoreCreateInfo { p_next: kind }), 0, m + at), "Create shared timeline semaphore")?
+        fg_vk(vk.import_semaphore_win32_handle_khr(device(), s.put(FgImportFence { semaphore: guest.r64(m + at), handle: guest.r64(dx + handle) })), "Import D3D12 timeline fence")?
+    }
+    guest.say("AMD FG native: shared GPU buffer ${format("%.1f", [real(guest.r64(dx + FD_BUFFER_SIZE).to_f64() / 1048576.0)])} MiB, no Linux assets required")
+}
+priv fn fg_take_buffer(m: u64, mut s: vk.Scratch, dx: u64) needs { UpSys } fails { FgFail } {
+    s.reset()
+    let outside = s.put(vk.ExternalMemoryBufferCreateInfo { handle_types: FG_D3D12_RESOURCE })
+    fg_vk(vk.create_buffer(device(), s.put(vk.BufferCreateInfo {
+        p_next: outside, size: guest.r64(dx + FD_BUFFER_SIZE), usage: vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT,
+    }), 0, m + FV_BUFFER), "Create Vulkan interop buffer")?
+    let buffer = guest.r64(m + FV_BUFFER)
+    let wants = s.put(vk.MemoryRequirements {})
+    vk.get_buffer_memory_requirements(device(), buffer, wants)
+    let dedicated = s.put(vk.MemoryDedicatedAllocateInfo { buffer })
+    fg_take_memory(mut s, wants, guest.r64(dx + FD_BUFFER_HANDLE), dedicated, m + FV_MEMORY,
+        ["Query shared D3D12 buffer memory", "No compatible D3D12/Vulkan device-local memory type", "Import D3D12 memory into Vulkan"])?
+    fg_vk(vk.bind_buffer_memory(device(), buffer, guest.r64(m + FV_MEMORY), 0), "Bind shared D3D12/Vulkan buffer")?
+}
+priv fn fg_take_image(m: u64, mut s: vk.Scratch, dx: u64, i: u64) needs { UpSys } fails { FgFail } {
+    s.reset()
+    let shown = i == 0 || i == 3
+    let outside = s.put(vk.ExternalMemoryImageCreateInfo { handle_types: FG_D3D12_RESOURCE })
+    let at = m + FV_IMAGES + i * 8
+    fg_vk(vk.create_image(device(), s.put(vk.ImageCreateInfo {
+        p_next: outside, image_type: vk.IMAGE_TYPE_2D, format: FG_FORMATS[i],
+        extent: vk.Extent3D { width: guest.r32(dx + if shown { FD_OUT_WIDTH } else { FD_WIDTH }), height: guest.r32(dx + if shown { FD_OUT_HEIGHT } else { FD_HEIGHT }), depth: 1 },
+        mip_levels: 1, array_layers: 1, samples: vk.SAMPLE_COUNT_1_BIT, tiling: vk.IMAGE_TILING_OPTIMAL, usage: fg_usage(i), initial_layout: vk.IMAGE_LAYOUT_UNDEFINED,
+    }), 0, at), "Create imported Vulkan texture")?
+    let image = guest.r64(at)
+    let wants = s.put(vk.MemoryRequirements {})
+    vk.get_image_memory_requirements(device(), image, wants)
+    let dedicated = s.put(vk.MemoryDedicatedAllocateInfo { image })
+    let memory = m + FV_IMAGE_MEMORY + i * 8
+    fg_take_memory(mut s, wants, fd_texture_handle(dx, i), dedicated, memory, ["Query D3D12 texture memory", "No shared-texture memory type", "Import shared texture memory"])?
+    fg_vk(vk.bind_image_memory(device(), image, guest.r64(memory), 0), "Bind shared texture")?
+    if i == 3 {
+        fg_vk(vk.create_image_view(device(), s.put(vk.ImageViewCreateInfo { image, view_type: vk.IMAGE_VIEW_TYPE_2D, format: FG_FORMATS[i], subresource_range: up_range(1) }), 0, m + FV_OUTPUT_VIEW),
+            "Create shared output view")?
+    }
+}
+/// The memory of a handle, for what `dedicated` names. `errors`: when it cannot be asked about, has no type of the
+/// GPU's own memory, or is not taken.
+priv fn fg_take_memory(mut s: vk.Scratch, wants: u64, handle: u64, dedicated: u64, out: u64, errors: [str; 3]) needs { UpSys } fails { FgFail } {
+    let facts = s.put(FgHandleFacts {})
+    fg_vk(vk.get_memory_win32_handle_properties_khr(device(), FG_D3D12_RESOURCE, handle, facts), errors[0])?
+    let need = vk.get<vk.MemoryRequirements>(wants)
+    let may = need.memory_type_bits & vk.get<FgHandleFacts>(facts).memory_type_bits
+    let types = s.room(std.mem.size_of<vk.PhysicalDeviceMemoryProperties>())
+    vk.get_physical_device_memory_properties(physical_device(), types)
+    let which: Option<u32> = .None
+    for i in 0..guest.r32(types) {
+        if may >> i & 1 != 0 && guest.r32(types + 4 + i.to_u64() * 8) & vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0 { which = .Some(i); break }
+    }
+    let .Some(memory_type_index) = which else { fail FgFail { why: errors[1].clone() } }
+    let from = s.put(vk.ImportMemoryWin32HandleInfoKHR { p_next: dedicated, handle_type: FG_D3D12_RESOURCE, handle })
+    fg_vk(vk.allocate_memory(device(), s.put(vk.MemoryAllocateInfo { p_next: from, allocation_size: need.size, memory_type_index }), 0, out), errors[2])?
+}
+
+// ---- who owns what
+
+/// From DirectX 12 (`acquire`) to the drawing's queues, or back, for stages and accesses there.
+@derive(Copy)
+struct FgTurn { acquire: bool, stage: u64, access: u64, family: u32 }
+priv fn fg_turn(m: u64, acquire: bool, stage: u64, access: u64) -> FgTurn needs { std.Unsafe } { FgTurn { acquire, stage, access, family: guest.r32(guest.r64(m + FV_INSTANCE) + INST_QUEUE_FAMILY_INDEX) } }
+priv fn fg_own_buffer(m: u64, mut s: vk.Scratch, cmd: u64, t: FgTurn) needs { UpSys } {
+    s.reset()
+    let barrier = s.put(vk.BufferMemoryBarrier2 {
+        src_stage_mask: if t.acquire { 0 } else { t.stage }, src_access_mask: if t.acquire { 0 } else { t.access },
+        dst_stage_mask: if t.acquire { t.stage } else { 0 }, dst_access_mask: if t.acquire { t.access } else { 0 },
+        src_queue_family_index: if t.acquire { FG_OUTSIDE } else { t.family }, dst_queue_family_index: if t.acquire { t.family } else { FG_OUTSIDE },
+        buffer: guest.r64(m + FV_BUFFER), size: std.u64.MAX,
+    })
+    vk.cmd_pipeline_barrier2(cmd, s.put(vk.DependencyInfo { buffer_memory_barrier_count: 1, p_buffer_memory_barriers: barrier }))
+}
+priv fn fg_own_image(m: u64, mut s: vk.Scratch, cmd: u64, i: u64, t: FgTurn, old: u32 = vk.IMAGE_LAYOUT_GENERAL) needs { UpSys } {
+    up_barriers(cmd, mut s, [vk.ImageMemoryBarrier2 {
+        src_stage_mask: if t.acquire { 0 } else { t.stage }, src_access_mask: if t.acquire { 0 } else { t.access },
+        dst_stage_mask: if t.acquire { t.stage } else { 0 }, dst_access_mask: if t.acquire { t.access } else { 0 }, old_layout: old, new_layout: vk.IMAGE_LAYOUT_GENERAL,
+        src_queue_family_index: if t.acquire { FG_OUTSIDE } else { t.family }, dst_queue_family_index: if t.acquire { t.family } else { FG_OUTSIDE },
+        image: fg_at(m, i), subresource_range: up_range(1),
+    }])
+}
+/// The result, for anything.
+priv fn fg_own_output(m: u64, mut s: vk.Scratch, cmd: u64, acquire: bool) needs { UpSys } { fg_own_image(m, mut s, cmd, 3, fg_turn(m, acquire, UP_ALL, UP_ANY)) }
+priv fn fg_give_back(m: u64, cmd: u64) needs { UpSys } {
+    if guest.r8(m + FV_LEASED) == 0 { return }
+    let s = up_scratch()
+    fg_own_output(m, mut s, cmd, false)
+    up_done(mut s)
+    guest.w8(m + FV_LEASED, 0)
+}
+
+// ---- a frame
+
+/// Generates the frame before `f`. Its commands are then those of `other`, the other queue's scheduler, and wait there
+/// for the result.
+fn fg_record(m: u64, mut f: FgFrame, other: u64, second: bool) needs { UpSys } fails { FgFail } {
+    let s = up_scratch()
+    let why = try { fg_record_in(m, mut s, mut f, other, second)?; "" } catch { FgFail { why } => why }
+    up_done(mut s)
+    if why != "" { fail FgFail { why } }
+}
+priv fn fg_record_in(m: u64, mut s: vk.Scratch, mut f: FgFrame, other: u64, second: bool) needs { UpSys } fails { FgFail } {
+    if guest.r8(m + FV_LEASED) != 0 { fail FgFail { why: "Shared FSR output was not released by its consumers" } }
+    guest.w64(m + FV_OTHER, other)
+    fg_ensure(m, mut s, mut f, second)?
+    let scheduler = guest.r64(m + FV_SCHEDULER)
+    if guest.r64(m + FV_FREE) != 0 {
+        // What was drawn so far does not wait until the shared images are free.
+        sched_flush(scheduler)
+        f.commands = sched_command_buffer(scheduler)
+        sched_wait_external(scheduler, guest.r64(m + FV_FREE), guest.r64(m + FV_FREE_TICK))
+    }
+    let dx = guest.r64(m + FV_DX)
+    let buffer = guest.r64(m + FV_BUFFER)
+    let general = vk.IMAGE_LAYOUT_GENERAL
+    let write = vk.ACCESS_2_TRANSFER_WRITE_BIT
+    let read = vk.ACCESS_2_TRANSFER_READ_BIT
+    let inputs = [f.color, f.depth, f.motion]
+    let cmd = f.commands
+    fg_own_buffer(m, mut s, cmd, fg_turn(m, true, UP_TRANSFER, write))
+    for i in 0u64..3 {
+        let p = fd_plane(dx, i)
+        let input = inputs[i]
+        if input.width < p.width || input.height < p.height { fail FgFail { why: "AMD FG input is smaller than the render dimensions" } }
+        fg_visit(cmd, mut s, input, read)
+        if fg_at(m, i) != 0 {
+            fg_own_image(m, mut s, cmd, i, fg_turn(m, true, UP_TRANSFER, write), if guest.r8(m + FV_USED) != 0 { general } else { vk.IMAGE_LAYOUT_UNDEFINED })
+            s.reset()
+            let part = s.put(vk.ImageCopy { src_subresource: up_layer(input.aspect), dst_subresource: up_layer(1), extent: vk.Extent3D { width: p.width, height: p.height, depth: 1 } })
+            vk.cmd_copy_image(cmd, input.image, general, fg_at(m, i), general, 1, part)
+            fg_own_image(m, mut s, cmd, i, fg_turn(m, false, UP_TRANSFER, write))
+        } else {
+            vk.cmd_copy_image_to_buffer(cmd, input.image, general, buffer, 1, fg_part(mut s, p, input.aspect))
+        }
+    }
+    fg_own_buffer(m, mut s, cmd, fg_turn(m, false, UP_TRANSFER, write))
+    guest.w8(m + FV_USED, 1)
+
+    // Recording goes on in other commands: in the submitted ones it would corrupt AMD's driver.
+    if guest.r64(m + FV_IN_READY) == 0 || guest.r64(m + FV_OUT_READY) == 0 { fail FgFail { why: "D3D12 fence import is unavailable" } }
+    let value = guest.r64(m + FV_IN_VALUE) + 1
+    guest.w64(m + FV_IN_VALUE, value)
+    s.reset()
+    let signal = s.room(SUBMIT_BYTES)
+    let _ = guest.Kernel.fill(signal, 0, SUBMIT_BYTES)
+    submit_add_signal(signal, guest.r64(m + FV_IN_READY), value)
+    sched_submit(scheduler, signal)
+    f.commands = sched_command_buffer(scheduler)
+    let v = f.world
+    let there = fd_generate(dx, value, f.jitter, f.frame_ms, f.reset, FgCamera {
+        near: f.near, far: f.far, vertical_fov: f.vertical_fov, position: [v[3], v[7], v[11]], up: [v[1], v[5], v[9]], right: [v[0], v[4], v[8]], forward: [v[2], v[6], v[10]],
+    })?
+    sched_wait_external(other, guest.r64(m + FV_OUT_READY), there)
+    let after = sched_command_buffer(other)
+    f.commands = after
+    if fg_at(m, 3) != 0 {
+        fg_own_output(m, mut s, after, true)
+        guest.w8(m + FV_LEASED, 1)
+        f.output = UpImage { image: fg_at(m, 3), view: guest.r64(m + FV_OUTPUT_VIEW), width: guest.r32(dx + FD_OUT_WIDTH), height: guest.r32(dx + FD_OUT_HEIGHT), format: GEN_COLOR }
+        return
+    }
+    fg_own_buffer(m, mut s, after, fg_turn(m, true, UP_TRANSFER, read))
+    fg_visit(after, mut s, f.output, write)
+    vk.cmd_copy_buffer_to_image(after, buffer, f.output.image, general, 1, fg_part(mut s, fd_plane(dx, 3), 1))
+    fg_own_buffer(m, mut s, after, fg_turn(m, false, UP_TRANSFER, read))
+    up_barriers(after, mut s, [vk.ImageMemoryBarrier2 {
+        src_queue_family_index: FG_NO_FAMILY, dst_queue_family_index: FG_NO_FAMILY, ..up_change(f.output.image, general, UP_TRANSFER, write, UP_ALL, UP_ANY)
+    }])
+}
+/// One of the renderer's images, for a copy.
+priv fn fg_visit(cmd: u64, mut s: vk.Scratch, i: UpImage, access: u64) needs { UpSys } {
+    up_barriers(cmd, mut s, [vk.ImageMemoryBarrier2 {
+        src_queue_family_index: FG_NO_FAMILY, dst_queue_family_index: FG_NO_FAMILY,
+        ..up_change(i.image, vk.IMAGE_LAYOUT_GENERAL, UP_ALL, UP_ANY, UP_TRANSFER, access, vk.IMAGE_LAYOUT_GENERAL, i.aspect)
+    }])
+}
+priv fn fg_part(mut s: vk.Scratch, p: FgPlane, aspect: u32) -> u64 needs { std.Unsafe } {
+    s.reset()
+    s.put(vk.BufferImageCopy {
+        buffer_offset: p.offset, buffer_row_length: p.row, buffer_image_height: p.height, image_subresource: up_layer(aspect),
+        image_extent: vk.Extent3D { width: p.width, height: p.height, depth: 1 },
+    })
+}
+/// The commands after the result are complete: gives it back to DirectX 12 and submits them.
+fn fg_flush(m: u64, other: u64) needs { UpSys } {
+    fg_give_back(m, sched_command_buffer(other))
+    guest.w64(m + FV_FREE, semaphore_handle(other + SCHED_WORK_SEMAPHORE))
+    guest.w64(m + FV_FREE_TICK, sched_tick(other))
+    sched_flush(other)
+}

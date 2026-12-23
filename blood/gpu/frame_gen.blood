@@ -1,0 +1,475 @@
+/// Frame generation: frames between two of the game's, by FSR 3.1 (any GPU), DLSS (dlss.blood) or AMD's ML-FG through
+/// DirectX 12 (fg401.blood). The upscaler gives the scene's depth and motion and the picture before the UI, the
+/// presenter asks for the frames between when it shows one. The whole of vk_frame_generation.cpp; the presenter's
+/// questions are at the end, how a frame is made is in frame_gen_make.blood.
+namespace gpu
+
+const GEN: u64 = V_FRAMES + 0x100
+/// The generator of the game.
+const GEN_THE: u64 = GEN + 0
+/// BB_FRAME_DUMP_TRIGGER, a UTF-16 path: a frame the presenter dumps for that file also has what frames are made
+/// from written to BB_DUMP_DIR. 1 without, 0 while nobody asked.
+const GEN_TRIGGER: u64 = GEN + 8
+/// The size of the picture before the UI was said.
+const GEN_REPORTED: u64 = GEN + 16
+/// The places in the original that wait (`wait_place`).
+const GEN_PLACES: u64 = GEN + 0x100
+const GEN_AT_CLOSE: u64 = 0
+const GEN_AT_DRAIN: u64 = 1
+const GEN_AT_RELEASE: u64 = 2
+const GEN_AT_RELEASE_OTHER: u64 = 3
+const GEN_AT_INPUTS: u64 = 4
+const GEN_AT_PICTURE: u64 = 5
+const GEN_AT_FSR3: u64 = 6
+const GEN_AT_DLSS: u64 = 7
+
+// A generator. Views, layouts and pipelines are where `up_held` looks for them, 32 bytes each.
+const GEN_INSTANCE: u64 = 0
+const GEN_SCHEDULER: u64 = 8
+/// Of the last frame with a scene, at the size it is drawn at: hardware depth (R32F), and motion from this frame to
+/// the one before in pixels (RG16F).
+const GEN_DEPTH: u64 = 16
+const GEN_MOTION: u64 = GEN_DEPTH + UNIQUE_IMAGE_BYTES
+/// The picture before the UI, as the game drew it.
+const GEN_PICTURE: u64 = GEN_MOTION + UNIQUE_IMAGE_BYTES
+const GEN_DEPTH_VIEW: u64 = 0x200
+const GEN_MOTION_VIEW: u64 = 0x220
+const GEN_SET: u64 = 0x240
+const GEN_LAYOUT: u64 = 0x260
+const GEN_PIPELINE: u64 = 0x280
+/// Draws a frame's UI over a generated one.
+const GEN_UI_SET: u64 = 0x2a0
+const GEN_UI_LAYOUT: u64 = 0x2c0
+const GEN_UI_PIPELINE: u64 = 0x2e0
+/// The same while it is copied out of ML-FG's image.
+const GEN_FUSED_SET: u64 = 0x300
+const GEN_FUSED_LAYOUT: u64 = 0x320
+const GEN_FUSED_PIPELINE: u64 = 0x340
+const GEN_WIDTH: u64 = 0x360
+const GEN_HEIGHT: u64 = 0x364
+const GEN_PICTURE_FORMAT: u64 = 0x368
+const GEN_PICTURE_WIDTH: u64 = 0x36c
+const GEN_PICTURE_HEIGHT: u64 = 0x370
+/// The picture was taken in this frame; depth and motion were, since the last frame was shown.
+const GEN_HAS_PICTURE: u64 = 0x374
+const GEN_CAPTURED: u64 = 0x375
+/// The next frame has nothing to do with the last one.
+const GEN_RESET: u64 = 0x376
+const GEN_LAST_WITH: u64 = 0x377
+/// BB_DEPTH_INVERTED=1: the depth is 1 at the near plane. For DLSS.
+const GEN_DEPTH_INVERTED: u64 = 0x378
+const GEN_LAST_PROVIDER: u64 = 0x37c
+const GEN_CHANGES: u64 = 0x380
+const GEN_JITTER: u64 = 0x388
+const GEN_LAST_MADE: u64 = 0x390
+const GEN_LAST_CAPTURE: u64 = 0x398
+const GEN_CAPTURE_MS: u64 = 0x3a0
+/// What to wait for when a frame is finished on the other queue: a semaphore, 0 without, and its value.
+const GEN_TICKET: u64 = 0x3a8
+/// Views of the picture: a vector of format and view.
+const GEN_VIEWS: u64 = 0x3b8
+const GEN_VIEW_BYTES: u64 = 16
+/// FSR 3.1's context, the sizes it is for, and the frames it holds views for until the GPU is done: a vector of the
+/// frame's number and the scheduler's tick.
+const GEN_FSR3: u64 = 0x3d0
+const GEN_FSR3_WIDTH: u64 = 0x3d8
+const GEN_FSR3_HEIGHT: u64 = 0x3dc
+const GEN_FSR3_RENDER_WIDTH: u64 = 0x3e0
+const GEN_FSR3_RENDER_HEIGHT: u64 = 0x3e4
+const GEN_FSR3_FRAME: u64 = 0x3e8
+const GEN_FSR3_PENDING: u64 = 0x3f0
+/// ML-FG: its object (fg401.blood), and the scheduler of the queue that finishes its frames.
+const GEN_ML: u64 = 0x408
+const GEN_OTHER: u64 = 0x410
+/// `FrameGenCamera` of the captured frame.
+const GEN_CAMERA: u64 = 0x420
+const GEN_BYTES: u64 = 0x420 + UP_GEN_CAMERA_BYTES
+
+// `FrameGenCamera`.
+const GEN_CAMERA_FAR: u64 = 4
+const GEN_CAMERA_FOV: u64 = 8
+const GEN_CAMERA_HAS_MATRICES: u64 = 12
+const GEN_CAMERA_HAS_WORLD: u64 = 13
+const GEN_CAMERA_WORLD: u64 = 16
+const GEN_CAMERA_VIEW_TO_CLIP: u64 = 64
+const GEN_CAMERA_CLIP_TO_PREVIOUS: u64 = 128
+const GEN_CAMERA_PREVIOUS_TO_CLIP: u64 = 192
+
+/// Frames for each of the game's at most (DLSS 4x).
+const GEN_MOST: u32 = 3
+/// The format of the presenter's frames.
+const GEN_COLOR: u32 = vk.FORMAT_R8G8B8A8_UNORM
+const GEN_INPUT_USAGE: u32 = vk.IMAGE_USAGE_STORAGE_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
+const GEN_USUAL_MS: f32 = 16.6
+
+@target(os: "windows")
+pub shareable extern service GenC {
+    // FSR 3.1's own library; 0 is success.
+    fn create(info: u64, context: u64) -> i32 = "ffxVkFsr3_3_1_6FrameGenerationContextCreate";
+    fn memory(context: u64, usage: u64) -> i32 = "ffxVkFsr3_3_1_6FrameGenerationContextGetMemoryUsage";
+    fn prepare(context: u64, info: u64) -> i32 = "ffxVkFsr3_3_1_6FrameGenerationContextRecordPrepare";
+    fn dispatch(context: u64, info: u64) -> i32 = "ffxVkFsr3_3_1_6FrameGenerationContextRecordDispatch";
+    fn retire(context: u64, frame: u64) -> i32 = "ffxVkFsr3_3_1_6FrameGenerationContextRetireFrame";
+    fn destroy(context: u64) = "ffxVkFsr3_3_1_6FrameGenerationContextDestroy";
+    @c_symbol("bb_gpu_generation_drop") fn drop_images() -> std.ffi.CFn<u64>;
+}
+
+@inline priv fn gen_image(g: u64, own: u64) -> u64 needs { std.Unsafe } { guest.r64(g + own + UNIQUE_IMAGE_IMAGE) }
+@inline fn gen_scheduler(g: u64) -> u64 needs { std.Unsafe } { guest.r64(g + GEN_SCHEDULER) }
+fn gen_wait_submitted(g: u64, at: u64) needs { UpSys } { sched_wait_submitted(gen_scheduler(g), GEN_PLACES + at * PLACE_BYTES) }
+priv fn gen_places() needs { guest.Sys } {
+    let lines: [u32; 8] = [155, 196, 208, 212, 312, 425, 681, 914]
+    let columns: [u32; 8] = [37, 37, 15, 37, 15, 19, 15, 19]
+    let names = ["Vulkan::FrameGenerator::~FrameGenerator()", "void Vulkan::FrameGenerator::DrainOverlap()", "void Vulkan::FrameGenerator::Release()",
+        "void Vulkan::FrameGenerator::Release()", "void Vulkan::FrameGenerator::EnsureInputs(u32, u32)",
+        "void Vulkan::FrameGenerator::CaptureHudless(vk::CommandBuffer, vk::Image, vk::Format, u32, u32)", "void Vulkan::FrameGenerator::DestroyFsr3()",
+        "u32 Vulkan::FrameGenerator::GenerateDlss(vk::CommandBuffer, vk::Image, vk::ImageView, vk::Image, vk::ImageView, u32, u32, std::span<const Output>, u32, float)"]
+    for i in 0u64..8 { wait_place(GEN_PLACES + i * PLACE_BYTES, "gpu/shadps4/video_core/renderer_vulkan/vk_frame_generation.cpp", names[i], lines[i], columns[i]) }
+}
+
+/// A generator, and what the settings may choose on this PC.
+fn gen_new(instance: u64, scheduler: u64) -> u64 needs { UpSys } {
+    let g = guest.Kernel.calloc(1, GEN_BYTES)
+    gen_places()
+    guest.w64(g + GEN_INSTANCE, instance)
+    guest.w64(g + GEN_SCHEDULER, scheduler)
+    up_set(g, GEN_RESET, true)
+    guest.wf32(g + GEN_CAPTURE_MS, GEN_USUAL_MS)
+    guest.wf32(g + GEN_CAMERA, 0.1)
+    guest.wf32(g + GEN_CAMERA + GEN_CAMERA_FAR, 10000.0)
+    guest.wf32(g + GEN_CAMERA + GEN_CAMERA_FOV, 1.0)
+
+    let s = up_scratch()
+    let ids = fg_adapter(mut s)
+    for choice in [FRAME_GEN_FSR401, FRAME_GEN_FSR402] {
+        let second = choice == FRAME_GEN_FSR402
+        let why = fg_probe(ids.device_luid, second)
+        if why.reason == "ready" && (guest.r8(instance + INST_FG401_INTEROP) == 0 || ids.device_luid_valid == 0) { why = FgWhy { reason: "interop", detail: "" } }
+        let ready = why.reason == "ready"
+        let message = guest.cstr(fg_message(why))
+        ml_frame_gen_support(ready, message, choice)
+        guest.say("ML-FG ${fg_name(second)} support: ${if ready { "available" } else { "unavailable" }} (${why.reason})")
+        if set_i(SETTINGS_FRAME_GEN) == choice && !ready { gen_fail(g, choice, guest.text(message)) }
+        guest.Kernel.free(message)
+    }
+    up_done(mut s)
+
+    let most = dlss_gen_max()
+    put_i(SETTINGS_DLSSG_MAX_MULTIPLIER, most + 1)
+    up_set(g, GEN_DEPTH_INVERTED, std.text.starts_with(guest.env("BB_DEPTH_INVERTED") ?? "", "1"))
+    if set_i(SETTINGS_FRAME_GEN) == FRAME_GEN_DLSS && most < 1 {
+        let why = if !dlss_there() { "bbport_dlss.dll and nvngx_dlss.dll are not installed" } else if !dlss_available() { "DLSS is unavailable on this system" } else { "GeForce RTX 40 or newer, nvngx_dlssg.dll and a current driver are needed" }
+        guest.say("Frame generation: DLSS Frame Generation unavailable ($why); using FSR 3.1")
+        put_text(SETTINGS_FRAME_GEN_PROBLEM, guest.cstr("DLSS Frame Generation needs a GeForce RTX 40 or newer"))
+        put_i(SETTINGS_FRAME_GEN, FRAME_GEN_FSR3)
+    }
+    let active = present_frame_gen()
+    if active != FRAME_GEN_OFF {
+        let name = match active { FRAME_GEN_DLSS => "DLSS", FRAME_GEN_FSR401 => "AMD ML-FG 4.0.1", FRAME_GEN_FSR402 => "AMD ML-FG 4.0.2", _ => "FSR 3.1" }
+        guest.say("Frame generation: $name, ${std.num.min(set_i(SETTINGS_FRAME_GEN_MULTIPLIER), if active == FRAME_GEN_DLSS { most + 1 } else { 2 })}x")
+    }
+    g
+}
+/// The game's lives as long as the program; tests end theirs.
+fn gen_free(g: u64) needs { UpSys } {
+    gen_drop_ml(g, GEN_AT_CLOSE)
+    gen_drop_fsr3(g)
+    dlss_gen_release()
+    for at in [GEN_DEPTH_VIEW, GEN_MOTION_VIEW] { up_drop_view(g, at) }
+    gen_drop_views(g + GEN_VIEWS)
+    vector_free(g + GEN_VIEWS)
+    vector_free(g + GEN_FSR3_PENDING)
+    for at in [GEN_DEPTH, GEN_MOTION, GEN_PICTURE] { motion_image_destroy(g + at) }
+    for at in [GEN_PIPELINE, GEN_UI_PIPELINE] { if up_held(g, at) != 0 { vk.destroy_pipeline(device(), up_held(g, at), 0) } }
+    for at in [GEN_LAYOUT, GEN_UI_LAYOUT] { if up_held(g, at) != 0 { vk.destroy_pipeline_layout(device(), up_held(g, at), 0) } }
+    for at in [GEN_SET, GEN_UI_SET] { if up_held(g, at) != 0 { vk.destroy_descriptor_set_layout(device(), up_held(g, at), 0) } }
+    guest.Kernel.free(g)
+}
+
+/// Switched on in the settings, with a provider that can run.
+fn gen_wanted() -> bool needs { std.Unsafe } { present_frame_gen() != FRAME_GEN_OFF }
+/// Frames for each of the game's that the settings ask for.
+fn gen_wanted_count() -> u32 needs { UpSys } {
+    match present_frame_gen() {
+        FRAME_GEN_OFF => 0,
+        FRAME_GEN_DLSS => set_clamp(set_i(SETTINGS_FRAME_GEN_MULTIPLIER) - 1, 1, set_clamp(dlss_gen_max(), 1, GEN_MOST.to_i32())).to_u32(),
+        _ => 1
+    }
+}
+/// Whether frames are finished on another queue, while the game's next one is drawn.
+fn gen_overlaps() -> bool needs { std.Unsafe } {
+    let active = present_frame_gen()
+    is_ml_frame_gen(active) && set_b(if active == FRAME_GEN_FSR402 { SETTINGS_FG402_SUPPORTED } else { SETTINGS_FG401_SUPPORTED })
+}
+/// A frame is shown without any between: what was captured is dropped, and the next begins anew.
+fn gen_skip(g: u64) needs { std.Unsafe } {
+    gen_no_ticket(g)
+    up_set(g, GEN_CAPTURED, false)
+    up_set(g, GEN_HAS_PICTURE, false)
+    up_set(g, GEN_RESET, true)
+}
+@inline fn gen_no_ticket(g: u64) needs { std.Unsafe } { guest.w64(g + GEN_TICKET, 0); guest.w64(g + GEN_TICKET + 8, 0) }
+fn gen_drain(g: u64) needs { UpSys } {
+    if guest.r64(g + GEN_OTHER) != 0 { sched_finish(guest.r64(g + GEN_OTHER), GEN_PLACES + GEN_AT_DRAIN * PLACE_BYTES) }
+}
+
+/// Switched off: all memory goes.
+fn gen_release(g: u64) needs { UpSys } {
+    gen_skip(g)
+    if gen_image(g, GEN_DEPTH) == 0 && gen_image(g, GEN_PICTURE) == 0 && guest.r64(g + GEN_FSR3) == 0 && guest.r32(g + GEN_LAST_PROVIDER) == 0 { return }
+    // Submitted frames may still use them. The contexts are not in the open command buffer, as nothing was generated
+    // for this frame; the images below may be.
+    gen_wait_submitted(g, GEN_AT_RELEASE)
+    gen_drop_fsr3(g)
+    gen_drop_ml(g, GEN_AT_RELEASE_OTHER)
+    dlss_gen_release()
+    // The menu switches at any moment, also between this frame's captures and its end: they are in the open command
+    // buffer, which is submitted after this. With the images freed here, NVIDIA's driver followed one of them at the
+    // submission, once. They go when that command buffer is done.
+    let old = guest.Kernel.calloc(1, GEN_BYTES)
+    let _ = guest.Kernel.copy(old, g, GEN_BYTES)
+    sched_defer(gen_scheduler(g), GenC.drop_images().raw(), [old])
+    let _ = guest.Kernel.fill(g + GEN_DEPTH, 0, 3 * UNIQUE_IMAGE_BYTES)
+    for at in [GEN_DEPTH_VIEW, GEN_MOTION_VIEW] { guest.w64(g + at + GROUND_UNIQUE_HANDLE, 0) }
+    for at in [GEN_VIEWS, GEN_VIEWS + 8, GEN_VIEWS + 16] { guest.w64(g + at, 0) }
+    for at in [GEN_WIDTH, GEN_HEIGHT, GEN_PICTURE_WIDTH, GEN_PICTURE_HEIGHT, GEN_LAST_PROVIDER] { guest.w32(g + at, 0) }
+    up_set(g, GEN_LAST_WITH, false)
+    guest.say("Frame generation: off, its memory freed")
+}
+/// `words`: a copy of the generator whose images go.
+@target(os: "windows")
+@c_fn("bb_gpu_generation_drop")
+pub fn generation_drop_c(words: u64) {
+    provide { std.Unsafe } { provide { AllOs } {
+        let old = guest.r64(words)
+        for at in [GEN_DEPTH_VIEW, GEN_MOTION_VIEW] { up_drop_view(old, at) }
+        gen_drop_views(old + GEN_VIEWS)
+        vector_free(old + GEN_VIEWS)
+        for at in [GEN_DEPTH, GEN_MOTION, GEN_PICTURE] { motion_image_destroy(old + at) }
+        guest.Kernel.free(old)
+    } }
+}
+priv fn gen_drop_views(views: u64) needs { UpSys } {
+    let at = vector_begin(views)
+    while at < vector_end(views) {
+        vk.destroy_image_view(device(), guest.r64(at + 8), 0)
+        at += GEN_VIEW_BYTES
+    }
+    vector_clear(views)
+}
+
+/// A provider failed for good: DLSS and ML-FG hand over to FSR 3.1, which switches generation off.
+fn gen_fail(g: u64, provider: i32, why: str) needs { UpSys } {
+    let text = guest.cstr(why)
+    frame_gen_failure(provider, text)
+    guest.Kernel.free(text)
+    guest.say("Frame generation: $why; active=${gen_provider_name(present_frame_gen())}, selected=${gen_provider_name(set_i(SETTINGS_FRAME_GEN))}")
+    up_set(g, GEN_RESET, true)
+}
+priv fn gen_provider_name(provider: i32) -> str { FRAME_GENS[set_clamp(provider, 0, FRAME_GENS.len().to_i32() - 1).to_u64()].clone() }
+
+// ---- what the upscaler gives
+
+/// A new image instead of the one before, whose views are gone.
+priv fn gen_make_image(image: u64, mut s: vk.Scratch, format: u32, w: u32, h: u32, usage: u32, flags: u32) needs { UpSys } {
+    motion_image_destroy(image)
+    let _ = guest.Kernel.fill(image, 0, UNIQUE_IMAGE_IMAGE_CI)
+    guest.w64(image + UNIQUE_IMAGE_DEVICE, device())
+    guest.w64(image + UNIQUE_IMAGE_ALLOCATOR, allocator())
+    s.reset()
+    let _ = motion_image_create(image, s.put(vk.ImageCreateInfo {
+        flags, image_type: vk.IMAGE_TYPE_2D, format, extent: vk.Extent3D { width: w, height: h, depth: 1 }, mip_levels: 1, array_layers: 1,
+        samples: vk.SAMPLE_COUNT_1_BIT, tiling: vk.IMAGE_TILING_OPTIMAL, usage, initial_layout: vk.IMAGE_LAYOUT_UNDEFINED,
+    }), true)
+}
+priv fn gen_make_inputs(g: u64, mut s: vk.Scratch, w: u32, h: u32) needs { UpSys } {
+    if gen_image(g, GEN_DEPTH) != 0 && guest.r32(g + GEN_WIDTH) == w && guest.r32(g + GEN_HEIGHT) == h { return }
+    // The last frame's generation may still read the old ones.
+    gen_wait_submitted(g, GEN_AT_INPUTS)
+    for (image, view, format) in [(GEN_DEPTH, GEN_DEPTH_VIEW, vk.FORMAT_R32_SFLOAT), (GEN_MOTION, GEN_MOTION_VIEW, UP_MOTION)] {
+        up_drop_view(g, view)
+        gen_make_image(g + image, mut s, format, w, h, GEN_INPUT_USAGE, 0)
+        up_make_view(g, mut s, view, gen_image(g, image), format)
+    }
+    guest.w32(g + GEN_WIDTH, w)
+    guest.w32(g + GEN_HEIGHT, h)
+    up_set(g, GEN_RESET, true)
+}
+/// `which`: 0 copies the depth, 1 draws the UI over a frame, 2 also copies.
+fn gen_make_pipeline(g: u64, mut s: vk.Scratch, which: u32, at: u64, layout: u64) needs { UpSys } {
+    s.reset()
+    let bytes: u64 = 0
+    let code = CountersC.shader_code(SHADER_FRAME_GEN + which, mut bytes)
+    let made = s.room(8)
+    vk.check(vk.create_shader_module(device(), s.put(vk.ShaderModuleCreateInfo { code_size: bytes, p_code: code }), 0, made), "compile SPIR-V shader")
+    let stage = vk.PipelineShaderStageCreateInfo { stage: vk.SHADER_STAGE_COMPUTE_BIT, r#module: guest.r64(made), p_name: s.put(0x6e69_616du64) } // "main"
+    vk.check(vk.create_compute_pipelines(device(), 0, 1, s.put(vk.ComputePipelineCreateInfo { stage, layout: up_held(g, layout) }), 0, g + at + GROUND_UNIQUE_HANDLE), "create compute pipeline")
+    vk.destroy_shader_module(device(), guest.r64(made), 0)
+}
+priv fn gen_make_pipelines(g: u64, mut s: vk.Scratch) needs { UpSys } {
+    if up_held(g, GEN_PIPELINE) != 0 { return }
+    up_make_layout(g, mut s, GEN_SET, GEN_LAYOUT, 2, 1, UP_SAMPLED, UP_STORAGE, 8)
+    gen_make_pipeline(g, mut s, 0, GEN_PIPELINE, GEN_LAYOUT)
+    // The generated frame, then the frame and the frame without UI.
+    up_make_layout(g, mut s, GEN_UI_SET, GEN_UI_LAYOUT, 3, 1, UP_STORAGE, UP_SAMPLED, 8)
+    gen_make_pipeline(g, mut s, 1, GEN_UI_PIPELINE, GEN_UI_LAYOUT)
+}
+
+/// Records the copy of the scene's depth, `w` x `h`, and returns the image for its motion, which is to be written next
+/// in the general layout. 0 when off.
+fn gen_begin(g: u64, cmd: u64, depth: u64, w: u32, h: u32) -> u64 needs { UpSys } {
+    if !gen_wanted() || depth == 0 || w == 0 || h == 0 { return 0 }
+    let s = up_scratch()
+    gen_make_pipelines(g, mut s)
+    gen_make_inputs(g, mut s, w, h)
+    let read = vk.ACCESS_2_SHADER_READ_BIT
+    let write = vk.ACCESS_2_SHADER_WRITE_BIT
+    up_barriers(cmd, mut s, [up_change(gen_image(g, GEN_DEPTH), vk.IMAGE_LAYOUT_UNDEFINED, UP_ALL, read, UP_COMPUTE, write),
+        up_change(gen_image(g, GEN_MOTION), vk.IMAGE_LAYOUT_UNDEFINED, UP_ALL, read, UP_COMPUTE, write)])
+    up_bind(cmd, mut s, up_held(g, GEN_PIPELINE), up_held(g, GEN_LAYOUT), [depth, up_held(g, GEN_DEPTH_VIEW)], 1, UP_SAMPLED, UP_STORAGE)
+    s.reset()
+    up_push(cmd, up_held(g, GEN_LAYOUT), 8, s.put([w.to_f32(), h.to_f32()]))
+    up_dispatch(cmd, w, h)
+    up_done(mut s)
+    up_held(g, GEN_MOTION_VIEW)
+}
+
+@inline fn gen_ms(since: u64, now: u64) -> f32 { (now - since).to_f32() / 1e6 }
+/// The motion is written. `valid`: it is not just zero. `camera`: a `FrameGenCamera`.
+fn gen_end(g: u64, cmd: u64, jitter: u64, valid: bool, camera: u64) needs { UpSys } {
+    let s = up_scratch()
+    let general = vk.IMAGE_LAYOUT_GENERAL
+    let read = vk.ACCESS_2_SHADER_READ_BIT
+    let write = vk.ACCESS_2_SHADER_WRITE_BIT
+    up_barriers(cmd, mut s, [up_change(gen_image(g, GEN_DEPTH), general, UP_COMPUTE, write, UP_ALL, read),
+        up_change(gen_image(g, GEN_MOTION), general, UP_COMPUTE, write, UP_ALL, read)])
+    gen_dump(g, cmd, mut s, gen_image(g, GEN_DEPTH), "depth")
+    gen_dump(g, cmd, mut s, gen_image(g, GEN_MOTION), "motion")
+    up_done(mut s)
+    if !valid { up_set(g, GEN_RESET, true) }
+    up_set(g, GEN_CAPTURED, true)
+    guest.w64(g + GEN_JITTER, guest.r64(jitter))
+    let near = guest.rf32(camera)
+    let own = g + GEN_CAMERA
+    if near > 0.0 && guest.rf32(camera + GEN_CAMERA_FAR) > near && guest.rf32(camera + GEN_CAMERA_FOV) > 0.0 { let _ = guest.Kernel.copy(own, camera, UP_GEN_CAMERA_BYTES) }
+    guest.w8(own + GEN_CAMERA_HAS_MATRICES, if valid && guest.r8(camera + GEN_CAMERA_HAS_MATRICES) != 0 { 1 } else { 0 })
+    let now = clock_ns()
+    let ms = gen_ms(guest.r64(g + GEN_LAST_CAPTURE), now)
+    guest.w64(g + GEN_LAST_CAPTURE, now)
+    guest.wf32(g + GEN_CAPTURE_MS, if ms > 0.0 && ms < 200.0 { ms } else { GEN_USUAL_MS })
+}
+
+/// The picture before its UI, to be copied from, in a frame with the game's scene.
+fn gen_picture(g: u64, cmd: u64, source: u64, format: u32, w: u32, h: u32) needs { UpSys } {
+    if !gen_wanted() || !up_is(g, GEN_CAPTURED) || up_is(g, GEN_HAS_PICTURE) || w == 0 || h == 0 { return }
+    let s = up_scratch()
+    if gen_image(g, GEN_PICTURE) == 0 || guest.r32(g + GEN_PICTURE_FORMAT) != format || guest.r32(g + GEN_PICTURE_WIDTH) != w || guest.r32(g + GEN_PICTURE_HEIGHT) != h {
+        // The presenter may still read the old one for the last frame.
+        gen_wait_submitted(g, GEN_AT_PICTURE)
+        gen_drop_views(g + GEN_VIEWS)
+        gen_make_image(g + GEN_PICTURE, mut s, format, w, h, vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_SAMPLED_BIT, vk.IMAGE_CREATE_MUTABLE_FORMAT_BIT)
+        guest.w32(g + GEN_PICTURE_FORMAT, format)
+        guest.w32(g + GEN_PICTURE_WIDTH, w)
+        guest.w32(g + GEN_PICTURE_HEIGHT, h)
+    }
+    let image = gen_image(g, GEN_PICTURE)
+    let to = vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+    let read = vk.ACCESS_2_SHADER_READ_BIT
+    let write = vk.ACCESS_2_TRANSFER_WRITE_BIT
+    up_barrier(cmd, mut s, image, vk.IMAGE_LAYOUT_UNDEFINED, UP_ALL, read, UP_TRANSFER, write, to)
+    s.reset()
+    let part = s.put(vk.ImageCopy { src_subresource: up_layer(1), dst_subresource: up_layer(1), extent: vk.Extent3D { width: w, height: h, depth: 1 } })
+    vk.cmd_copy_image(cmd, source, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, to, 1, part)
+    up_barrier(cmd, mut s, image, to, UP_TRANSFER, write, UP_ALL, read, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+    up_done(mut s)
+    up_set(g, GEN_HAS_PICTURE, true)
+    if guest.r64(GEN_REPORTED) == 0 {
+        guest.w64(GEN_REPORTED, 1)
+        guest.say("Frame generation: the picture before the UI, ${w}x$h ${motion_format_name(format)}")
+    }
+}
+
+// ---- what the presenter asks
+
+/// This frame's picture before the UI, to be sampled with alpha one, as the presenter reads the game's own image in
+/// `format`: the copy's order of channels, and sRGB as `format` has it. `size` gets its width and height. 0 without.
+fn gen_picture_view(g: u64, format: u32, size: u64) -> u64 needs { UpSys } {
+    guest.w64(size, 0)
+    if !up_is(g, GEN_HAS_PICTURE) || !up_is(g, GEN_CAPTURED) || gen_image(g, GEN_PICTURE) == 0 { return 0 }
+    guest.w32(size, guest.r32(g + GEN_PICTURE_WIDTH))
+    guest.w32(size + 4, guest.r32(g + GEN_PICTURE_HEIGHT))
+    let srgb = format == vk.FORMAT_R8G8B8A8_SRGB || format == vk.FORMAT_B8G8R8A8_SRGB
+    let stored = guest.r32(g + GEN_PICTURE_FORMAT)
+    let seen = if stored == vk.FORMAT_R8G8B8A8_UNORM || stored == vk.FORMAT_R8G8B8A8_SRGB {
+        if srgb { vk.FORMAT_R8G8B8A8_SRGB } else { vk.FORMAT_R8G8B8A8_UNORM }
+    } else if stored == vk.FORMAT_B8G8R8A8_UNORM || stored == vk.FORMAT_B8G8R8A8_SRGB {
+        if srgb { vk.FORMAT_B8G8R8A8_SRGB } else { vk.FORMAT_B8G8R8A8_UNORM }
+    } else { format }
+    let views = g + GEN_VIEWS
+    let at = vector_begin(views)
+    while at < vector_end(views) {
+        if guest.r32(at) == seen { return guest.r64(at + 8) }
+        at += GEN_VIEW_BYTES
+    }
+    let s = up_scratch()
+    let view = up_new_view(mut s, gen_image(g, GEN_PICTURE), seen, vk.IMAGE_ASPECT_COLOR_BIT, vk.ComponentMapping { a: vk.COMPONENT_SWIZZLE_ONE })
+    up_done(mut s)
+    let e = vector_push(views, GEN_VIEW_BYTES)
+    guest.w64(e, seen.to_u64())
+    guest.w64(e + 8, view)
+    view
+}
+
+/// The functions of `PresentWorld` (present_world.blood) for frame generation.
+fn gen_present(f: u64, a: u64, b: u64) -> u64 needs { UpSys } {
+    let g = guest.r64(GEN_THE)
+    match f {
+        PW_WANTED => if gen_wanted() { 1 } else { 0 },
+        PW_WANTED_COUNT => gen_wanted_count().to_u64(),
+        PW_OVERLAPS => if gen_overlaps() { 1 } else { 0 },
+        PW_HUDLESS => gen_picture_view(g, (a & 0xffff_ffff).to_u32(), b),
+        PW_GENERATE => gen_make(g, a, b).to_u64(),
+        PW_SKIP => { gen_skip(g); 0 }
+        PW_RELEASE => { gen_release(g); 0 }
+        PW_TICKET => {
+            guest.w64(a, guest.r64(g + GEN_TICKET))
+            guest.w64(a + 8, guest.r64(g + GEN_TICKET + 8))
+            0
+        }
+        _ => { gen_drain(g); 0 }
+    }
+}
+
+// ---- pictures for diagnosis
+
+/// The first time in a frame's life that is asked, then only a look at the file.
+priv fn gen_dump_wanted() -> bool needs { UpSys } {
+    if guest.r64(GEN_TRIGGER) == 0 {
+        guest.w64(GEN_TRIGGER, match files_env("BB_FRAME_DUMP_TRIGGER") { .None => 1u64, .Some(path) => files_keep(path) })
+    }
+    if guest.r64(GEN_TRIGGER) == 1 { return false }
+    let facts: [u32; 9] = [0u32; 9]
+    FilesWin.attributes_ex(guest.r64(GEN_TRIGGER), 0, mut facts[0..9]) != 0
+}
+/// Writes an image of 4 bytes a pixel at the inputs' size to fg_NAME_WxH.raw when the GPU is done.
+priv fn gen_dump(g: u64, cmd: u64, mut s: vk.Scratch, image: u64, name: str) needs { UpSys } {
+    if !gen_dump_wanted() { return }
+    let w = guest.r32(g + GEN_WIDTH)
+    let h = guest.r32(g + GEN_HEIGHT)
+    let bytes = w.to_u64() * h.to_u64() * 4
+    s.reset()
+    let info = s.put(vk.BufferCreateInfo { size: bytes, usage: vk.BUFFER_USAGE_TRANSFER_DST_BIT })
+    let how = s.put(vk.VmaAllocationCreateInfo { flags: vk.VMA_MAPPED | vk.VMA_HOST_RANDOM, usage: vk.VMA_AUTO_PREFER_HOST })
+    let got = s.put(vk.VmaAllocationInfo {})
+    let buffer: [u64; 1] = [0u64]
+    let allocation: [u64; 1] = [0u64]
+    if vk.Vma.create_buffer(allocator(), info, how, mut buffer, mut allocation, got) != vk.SUCCESS { return }
+    let mapped = vk.get<vk.VmaAllocationInfo>(got).p_mapped_data
+    up_memory_barrier(cmd, mut s, UP_ALL, vk.ACCESS_2_MEMORY_WRITE_BIT, UP_TRANSFER, vk.ACCESS_2_TRANSFER_READ_BIT)
+    s.reset()
+    let part = s.put(vk.BufferImageCopy { image_subresource: up_layer(1), image_extent: vk.Extent3D { width: w, height: h, depth: 1 } })
+    vk.cmd_copy_image_to_buffer(cmd, image, vk.IMAGE_LAYOUT_GENERAL, buffer[0], 1, part)
+    let folder = guest.env("BB_DUMP_DIR") ?? ""
+    let words = s.put([buffer[0], allocation[0], mapped, bytes, guest.cstr("${if folder == "" { "out/dump" } else { folder }}/fg_${name}_${w}x$h.raw")])
+    sched_defer_at_once(gen_scheduler(g), UpscalerOs.write_dump().raw(), words, 5)
+}
