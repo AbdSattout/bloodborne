@@ -22,7 +22,7 @@ other installation of the port.
 | The system's services: memory, threads, locks, files, saves, sound, pads, small ones | Blood |
 | Graphics | C++, from the original port; the first functions are Blood ([plan](GRAPHICS.md)) |
 | Preparing the game's files, and mods, patches and save backups | Blood |
-| Online play | C++, from shadPS4 and shadNet; the messages and the server check are Blood ([plan](ONLINE.md)) |
+| Online play | Blood, after shadPS4 and shadNet; the router (UPnP) is C++. Not in the launcher yet ([plan](ONLINE.md)) |
 | Vulkan, SDL, FFmpeg, DLSS and FSR | libraries |
 
 The game itself is the PlayStation 4 program. Its machine code runs as it is.
@@ -38,9 +38,9 @@ describes. `tools/release.sh --pack 0.0.1` then builds and packs the rest.
     gpu/                 the graphics that are Blood already; GRAPHICS.md is the plan for the rest
     host/ported_gpu/     what is left in C++ of the graphics files Blood has replaced
     gpu_tests/           runs graphics pieces in Blood and in the original's C++, and compares
-    net/                 the online part that is Blood already; ONLINE.md is the plan for the rest. net_gen/ writes
+    net/                 online play (ONLINE.md). net_gen/ writes
                          its messages from the .proto file, net_tests/ compares it with the original's C++
-    host/ported_net/     what is left in C++ of the online files Blood has replaced
+    host/ported_net/     what is left in C++ of online play: the router, and the game's name
     host/ported/         what is left in C of the services Blood has replaced
     shader/              the shader recompiler (SHADER.md)
     tests/               runs services in Blood and in the original's C, and compares

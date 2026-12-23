@@ -1,0 +1,362 @@
+/// From the game's shader to a module: the recompiler (`shader`) on the records of C++'s layout that the pipelines and the
+/// cache's files have. From `PipelineCache::CompileModule`, and the walkers of flatten_extended_userdata_pass.cpp.
+///
+/// A walker is code the recompiler makes for a shader: it gets the words of the shader's descriptors through the tables
+/// the user data points to. It may meet a pointer to nothing at any draw. Then that load reads zero, this once.
+namespace gpu
+
+// Behind the pipeline cache's variables, and kept when it ends: the walkers' memory and the recompiler.
+const PLK: u64 = PLC + 0x600
+/// Calls a walker, which is a function of the PS4's kind, from here: (user data, flat, walker).
+const PLC_WALKERS: u64 = PLK
+const PLK_WALKER_AT: u64 = PLK + 8
+const PLK_WALKER_LOCK: u64 = PLK + 16
+/// The recompiler's `CompileDesk`, and its lock: pipelines built in the background need small shaders of their own.
+const PLK_DESK: u64 = PLK + 24
+const PLK_DESK_LOCK: u64 = PLK + 32
+/// What was translated: how many, how long all took and the longest, and when that was last said. Nanoseconds.
+const PLK_MADE: u64 = PLK + 40
+const PLK_TOOK: u64 = PLK + 48
+const PLK_WORST: u64 = PLK + 56
+const PLK_SAID: u64 = PLK + 64
+/// What was said once: what the recompiler lacks, and loads that failed. Maps, under the locks above.
+const PLK_MISSING: u64 = PLK + 72
+const PLK_BAD_LOADS: u64 = PLK + 96
+
+const WALKERS_BYTES: u64 = 32 << 20
+const USER_SHADER: u64 = 3
+
+struct CompileDesk { unit: shader.Unit = shader.Unit {}, words: Vec<u32> = [] }
+
+// ---- walkers ----
+
+/// Their memory, and who looks after their loads.
+priv fn walkers_open() needs { PcacheSys } {
+    if guest.r64(PLC_WALKERS) == 0 {
+        // MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE
+        let at = guest.Kernel.alloc(0, WALKERS_BYTES, 0x3000, 0x40)
+        if at == 0 { guest.halt("no memory for the shaders' walkers") }
+        // push rdi; push rsi; sub rsp, 8; mov rdi, rcx; mov rsi, rdx; call r8; add rsp, 8; pop rsi; pop rdi; ret
+        guest.put_bytes(at, [0x57, 0x56, 0x48, 0x83, 0xec, 0x08, 0x48, 0x89, 0xcf, 0x48, 0x89, 0xd6, 0x41, 0xff, 0xd0, 0x48, 0x83, 0xc4, 0x08, 0x5e, 0x5f, 0xc3])
+        guest.w64(PLC_WALKERS, at)
+        let _ = PcacheFns.c1(plx(PLX_ON_FAULT), PcacheFns.fault().raw())
+    }
+    guest.w64(PLK_WALKER_AT, guest.r64(PLC_WALKERS) + 32)
+}
+/// `RegisterWalkerCode`: a copy that can run.
+@overflow(wrap) priv fn walker_put(from: u64, bytes: u64) -> u64 needs { guest.Sys } {
+    if bytes == 0 { return 0 }
+    guest.Kernel.lock(PLK_WALKER_LOCK)
+    let at = guest.r64(PLK_WALKER_AT)
+    if bytes > WALKERS_BYTES || at + bytes > guest.r64(PLC_WALKERS) + WALKERS_BYTES { guest.halt("the shaders' walkers need more than ${WALKERS_BYTES >> 20} MiB") }
+    let _ = guest.Kernel.copy(at, from, bytes)
+    guest.w64(PLK_WALKER_AT, at + bytes)
+    guest.Kernel.unlock(PLK_WALKER_LOCK)
+    at
+}
+
+/// A fault in a walker, on a thread without a point to go back to: the register it was to load is zero, and it goes on
+/// behind the load. A pointer that is null in one draw is not in the next, so the walker stays as it is. False when the
+/// fault is not in one.
+@overflow(wrap) priv fn walker_fault(info: u64, address: u64) -> bool needs { guest.Sys } {
+    let context = guest.r64(info + 8)
+    let code = guest.r64(context + FAULT_RIP)
+    let start = guest.r64(PLC_WALKERS)
+    if start == 0 || code - start >= WALKERS_BYTES { return false }
+    // The recompiler makes four loads: rdi or r10d from [rdi + a number], and both from [rdi + r10].
+    let rex = guest.r8(code)
+    if rex & 0xf0 != 0x40 || guest.r8(code + 1) != 0x8b { unreachable("flatten_extended_userdata_pass.cpp:136 SrtWalkerSignalHandler", "Unsupported register for SRT walker fault"); return false }
+    let modrm = guest.r8(code + 2)
+    let length: u64 = if modrm & 7 == 4 { 4 } else { 3 }
+    length += match modrm >> 6 { 1 => 1, 2 => 4, _ => 0 }
+    // REX.R chooses r10 over what would be edx.
+    guest.w64(context + if rex & 4 != 0 { FAULT_R10 } else { FAULT_RDI }, 0)
+    guest.w64(context + FAULT_RIP, code + length)
+    // Once per load.
+    guest.Kernel.lock(PLK_WALKER_LOCK)
+    let new = pmap_get(PLK_BAD_LOADS, code) == 0
+    if new { pmap_set(PLK_BAD_LOADS, code, 1) }
+    guest.Kernel.unlock(PLK_WALKER_LOCK)
+    if new { log_warning("Render.Recompiler", "flatten_extended_userdata_pass.cpp:148 SrtWalkerSignalHandler", "SRT walker read a bad pointer at 0x${std.text.fmt_hex_u64(code, 1)}, fault address 0x${std.text.fmt_hex_u64(address, 1)}: zero for this draw") }
+    true
+}
+
+// ---- records ----
+
+// Where fields are in C++'s records, in the order of the recompiler's words: [offset, bytes of each, how many]. 8 bytes are
+// two words, the rest one.
+const REC_PROFILE: [[u64; 3]; 2] = [[PROFILE_MAX_VIEWPORT_WIDTH, 4, 6], [PROFILE_SUPPORT_INT8, 1, 41]]
+const REC_STAGES: [[u64; 3]; 1] = [[RUNTIME_INFO_SW_STAGE, 4, 9]]
+const REC_SW_VERTEX: [[u64; 3]; 3] = [[RUNTIME_INFO_SW_VS_STEP_RATE_0, 4, 2], [RUNTIME_INFO_SW_VS_VERTEX_SGPR_OFFSET, 2, 2], [RUNTIME_INFO_SW_VS_TESS_EMULATED_PRIMITIVE, 1, 1]]
+const REC_SW_CONTROL: [[u64; 3]; 3] = [[RUNTIME_INFO_SW_TCS_HS_OUTPUT_CP_STRIDE, 4, 4], [RUNTIME_INFO_SW_TCS_OFFCHIP_LDS_ENABLE, 1, 1], [RUNTIME_INFO_SW_TCS_LS_STRIDE, 4, 2]]
+const REC_SW_EVAL: [[u64; 3]; 1] = [[RUNTIME_INFO_SW_TES_HS_OUTPUT_CP_STRIDE, 4, 4]]
+/// The local and the export stage's.
+const REC_HW_ONE: [[u64; 3]; 1] = [[RUNTIME_INFO_HW, 4, 1]]
+const REC_HW_VERTEX: [[u64; 3]; 5] = [[RUNTIME_INFO_HW_VS_NUM_OUTPUTS, 4, 1], [RUNTIME_INFO_HW_VS_OUTPUTS, 1, 12], [RUNTIME_INFO_HW_VS_EMULATE_DEPTH_NEGATIVE_ONE_TO_ONE, 1, 2],
+    [RUNTIME_INFO_HW_VS_USER_CLIP_PLANE_MASK, 4, 1], [RUNTIME_INFO_HW_VS_MOTION_VECTORS, 1, 1]]
+const REC_HW_GEOMETRY: [[u64; 3]; 4] = [[RUNTIME_INFO_HW_GS_NUM_OUTPUTS, 4, 1], [RUNTIME_INFO_HW_GS_OUTPUTS, 1, 12], [RUNTIME_INFO_HW_GS_NUM_INVOCATIONS, 4, 10], [RUNTIME_INFO_HW_GS_VS_COPY_HASH, 8, 1]]
+/// The inputs are four bytes each. Between these two are the colors, `REC_COLOR` each.
+const REC_HW_FRAGMENT: [[u64; 3]; 2] = [[RUNTIME_INFO_HW_FS_EN_FLAGS, 4, 3], [RUNTIME_INFO_HW_FS_INPUTS, 1, 128]]
+const REC_HW_FRAGMENT_END: [[u64; 3]; 2] = [[RUNTIME_INFO_HW_FS_Z_EXPORT_FORMAT, 4, 1], [RUNTIME_INFO_HW_FS_NUM_SAMPLES, 1, 6]]
+const REC_SWIZZLE: [[u64; 3]; 1] = [[4, 1, 4]]
+/// The bits of a color's first word.
+const REC_COLOR_BITS: [[u32; 2]; 5] = [[0, 6], [6, 4], [10, 3], [13, 4], [17, 1]]
+const REC_HW_COMPUTE: [[u64; 3]; 2] = [[RUNTIME_INFO_HW_CS_SHARED_MEMORY_SIZE, 4, 4], [RUNTIME_INFO_HW_CS_TGID_ENABLE, 1, 3]]
+const REC_BINDINGS: [[u64; 3]; 1] = [[0, 4, 3]]
+
+const REC_BUFFER: [[u64; 3]; 6] = [[BUFFER_RES_SHARP_FETCH_IMMEDIATES, 4, 4], [BUFFER_RES_SHARP_FETCH_OFFSETS, 2, 4], [BUFFER_RES_SHARP_FETCH_LOAD_MASK, 1, 1], [BUFFER_RES_USED_TYPES, 4, 1],
+    [BUFFER_RES_BUFFER_TYPE, 1, 4], [BUFFER_RES_POST_OP_DW1_MASK, 4, 1]]
+const REC_IMAGE: [[u64; 3]; 7] = [[IMAGE_RES_SHARP_FETCH_IMMEDIATES, 4, 8], [IMAGE_RES_SHARP_FETCH_OFFSETS, 2, 8], [IMAGE_RES_SHARP_FETCH_LOAD_MASK, 1, 1], [IMAGE_RES_IS_DEPTH, 1, 6],
+    [IMAGE_RES_CONSTANT_MIP_INDEX, 1, 1], [IMAGE_RES_MIP_FALLBACK_MODE, 2, 1], [IMAGE_RES_POST_OP, 1, 1]]
+const REC_SAMPLER: [[u64; 3]; 6] = [[SAMPLER_RES_SHARP_FETCH_IMMEDIATES, 4, 4], [SAMPLER_RES_SHARP_FETCH_OFFSETS, 2, 4], [SAMPLER_RES_SHARP_FETCH_LOAD_MASK, 1, 1], [SAMPLER_RES_POST_OP, 1, 1],
+    [SAMPLER_RES_POST_OP_TSHARP_DW3_OFF, 2, 1], [SAMPLER_RES_IS_DEPTH, 1, 1]]
+const REC_FMASK: [[u64; 3]; 1] = [[0, 2, 1]]
+const REC_INFO: [[u64; 3]; 8] = [[SHADER_UD_MASK, 4, 3], [SHADER_TESS_CONSTS_DWORD_OFFSET, 4, 2], [SHADER_MRT_MASK, 1, 4], [SHADER_SRT_INFO_FLATTENED_BUFSIZE_DW, 4, 1],
+    [SHADER_LOADS_FLAGS, 1, 101], [SHADER_STORES_FLAGS, 1, 101], [SHADER_READCONST_TYPES, 4, 1], [SHADER_GS_COPY_DATA_NUM_ATTRS, 4, 3]]
+const REC_INFO_END: [[u64; 3]; 5] = [[SHADER_USES_PATCHES, 4, 1], [SHADER_HAS_STORAGE_IMAGES, 1, 12], [SHADER_SHARED_TYPES, 4, 1], [SHADER_USES_FP16, 1, 9], [SHADER_FS_INTERPOLATION, 1, 64]]
+
+/// The words of the record at `at`, or with `put` the record of the words from `next` on.
+priv fn rec_fields(fields: [[u64; 3]], at: u64, mut words: Vec<u32>, mut next: u64, put: bool) needs { std.Unsafe } {
+    for f in fields {
+        for i in 0..f[2] {
+            let a = at + f[0] + i * f[1]
+            if put {
+                let w = shader.next_word(words, mut next)
+                match f[1] {
+                    1 => guest.w8(a, (w & 0xff).to_u8())
+                    2 => guest.w16(a, (w & 0xffff).to_u16())
+                    4 => guest.w32(a, w)
+                    _ => guest.w64(a, w.to_u64() | shader.next_word(words, mut next).to_u64() << 32)
+                }
+            } else {
+                match f[1] {
+                    1 => words.push(guest.r8(a).to_u32())
+                    2 => words.push(guest.r16(a).to_u32())
+                    4 => words.push(guest.r32(a))
+                    _ => shader.push_long(mut words, guest.r64(a))
+                }
+            }
+        }
+    }
+}
+/// The same for a whole runtime info. The code of a geometry stage's copy shader goes to the recompiler, and stays as it is
+/// on the way back.
+priv fn rec_runtime(r: u64, mut words: Vec<u32>, mut next: u64, put: bool) needs { std.Unsafe } {
+    rec_fields(REC_STAGES, r, mut words, mut next, put)
+    match guest.r32(r + RUNTIME_INFO_SW_STAGE) {
+        SW_VERTEX => rec_fields(REC_SW_VERTEX, r, mut words, mut next, put)
+        SW_CONTROL => rec_fields(REC_SW_CONTROL, r, mut words, mut next, put)
+        SW_EVAL => rec_fields(REC_SW_EVAL, r, mut words, mut next, put)
+        _ => {}
+    }
+    match guest.r32(r + RUNTIME_INFO_HW_STAGE) {
+        HW_LOCAL | HW_EXPORT => rec_fields(REC_HW_ONE, r, mut words, mut next, put)
+        HW_VERTEX => rec_fields(REC_HW_VERTEX, r, mut words, mut next, put)
+        HW_GEOMETRY => {
+            rec_fields(REC_HW_GEOMETRY, r, mut words, mut next, put)
+            if put { return }
+            let code = guest.r64(r + RUNTIME_INFO_HW_GS_VS_COPY)
+            let n = guest.r64(r + RUNTIME_INFO_HW_GS_VS_COPY + 8)
+            words.push((n & 0xffff_ffff).to_u32())
+            for i in 0..n { words.push(guest.r32(code + i * 4)) }
+        }
+        HW_FRAGMENT => {
+            rec_fields(REC_HW_FRAGMENT, r, mut words, mut next, put)
+            for i in 0u64..8 {
+                let c = r + RUNTIME_INFO_HW_FS_COLOR_BUFFERS + i * 8
+                let word = if put { 0u32 } else { guest.r32(c) }
+                for b in REC_COLOR_BITS { if put { word |= (shader.next_word(words, mut next) & ((1u32 << b[1]) - 1)) << b[0] } else { words.push(plc_bits(word, b[0], b[1])) } }
+                if put { guest.w32(c, word) }
+                rec_fields(REC_SWIZZLE, c, mut words, mut next, put)
+            }
+            rec_fields(REC_HW_FRAGMENT_END, r, mut words, mut next, put)
+        }
+        HW_COMPUTE => rec_fields(REC_HW_COMPUTE, r, mut words, mut next, put)
+        _ => {}
+    }
+}
+/// What a translation found out, into an `Info` that is new. C++'s map of the copy shader's outputs stays empty: only the
+/// recompiler looks at it.
+priv fn rec_info(info: u64, mut words: Vec<u32>) needs { guest.Sys } {
+    // Behind the stages and the hash.
+    let next: u64 = 4
+    rec_list(REC_BUFFER, info + SHADER_BUFFERS, BUFFER_RES_BYTES, info + PIPE_COUNT_BUFFERS, 40, mut words, mut next)
+    rec_list(REC_IMAGE, info + SHADER_IMAGES, IMAGE_RES_BYTES, info + PIPE_COUNT_IMAGES, 64, mut words, mut next)
+    rec_list(REC_SAMPLER, info + SHADER_SAMPLERS, SAMPLER_RES_BYTES, info + PIPE_COUNT_SAMPLERS, 16, mut words, mut next)
+    rec_list(REC_FMASK, info + SHADER_FMASKS, 2, info + COUNT_FMASKS, 8, mut words, mut next)
+    rec_fields(REC_INFO, info, mut words, mut next, true)
+    let outputs = shader.next_word(words, mut next).to_u64()
+    next += outputs * 3
+    rec_fields(REC_INFO_END, info, mut words, mut next, true)
+}
+priv fn rec_list(fields: [[u64; 3]], at: u64, bytes: u64, count: u64, most: u64, mut words: Vec<u32>, mut next: u64) needs { guest.Sys } {
+    let n = shader.next_word(words, mut next).to_u64()
+    if n > most { guest.halt("a shader has $n resources of a kind, $most are possible") }
+    guest.w64(count, n)
+    for i in 0..n { rec_fields(fields, at + i * bytes, mut words, mut next, true) }
+}
+
+// ---- compiling ----
+
+/// `CompileModule`: the module of the shader at `code` for `runtime`, or 0 when the recompiler cannot do it. `info` is new and
+/// has only the stages, the hash, the code's place and the user data; it and `runtime` get what the translation finds, and
+/// `binding` goes on. `perm` is the number of the program's module. The walker is kept only if `keep`: the other modules of a
+/// program use the first one's.
+@cold priv fn shader_compile(info: u64, runtime: u64, code: u64, perm: u64, binding: u64, keep: bool) -> u64 needs { PcacheSys } {
+    let hw = guest.r32(info + SHADER_HW_STAGE)
+    let hash = guest.r64(info + SHADER_PGM_HASH)
+    if log_on(LOG_INFO) {
+        log(LOG_INFO, "Render.Vulkan", "vk_pipeline_cache.cpp:1126 CompileModule", "Compiling ${PIPE_HW_NAMES[(hw % 7).to_u64()]} shader 0x${std.text.fmt_hex_u64(hash, 1)} ${if perm != 0 { "(permutation)" } else { "" }}")
+    }
+    let words = (guest.r32(program_binary(code) + BINARY_LENGTH) >> 8).to_u64() / 4
+    shader_dump(code, words * 4, hash, hw, perm, "bin")
+    let start = clock_ns()
+    let missing = ""
+    guest.Kernel.lock(PLK_DESK_LOCK)
+    let bytes = std.hot.with_box_mut<CompileDesk, u64>(compile_desk(), |mut d| {
+        missing = try { d.translate(info, runtime, code, words, binding)?; "" } catch { shader.Missing { what } => if what.is_empty() { "?" } else { what } }
+        if !missing.is_empty() { return 0 }
+        d.words.clear()
+        shader.Info.write(d.unit.info, mut d.words)
+        rec_info(info, mut d.words)
+        d.words.clear()
+        shader.Runtime.write(d.unit.runtime, mut d.words)
+        let next: u64 = 0
+        rec_runtime(runtime, mut d.words, mut next, true)
+        guest.w32(binding, d.unit.binding.unified)
+        guest.w32(binding + 4, d.unit.binding.buffer)
+        guest.w32(binding + 8, d.unit.binding.user_data)
+        let n = d.unit.walker.len()
+        guest.w64(info + SHADER_SRT_INFO_WALKER_FUNC_SIZE, n)
+        if keep && n != 0 {
+            let copy = plc_calloc(n)
+            guest.put_bytes(copy, d.unit.walker)
+            guest.w64(info + SHADER_SRT_INFO_WALKER_FUNC, walker_put(copy, n))
+            guest.Kernel.free(copy)
+        }
+        d.unit.spirv.len() * 4
+    })
+    let spirv: u64 = 0
+    if bytes != 0 {
+        spirv = plc_calloc(bytes)
+        std.hot.with_box<CompileDesk, ()>(compile_desk(), |d| { let _ = PcacheFns.words_out(spirv, d.unit.spirv, bytes) })
+    }
+    if bytes == 0 {
+        // One line for each piece that is missing.
+        let h = pcache_text_hash(missing)
+        if pmap_get(PLK_MISSING, h) == 0 {
+            pmap_set(PLK_MISSING, h, 1)
+            guest.say("Shaders: ${std.text.fmt_hex_u64(hash, 16)}_$perm is left out with all that uses it, the recompiler has not: $missing")
+        }
+    } else { shaders_tally(clock_ns() - start) }
+    guest.Kernel.unlock(PLK_DESK_LOCK)
+    if bytes == 0 { return 0 }
+    shader_dump(spirv, bytes, hash, hw, perm, "spv")
+    let module = module_of(spirv, bytes)
+    // Named after its number, to find it again.
+    let _ = cache_save(BLOB_SPIRV, spirv_name(hash, perm), spirv, bytes)
+    guest.Kernel.free(spirv)
+    module_name(module, "${PIPE_HW_NAMES[(hw % 7).to_u64()]}_${hex_16(hash)}_$perm")
+    compile_took(start)
+    module
+}
+priv fn pcache_text_hash(text: str) -> u64 { let h: u64 = 0xcbf2_9ce4_8422_2325; for c in std.bytes.of_str(text) { h = (h ^ c.to_u64()).wrapping_mul(0x100_0000_01b3) }; h | 1 }
+/// The recompiler, from the first shader on. Under its lock.
+priv fn compile_desk() -> u64 needs { guest.Sys } {
+    if guest.r64(PLK_DESK) == 0 { guest.w64(PLK_DESK, std.hot.box_new_shared<CompileDesk>(CompileDesk {})) }
+    guest.r64(PLK_DESK)
+}
+priv fn CompileDesk.translate(mut d: CompileDesk, info: u64, runtime: u64, code: u64, words: u64, binding: u64) needs { std.Unsafe, shader.GuestMemory } fails { shader.Missing } {
+    let next: u64 = 0
+    d.unit.code.clear()
+    for i in 0..words { d.unit.code.push(guest.r32(code + i * 4)) }
+    d.words.clear()
+    rec_fields(REC_PROFILE, plx(PLX_PROFILE), mut d.words, mut next, false)
+    d.unit.profile = shader.Profile.read(d.words, mut next)
+    d.words.clear()
+    rec_runtime(runtime, mut d.words, mut next, false)
+    next = 0
+    d.unit.runtime = shader.Runtime.read(d.words, mut next)
+    d.unit.binding = shader.Bindings { unified: guest.r32(binding), buffer: guest.r32(binding + 4), user_data: guest.r32(binding + 8) }
+    let user = guest.r64(info + SHADER_USER_DATA)
+    for i in 0u64..16 { d.unit.user_data[i] = guest.r32(user + i * 4) }
+    d.unit.memory.live = true
+    d.unit.recorded_flat.clear()
+    d.unit.begin(guest.r32(info + SHADER_HW_STAGE), guest.r32(info + SHADER_SW_STAGE), guest.r64(info + SHADER_PGM_HASH))
+    d.unit.pgm_base = guest.r64(info + SHADER_PGM_BASE)
+    d.unit.dma = plx_flag(WORLD_DMA)
+    d.unit.motion_storage = guest.r8(plx(PLX_MOTION_STORAGE)) != 0
+    d.unit.motion_positions = guest.r64(plx(PLX_MOTION_POSITIONS)) != 0
+    d.unit.translate_all()?
+}
+/// What the translations took, said after the first and then every few seconds with new ones.
+priv fn shaders_tally(ns: u64) needs { guest.Sys } {
+    guest.w64(PLK_MADE, guest.r64(PLK_MADE) + 1)
+    guest.w64(PLK_TOOK, guest.r64(PLK_TOOK) + ns)
+    if ns > guest.r64(PLK_WORST) { guest.w64(PLK_WORST, ns) }
+    let now = clock_ns()
+    if guest.r64(PLK_SAID) != 0 && now - guest.r64(PLK_SAID) < 3_000_000_000 { return }
+    guest.w64(PLK_SAID, now)
+    guest.say("Shaders: ${guest.r64(PLK_MADE)} by Blood in ${hang_fixed(guest.r64(PLK_TOOK).to_f64() / 1e6, 1)} ms (worst ${hang_fixed(guest.r64(PLK_WORST).to_f64() / 1e6, 1)})")
+}
+
+/// `CompileSPV`
+priv fn module_of(spirv: u64, bytes: u64) -> u64 needs { PcacheSys } {
+    let s = vk.Scratch.new(128)
+    let out = s.put(0u64)
+    let info = s.put(vk.ShaderModuleCreateInfo { code_size: bytes, p_code: spirv })
+    let result = vk.create_shader_module(plc_device(), info, 0, out)
+    if result != vk.SUCCESS { assert_failed("vk_shader_util.cpp:16 CompileSPV", "Failed to compile SPIR-V shader: ${vk_result_name(result)}") }
+    let made = guest.r64(out)
+    pipeline_done(mut s)
+    made
+}
+/// `SetObjectName` for a module.
+priv fn module_name(module: u64, name: str) needs { PcacheSys } {
+    if !vk.has(vk.AT_SET_DEBUG_UTILS_OBJECT_NAME_EXT) { return }
+    let b = std.bytes.of_str(name)
+    let s = vk.Scratch.new(b.len() + 96)
+    let text = s.room(b.len() + 1)
+    guest.put_bytes(text, b)
+    let info = s.put(vk.DebugUtilsObjectNameInfoEXT { object_type: vk.OBJECT_TYPE_SHADER_MODULE, object_handle: module, p_object_name: text })
+    let _ = vk.set_debug_utils_object_name_ext(plc_device(), info)
+    pipeline_done(mut s)
+}
+
+/// `DumpShader`: with BB_DUMP_SHADERS every shader goes to a file in the user's folder.
+priv fn shader_dump(code: u64, bytes: u64, hash: u64, hw: u32, perm: u64, ending: str) needs { PcacheSys } {
+    if !plx_flag(WORLD_DUMP) { return }
+    let dir = files_join(files_at(files_user(USER_SHADER)), "dumps")
+    if !files_is_dir(dir) { let _ = files_make_dirs(dir) }
+    let path = files_join(dir, "${PIPE_HW_NAMES[(hw % 7).to_u64()]}_${hex_16(hash)}_$perm.$ending")
+    let file = FilesWin.create(files_z(path), 0x4000_0000, 1, 0, 2, 0x80, 0)
+    if file == std.u64.MAX { files_log_open(path, files_error(guest.Kernel.last_error())); return }
+    let _ = files_write(file, code, bytes)
+    let _ = guest.Kernel.close(file)
+}
+
+/// One of the small shaders that pipelines add, for the `std::vector<u32>` at `out`: `kind` 0..2 is `AuxShaderType`, made from
+/// the pixel shader's inputs in `runtime`, 3 the shader that discards, from the vertex shader's outputs.
+pub fn pcache_auxiliary(kind: u32, runtime: u64, out: u64) needs { PcacheSys } {
+    guest.Kernel.lock(PLK_DESK_LOCK)
+    std.hot.with_box_mut<CompileDesk, ()>(compile_desk(), |mut d| {
+        let next: u64 = 0
+        d.words.clear()
+        rec_runtime(runtime, mut d.words, mut next, false)
+        d.unit.runtime = shader.Runtime.read(d.words, mut next)
+        let missing = try { shader.emit_auxiliary(mut d.unit, kind)?; "" } catch { shader.Missing { what } => what }
+        if !missing.is_empty() || d.unit.spirv.len() == 0 { guest.halt("the recompiler cannot make the auxiliary shader $kind: $missing") }
+        let bytes = d.unit.spirv.len() * 4
+        let _ = PcacheFns.words_out(vector_push(out, bytes), d.unit.spirv, bytes)
+    })
+    guest.Kernel.unlock(PLK_DESK_LOCK)
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_pcache_auxiliary")
+pub fn pcache_auxiliary_c(kind: u32, runtime: u64, out: u64) {
+    provide { std.Unsafe } { provide { vk.Os, FilesWin, PcacheFns, shader.GuestMemory, CacheFns, PipelinesC } { pcache_auxiliary(kind, runtime, out) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_pcache_fault")
+pub fn pcache_fault_c(info: u64, address: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { plc_flag(walker_fault(info, address)) } } }

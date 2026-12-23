@@ -1,0 +1,917 @@
+/// The shaders of a draw: which program a stage runs, and which of its modules fits the resources and the registers around
+/// it. From renderer_vulkan/vk_pipeline_cache.cpp and shader_recompiler/specialization.h.
+///
+/// A module fits when its specialization (SPEC_…) says the same as the one built for the draw: the runtime info from the
+/// registers, the fetch shader, and what the descriptors of the resources say that is compiled into the shader. Most
+/// draws have the one of the draw before.
+namespace gpu
+
+// A specialization. The runtime info and what follows up to SPEC_BITS are as `StageSpecialization` writes them to disk;
+// the lists follow each other from SPEC_LISTS on, in the order of their numbers, in C++'s form (SPV_, SPB_, SPI_, SPF_; a
+// sampler is a byte).
+const SPEC_RUNTIME: u64 = 0
+const SPEC_START: u64 = 280
+const SPEC_ATTRIBUTES: u64 = 292
+const SPEC_BUFFERS: u64 = 296
+const SPEC_IMAGES: u64 = 300
+const SPEC_FMASKS: u64 = 304
+const SPEC_SAMPLERS: u64 = 308
+const SPEC_HAS_FETCH: u64 = 312
+/// Which resources have a descriptor: a bit for each buffer, image and fmask.
+const SPEC_BITS: u64 = 320
+/// Up to here two are compared as they are.
+const SPEC_HEAD: u64 = 336
+/// Bytes with the lists.
+const SPEC_SIZE: u64 = 336
+/// FETB_…, or 0.
+const SPEC_FETCH: u64 = 344
+const SPEC_LISTS: u64 = 352
+const SPEC_MOST: u64 = 4096
+
+// A fetch shader: `FetchShaderData` in one piece.
+const FETB_SIZE: u64 = 0
+const FETB_VERTEX_OFFSET: u64 = 4
+const FETB_INSTANCE_OFFSET: u64 = 5
+const FETB_COUNT: u64 = 8
+const FETB_ATTRIBUTES: u64 = 16
+/// `MaxVertexBufferCount`, twice.
+const ATTRIBUTES_MOST: u64 = 64
+/// The descriptors, and room behind them for a table to be read at once.
+const SHARPS_MOST: u64 = ATTRIBUTES_MOST * 16 + 1040
+
+// One that was read before: how long its code is and where the copy is, then the fetch shader.
+const PARSE_BYTES: u64 = 0
+const PARSE_CODE: u64 = 8
+const PARSE_FETCH: u64 = 16
+const FETCH_CODE_MOST: u64 = 4096
+/// `BbToggle::FetchShaderCache`
+const OFF_FETCH_CACHE: u64 = 2
+
+// `BinaryInfo`, which the game's compiler puts behind a shader.
+const BINARY_LENGTH: u64 = 8
+const BINARY_HASH: u64 = 16
+
+// ---- programs ----
+
+/// Where the code of the program at `program` in the registers is.
+@inline priv fn program_code(program: u64) -> u64 needs { std.Unsafe } { (guest.r64(program) & 0xff_ffff_ffff) << 8 }
+
+/// `SearchBinaryInfo`. The first instructions say where it is; if not, it is looked for.
+@inline @overflow(wrap) priv fn program_binary(code: u64) -> u64 needs { guest.Sys } {
+    if guest.r32(code) == 0xbeeb_03ff {
+        let at = code + (guest.r32(code + 4).to_u64() + 1) * 8
+        if binary_here(at) { return at }
+    }
+    program_search(code)
+}
+@inline priv fn binary_here(at: u64) -> bool needs { std.Unsafe } { guest.r64(at) & 0xff_ffff_ffff_ffff == 0x72_6468_5362_724f }
+@cold @overflow(wrap) priv fn program_search(code: u64) -> u64 needs { guest.Sys } {
+    for i in 0u64..0x4000 { if binary_here(code + i * 4) { return code + i * 4 } }
+    unreachable("regs_shader.h:238 SearchBinaryInfo", "Shader binary info not found.")
+    0
+}
+@inline priv fn info_point(info: u64, code: u64, user: u64) needs { std.Unsafe } {
+    guest.w64(info + SHADER_PGM_BASE, code)
+    guest.w64(info + SHADER_USER_DATA, user)
+    guest.w64(info + SHADER_USER_DATA + 8, 16)
+}
+
+/// `RefreshFlatBuf`: the user data, and behind it every word that the program's descriptors are made of, which its walker
+/// gets from the game's memory.
+@inline priv fn flat_refresh(info: u64) needs { guest.Sys, PcacheFns } {
+    let flat = flat_room(info)
+    let walker = guest.r64(info + SHADER_SRT_INFO_WALKER_FUNC)
+    if walker != 0 { let _ = PcacheFns.c3(guest.r64(PLC_WALKERS), guest.r64(info + SHADER_USER_DATA), flat, walker) }
+}
+/// The same on a worker, ahead of the command thread, where what it reads may already be something else. False then.
+priv fn flat_refresh_guarded(info: u64) -> bool needs { guest.Sys, PcacheFns } {
+    let flat = flat_room(info)
+    let walker = guest.r64(info + SHADER_SRT_INFO_WALKER_FUNC)
+    walker == 0 || PcacheFns.c3(plx(PLX_WALK), walker, guest.r64(info + SHADER_USER_DATA), flat) & 0xff != 0
+}
+@inline priv fn flat_room(info: u64) -> u64 needs { guest.Sys } {
+    let v = info + SHADER_FLATTENED_UD_BUF
+    let bytes = guest.r32(info + SHADER_SRT_INFO_FLATTENED_BUFSIZE_DW).to_u64() * 4
+    if vector_bytes(v) != bytes { flat_resize(v, bytes) }
+    let flat = guest.r64(v)
+    let user = guest.r64(info + SHADER_USER_DATA)
+    for i in 0u64..8 { guest.w64(flat + i * 8, guest.r64(user + i * 8)) }
+    flat
+}
+@cold priv fn flat_resize(v: u64, bytes: u64) needs { guest.Sys } {
+    let had = vector_bytes(v)
+    if bytes < had { guest.w64(v + 8, guest.r64(v) + bytes); return }
+    let at = vector_push(v, bytes - had)
+    let _ = guest.Kernel.fill(at, 0, bytes - had)
+}
+
+/// Memory of the game that may be gone. False, and zeros, then.
+@inline priv fn plc_read(to: u64, from: u64, bytes: u64) -> bool needs { std.Unsafe, PcacheFns } { PcacheFns.c3(plx(PLX_READ), to, from, bytes) & 0xff != 0 }
+
+/// `ReadTessConstantBuffer`: 9 words at `to`.
+priv fn tess_constants(info: u64, to: u64) needs { guest.Sys, PcacheFns } {
+    let offset = guest.r32(info + SHADER_TESS_CONSTS_DWORD_OFFSET)
+    if offset >> 31 != 0 { assert_failed("info.h:272 ReadTessConstantBuffer", "") }
+    let base = guest.r32(info + SHADER_TESS_CONSTS_PTR_BASE)
+    let user = guest.r64(info + SHADER_USER_DATA)
+    table_read(user, base, offset.to_u64() * 4, to, 16)
+    let _ = plc_read(to, guest.r64(to) & 0xff_ffff_ffff, TESS_CONSTANTS_BYTES)
+}
+const TESS_CONSTANTS_BYTES: u64 = 36
+/// `ReadUdReg`: from the table whose address is in user data `base`, or from the user data itself. False when the table is
+/// not there; a null one reads as zeros, as the card reads nothing there.
+@overflow(wrap) priv fn table_read(user: u64, base: u32, offset: u64, to: u64, bytes: u64) -> bool needs { guest.Sys, PcacheFns } {
+    if base == SGPR_NONE.to_u32() { let _ = guest.Kernel.copy(to, user + offset, bytes); return true }
+    let table = guest.r64(user + base.to_u64() * 4) & 0xffff_ffff_ffff
+    if table < 0x1_0000 { let _ = guest.Kernel.fill(to, 0, bytes); return true }
+    plc_read(to, table + offset, bytes)
+}
+
+// ---- runtime info ----
+
+@inline priv fn output_bit(control: u32, at: u32) -> bool { control >> at & 1 != 0 }
+/// `MapOutputs`: what the 4 components of each position output after the first are, 12 bytes at `to`; how many there are.
+@overflow(wrap) priv fn outputs_map(to: u64, control: u32) -> u32 needs { std.Unsafe } {
+    let n: u32 = 0
+    if output_bit(control, 21) {
+        guest.w8(to, if output_bit(control, 16) { OUTPUT_POINT_SIZE } else { 0 })
+        guest.w8(to + 1, if output_bit(control, 17) { OUTPUT_EDGE_FLAG } else if output_bit(control, 25) { OUTPUT_CUT_FLAG } else { 0 })
+        guest.w8(to + 2, if output_bit(control, 20) { OUTPUT_KILL_FLAG } else if output_bit(control, 18) { OUTPUT_TARGET } else { 0 })
+        guest.w8(to + 3, if output_bit(control, 19) { OUTPUT_VIEWPORT } else { 0 })
+        n = 1
+    }
+    for half in 0u32..2 {
+        if !output_bit(control, 22 + half) { continue }
+        for i in half * 4..half * 4 + 4 {
+            guest.w8(to + (n * 4 + i % 4).to_u64(), if output_bit(control, i) { OUTPUT_CLIP + i.to_u8() } else if output_bit(control, 8 + i) { OUTPUT_CULL + i.to_u8() } else { 0 })
+        }
+        n += 1
+    }
+    n
+}
+// `Shader::Output`
+const OUTPUT_POINT_SIZE: u8 = 1
+const OUTPUT_EDGE_FLAG: u8 = 2
+const OUTPUT_KILL_FLAG: u8 = 3
+const OUTPUT_CUT_FLAG: u8 = 4
+const OUTPUT_TARGET: u8 = 5
+const OUTPUT_VIEWPORT: u8 = 6
+const OUTPUT_CULL: u8 = 7
+const OUTPUT_CLIP: u8 = 15
+
+/// `Initialize`
+priv fn runtime_empty(r: u64, hw: u32, sw: u32) needs { guest.Sys } {
+    let _ = guest.Kernel.fill(r, 0, RUNTIME_INFO_BYTES)
+    guest.w32(r + RUNTIME_INFO_SW_STAGE, sw)
+    guest.w32(r + RUNTIME_INFO_HW_STAGE, hw)
+    if hw == HW_FRAGMENT { guest.w8(r + RUNTIME_INFO_HW_FS_NUM_SAMPLES, 1) }
+}
+
+/// `BuildRuntimeInfo`: what the registers say of a stage, at `r`. `program` is where its own are.
+@overflow(wrap) priv fn runtime_build(s: u64, hw: u32, sw: u32, program: u64, r: u64) needs { PcacheSys } {
+    let regs = guest.r64(s + PSEL_REGS)
+    runtime_empty(r, hw, sw)
+    let settings = guest.r32(program + if hw == HW_COMPUTE { COMPUTE_SETTINGS } else { 8 })
+    let more = guest.r32(program + if hw == HW_COMPUTE { COMPUTE_SETTINGS + 4 } else { 12 })
+    guest.w32(r + RUNTIME_INFO_PROPS_FP_ROUND_MODE32, plc_bits(settings, 12, 2))
+    guest.w32(r + RUNTIME_INFO_PROPS_FP_ROUND_MODE16_64, plc_bits(settings, 14, 2))
+    guest.w32(r + RUNTIME_INFO_PROPS_FP_DENORM_MODE32, plc_bits(settings, 16, 2))
+    guest.w32(r + RUNTIME_INFO_PROPS_FP_DENORM_MODE16_64, plc_bits(settings, 18, 2))
+    guest.w32(r + RUNTIME_INFO_PROPS_NUM_USER_DATA, plc_bits(more, 1, 5))
+    if hw == HW_COMPUTE {
+        guest.w32(r + RUNTIME_INFO_PROPS_NUM_ALLOCATED_VGPRS, plc_bits(settings, 0, 6) * 4)
+        for i in 0u64..3 {
+            guest.w32(r + RUNTIME_INFO_HW_CS_WORKGROUP_SIZE + i * 4, guest.r16(program + 28 + i * 4).to_u32())
+            guest.w8(r + RUNTIME_INFO_HW_CS_TGID_ENABLE + i, plc_bits(more, 7 + i.to_u32(), 1).to_u8())
+        }
+        guest.w32(r + RUNTIME_INFO_HW_CS_SHARED_MEMORY_SIZE, plc_bits(more, 15, 9) * 512)
+        return
+    }
+    guest.w32(r + RUNTIME_INFO_PROPS_NUM_INPUT_VGPRS, plc_bits(settings, 24, 2))
+    guest.w32(r + RUNTIME_INFO_PROPS_NUM_ALLOCATED_VGPRS, (plc_bits(settings, 0, 6) + 1) * 4)
+    let stages = plr(regs, PLR_STAGES)
+    let clipper = plr(regs, PLR_CLIPPER)
+    let planes = clipper & 63
+    let primitive = plr(regs, PLR_PRIMITIVE)
+    match hw {
+        HW_FRAGMENT => runtime_fragment(s, regs, r)
+        HW_VERTEX => {
+            guest.w32(r + RUNTIME_INFO_HW_VS_USER_CLIP_PLANE_MASK, planes)
+            guest.w32(r + RUNTIME_INFO_HW_VS_NUM_OUTPUTS, outputs_map(r + RUNTIME_INFO_HW_VS_OUTPUTS, plr(regs, PLR_VS_OUTPUT)))
+            let emulated = plc_bits(clipper, 19, 1) == 0 && guest.r8(plx(PLX_INSTANCE) + INST_DEPTH_CLIP_CONTROL) == 0
+            guest.w8(r + RUNTIME_INFO_HW_VS_EMULATE_DEPTH_NEGATIVE_ONE_TO_ONE, plc_flag(emulated).to_u8())
+            guest.w8(r + RUNTIME_INFO_HW_VS_CLIP_DISABLE, plc_flag(clip_disabled(clipper, primitive)).to_u8())
+            guest.w8(r + RUNTIME_INFO_HW_VS_MOTION_VECTORS, (guest.r32(s + PSEL_MOTION) & 1).to_u8())
+        }
+        HW_GEOMETRY => runtime_geometry(regs, r)
+        HW_EXPORT => guest.w32(r + RUNTIME_INFO_HW_ES_VERTEX_DATA_SIZE, plr(regs, PLR_ESGS_SIZE))
+        HW_LOCAL => {
+            let constants = guest.r64(s + PSEL_SHARPS)
+            tess_constants(guest.r64(s + PSEL_INFOS + SW_CONTROL.to_u64() * 8), constants)
+            guest.w32(r + RUNTIME_INFO_HW_LS_LS_STRIDE, guest.r32(constants))
+        }
+        _ => {}
+    }
+    match sw {
+        SW_VERTEX => {
+            guest.w32(r + RUNTIME_INFO_SW_VS_STEP_RATE_0, plr(regs, R_STEP_RATE_0))
+            guest.w32(r + RUNTIME_INFO_SW_VS_STEP_RATE_1, plr(regs, R_STEP_RATE_0 + 1))
+            guest.w16(r + RUNTIME_INFO_SW_VS_VERTEX_SGPR_OFFSET, (guest.r32(s + PSEL_VERTEX_SGPR) & 0xffff).to_u16())
+            guest.w16(r + RUNTIME_INFO_SW_VS_INSTANCE_SGPR_OFFSET, (guest.r32(s + PSEL_INSTANCE_SGPR) & 0xffff).to_u16())
+            guest.w8(r + RUNTIME_INFO_SW_VS_TESS_EMULATED_PRIMITIVE, plc_flag(primitive == PRIM_RECTS || primitive == PRIM_QUADS).to_u8())
+        }
+        SW_CONTROL => {
+            let points = plr(regs, PLR_LS_HS)
+            guest.w32(r + RUNTIME_INFO_SW_TCS_NUM_INPUT_CONTROL_POINTS, plc_bits(points, 8, 6))
+            guest.w32(r + RUNTIME_INFO_SW_TCS_NUM_THREADS, plc_bits(points, 14, 6))
+            guest.w32(r + RUNTIME_INFO_SW_TCS_TESS_TYPE, plr(regs, PLR_TESS) & 3)
+            guest.w8(r + RUNTIME_INFO_SW_TCS_OFFCHIP_LDS_ENABLE, plc_bits(more, 7, 1).to_u8())
+        }
+        SW_EVAL => {
+            let tess = plr(regs, PLR_TESS)
+            guest.w32(r + RUNTIME_INFO_SW_TES_TESS_TYPE, tess & 3)
+            guest.w32(r + RUNTIME_INFO_SW_TES_TESS_TOPOLOGY, plc_bits(tess, 5, 3))
+            guest.w32(r + RUNTIME_INFO_SW_TES_TESS_PARTITIONING, plc_bits(tess, 2, 3))
+        }
+        _ => {}
+    }
+    let _ = stages
+}
+
+@overflow(wrap) priv fn runtime_fragment(s: u64, regs: u64, r: u64) needs { guest.Sys } {
+    let enabled = plr(regs, PLR_PS_ENABLE)
+    let address = plr(regs, PLR_PS_ADDRESS)
+    guest.w32(r + RUNTIME_INFO_HW_FS_EN_FLAGS, enabled)
+    guest.w32(r + RUNTIME_INFO_HW_FS_ADDR_FLAGS, address)
+    let n = plr(regs, PLR_PS_COUNT) & 63
+    guest.w32(r + RUNTIME_INFO_HW_FS_NUM_INPUTS, n)
+    guest.w8(r + RUNTIME_INFO_HW_FS_FRONT_FACE_ALL_BITS, plc_bits(plr(regs, PLR_BARYCENTRIC), 24, 1).to_u8())
+    guest.w8(r + RUNTIME_INFO_HW_FS_NUM_SAMPLES, if plc_bits(enabled & address, 14, 1) != 0 { (1u32 << (plr(regs, PLR_SAMPLES) & 7)).to_u8() } else { 1 })
+    guest.w32(r + RUNTIME_INFO_HW_FS_Z_EXPORT_FORMAT, plr(regs, PLR_Z_EXPORT) & 15)
+    guest.w8(r + RUNTIME_INFO_HW_FS_MOTION_VECTORS, (guest.r32(s + PSEL_MOTION) & 1).to_u8())
+    let depth = plr(regs, PLR_DEPTH_SHADER)
+    let stencil = plc_bits(depth, 1, 1) | plc_bits(depth, 2, 1)
+    guest.w8(r + RUNTIME_INFO_HW_FS_MRTZ_MASK, (depth & 1 | stencil << 1 | plc_bits(depth, 8, 1) << 2 | plc_bits(depth, 7, 1) << 3).to_u8())
+    let blend = plr(regs, PLR_BLEND)
+    let dual = plc_bits(blend, 30, 1) != 0 && (blend_factor_is_dual(blend & 31) || blend_factor_is_dual(plc_bits(blend, 8, 5)) ||
+        plc_bits(blend, 29, 1) != 0 && (blend_factor_is_dual(plc_bits(blend, 16, 5)) || blend_factor_is_dual(plc_bits(blend, 24, 5))))
+    guest.w8(r + RUNTIME_INFO_HW_FS_DUAL_SOURCE_BLENDING, plc_flag(dual).to_u8())
+    // 32 at most: the register can say more, but no shader has them.
+    for i in 0..std.num.min(n, 32).to_u64() {
+        let input = plr(regs, PLR_PS_INPUTS + i)
+        guest.w32(r + RUNTIME_INFO_HW_FS_INPUTS + i * 4, input & 31 | plc_bits(input, 5, 1) << 8 | plc_bits(input, 10, 1) << 16 | plc_bits(input, 8, 2) << 24)
+    }
+    let _ = guest.Kernel.copy(r + RUNTIME_INFO_HW_FS_COLOR_BUFFERS, s + PSEL_KEY + KEY_COLOR_BUFFERS, 64)
+    // Clip planes that the vertex shader applies itself go the way of the distances a shader writes. The pixel shader has to
+    // know, as its inputs are at other places then.
+    let stages = plr(regs, PLR_STAGES)
+    let clips = plr(regs, PLR_VS_OUTPUT) & 0xff != 0 && stages & 3 == 0 || plr(regs, PLR_CLIPPER) & 63 != 0 && plc_bits(stages, 5, 1) == 0
+    guest.w8(r + RUNTIME_INFO_HW_FS_CLIP_DISTANCE_EMULATION, plc_flag(clips && guest.r8(plx(PLX_PROFILE) + PROFILE_NEEDS_CLIP_DISTANCE_EMULATION) != 0).to_u8())
+}
+
+@overflow(wrap) priv fn runtime_geometry(regs: u64, r: u64) needs { PcacheSys } {
+    guest.w32(r + RUNTIME_INFO_HW_GS_NUM_OUTPUTS, outputs_map(r + RUNTIME_INFO_HW_GS_OUTPUTS, plr(regs, PLR_VS_OUTPUT)))
+    guest.w32(r + RUNTIME_INFO_HW_GS_OUTPUT_VERTICES, plr(regs, PLR_GS_VERTICES) & 0x7ff)
+    let instances = plr(regs, PLR_GS_INSTANCES)
+    let count = plc_bits(instances, 2, 6)
+    guest.w32(r + RUNTIME_INFO_HW_GS_NUM_INVOCATIONS, if instances & 3 != 0 && count != 0 { count } else { 1 })
+    let primitive = plr(regs, PLR_PRIMITIVE)
+    if plr(regs, PLR_STAGES) == STAGES_LS_HS_ES_GS {
+        let topology = plc_bits(plr(regs, PLR_TESS), 5, 3)
+        if topology > 3 { unreachable("vk_pipeline_cache.cpp:158 operator()", "") }
+        primitive = [1u32, 2, 4, 4][(topology & 3).to_u64()]
+    }
+    guest.w32(r + RUNTIME_INFO_HW_GS_IN_PRIMITIVE, primitive)
+    let out = plr(regs, PLR_GS_OUT)
+    for i in 0u32..4 { guest.w32(r + RUNTIME_INFO_HW_GS_OUT_PRIMITIVE + i.to_u64() * 4, plc_bits(out, if plc_bits(out, 27, 1) == 0 { 0 } else { i * 6 }, 6)) }
+    guest.w32(r + RUNTIME_INFO_HW_GS_IN_VERTEX_DATA_SIZE, plr(regs, PLR_ESGS_SIZE))
+    guest.w32(r + RUNTIME_INFO_HW_GS_OUT_VERTEX_DATA_SIZE, plr(regs, PLR_GS_SIZE))
+    guest.w32(r + RUNTIME_INFO_HW_GS_MODE, plr(regs, PLR_GS_MODE) & 7)
+    let copy = program_code(regs + PLR_PROGRAMS[1] * 4)
+    let binary = program_binary(copy)
+    let words = (guest.r32(binary + BINARY_LENGTH) >> 8).to_u64() / 4
+    guest.w64(r + RUNTIME_INFO_HW_GS_VS_COPY, copy)
+    guest.w64(r + RUNTIME_INFO_HW_GS_VS_COPY + 8, words)
+    guest.w64(r + RUNTIME_INFO_HW_GS_VS_COPY_HASH, guest.r64(binary + BINARY_HASH))
+    if plx_flag(WORLD_DUMP) { shader_dump(copy, words * 4, guest.r64(binary + BINARY_HASH), HW_VERTEX, 0, "copy.bin") }
+}
+
+@inline @overflow(wrap) priv fn bytes_same(a: u64, b: u64, from: u64, to: u64) -> bool needs { guest.Sys } { guest.Kernel.compare(a + from, b + from, to - from) == 0 }
+/// `RuntimeInfo::operator==`: not all of it makes another module.
+priv fn runtime_same(a: u64, b: u64) -> bool needs { guest.Sys } {
+    // The stages, and the properties.
+    if !bytes_same(a, b, 0, 36) { return false }
+    let sw = match guest.r32(a) {
+        SW_VERTEX => bytes_same(a, b, 36, 49)
+        SW_CONTROL => bytes_same(a, b, 36, 53) && bytes_same(a, b, 56, 64)
+        SW_EVAL => bytes_same(a, b, 36, 52)
+        _ => true
+    }
+    if !sw { return false }
+    match guest.r32(a + RUNTIME_INFO_HW_STAGE) {
+        HW_LOCAL | HW_EXPORT => bytes_same(a, b, 64, 68)
+        HW_VERTEX => bytes_same(a, b, 64, 82) && bytes_same(a, b, 84, 89)
+        HW_GEOMETRY => bytes_same(a, b, 64, 80) && guest.r32(a + RUNTIME_INFO_HW_GS_NUM_INVOCATIONS) != 0 && guest.r32(b + RUNTIME_INFO_HW_GS_NUM_INVOCATIONS) != 0 &&
+            bytes_same(a, b, 84, 88) && bytes_same(a, b, 96, 116) && bytes_same(a, b, 136, 144)
+        HW_FRAGMENT => bytes_same(a, b, 64, 76) && bytes_same(a, b, 204, 278) && bytes_same(a, b, 76, 76 + std.num.min(guest.r32(a + RUNTIME_INFO_HW_FS_NUM_INPUTS), 32).to_u64() * 4)
+        HW_COMPUTE => bytes_same(a, b, 68, 83)
+        _ => true
+    }
+}
+
+// ---- fetch shaders ----
+
+/// `ParseFetchShader`: the fetch shader the user data points to (FETB_…), or 0. It is parsed once, and again when its code is
+/// not what it was. Sets PSEL_FAILED when a worker cannot read it.
+@overflow(wrap) priv fn fetch_parse(s: u64, info: u64) -> u64 needs { PcacheSys } {
+    if guest.r8(info + SHADER_HAS_FETCH_SHADER) == 0 { return 0 }
+    let code = guest.r64(guest.r64(info + SHADER_USER_DATA) + guest.r32(info + SHADER_FETCH_SHADER_SGPR_BASE).to_u64() * 4)
+    let known = pmap_get(s + PSEL_PARSES, code)
+    if known != 0 && guest.r64(plx(PLX_TOGGLES)) & OFF_FETCH_CACHE == 0 {
+        let bytes = guest.r64(known + PARSE_BYTES)
+        let now = code
+        if guest.r32(s + PSEL_WORKER) != 0 {
+            now = guest.r64(s + PSEL_CODE)
+            if !plc_read(now, code, bytes) { guest.w32(s + PSEL_FAILED, 1); return 0 }
+        }
+        if guest.Kernel.compare(now, guest.r64(known + PARSE_CODE), bytes) == 0 { return known + PARSE_FETCH }
+    }
+    fetch_read(s, code)
+}
+@cold @overflow(wrap) priv fn fetch_read(s: u64, code: u64) -> u64 needs { PcacheSys } {
+    let copy = guest.r64(s + PSEL_CODE)
+    let bytes: u64 = 0
+    let f = shader.FetchShader.start()
+    let what = try {
+        while bytes < FETCH_CODE_MOST - 8 {
+            if !plc_read(copy + bytes, code + bytes, 4) {
+                guest.w32(s + PSEL_FAILED, 1)
+                if guest.r32(s + PSEL_WORKER) != 0 { return 0 }
+                break
+            }
+            // The last instruction may be the last word there is.
+            let _ = plc_read(copy + bytes + 4, code + bytes + 4, 4)
+            let before = f.size
+            let more = f.step([guest.r32(copy + bytes), guest.r32(copy + bytes + 4)])?
+            bytes += (f.size - before).to_u64()
+            if !more { break }
+        }
+        ""
+    } catch { shader.Missing { what } => what }
+    if !what.is_empty() || f.attributes.len() > ATTRIBUTES_MOST {
+        guest.w32(s + PSEL_FAILED, 1)
+        if guest.r32(s + PSEL_WORKER) != 0 { return 0 }
+        unreachable("fetch_shader.cpp:117 ParseFetchShader", what)
+    }
+    let n = f.attributes.len()
+    let room = (PARSE_FETCH + FETB_ATTRIBUTES + n * FETCH_BYTES + 7) & 0xffff_fff8
+    let p = plc_calloc(room + bytes)
+    guest.w64(p + PARSE_BYTES, bytes)
+    guest.w64(p + PARSE_CODE, p + room)
+    let _ = guest.Kernel.copy(p + room, copy, bytes)
+    let to = p + PARSE_FETCH
+    guest.w32(to + FETB_SIZE, f.size)
+    // An `s8`, -1 for none.
+    guest.w8(to + FETB_VERTEX_OFFSET, (f.vertex_offset & 0xff).to_u8())
+    guest.w8(to + FETB_INSTANCE_OFFSET, (f.instance_offset & 0xff).to_u8())
+    guest.w64(to + FETB_COUNT, n)
+    for i in 0..n {
+        let a = f.attributes[i]
+        let at = to + FETB_ATTRIBUTES + i * FETCH_BYTES
+        let fields = [a.semantic, a.dest_vgpr, a.num_elements, a.sgpr_base, a.dword_offset, a.instance_data, a.inst_offset, a.data_format, a.num_format]
+        for k in 0u64..9 { guest.w8(at + k, (fields[k] & 0xff).to_u8()) }
+    }
+    if guest.r64(s + PSEL_PARSES + PMAP_USED) >= 4096 { parses_clear(s) }
+    guest.Kernel.free(pmap_get(s + PSEL_PARSES, code))
+    pmap_set(s + PSEL_PARSES, code, p)
+    to
+}
+priv fn parses_clear(s: u64) needs { guest.Sys } {
+    let slots = guest.r64(s + PSEL_PARSES)
+    for i in 0..guest.r64(s + PSEL_PARSES + PMAP_ROOM) { guest.Kernel.free(guest.r64(slots + i * 16 + 8)) }
+    pmap_free(s + PSEL_PARSES)
+}
+@inline @overflow(wrap) priv fn fetch_bytes(f: u64) -> u64 needs { std.Unsafe } { FETB_ATTRIBUTES + guest.r64(f + FETB_COUNT) * FETCH_BYTES }
+/// `FetchShaderData::operator==`: the offset and formats of an instruction do not make another module.
+@overflow(wrap) priv fn fetch_same(a: u64, b: u64) -> bool needs { guest.Sys } {
+    if guest.r16(a + FETB_VERTEX_OFFSET) != guest.r16(b + FETB_VERTEX_OFFSET) || guest.r64(a + FETB_COUNT) != guest.r64(b + FETB_COUNT) { return false }
+    for i in 0..guest.r64(a + FETB_COUNT) {
+        let at = FETB_ATTRIBUTES + i * FETCH_BYTES
+        if guest.r32(a + at) != guest.r32(b + at) || guest.r16(a + at + 4) != guest.r16(b + at + 4) { return false }
+    }
+    true
+}
+
+/// `VertexAttribute::GetSharp` of `n` attributes (at most ATTRIBUTES_MOST) at `first`, for the user data at `user`. False when
+/// some were not there to be read; those are zero.
+///
+/// One read of the game's memory is guarded at a price, and the attributes of a draw are next to each other in one table: it
+/// is read at once when it can be.
+@overflow(wrap) priv fn attribute_sharps(first: u64, n: u64, user: u64, to: u64) -> bool needs { guest.Sys, PcacheFns } {
+    if n == 0 { return true }
+    let whole = true
+    let base = guest.r8(first + FETCH_SGPR_BASE)
+    let low = 255u64
+    let high = 0u64
+    let one = true
+    for i in 0..n {
+        let a = first + i * FETCH_BYTES
+        let at = guest.r8(a + FETCH_DWORD_OFFSET).to_u64()
+        one = one && guest.r8(a + FETCH_SGPR_BASE) == base
+        if at < low { low = at }
+        if at > high { high = at }
+    }
+    let table = to + ATTRIBUTES_MOST * 16
+    let at_once = one && table_read(user, base.to_u32(), low * 4, table, (high - low) * 4 + 16)
+    for i in 0..n {
+        let a = first + i * FETCH_BYTES
+        let sharp = to + i * 16
+        let at = guest.r8(a + FETCH_DWORD_OFFSET).to_u64()
+        if at_once {
+            guest.w64(sharp, guest.r64(table + (at - low) * 4))
+            guest.w64(sharp + 8, guest.r64(table + (at - low) * 4 + 8))
+        } else if !table_read(user, guest.r8(a + FETCH_SGPR_BASE).to_u32(), at * 4, sharp, 16) { whole = false }
+        sharp_base_add(sharp, guest.r8(a + FETCH_INST_OFFSET).to_u64())
+        let format = guest.r8(a + FETCH_DATA_FORMAT).to_u32()
+        if format != 0 { guest.w32(sharp + 12, (guest.r32(sharp + 12) & 0xfff8_0fff) | (format & 15) << 15 | (guest.r8(a + FETCH_NUM_FORMAT).to_u32() & 7) << 12) }
+    }
+    whole
+}
+
+// ---- specializations ----
+
+/// The one of `info` as it is now, in the selection's room. `runtime` is copied, `start` is where its bindings begin. Sets
+/// PSEL_FAILED when a worker cannot read what it needs.
+@overflow(wrap) priv fn spec_build(s: u64, info: u64, runtime: u64, start: u64) -> u64 needs { PcacheSys } {
+    let spec = guest.r64(s + PSEL_SPEC)
+    let _ = guest.Kernel.copy(spec, runtime, RUNTIME_INFO_BYTES)
+    guest.w64(spec + SPEC_START, guest.r64(start))
+    guest.w32(spec + SPEC_START + 8, guest.r32(start + 8))
+    let sw = guest.r32(info + SHADER_SW_STAGE)
+    let to = spec + SPEC_LISTS
+    let fetch = fetch_parse(s, info)
+    guest.w64(spec + SPEC_FETCH, fetch)
+    guest.w64(spec + SPEC_HAS_FETCH, plc_flag(fetch != 0).to_u64())
+    let n: u64 = 0
+    let sharp = guest.r64(s + PSEL_SHARPS)
+    if fetch != 0 && sw == SW_VERTEX {
+        // The shader is made for the types of its inputs.
+        n = guest.r64(fetch + FETB_COUNT)
+        if !attribute_sharps(fetch + FETB_ATTRIBUTES, n, guest.r64(info + SHADER_USER_DATA), sharp) && guest.r32(s + PSEL_WORKER) != 0 { guest.w32(s + PSEL_FAILED, 1) }
+        for i in 0..n {
+            guest.w64(to, 0)
+            guest.w32(to + 8, 0)
+            if guest.r32(sharp + i * 16 + 8) != 0 {
+                let w3 = guest.r32(sharp + i * 16 + 12)
+                guest.w32(to + SPV_DIVISOR, match guest.r8(fetch + FETB_ATTRIBUTES + i * FETCH_BYTES + FETCH_INSTANCE_DATA) {
+                    0 => 0, 1 => guest.r32(runtime + RUNTIME_INFO_SW_VS_STEP_RATE_0), 2 => guest.r32(runtime + RUNTIME_INFO_SW_VS_STEP_RATE_1), _ => 1,
+                })
+                guest.w8(to + SPV_NUM_CLASS, number_class(vsharp_number_format(w3)).to_u8())
+                guest.w32(to + SPV_DST_SELECT, vsharp_swizzle(w3))
+            }
+            to += SPV_BYTES
+        }
+    }
+    guest.w32(spec + SPEC_ATTRIBUTES, n.to_u32())
+    let flat = guest.r64(info + SHADER_FLATTENED_UD_BUF)
+    let base = guest.r64(info + SHADER_PGM_BASE)
+    let low: u64 = 0
+    let high: u64 = 0
+    let binding: u64 = 0
+    let buffers = guest.r64(info + PIPE_COUNT_BUFFERS)
+    guest.w32(spec + SPEC_BUFFERS, (buffers & 0xffff_ffff).to_u32())
+    for i in 0..buffers {
+        let res = info + SHADER_BUFFERS + i * BUFFER_RES_BYTES
+        buffer_sharp(res, flat, base, sharp)
+        guest.w64(to, 0)
+        guest.w32(to + 8, 0)
+        if guest.r32(sharp + 8) != 0 {
+            low |= 1u64 << i.to_u32()
+            let w1 = guest.r32(sharp + 4)
+            let w3 = guest.r32(sharp + 12)
+            let word = plc_bits(w1, 16, 14) | (w1 >> 31) << 15
+            if guest.r8(res + BUFFER_RES_IS_FORMATTED) != 0 {
+                word |= 1 << 14 | (vsharp_data_format(w3) & 63) << 16 | (vsharp_number_format(w3) & 15) << 22
+                guest.w32(to + SPB_DST_SELECT, vsharp_swizzle(w3))
+                guest.w32(to + SPB_NUM_CONVERSION, vsharp_number_conversion(w3))
+            }
+            if w1 >> 31 != 0 { word |= plc_bits(w3, 21, 2) << 26 | plc_bits(w3, 19, 2) << 28 }
+            guest.w32(to, word)
+        }
+        to += SPB_BYTES
+    }
+    binding = buffers
+    let images = guest.r64(info + PIPE_COUNT_IMAGES)
+    guest.w32(spec + SPEC_IMAGES, (images & 0xffff_ffff).to_u32())
+    for i in 0..images {
+        let res = info + SHADER_IMAGES + i * IMAGE_RES_BYTES
+        image_sharp(res, flat, sharp)
+        guest.w64(to, 9)
+        guest.w64(to + 8, 0)
+        guest.w64(to + 16, 0)
+        let q = guest.r64(sharp)
+        if q & 0x3f_ffff_ffff != 0 {
+            if binding < 64 { low |= 1u64 << binding.to_u32() } else { high |= 1u64 << (binding - 64).to_u32() }
+            let raw = plc_bits(guest.r32(sharp + 4), 20, 6)
+            let raw_number = plc_bits(guest.r32(sharp + 4), 26, 4)
+            let w3 = guest.r32(sharp + 12)
+            let number = remap_number_format(raw_number, raw)
+            let written = guest.r8(res + IMAGE_RES_IS_WRITTEN) != 0
+            let kind = w3 >> 28
+            guest.w64(to, spec_view_type(kind, guest.r8(res + IMAGE_RES_IS_ARRAY) != 0))
+            guest.w32(to + SPI_IS_INTEGER, plc_flag(number_is_integer(number)) | plc_flag(written) << 8 | plc_flag(kind == 11) << 16 | plc_flag(!written && number == NF_SRGB) << 24)
+            if written { guest.w32(to + SPI_DST_SELECT, remap_swizzle(raw, swizzle_make(w3 & 7, plc_bits(w3, 3, 3), plc_bits(w3, 6, 3), plc_bits(w3, 9, 3)))) }
+            guest.w32(to + SPI_NUM_CONVERSION, number_conversion(raw_number, raw))
+            guest.w32(to + SPI_NUM_BINDINGS, image_bindings(res, flat))
+        }
+        binding += 1
+        to += SPI_BYTES
+    }
+    let fmasks = guest.r64(info + COUNT_FMASKS)
+    guest.w32(spec + SPEC_FMASKS, (fmasks & 0xffff_ffff).to_u32())
+    for i in 0..fmasks {
+        let at = flat + guest.r16(info + SHADER_FMASKS + i * 2).to_u64() * 4
+        guest.w64(to, 0)
+        if guest.r64(at) & 0x3f_ffff_ffff != 0 {
+            if binding < 64 { low |= 1u64 << binding.to_u32() } else { high |= 1u64 << (binding - 64).to_u32() }
+            let w2 = guest.r32(at + 8)
+            guest.w32(to + SPF_WIDTH, w2 & 0x3fff)
+            guest.w32(to + SPF_HEIGHT, plc_bits(w2, 14, 14))
+        }
+        binding += 1
+        to += SPF_BYTES
+    }
+    let samplers = guest.r64(info + PIPE_COUNT_SAMPLERS)
+    guest.w32(spec + SPEC_SAMPLERS, (samplers & 0xffff_ffff).to_u32())
+    for i in 0..samplers {
+        sampler_sharp(info + SHADER_SAMPLERS + i * SAMPLER_RES_BYTES, flat, sharp)
+        let w0 = guest.r32(sharp)
+        guest.w8(to, if guest.r64(sharp) | guest.r64(sharp + 8) != 0 { (plc_bits(w0, 15, 1) | plc_bits(w0, 20, 1) << 1).to_u8() } else { 0 })
+        to += 1
+    }
+    guest.w64(spec + SPEC_BITS, low)
+    guest.w64(spec + SPEC_BITS + 8, high)
+    guest.w64(spec + SPEC_SIZE, to - spec)
+    // What the tessellation passes find out.
+    if sw == SW_CONTROL || sw == SW_EVAL {
+        tess_constants(info, sharp)
+        guest.w32(spec + RUNTIME_INFO_SW_TCS_HS_OUTPUT_CP_STRIDE, guest.r32(sharp + 4))
+        if sw == SW_CONTROL {
+            guest.w32(spec + RUNTIME_INFO_SW_TCS_LS_STRIDE, guest.r32(sharp))
+            guest.w32(spec + RUNTIME_INFO_SW_TCS_HS_OUTPUT_BASE, guest.r32(sharp + 12))
+        }
+    }
+    spec
+}
+/// Where the number of fmasks is: behind 8 of them.
+const COUNT_FMASKS: u64 = SHADER_FMASKS + 16
+
+/// `GetViewType`: a cube is an array of its sides whatever the instruction says; the rest is one only when it says so.
+@inline priv fn spec_view_type(kind: u32, array: bool) -> u64 {
+    if kind == 11 { return 13 }
+    if array { return kind.to_u64() }
+    match kind { 12 => 8, 13 => 9, 15 => 14, _ => kind.to_u64() }
+}
+
+/// `StageSpecialization::operator==`: whether a module made for `a` does for `b`, the draw's.
+@overflow(wrap) priv fn spec_same(a: u64, b: u64) -> bool needs { guest.Sys } {
+    // Nearly always everything is the same. A geometry shader without invocations equals none, not even itself.
+    let bytes = guest.r64(b + SPEC_SIZE)
+    let fetch = guest.r64(a + SPEC_FETCH)
+    if guest.r64(a + SPEC_SIZE) == bytes && guest.Kernel.compare(a, b, SPEC_HEAD) == 0 && guest.Kernel.compare(a + SPEC_LISTS, b + SPEC_LISTS, bytes - SPEC_LISTS) == 0 &&
+        (fetch == 0 || fetch_same(fetch, guest.r64(b + SPEC_FETCH))) && (guest.r32(b + RUNTIME_INFO_HW_STAGE) != HW_GEOMETRY || guest.r32(b + RUNTIME_INFO_HW_GS_NUM_INVOCATIONS) != 0) { return true }
+    spec_same_rules(a, b)
+}
+@overflow(wrap) priv fn spec_same_rules(a: u64, b: u64) -> bool needs { guest.Sys } {
+    // All five numbers, and whether there is a fetch shader.
+    if guest.Kernel.compare(a + SPEC_ATTRIBUTES, b + SPEC_ATTRIBUTES, SPEC_HAS_FETCH + 4 - SPEC_ATTRIBUTES) != 0 { return false }
+    let attributes = guest.r32(a + SPEC_ATTRIBUTES).to_u64() * SPV_BYTES
+    if guest.Kernel.compare(a + SPEC_LISTS, b + SPEC_LISTS, attributes) != 0 { return false }
+    if !runtime_same(a, b) { return false }
+    if guest.r32(a + SPEC_HAS_FETCH) != 0 && !fetch_same(guest.r64(a + SPEC_FETCH), guest.r64(b + SPEC_FETCH)) { return false }
+    let buffers = guest.r32(a + SPEC_BUFFERS).to_u64()
+    let images = guest.r32(a + SPEC_IMAGES).to_u64()
+    let fmasks = guest.r32(a + SPEC_FMASKS).to_u64()
+    let samplers = guest.r32(a + SPEC_SAMPLERS).to_u64()
+    let at = SPEC_LISTS + attributes
+    let masks = at + buffers * SPB_BYTES + images * SPI_BYTES
+    if guest.Kernel.compare(a + masks, b + masks, fmasks * SPF_BYTES) != 0 { return false }
+    // A stage without any resources does not care where its bindings begin, which is after those of the stage before.
+    if buffers + images + fmasks + samplers == 0 { return true }
+    if guest.Kernel.compare(a + SPEC_START, b + SPEC_START, 12) != 0 { return false }
+    for i in 0..buffers + images {
+        let bound = guest.r64(b + SPEC_BITS + i / 64 * 8) >> (i % 64).to_u32() & 1 != 0
+        if i < buffers {
+            if bound && !buffer_spec_same(a + at, b + at) { return false }
+            at += SPB_BYTES
+        } else {
+            // The 24 bytes have no holes that differ: they are written as whole words.
+            if bound && guest.Kernel.compare(a + at, b + at, SPI_BYTES) != 0 { return false }
+            at += SPI_BYTES
+        }
+    }
+    guest.Kernel.compare(a + masks + fmasks * SPF_BYTES, b + masks + fmasks * SPF_BYTES, samplers) == 0
+}
+/// `BufferSpecialization::operator==`: the format counts when the shader uses it, the swizzle when it is on.
+@inline priv fn buffer_spec_same(a: u64, b: u64) -> bool needs { std.Unsafe } {
+    let differs = guest.r32(a) ^ guest.r32(b)
+    if differs & 0xffff != 0 { return false }
+    if guest.r32(a) & 1 << 14 != 0 && (differs & 0x3ff << 16 != 0 || guest.r64(a + 4) != guest.r64(b + 4)) { return false }
+    guest.r32(a) & 1 << 15 == 0 || differs & 15 << 26 == 0
+}
+
+// ---- programs and modules ----
+
+/// What a stage runs. `info` is 0 when there is nothing.
+@derive(Copy) priv struct StageFound { info: u64 = 0, module: u64 = 0, fetch: u64 = 0, hash: u64 = 0 }
+
+/// `HashCombine` of a program's hash and the number of its module: what the key holds, and the module's file is called.
+@inline @overflow(wrap) priv fn module_hash(hash: u64, i: u64) -> u64 { hash ^ (i + 0x9e37_79b9 + (hash << 12) + (hash >> 4)) }
+
+/// `AddBindings`
+@inline @overflow(wrap) priv fn bindings_add(binding: u64, info: u64) needs { std.Unsafe } {
+    let buffers = guest.r32(info + PIPE_COUNT_BUFFERS)
+    guest.w32(binding, guest.r32(binding) + buffers + guest.r32(info + PIPE_COUNT_IMAGES) + guest.r32(info + PIPE_COUNT_SAMPLERS))
+    guest.w32(binding + 4, guest.r32(binding + 4) + buffers)
+    guest.w32(binding + 8, guest.r32(binding + 8) + guest.r32(info + SHADER_UD_MASK).popcount())
+}
+
+/// A program for a stage, at `at`, all empty.
+priv fn info_new(at: u64, hw: u32, sw: u32, hash: u64) needs { std.Unsafe } {
+    guest.w32(at + SHADER_HW_STAGE, hw)
+    guest.w32(at + SHADER_SW_STAGE, sw)
+    guest.w64(at + SHADER_PGM_HASH, hash)
+    guest.w32(at + SHADER_TESS_CONSTS_DWORD_OFFSET, 0xffff_ffff)
+    guest.w32(at + SHADER_TESS_CONSTS_PTR_BASE, 104)
+    guest.w32(at + SHADER_SRT_INFO_FLATTENED_BUFSIZE_DW, 16)
+    info_map_clear(at)
+}
+/// An empty std::map: a pointer to the first node, which is the end's, the end's link and the number.
+priv fn info_map_clear(at: u64) needs { std.Unsafe } {
+    let map = at + SHADER_GS_COPY_DATA_ATTR_MAP
+    guest.w64(map, map + 8)
+    guest.w64(map + 8, 0)
+    guest.w64(map + 16, 0)
+}
+priv fn info_free(at: u64) needs { guest.Sys } {
+    guest.Kernel.free(guest.r64(at + SHADER_FLATTENED_UD_BUF))
+    guest.Kernel.free(at)
+}
+priv fn program_free(g: u64) needs { PcacheSys } {
+    let modules = guest.r64(g + PGM_MODULES)
+    for i in 0..guest.r64(g + PGM_COUNT) { guest.Kernel.free(guest.r64(modules + i * 8)) }
+    guest.Kernel.free(modules)
+    info_free(g)
+}
+
+/// The number of the module that does for `spec`, or the number of modules.
+@inline @overflow(wrap) priv fn module_find(g: u64, spec: u64) -> u64 needs { guest.Sys } {
+    let modules = guest.r64(g + PGM_MODULES)
+    let n = guest.r64(g + PGM_COUNT)
+    for i in 0..n {
+        let m = guest.r64(modules + i * 8)
+        if m != 0 && spec_same(m + MOD_SPEC, spec) { return i }
+    }
+    n
+}
+/// Puts a module with a copy of `spec` at number `i`, for which there may be none before it yet.
+priv fn module_put(g: u64, i: u64, handle: u64, spec: u64) -> u64 needs { guest.Sys } {
+    let bytes = guest.r64(spec + SPEC_SIZE)
+    let fetch = guest.r64(spec + SPEC_FETCH)
+    let room = (MOD_SPEC + bytes + 7) & 0xffff_fff8
+    let m = plc_calloc(room + if fetch == 0 { 0 } else { fetch_bytes(fetch) })
+    guest.w64(m + MOD_HANDLE, handle)
+    let _ = guest.Kernel.copy(m + MOD_SPEC, spec, bytes)
+    if fetch != 0 {
+        guest.w64(m + MOD_SPEC + SPEC_FETCH, m + room)
+        let _ = guest.Kernel.copy(m + room, fetch, fetch_bytes(fetch))
+    }
+    guest.Kernel.lock(PLC_LOCK)
+    if i >= guest.r64(g + PGM_ROOM) {
+        let more = std.num.max(i + 1, guest.r64(g + PGM_ROOM) * 2 + 4)
+        let new = plc_calloc(more * 8)
+        let _ = guest.Kernel.copy(new, guest.r64(g + PGM_MODULES), guest.r64(g + PGM_COUNT) * 8)
+        guest.Kernel.free(guest.r64(g + PGM_MODULES))
+        guest.w64(g + PGM_MODULES, new)
+        guest.w64(g + PGM_ROOM, more)
+    }
+    let at = guest.r64(g + PGM_MODULES) + i * 8
+    guest.Kernel.free(guest.r64(at))
+    guest.w64(at, m)
+    if i >= guest.r64(g + PGM_COUNT) { guest.w64(g + PGM_COUNT, i + 1) }
+    guest.Kernel.unlock(PLC_LOCK)
+    m
+}
+
+/// `GetProgram`: the program for a stage and the module that fits, compiled when it is new. `program` is where the stage's
+/// registers are, and `user` its user data. The selection's bindings go on behind those of this stage.
+@overflow(wrap) priv fn program_find(s: u64, hw: u32, sw: u32, program: u64, code: u64, user: u64) -> StageFound needs { PcacheSys } {
+    let runtime = s + PSEL_RUNTIMES + sw.to_u64() * RUNTIME_INFO_BYTES
+    runtime_build(s, hw, sw, program, runtime)
+    let hash = guest.r64(program_binary(code) + BINARY_HASH)
+    let binding = s + PSEL_BINDING
+    if guest.r32(s + PSEL_WORKER) != 0 { return program_look(s, hw, hash, runtime, code, user) }
+    let g = pmap_get(PLC_PROGRAMS, hash)
+    if g == 0 { return program_make(s, hw, sw, hash, runtime, code, user) }
+    if guest.r32(g + PGM_READY) == 0 { guest.store32(g + PGM_READY, 1) }
+    // The base for constants that are in the code.
+    info_point(g, code, user)
+    flat_refresh(g)
+    let spec = spec_build(s, g, runtime, binding)
+    let modules = guest.r64(g + PGM_MODULES)
+    let n = guest.r64(g + PGM_COUNT)
+    let i = guest.r64(g + PGM_LAST)
+    if i >= n || guest.r64(modules + i * 8) == 0 || !spec_same(guest.r64(modules + i * 8) + MOD_SPEC, spec) {
+        i = module_find(g, spec)
+        if i < n { guest.w64(g + PGM_LAST, i) }
+        else {
+            // A shader whose work is done without it (shader_hle.blood) needs no module of its own for each buffer it is
+            // given; and to compile it for formats a real buffer does not have can stop the game.
+            if hash == HLE_COPY_SHADER { for k in 0..n { if i == n && guest.r64(modules + k * 8) != 0 && guest.r64(guest.r64(modules + k * 8)) != 0 { i = k } } }
+            if i == n { return module_make(s, g, hash, runtime, code, user, spec) }
+        }
+    }
+    bindings_add(binding, g)
+    let m = guest.r64(modules + i * 8)
+    StageFound { info: g, module: guest.r64(m), fetch: guest.r64(m + MOD_SPEC + SPEC_FETCH), hash: module_hash(hash, i) }
+}
+
+/// A program that is new.
+@cold priv fn program_make(s: u64, hw: u32, sw: u32, hash: u64, runtime: u64, code: u64, user: u64) -> StageFound needs { PcacheSys } {
+    let g = plc_calloc(PGM_BYTES)
+    info_new(g, hw, sw, hash)
+    info_point(g, code, user)
+    let binding = s + PSEL_BINDING
+    let start = plc_calloc(12 + RUNTIME_INFO_BYTES)
+    let _ = guest.Kernel.copy(start, binding, 12)
+    // The recompiler changes the runtime info: that is what the module is then for, but not what the pipeline is told.
+    let own = start + 12
+    let _ = guest.Kernel.copy(own, runtime, RUNTIME_INFO_BYTES)
+    let module = shader_compile(g, own, code, 0, binding, true)
+    flat_refresh(g)
+    let spec = spec_build(s, g, own, start)
+    if module != 0 { shader_save(g, spec, module_hash(hash, 0), 0) }
+    let m = module_put(g, 0, module, spec)
+    guest.Kernel.free(start)
+    guest.w32(g + PGM_READY, 1)
+    guest.Kernel.lock(PLC_LOCK)
+    pmap_set(PLC_PROGRAMS, hash, g)
+    guest.Kernel.unlock(PLC_LOCK)
+    StageFound { info: g, module: module, fetch: guest.r64(m + MOD_SPEC + SPEC_FETCH), hash: module_hash(hash, 0) }
+}
+/// Another module of a program.
+@cold priv fn module_make(s: u64, g: u64, hash: u64, runtime: u64, code: u64, user: u64, spec: u64) -> StageFound needs { PcacheSys } {
+    let info = plc_calloc(SHADER_BYTES)
+    info_new(info, guest.r32(runtime + RUNTIME_INFO_HW_STAGE), guest.r32(runtime + RUNTIME_INFO_SW_STAGE), hash)
+    info_point(info, code, user)
+    let own = plc_calloc(RUNTIME_INFO_BYTES)
+    let _ = guest.Kernel.copy(own, runtime, RUNTIME_INFO_BYTES)
+    let i = guest.r64(g + PGM_COUNT)
+    let module = shader_compile(info, own, code, i, s + PSEL_BINDING, false)
+    guest.Kernel.free(own)
+    info_free(info)
+    if module != 0 { shader_save(g, spec, module_hash(hash, i), i) }
+    let m = module_put(g, i, module, spec)
+    StageFound { info: g, module: module, fetch: guest.r64(m + MOD_SPEC + SPEC_FETCH), hash: module_hash(hash, i) }
+}
+
+/// A worker's `program_find`: only what there is, with its own copy of `Info`, whose user data the command thread writes for
+/// every draw. The registers are of a draw to come: what they point to may be gone, and then the draw is left to the command
+/// thread.
+@overflow(wrap) priv fn program_look(s: u64, hw: u32, hash: u64, runtime: u64, code: u64, user: u64) -> StageFound needs { PcacheSys } {
+    let none = StageFound {}
+    guest.Kernel.lock_shared(PLC_LOCK)
+    let g = pmap_get(PLC_PROGRAMS, hash)
+    let known = g != 0 && guest.load32(g + PGM_READY) != 0
+    guest.Kernel.unlock_shared(PLC_LOCK)
+    if !known { guest.w32(s + PSEL_FAILED, 1); return none }
+    let info = pmap_get(s + PSEL_COPIES, g)
+    if info == 0 {
+        // All but the user data stays as it is once the program is known.
+        info = plc_calloc(SHADER_BYTES)
+        let _ = guest.Kernel.copy(info, g, SHADER_BYTES)
+        let _ = guest.Kernel.fill(info + SHADER_FLATTENED_UD_BUF, 0, VECTOR_BYTES)
+        info_map_clear(info)
+        pmap_set(s + PSEL_COPIES, g, info)
+    }
+    info_point(info, code, user)
+    if !flat_refresh_guarded(info) { guest.w32(s + PSEL_FAILED, 1); return none }
+    let spec = spec_build(s, info, runtime, s + PSEL_BINDING)
+    if guest.r32(s + PSEL_FAILED) != 0 { return none }
+    guest.Kernel.lock_shared(PLC_LOCK)
+    let i = module_find(g, spec)
+    // Modules stay where they are while the game runs; only the list of them moves.
+    let m = if i < guest.r64(g + PGM_COUNT) { guest.r64(guest.r64(g + PGM_MODULES) + i * 8) } else { 0 }
+    guest.Kernel.unlock_shared(PLC_LOCK)
+    if m == 0 { guest.w32(s + PSEL_FAILED, 1); return none }
+    bindings_add(s + PSEL_BINDING, info)
+    let n = guest.r32(s + PSEL_COUNT)
+    let found = s + PSEL_FOUND + n.to_u64() * PREP_FOUND_BYTES
+    guest.w64(found + PREP_FOUND_PROGRAM, g)
+    guest.w64(found + PREP_FOUND_HASH, hash)
+    guest.w64(found + PREP_FOUND_HW_STAGE, hw.to_u64())
+    guest.w64(found + PREP_FOUND_PGM_BASE, code)
+    guest.w64(found + PREP_FOUND_FLAT, info + SHADER_FLATTENED_UD_BUF)
+    guest.w32(s + PSEL_COUNT, n + 1)
+    StageFound { info: info, module: guest.r64(m), fetch: guest.r64(m + MOD_SPEC + SPEC_FETCH), hash: module_hash(hash, i) }
+}
+
+// ---- a draw's stages ----
+
+/// Finds the program of a hardware stage for one of Vulkan's. False when the stage is off or has none, or its shader could
+/// not be compiled.
+@overflow(wrap) priv fn stage_bind(s: u64, hw: u32, sw: u32) -> bool needs { PcacheSys } {
+    let regs = guest.r64(s + PSEL_REGS)
+    let stages = plr(regs, PLR_STAGES)
+    let on = match hw { HW_GEOMETRY => plc_bits(stages, 5, 1), HW_EXPORT => plc_bits(stages, 3, 2), HW_HULL => plc_bits(stages, 2, 1), HW_LOCAL => stages & 3, _ => 1 }
+    let program = regs + PLR_PROGRAMS[hw.to_u64()] * 4
+    let code = program_code(program)
+    // The key and the lists are empty as they are.
+    if on == 0 || code == 0 { return false }
+    let found = program_find(s, hw, sw, program, code, program + 16)
+    guest.w64(s + PSEL_INFOS + sw.to_u64() * 8, found.info)
+    guest.w64(s + PSEL_MODULES + sw.to_u64() * 8, found.module)
+    guest.w64(s + PSEL_KEY + KEY_STAGE_HASHES + sw.to_u64() * 8, found.hash)
+    if found.fetch != 0 { guest.w64(s + PSEL_FETCH, found.fetch) }
+    if found.module == 0 { guest.w32(s + PSEL_FAILED, 1); return false }
+    true
+}
+
+/// `RefreshGraphicsStages`: every stage's program and module, and what the key says of them. False when the draw cannot be.
+@overflow(wrap) priv fn stages_refresh(s: u64) -> bool needs { PcacheSys } {
+    let regs = guest.r64(s + PSEL_REGS)
+    let key = s + PSEL_KEY
+    let instance = plx(PLX_INSTANCE)
+    guest.w64(s + PSEL_FETCH, 0)
+    guest.w64(s + PSEL_BINDING, 0)
+    guest.w32(s + PSEL_BINDING + 8, 0)
+    guest.w32(s + PSEL_FAILED, 0)
+    guest.w32(s + PSEL_COUNT, 0)
+    for i in 0u64..6 {
+        guest.w64(s + PSEL_INFOS + i * 8, 0)
+        guest.w64(s + PSEL_MODULES + i * 8, 0)
+        guest.w64(key + KEY_STAGE_HASHES + i * 8, 0)
+    }
+    if !stage_bind(s, HW_FRAGMENT, SW_FRAGMENT) {
+        if guest.r32(s + PSEL_FAILED) != 0 { return false }
+        // No pixel shader. Its runtime info would be that of the last draw with one, whose samples went into this pipeline.
+        runtime_empty(s + PSEL_RUNTIMES, HW_FRAGMENT, SW_FRAGMENT)
+    }
+    let fs = guest.r64(s + PSEL_INFOS)
+    let written = if fs == 0 { 0u32 } else { guest.r8(fs + SHADER_MRT_MASK).to_u32() }
+    guest.w32(key + KEY_MRT_MASK, written)
+    guest.w32(key + KEY_NUM_COLOR_ATTACHMENTS, 32 - written.leading_zeros())
+    let stages = plr(regs, PLR_STAGES)
+    match stages {
+        STAGES_VS => { if !stage_bind(s, HW_VERTEX, SW_VERTEX) && guest.r32(s + PSEL_FAILED) != 0 { return false } }
+        STAGES_ES_GS => { if !geometry_works(instance, regs) || !stage_bind(s, HW_EXPORT, SW_VERTEX) || !stage_bind(s, HW_GEOMETRY, SW_GEOMETRY) { return false } }
+        STAGES_LS_HS => { if !tessellates(instance) || !stage_bind(s, HW_HULL, SW_CONTROL) || !stage_bind(s, HW_VERTEX, SW_EVAL) || !stage_bind(s, HW_LOCAL, SW_VERTEX) { return false } }
+        STAGES_LS_HS_ES_GS => {
+            if !tessellates(instance) || !geometry_works(instance, regs) || !stage_bind(s, HW_HULL, SW_CONTROL) || !stage_bind(s, HW_EXPORT, SW_EVAL) ||
+                !stage_bind(s, HW_LOCAL, SW_VERTEX) || !stage_bind(s, HW_GEOMETRY, SW_GEOMETRY) { return false }
+        }
+        _ => {
+            log_warning("Render.Vulkan", "vk_pipeline_cache.cpp:1070 RefreshGraphicsStages", "unimplemented shader stage $stages")
+            return false
+        }
+    }
+    let vs = guest.r64(s + PSEL_INFOS + SW_VERTEX.to_u64() * 8)
+    let fetch = guest.r64(s + PSEL_FETCH)
+    if vs == 0 || fetch == 0 { return true }
+    let user = guest.r64(vs + SHADER_USER_DATA)
+    let n = guest.r64(fetch + FETB_COUNT)
+    // A draw whose table of vertex buffers is null has nothing to draw.
+    let before = SGPR_NONE
+    for i in 0..n {
+        let sgpr = guest.r8(fetch + FETB_ATTRIBUTES + i * FETCH_BYTES + FETCH_SGPR_BASE)
+        if sgpr == before { continue }
+        before = sgpr
+        if sgpr != SGPR_NONE && guest.r64(user + sgpr.to_u64() * 4) & 0xffff_ffff_ffff < 0x1_0000 {
+            if guest.add32(PLC_NULL_SAID, 1) < 5 { guest.say("GPU: draw skipped: its vertex buffer table pointer is null") }
+            return false
+        }
+    }
+    if guest.r8(instance + INST_VERTEX_INPUT_DYNAMIC_STATE) == 0 {
+        // The pipeline then has the formats in it. The strides are set for each draw all the same.
+        if n > 32 { assert_failed("vk_pipeline_cache.cpp:1100 RefreshGraphicsStages", "Vertex attribute binding count exceeded limit: 32 >= 32") }
+        let sharps = guest.r64(s + PSEL_SHARPS)
+        if !attribute_sharps(fetch + FETB_ATTRIBUTES, n, user, sharps) && guest.r32(s + PSEL_WORKER) != 0 { guest.w32(s + PSEL_FAILED, 1); return false }
+        for i in 0..n { guest.w32(key + KEY_VERTEX_BUFFER_FORMATS + i * 4, vertex_input_format(sharps + i * 16)) }
+    }
+    true
+}
+priv fn tessellates(instance: u64) -> bool needs { std.Unsafe } { guest.r32(instance + INST_FEATURES + FEATURE_TESSELLATION) != 0 }
+// In `PhysicalDeviceFeatures`, 4 bytes each.
+const FEATURE_GEOMETRY: u64 = 4 * 4
+const FEATURE_TESSELLATION: u64 = 5 * 4
+priv fn geometry_works(instance: u64, regs: u64) -> bool needs { guest.Sys } {
+    if guest.r32(instance + INST_FEATURES + FEATURE_GEOMETRY) == 0 {
+        log_warning("Render.Vulkan", "vk_pipeline_cache.cpp:1018 RefreshGraphicsStages", "Geometry shader stage unsupported, skipping")
+        return false
+    }
+    if plc_bits(plr(regs, PLR_GS_MODE), 21, 2) != 0 || plr(regs, PLR_STREAM_OUT) != 0 {
+        log_warning("Render.Vulkan", "vk_pipeline_cache.cpp:1022 RefreshGraphicsStages", "Geometry shader features unsupported, skipping")
+        return false
+    }
+    true
+}
