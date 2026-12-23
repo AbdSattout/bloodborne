@@ -1,5 +1,4 @@
-// The doors for net_tests/score.blood. NpHandler is the same for both sides; its replies about scores go to the original's
-// OnScoreReply or to that of host/ported_net/score.cpp, which score_glue.cpp has under another name.
+// The doors for net_tests/score.blood.
 #include "ref.h"
 #include "common/elf_info.h"
 #include "core/libraries/libs.h"
@@ -9,8 +8,6 @@
 #include <thread>
 #include <tuple>
 using namespace Libraries::Np;
-extern void GlueScoreReply(s32, ShadNet::CommandType, u64, ShadNet::ErrorType, const std::vector<u8> &);
-extern void GlueScoreRegister();
 
 namespace {
 struct Inside {
@@ -38,7 +35,7 @@ u32 Run(const Call &c) {
         ONE(sceNpScoreGetBoardInfo),      ONE(sceNpScoreGetRankingByRange), ONE(sceNpScoreGetRankingByNpIdPcId),
         ONE(sceNpScoreCensorComment),     ONE(sceNpScoreSanitizeComment),
     };
-    if (std::string(c.name) == "end") {
+    if (std::string(c.name) == "end" && !c.blood) {
         (NpHandler::GetInstance().*std::get<4>(Members(Inside{})))(1, false);
         return 0;
     }
@@ -60,16 +57,14 @@ REF void ref_score_ids(const char *ids) {
     }
     Common::ElfInfo::Instance().*std::get<5>(Members(Inside{})) = all;
 }
-REF void ref_score_open() { GlueScoreRegister(); }
 /// User 1, "Tester", at 127.0.0.1. With port 0 it is there but not signed in.
-REF u32 ref_score_connect(u16 port, u32 blood) {
+REF u32 ref_score_connect(u16 port) {
     auto &h = NpHandler::GetInstance();
     const auto [mutex, clients, names, reply, end, ids] = Members(Inside{});
     auto client = std::make_shared<ShadNet::ShadNetClient>();
     // The sign-in's last answer comes here too, and nobody has asked for it.
     auto quiet = std::make_shared<std::atomic<bool>>(false);
-    client->onAsyncReply = [&h, reply, blood, quiet](ShadNet::CommandType c, u64 number, ShadNet::ErrorType e, const std::vector<u8> &body) {
-        if (blood) return GlueScoreReply(1, c, number, e, body), void(*quiet = true);
+    client->onAsyncReply = [&h, reply, quiet](ShadNet::CommandType c, u64 number, ShadNet::ErrorType e, const std::vector<u8> &body) {
         // The original puts a request on its list after it has sent it: an answer that is faster is lost, and the call
         // waits for ever. That happens here once in some thousand calls, so its answers come a little later.
         std::this_thread::sleep_for(std::chrono::milliseconds(5));

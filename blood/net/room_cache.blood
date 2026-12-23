@@ -1,29 +1,21 @@
-/// What a matching context knows of its rooms: the rooms, their members and groups, and the peers' addresses. It is still
-/// C++'s (`Matching2ContextCache`, host/ported_net/room_cache.cpp), because its signaling handler walks it too. Classes
-/// are in layout_rooms.blood; an address is good until the lock is given back or the thing is dropped.
+/// What a matching context knows of its rooms: the rooms, their members and groups, and the peers' addresses, in place of
+/// the original's `Matching2ContextCache` with its std::map's. A thing has the fields of the original's class
+/// (layout_rooms.blood); its address is good until the lock is given back or the thing is dropped.
 namespace net
 
-@target(os: "windows")
-pub shareable extern service RoomStore {
-    /// Takes the context's lock, which the same thread may take again. The result is `c` below.
-    fn lock(context: u16) -> u64 = "host_rooms_lock";
-    fn unlock(c: u64) = "host_rooms_unlock";
-    /// All of one context, or of every one with 0.
-    fn forget(context: u16) = "host_rooms_forget";
-    // `how` is ROOM_FIND and so on; the result 0 when there is none. `.._next` gives the first from this number on and
-    // says which it is.
-    fn room(c: u64, id: u64, how: i32) -> u64 = "host_rooms_room";
-    fn peer(c: u64, id: u16, how: i32) -> u64 = "host_rooms_peer";
-    fn no_peers(c: u64) = "host_rooms_no_peers";
-    fn member(room: u64, id: u16, how: i32) -> u64 = "host_rooms_member";
-    fn member_next(room: u64, from: u64, mut id: u64) -> u64 = "host_rooms_member_next";
-    fn group(room: u64, id: u8, how: i32) -> u64 = "host_rooms_group";
-    fn group_next(room: u64, from: u64, mut id: u64) -> u64 = "host_rooms_group_next";
-    fn bin(member: u64, id: u16, how: i32) -> u64 = "host_rooms_bin";
-    fn bin_next(member: u64, from: u64, mut id: u64) -> u64 = "host_rooms_bin_next";
-    fn bin_data(bin: u64, mut n: u64) -> u64 = "host_rooms_bin_data";
-    fn bin_put(bin: u64, @ptr data: [u8], n: u64) = "host_rooms_bin_put";
-}
+/// By the context's number; the first, which no context has, is for numbers that are none.
+const CACHES: u64 = V_MATCHING + 0x1000
+const CACHE_BYTES: u64 = 64
+const CACHE_LOCK: u64 = 0
+const CACHE_THREAD: u64 = 8
+const CACHE_DEPTH: u64 = 12
+const CACHE_PEERS: u64 = 16
+const CACHE_ROOMS: u64 = 32
+
+/// A list by number, the lowest first: where its entries are, how many, and for how many there is room. An entry is the
+/// number and the thing's address.
+const LIST_COUNT: u64 = 8
+const LIST_ROOM: u64 = 12
 
 pub const ROOM_FIND: i32 = 0
 /// As new, whether it was there or not.
@@ -31,3 +23,146 @@ pub const ROOM_FRESH: i32 = 1
 pub const ROOM_DROP: i32 = 2
 /// As it is, or new.
 pub const ROOM_MAKE: i32 = 3
+
+const IS_PEER: u32 = 0
+const IS_ROOM: u32 = 1
+const IS_MEMBER: u32 = 2
+const IS_GROUP: u32 = 3
+const IS_BIN: u32 = 4
+/// `ORBIS_NP_MATCHING2_SIGNALING_TYPE_MESH`.
+const ROOM_IS_MESH: u8 = 1
+
+/// Takes the context's lock, which the same thread may take again. The result is `c` below.
+pub fn cache_lock(context: u16) -> u64 needs { guest.Sys } {
+    let c = CACHES + (if context > CONTEXTS_MOST { 0u64 } else { context.to_u64() }) * CACHE_BYTES
+    let me = guest.Kernel.thread_id()
+    if guest.load32(c + CACHE_THREAD) != me {
+        guest.Kernel.lock(c + CACHE_LOCK)
+        guest.store32(c + CACHE_THREAD, me)
+    }
+    guest.w32(c + CACHE_DEPTH, guest.r32(c + CACHE_DEPTH) + 1)
+    c
+}
+pub fn cache_unlock(c: u64) needs { guest.Sys } {
+    let depth = guest.r32(c + CACHE_DEPTH) - 1
+    guest.w32(c + CACHE_DEPTH, depth)
+    if depth != 0 { return }
+    guest.store32(c + CACHE_THREAD, 0)
+    guest.Kernel.unlock(c + CACHE_LOCK)
+}
+/// All of one context, or of every one with 0.
+pub fn cache_forget(context: u16) needs { guest.Sys } {
+    for id in 0..CONTEXTS_MOST + 1 {
+        if context != 0 && context != id { continue }
+        let c = cache_lock(id)
+        cache_clear(c + CACHE_PEERS, IS_PEER)
+        cache_clear(c + CACHE_ROOMS, IS_ROOM)
+        cache_unlock(c)
+    }
+}
+
+// `how` is ROOM_FIND and so on; the result 0 when there is none. `.._next` gives the first from this number on and says
+// which it is.
+pub fn cache_room(c: u64, id: u64, how: i32) -> u64 needs { guest.Sys } { cache_in(c + CACHE_ROOMS, id, how, IS_ROOM) }
+pub fn cache_room_next(c: u64, from: u64, mut id: u64) -> u64 needs { guest.Sys } { cache_next(c + CACHE_ROOMS, from, mut id) }
+pub fn cache_peer(c: u64, id: u16, how: i32) -> u64 needs { guest.Sys } { cache_in(c + CACHE_PEERS, id.to_u64(), how, IS_PEER) }
+pub fn cache_peer_next(c: u64, from: u64, mut id: u64) -> u64 needs { guest.Sys } { cache_next(c + CACHE_PEERS, from, mut id) }
+pub fn cache_no_peers(c: u64) needs { guest.Sys } { cache_clear(c + CACHE_PEERS, IS_PEER) }
+pub fn cache_member(room: u64, id: u16, how: i32) -> u64 needs { guest.Sys } { cache_in(room + RC_MEMBERS, id.to_u64(), how, IS_MEMBER) }
+pub fn cache_member_next(room: u64, from: u64, mut id: u64) -> u64 needs { guest.Sys } { cache_next(room + RC_MEMBERS, from, mut id) }
+pub fn cache_group(room: u64, id: u8, how: i32) -> u64 needs { guest.Sys } { cache_in(room + RC_GROUPS, id.to_u64(), how, IS_GROUP) }
+pub fn cache_group_next(room: u64, from: u64, mut id: u64) -> u64 needs { guest.Sys } { cache_next(room + RC_GROUPS, from, mut id) }
+pub fn cache_bin(member: u64, id: u16, how: i32) -> u64 needs { guest.Sys } { cache_in(member + MC_BINS, id.to_u64(), how, IS_BIN) }
+pub fn cache_bin_next(member: u64, from: u64, mut id: u64) -> u64 needs { guest.Sys } { cache_next(member + MC_BINS, from, mut id) }
+pub fn cache_bin_data(bin: u64, mut n: u64) -> u64 needs { guest.Sys } { n = guest.r64(bin + BC_DATA + 8); guest.r64(bin + BC_DATA) }
+pub fn cache_bin_put(bin: u64, data: [u8]) needs { guest.Sys } {
+    guest.Kernel.free(guest.r64(bin + BC_DATA))
+    let at = guest.Kernel.malloc(data.len() + 1)
+    if at == 0 { guest.halt("no memory for what a room's member says") }
+    guest.put_bytes(at, data)
+    guest.w64(bin + BC_DATA, at)
+    guest.w64(bin + BC_DATA + 8, data.len())
+}
+
+priv fn cache_size(kind: u32) -> u64 {
+    match kind { IS_PEER => PEER_BYTES, IS_ROOM => RC_BYTES, IS_MEMBER => MC_BYTES, IS_GROUP => M2_ROOM_GROUP_BYTES, _ => BC_BYTES }
+}
+/// Where `id` is in the list or would be.
+priv fn cache_place(list: u64, id: u64) -> u32 needs { guest.Sys } {
+    let entries = guest.r64(list)
+    let low: u32 = 0
+    let high = guest.r32(list + LIST_COUNT)
+    while low < high {
+        let middle = low + (high - low) / 2
+        if guest.r64(entries + middle.to_u64() * 16) < id { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+priv fn cache_in(list: u64, id: u64, how: i32, kind: u32) -> u64 needs { guest.Sys } {
+    let place = cache_place(list, id)
+    let n = guest.r32(list + LIST_COUNT)
+    let entry = guest.r64(list) + place.to_u64() * 16
+    let behind = (n - place).to_u64()
+    if place < n && guest.r64(entry) == id {
+        let thing = guest.r64(entry + 8)
+        if how == ROOM_DROP {
+            cache_empty(thing, kind)
+            guest.Kernel.free(thing)
+            let _ = guest.Kernel.copy(entry, entry + 16, (behind - 1) * 16)
+            guest.w32(list + LIST_COUNT, n - 1)
+            return 0
+        }
+        if how == ROOM_FRESH { cache_empty(thing, kind); cache_begin(thing, kind) }
+        return thing
+    }
+    if how == ROOM_FIND || how == ROOM_DROP { return 0 }
+    let room = guest.r32(list + LIST_ROOM)
+    if n == room {
+        let more = std.num.max(8, room * 2)
+        let entries = guest.Kernel.malloc(more.to_u64() * 16)
+        if entries == 0 { guest.halt("no memory for a list of rooms or members") }
+        if n != 0 { let _ = guest.Kernel.copy(entries, guest.r64(list), n.to_u64() * 16) }
+        guest.Kernel.free(guest.r64(list))
+        guest.w64(list, entries)
+        guest.w32(list + LIST_ROOM, more)
+        entry = entries + place.to_u64() * 16
+    }
+    let thing = guest.Kernel.calloc(1, cache_size(kind))
+    if thing == 0 { guest.halt("no memory for a room or a member") }
+    cache_begin(thing, kind)
+    let _ = guest.Kernel.copy(entry + 16, entry, behind * 16)
+    guest.w64(entry, id)
+    guest.w64(entry + 8, thing)
+    guest.w32(list + LIST_COUNT, n + 1)
+    thing
+}
+priv fn cache_next(list: u64, from: u64, mut id: u64) -> u64 needs { guest.Sys } {
+    let place = cache_place(list, from)
+    if place >= guest.r32(list + LIST_COUNT) { return 0 }
+    let entry = guest.r64(list) + place.to_u64() * 16
+    id = guest.r64(entry)
+    guest.r64(entry + 8)
+}
+/// Zero is the start of everything but this.
+priv fn cache_begin(thing: u64, kind: u32) needs { guest.Sys } { if kind == IS_ROOM { guest.w8(thing + RC_SIGNALING_TYPE, ROOM_IS_MESH) } }
+/// Frees what belongs to the thing, and makes it zero.
+priv fn cache_empty(thing: u64, kind: u32) needs { guest.Sys } {
+    match kind {
+        IS_ROOM => { cache_clear(thing + RC_MEMBERS, IS_MEMBER); cache_clear(thing + RC_GROUPS, IS_GROUP) },
+        IS_MEMBER => cache_clear(thing + MC_BINS, IS_BIN),
+        IS_BIN => guest.Kernel.free(guest.r64(thing + BC_DATA)),
+        _ => {},
+    }
+    let _ = guest.Kernel.fill(thing, 0, cache_size(kind))
+}
+priv fn cache_clear(list: u64, kind: u32) needs { guest.Sys } {
+    let entries = guest.r64(list)
+    for i in 0..guest.r32(list + LIST_COUNT).to_u64() {
+        let thing = guest.r64(entries + i * 16 + 8)
+        cache_empty(thing, kind)
+        guest.Kernel.free(thing)
+    }
+    guest.Kernel.free(entries)
+    guest.w64(list, 0)
+    guest.w64(list + LIST_COUNT, 0)
+}

@@ -1,0 +1,194 @@
+/// The sign-in, and what comes from the player's server while they are signed in: `handler_start` and the original's
+/// NpHandler do the same things against a server of their own with the same script. The log, what the other pieces can
+/// ask, what the game is told and what the server hears must be equal.
+namespace net_tests
+
+/// The letters are done one after the other: S starts, X stops, H the server hangs up on the newest connection, R waits
+/// until the player is signed in again, P waits until what the server has sent is done, L waits 22 seconds, T notes what
+/// can be asked and what the game was told.
+priv struct HandlerCase {
+    what: str,
+    letters: str = "STXT",
+    /// `BB_SHADNET_...`. @PORT@ is the server's port.
+    server: str = "127.0.0.1:@PORT@",
+    name: str = "Tester",
+    password: str = "a password",
+    online: str = "1",
+    script: Talk = Talk { answers: sign_in() },
+}
+
+/// What `ref_handler_text` says, by Blood. The game is told by its callback, in sceNpCheckCallback.
+priv fn handler_text(heard: u64, check: u64) -> str needs { Os, std.Unsafe } {
+    let s = "on ${tt_bit(net.handler_wanted())}\n"
+    let at = guest.Kernel.calloc(1, 64)
+    defer { guest.Kernel.free(at) }
+    for user in [1i32, 0, 2] {
+        net.handler_id_of(user, at)
+        s.push("user $user in ${tt_bit(net.handler_signed_in(user))} account ${net.handler_account_of(user)} bearer '${std.text.from_utf8_lossy(net.handler_bearer(user))}' id '${guest.text(at)}'\n")
+    }
+    for name in ["Tester", "tester", "Nobody"] {
+        let _ = guest.Kernel.fill(at, 0, 64)
+        guest.put_bytes(at, std.bytes.of_str(name))
+        s.push("$name is ${net.handler_user_of(at)}\n")
+    }
+    s.push("told\n")
+    guest.w32(heard, 0)
+    let _ = Ref.call(check, 0, 0, 0, 0, 0)
+    for i in 0..guest.r32(heard).to_u64() {
+        // user, state, whether there is an id, the id
+        let one = heard + 4 + (i & 3) * 48
+        s.push("${guest.ri32(one)} ${guest.r32(one + 4)}\n")
+    }
+    s
+}
+
+/// One side of a case: what it noted, its log, and what its server heard.
+priv fn handler_run(mut t: Test, blood: bool, c: HandlerCase) -> Vec<str> needs { Os, std.Unsafe } {
+    let s = talk(c.script)
+    let port = "${s.port}"
+    for v in [("BB_ONLINE", c.online.clone()), ("BB_UPNP", "0"), ("BB_SHADNET_SERVER", c.server.replace("@PORT@", port)), ("BB_SHADNET_NPID", c.name.clone()), ("BB_SHADNET_PASSWORD", c.password.clone())] { pc_setting(t, v.0, v.1) }
+    let check: u64 = 0
+    let set: u64 = 0
+    let unset: u64 = 0
+    for i in net.imports() {
+        if i.name == "sceNpCheckCallback" { check = i.at }
+        if i.name == "sceNpRegisterStateCallback" { set = i.at }
+        if i.name == "sceNpUnregisterStateCallback" { unset = i.at }
+    }
+    let heard = guest.Kernel.calloc(1, 256)
+    let _ = Ref.call(set, Ref.call(t.original("ref_np_callback"), 0, 0, 0, 0, 0), heard, 0, 0, 0)
+    let _ = Ref.call(check, 0, 0, 0, 0, 0)
+    let to = guest.Kernel.malloc(0x1_0000)
+    // Whatever an earlier test left to be told.
+    let _ = Ref.call(t.original("ref_handler_text"), to, 0x1_0000, 0, 0, 0)
+
+    let l = log_catch()
+    let said = ""
+    // The first connection is the probe's.
+    let last: u64 = 0
+    for letter in std.bytes.of_str(c.letters) {
+        match letter {
+            'S' => {
+                if blood { guest.w32(net.H_OFF, 0); net.handler_start() } else { let _ = Ref.call(t.original("ref_handler_start"), 0, 0, 0, 0, 0) }
+                last = 1
+            },
+            'X' => { if blood { net.handler_stop() } else { let _ = Ref.call(t.original("ref_handler_stop"), 0, 0, 0, 0, 0) } },
+            'H' => s.hang_up(last),
+            'R' => {
+                last += 1
+                // Its sign-in is over when its fourth packet, the client's version, is there.
+                if !s.wait(last, 4, 40_000) { said.push("no connection $last\n") }
+                guest.Kernel.sleep(700)
+            },
+            'P' => guest.Kernel.sleep(1200),
+            'L' => guest.Kernel.sleep(22_000),
+            _ => said.push(if blood { handler_text(heard, check) } else { std.text.from_utf8_lossy(guest.bytes(to, Ref.call(t.original("ref_handler_text"), to, 0x1_0000, 0, 0, 0))) }),
+        }
+    }
+    let lines: Vec<str> = []
+    // How the game asks for what it is told is not compared here.
+    for x in log_caught(l).replace(":$port ", ":PORT ").replace(":$port\r", ":PORT\r").lines() { lines.push(x.clone()) }
+    lines.sort()
+    let _ = Ref.call(unset, 0, 0, 0, 0, 0)
+    guest.Kernel.free(heard)
+    guest.Kernel.free(to)
+    pc_setting(t, "BB_ONLINE", "0")
+    let all = ""
+    for x in s.end() {
+        all.push("connection\n")
+        for h in x { all.push("  ${h.kind} ${h.command} ${h.number} ${hex(h.body)}\n") }
+    }
+    [move said, std.text.join(lines, "\n"), move all]
+}
+
+priv fn handler_both(mut t: Test, c: HandlerCase) needs { Os, std.Unsafe } {
+    let a = handler_run(mut t, true, c)
+    let b = handler_run(mut t, false, c)
+    for (i, what) in [(0u64, "said"), (1, "log"), (2, "heard")] { client_same(mut t, "${c.what}: $what", a[i], b[i]) }
+    if guest.env("BB_NET_TEST_SHOW") is .Some(_) { guest.say("---- ${c.what}\n${a[0]}${a[1]}\n${a[2]}") }
+}
+
+/// A sign-in of which question `i` is answered otherwise.
+priv fn handler_changed(i: u64, move a: Answer) -> Talk {
+    let answers = sign_in()
+    a.command = answers[i].command
+    answers[i] = a
+    Talk { answers: move answers }
+}
+priv fn handler_after(b: [u8]) -> Talk {
+    let answers = sign_in()
+    answers[3].after = b.to_vec()
+    Talk { answers: move answers }
+}
+
+pub fn handler(mut t: Test) needs { Os, std.Unsafe } {
+    score_ids(t, "NPWR05818_00")
+    let _ = Ref.call(t.original("ref_client_game"), guest.cstr("CUSA03173"), guest.cstr("Bloodborne™"), 0, 0, 0)
+    handler_both(mut t, HandlerCase { what: "signs in" })
+    handler_both(mut t, HandlerCase { what: "twice", letters: "SSTXXTSTXT" })
+    handler_both(mut t, HandlerCase { what: "offline", online: "0" })
+    handler_both(mut t, HandlerCase { what: "a longer name", name: "Tester_with_a_name_of_more" })
+
+    // The settings.
+    for server in ["127.0.0.1:1", "127.0.0.1:", "127.0.0.1:x", "127.0.0.1: 1", "127.0.0.1:-65535", "127.0.0.1:65537", "127.0.0.1:99999999999", "127.0.0.1:1x"] {
+        handler_both(mut t, HandlerCase { what: "server '$server'", server: server.clone() })
+    }
+    for (name, password) in [("", ""), ("Tester", ""), ("", "a password")] { handler_both(mut t, HandlerCase { what: "name '$name', password '$password'", name: name.clone(), password: password.clone() }) }
+
+    // Other servers.
+    for g in [net.packet(net.PACKET_SERVER_INFO, 0, 0, [2u8, 1, 0, 0]), net.packet(net.PACKET_SERVER_INFO, 0, 0, [0u8, 0, 0, 0]), net.packet(net.PACKET_REPLY, 0, 0, [1u8, 0, 0, 0]), b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec()] {
+        handler_both(mut t, HandlerCase { what: "greeting ${hex(g)}", script: Talk { greeting: g.clone() } })
+    }
+    for e in [1u8, 5, 7, 8, 9, 200] { handler_both(mut t, HandlerCase { what: "login error $e", script: handler_changed(0, Answer { command: 0, error: e }) }) }
+    handler_both(mut t, HandlerCase { what: "no rooms", script: handler_changed(2, Answer { command: 0, body: blob(net.ServerFeaturesReply { trophies_enabled: true }.encode()) }) })
+    handler_both(mut t, HandlerCase { what: "no bearer", script: handler_changed(1, Answer { command: 0, error: 2 }) })
+
+    // What the server tells.
+    let friends = net.LoginReply {
+        user_id: 0xfedc_ba98_7654_3210, friends: [net.FriendEntry { npid: "Bob", online: true }, net.FriendEntry { npid: "Eve" }],
+        friend_requests_sent: ["one", "two"], friend_requests_received: ["three"], blocked: ["four", "", "five"],
+    }
+    handler_both(mut t, HandlerCase { what: "friends", script: handler_changed(0, Answer { command: 0, body: blob(friends.encode()) }) })
+    let few: Vec<u8> = []
+    for which in [1u32, 2] { for reason in 0u32..5 { for most in [0u32, 5] {
+        few.push_bytes(client_event(18, blob(net.NotifyServiceUnavailable { service: which, reason: reason, in_use: 3, limit: most }.encode())))
+    } } }
+    for (command, error) in [(301u16, 0u8), (301, 5), (302, 5), (201, 5), (999, 0), (30, 1), (41, 0), (41, 26), (100, 0), (200, 3)] { few.push_bytes(net.packet(net.PACKET_REPLY, command, 1000, [error])) }
+    handler_both(mut t, HandlerCase { what: "refusals and answers", letters: "SPTXT", script: handler_after(few) })
+    let all: Vec<Vec<MessageField>> = []
+    for line in MESSAGE_FIELDS { all.push(message_fields(line)) }
+    let r = Random.new(11)
+    for i in 0..12 { handler_both(mut t, HandlerCase { what: "events $i", letters: "SPTXT", script: handler_after(handler_events(mut r, all, 60)) }) }
+    let away = client_event(19, blob(net.NotifyClientRejected { reason: 1, message: "Too old.", version: "9.9" }.encode()))
+    let s = handler_after(away)
+    s.answers[3].close = true
+    handler_both(mut t, HandlerCase { what: "sent away", letters: "SPTXTSPTX", script: s })
+
+    // The connection drops, and comes back before the game is told.
+    handler_both(mut t, HandlerCase { what: "a short drop", letters: "STHRTHRTXT" })
+}
+
+/// As `client_events`, without those that sign the player out.
+priv fn handler_events(mut r: Random, all: Vec<Vec<MessageField>>, n: u32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    while b.len() < n.to_u64() * 40 {
+        let one = client_events(mut r, all, 1)
+        if net.Packet.read(one).command != 19 { b.push_bytes(one) }
+    }
+    b
+}
+
+/// What takes minutes: a player who is signed in elsewhere, and a connection that is gone for longer.
+pub fn handler_slow(mut t: Test) needs { Os, std.Unsafe } {
+    score_ids(t, "NPWR05818_00")
+    let _ = Ref.call(t.original("ref_client_game"), guest.cstr("CUSA03173"), guest.cstr("Bloodborne™"), 0, 0, 0)
+    let s = Talk { answers: sign_in() }
+    s.answers.push(Answer { command: 0, body: s.answers[0].body.clone() })
+    s.answers[0] = Answer { command: 0, error: 6 }
+    handler_both(mut t, HandlerCase { what: "signed in elsewhere", script: s })
+    // Attempts 2, 4 and 8 seconds later fail, that after 16 more does not; after 20 the game is told.
+    let s = Talk { answers: sign_in() }
+    for _ in 0..3 { s.answers.push(Answer { command: 0, error: 5 }) }
+    s.answers.push(Answer { command: 0, body: s.answers[0].body.clone() })
+    handler_both(mut t, HandlerCase { what: "a long drop", letters: "STHLTPPPPPPPPPPPPTXT", script: s })
+}

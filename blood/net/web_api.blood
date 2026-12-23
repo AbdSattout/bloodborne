@@ -26,17 +26,8 @@ pub shareable extern service WebApiOwn {
     @c_symbol("bb_net_web_api_add_callback") fn add_callback() -> std.ffi.CFn<u64>;
     @c_symbol("bb_net_web_api_end_callback") fn end_callback() -> std.ffi.CFn<u64>;
     @c_symbol("bb_net_web_api_parse_id") fn parse_id() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_net_web_api_push") fn push() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_net_web_api_run") fn run() -> std.ffi.CFn<u64>;
-
-    // In host/ported_net/web_api.cpp.
-    /// Whether online play is on, and the player's server has not sent us away.
-    fn online() -> u32 = "host_web_api_online";
-    /// The first `room` bytes of what the web server knows the user by. Returns how many there are, 0 for a user who is not
-    /// signed in.
-    fn token(user: u32, to: u64, room: u64) -> u64 = "host_web_api_token";
 }
-pub bundle WebApiSys = { HttpSys, WebApiOwn }
+pub bundle WebApiSys = { Online }
 
 pub fn web_api_imports() -> Vec<guest.Import> needs { WebApiOwn } {
     [
@@ -57,13 +48,6 @@ pub fn web_api_imports() -> Vec<guest.Import> needs { WebApiOwn } {
         guest.Import { name: "sceNpWebApiRegisterPushEventCallback", sig: "iiii", at: WebApiOwn.add_callback().raw() }
         guest.Import { name: "sceNpWebApiUnregisterPushEventCallback", sig: "ii", at: WebApiOwn.end_callback().raw() }
         guest.Import { name: "sceNpWebApiUtilityParseNpId", sig: "ii", at: WebApiOwn.parse_id().raw() }
-    ]
-}
-
-pub fn web_api_ports() -> Vec<guest.Port> needs { WebApiOwn } {
-    [
-        guest.Port { name: "net_web_api_push", at: WebApiOwn.push().raw() }
-        guest.Port { name: "net_web_api_run", at: WebApiOwn.run().raw() }
     ]
 }
 
@@ -346,7 +330,7 @@ pub fn web_api_send(id: u64, data: u64, size: u64) -> u32 needs { WebApiSys } {
     if h.error != 0 { return h.error }
     defer { web_api_let_go(h) }
     if guest.load32(h.request + WEB_API_R_ABORTED) != 0 { return WEB_API_ABORTED }
-    if WebApiOwn.online() & 255 == 0 { return WEB_API_SIGNED_OUT }
+    if !handler_wanted() { return WEB_API_SIGNED_OUT }
     if guest.r32(h.request + WEB_API_R_REQUEST) == 0 {
         let e = web_api_prepare(h)
         if e != 0 { return e }
@@ -395,7 +379,7 @@ priv fn web_api_prepare(h: WebApiHeld) -> u32 needs { WebApiSys } {
     let kind = if guest.r64(r + WEB_API_R_TYPE) == 0 { [] } else { http_get(r + WEB_API_R_TYPE) }
     if !kind.is_empty() { web_api_add_header(request, b"Content-Type", kind) }
     let user = guest.r32(h.user + WEB_API_U_USER)
-    let token = web_api_token(user)
+    let token = handler_bearer(http_signed(user).to_i32())
     if token.is_empty() {
         web_api_inner(LOG_WARNING, "871 $me", "no bearer token for user_id=$user; request to '${http_show(http_get(r + WEB_API_R_PATH))}' will be unauthenticated (expect 401 from server)")
     } else {
@@ -404,12 +388,6 @@ priv fn web_api_prepare(h: WebApiHeld) -> u32 needs { WebApiSys } {
         web_api_add_header(request, b"Authorization", value)
     }
     0
-}
-priv fn web_api_token(user: u32) -> Vec<u8> needs { WebApiSys } {
-    let n = WebApiOwn.token(user, 0, 0)
-    let at = http_zeroed(n + 1)
-    defer { guest.Kernel.free(at) }
-    guest.bytes(at, std.num.min(n, WebApiOwn.token(user, at, n)))
 }
 priv fn web_api_add_header(request: u32, name: [u8], value: [u8]) needs { guest.Sys } {
     let n = http_block(name)
@@ -592,7 +570,7 @@ pub fn web_api_end_callback(user: u32, id: u32) -> u32 needs { guest.Sys } {
 
 /// The server has told something, on the thread that listens to it. The game hears of it in its next
 /// `sceNpCheckCallback`. All of it is the server's word: any length, any bytes. `more` are names and values by turns.
-pub fn web_api_push(user: i32, service: [u8], kind: [u8], data: [u8], from: [u8], to: [u8], more: [Vec<u8>], to_account: u64) needs { ManagerSys } {
+pub fn web_api_push(user: i32, service: [u8], kind: [u8], data: [u8], from: [u8], to: [u8], more: [Vec<u8>], to_account: u64) needs { guest.Sys } {
     log(LOG_INFO, "NpHandler", "np_handler_web_api.cpp:16 OnWebApiPushEvent", "user_id=$user WebApiPushEvent svc='${http_show(service)}' type='${http_show(kind)}' bytes=${data.len()}")
     if !service.is_empty() { web_api_invited(service, from, more); return }
     // None of the game's names is as long, or has a zero in it.
@@ -604,9 +582,9 @@ pub fn web_api_push(user: i32, service: [u8], kind: [u8], data: [u8], from: [u8]
     guest.put_bytes(e + WEB_API_E_FROM, from[0..std.num.min(from.len(), NP_NAME_MOST)])
     if !to.is_empty() {
         guest.put_bytes(e + WEB_API_E_TO, to[0..std.num.min(to.len(), NP_NAME_MOST)])
-    } else if to_account != 0 || ManagerOwn.account_of(user) != 0 {
+    } else if to_account != 0 || handler_account_of(user) != 0 {
         let id = http_zeroed(NP_ID_BYTES)
-        ManagerOwn.id_of(user, id)
+        handler_id_of(user, id)
         let _ = guest.Kernel.copy(e + WEB_API_E_TO, id, NP_NAME_MOST)
         guest.Kernel.free(id)
     }
@@ -745,7 +723,7 @@ pub fn web_api_delete_user_c(id: u32) -> u32 { provide { std.Unsafe } { provide 
 pub fn web_api_create_request_c(user: u32, group: u64, path: u64, method: u32, content: u64, to: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { web_api_create_request(user, group, path, method, content, to) } } }
 @target(os: "windows")
 @c_fn("bb_net_web_api_send")
-pub fn web_api_send_c(id: u64, data: u64, size: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os, HttpWin, HttpOwn, WebApiOwn } { web_api_send(id, data, size) } } }
+pub fn web_api_send_c(id: u64, data: u64, size: u64) -> u32 { provide { std.Unsafe } { provide { OnlineOs } { web_api_send(id, data, size) } } }
 @target(os: "windows")
 @c_fn("bb_net_web_api_delete_request")
 pub fn web_api_delete_request_c(id: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { web_api_delete_request(id) } } }
@@ -779,16 +757,3 @@ pub fn web_api_end_callback_c(user: u32, id: u32) -> u32 { provide { std.Unsafe 
 @target(os: "windows")
 @c_fn("bb_net_web_api_parse_id")
 pub fn web_api_parse_id_c(text: u64, to: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { web_api_parse_id(text, to) } } }
-/// `texts` are addresses and lengths: service, kind, data, from, to, then names and values.
-@target(os: "windows")
-@c_fn("bb_net_web_api_push")
-pub fn web_api_push_c(user: i32, texts: u64, n: u64, to_account: u64) {
-    provide { std.Unsafe } { provide { guest.Os, ManagerOwn } {
-        let all: Vec<Vec<u8>> = []
-        for i in 0..n { all.push(http_get(texts + i * 16)) }
-        web_api_push(user, all[0], all[1], all[2], all[3], all[4], all[5..n], to_account)
-    } }
-}
-@target(os: "windows")
-@c_fn("bb_net_web_api_run")
-pub fn web_api_run_c() { provide { std.Unsafe } { provide { guest.Os } { web_api_run() } } }

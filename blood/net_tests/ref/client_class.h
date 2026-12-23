@@ -1,6 +1,6 @@
-// shadnet/client.cpp is net/client.blood now. The class stays for its owners: its callbacks, and the two texts it lends
+// The class of shadnet/client.h around Blood's client, for client_glue.cpp: its callbacks, and the two texts it lends
 // out. Blood's client is in m_sock.
-#include "port_net.h"
+#include "../../host/ported_net/port_net.h"
 #include "common/elf_info.h"
 #include "shadnet/client.h"
 #include <cstring>

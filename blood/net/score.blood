@@ -1,8 +1,7 @@
 /// The game's score boards: from np_score/np_score.cpp and np_handler/np_handler_score.cpp. A game asks through a request
 /// (sceNpScoreCreateRequest) that belongs to a title context; each function sends one packet and waits for its reply.
 ///
-/// NpHandler is C++ still. It gives four functions (`score_begin`: how is this user, its communication id, who has
-/// this name, send) and hands on the replies and the end of the connection. What it is given for a packet that waits,
+/// handler.blood sends it and hands on the reply, or the end of the connection. What it is given for a packet that waits,
 /// `asked`, is a block of this file's: the request, and where in the game's memory the answer goes.
 ///
 /// Of the original's functions only the 14 the game imports are here. The others (those that do not wait, by account,
@@ -13,12 +12,8 @@ const SCORE_LOCK: u64 = V_SCORE + 0
 /// The numbers given out last, 32 bits each.
 const SCORE_LAST_CONTEXT: u64 = V_SCORE + 8
 const SCORE_LAST_REQUEST: u64 = V_SCORE + 12
-const SCORE_SDK: u64 = V_SCORE + 16
-/// NpHandler's functions.
-const SCORE_STATE: u64 = V_SCORE + 24
-const SCORE_COM_ID: u64 = V_SCORE + 32
-const SCORE_USER_OF: u64 = V_SCORE + 40
-const SCORE_SEND: u64 = V_SCORE + 48
+/// 0 stands for a game older than all; for tests.
+pub const SCORE_SDK: u64 = V_SCORE + 16
 /// SCORE_MOST times number (0: free), service label, user, character; 32 bits each.
 const SCORE_CONTEXTS: u64 = V_SCORE + 0x100
 /// SCORE_MOST times number (0: free) and block.
@@ -81,18 +76,6 @@ const SCORE_DATA_MOST: u64 = 0x1000_0000
 
 @target(os: "windows")
 pub shareable extern service ScoreOwn {
-    /// 0 not connected, 1 not signed in, 2 signed in.
-    @indirect fn state(fp: u64, user: i32) -> u32;
-    /// 12 bytes. 0 when there is none.
-    @indirect fn com_id(fp: u64, label: i32, @ptr mut to: [u8]) -> u32;
-    @indirect fn user_of(fp: u64, name: u64) -> i32;
-    /// The packet's number; 0 when the user is gone, then `asked` is forgotten.
-    @indirect fn send(fp: u64, user: i32, command: u32, @ptr body: [u8], n: u64, asked: u64) -> u64;
-
-    @c_symbol("bb_net_score_begin") fn c_begin() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_net_score_reply") fn c_reply() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_net_score_fail") fn c_fail() -> std.ffi.CFn<u64>;
-
     @c_symbol("bb_np_score_new_context") fn g_new_context() -> std.ffi.CFn<u64>;
     @c_symbol("bb_np_score_end_context") fn g_end_context() -> std.ffi.CFn<u64>;
     @c_symbol("bb_np_score_new_request") fn g_new_request() -> std.ffi.CFn<u64>;
@@ -107,14 +90,6 @@ pub shareable extern service ScoreOwn {
     @c_symbol("bb_np_score_names") fn g_names() -> std.ffi.CFn<u64>;
     @c_symbol("bb_np_score_censor") fn g_censor() -> std.ffi.CFn<u64>;
     @c_symbol("bb_np_score_sanitize") fn g_sanitize() -> std.ffi.CFn<u64>;
-}
-
-pub fn score_ports() -> Vec<guest.Port> needs { ScoreOwn } {
-    [
-        guest.Port { name: "net_score_begin", at: ScoreOwn.c_begin().raw() },
-        guest.Port { name: "net_score_reply", at: ScoreOwn.c_reply().raw() },
-        guest.Port { name: "net_score_fail", at: ScoreOwn.c_fail().raw() },
-    ]
 }
 
 pub fn score_imports() -> Vec<guest.Import> needs { ScoreOwn } {
@@ -136,51 +111,30 @@ pub fn score_imports() -> Vec<guest.Import> needs { ScoreOwn } {
     ]
 }
 
-// ---- for NpHandler ----
-
-/// Before the game's first call. `table` has the functions as SCORE_STATE and the following do.
-@target(os: "windows")
-@c_fn("bb_net_score_begin")
-pub fn score_begin(table: u64, sdk: u32) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os } {
-        for i in 0u64..4 { guest.w64(SCORE_STATE + i * 8, guest.r64(table + i * 8)) }
-        guest.w32(SCORE_SDK, sdk)
-        0
-    } }
-}
+// ---- for handler.blood ----
 
 /// A reply; `asked` is over then. 0 for `asked` when nobody waits for this number.
-@target(os: "windows")
-@c_fn("bb_net_score_reply")
-pub fn score_reply_c(asked: u64, user: i32, number: u64, command: u16, error: u8, body: u64, n: u64) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os } {
-        if asked == 0 {
-            score_note(LOG_WARNING, 945, "OnScoreReply", "no pending request for pkt_id=$number cmd=$command")
-            return 0
-        }
-        let r = guest.r64(asked + SCORE_ASK_REQUEST)
-        // The request stays locked while the answer is written: who gives it up waits for that, and once it is given up
-        // the game's memory may be gone.
-        guest.Kernel.lock(r + SCORE_R_LOCK)
-        let wanted = !score_is_aborted(r)
-        let result = if error != 0 { score_refused(user, number, command, error) } else { score_answer(asked, wanted, user, number, command, guest.bytes(body, n)) }
-        score_set_locked(r, result)
-        guest.Kernel.unlock(r + SCORE_R_LOCK)
-        guest.Kernel.wake_all(r + SCORE_R_DONE_SIGN)
-        score_forget(asked)
-        0
-    } }
+pub fn score_reply(asked: u64, user: i32, number: u64, command: u16, error: u8, body: [u8]) needs { guest.Sys } {
+    if asked == 0 {
+        score_note(LOG_WARNING, 945, "OnScoreReply", "no pending request for pkt_id=$number cmd=$command")
+        return
+    }
+    let r = guest.r64(asked + SCORE_ASK_REQUEST)
+    // The request stays locked while the answer is written: who gives it up waits for that, and once it is given up
+    // the game's memory may be gone.
+    guest.Kernel.lock(r + SCORE_R_LOCK)
+    let wanted = !score_is_aborted(r)
+    let result = if error != 0 { score_refused(user, number, command, error) } else { score_answer(asked, wanted, user, number, command, body) }
+    score_set_locked(r, result)
+    guest.Kernel.unlock(r + SCORE_R_LOCK)
+    guest.Kernel.wake_all(r + SCORE_R_DONE_SIGN)
+    score_forget(asked)
 }
 
 /// No reply will come.
-@target(os: "windows")
-@c_fn("bb_net_score_fail")
-pub fn score_fail(asked: u64, result: u32) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os } {
-        score_set(guest.r64(asked + SCORE_ASK_REQUEST), result)
-        score_forget(asked)
-        0
-    } }
+pub fn score_fail(asked: u64, result: u32) needs { guest.Sys } {
+    score_set(guest.r64(asked + SCORE_ASK_REQUEST), result)
+    score_forget(asked)
 }
 
 priv fn score_forget(asked: u64) needs { guest.Sys } {
@@ -257,20 +211,20 @@ priv fn score_request(id: i32, line: u32, at: str) -> ScoreGot needs { guest.Sys
 /// Whether the request's user can send, and the 12 bytes that every body begins with. The lines are those of the three
 /// complaints in the original's function `at`.
 priv struct ScoreReady { user: i32, label: i32, id: Vec<u8>, error: u32 }
-priv fn score_ready(r: u64, at: str, gone: u32, no_login: u32, no_id: u32) -> ScoreReady needs { guest.Sys, ScoreOwn } {
+priv fn score_ready(r: u64, at: str, gone: u32, no_login: u32, no_id: u32) -> ScoreReady needs { Online } {
     let to = ScoreReady { user: guest.ri32(r + SCORE_R_USER), label: 0, id: Vec.zeroed_u8(12), error: 0 }
     guest.Kernel.lock(SCORE_LOCK)
     let context = score_place(SCORE_CONTEXTS, guest.ri32(r + SCORE_R_CONTEXT))
     if context != 0 { to.label = guest.ri32(context + 4) }
     guest.Kernel.unlock(SCORE_LOCK)
-    let state = ScoreOwn.state(guest.r64(SCORE_STATE), to.user)
+    let state = handler_state(to.user)
     if state == 0 {
         score_note(LOG_WARNING, gone, at, "user_id=${to.user} not connected")
         to.error = SCORE_SIGNED_OUT
     } else if state == 1 {
         score_note(LOG_WARNING, no_login, at, "user_id=${to.user} not authenticated")
         to.error = SCORE_NO_LOGIN
-    } else if ScoreOwn.com_id(guest.r64(SCORE_COM_ID), to.label, mut to.id) == 0 {
+    } else if !handler_com_id(to.label, mut to.id) {
         score_note(LOG_ERROR, no_id, at, "no valid NP Communication ID (npbind.dat missing or blank); rejecting request")
         to.error = SCORE_BAD_ARGUMENT
     }
@@ -288,8 +242,8 @@ priv fn score_asked(r: u64, command: u16) -> u64 needs { guest.Sys } {
 
 /// Sends, writes the line that has `about` in it, and waits for the result. `gone` is the line for a user who left
 /// meanwhile.
-priv fn score_ask(ready: ScoreReady, r: u64, asked: u64, body: [u8], at: str, gone: u32, line: u32, about: str) -> u32 needs { guest.Sys, ScoreOwn } {
-    let number = ScoreOwn.send(guest.r64(SCORE_SEND), ready.user, guest.r32(asked + SCORE_ASK_COMMAND), body, body.len(), asked)
+priv fn score_ask(ready: ScoreReady, r: u64, asked: u64, body: [u8], at: str, gone: u32, line: u32, about: str) -> u32 needs { Online } {
+    let number = handler_score(ready.user, guest.r16(asked + SCORE_ASK_COMMAND), body, asked)
     if number == 0 {
         score_note(LOG_WARNING, gone, at, "user_id=${ready.user} not connected")
         score_set(r, SCORE_SIGNED_OUT)
@@ -307,14 +261,14 @@ priv fn score_ask(ready: ScoreReady, r: u64, asked: u64, body: [u8], at: str, go
 @c_fn("bb_np_score_new_context")
 pub fn score_new_context(label: u32, name: u64) -> u32 {
     let at = "sceNpScoreCreateNpTitleCtx"
-    provide { std.Unsafe } { provide { guest.Os, ScoreOwn } {
+    provide { std.Unsafe } { provide { OnlineOs } {
         if label == 0xffff_ffff { score_log(LOG_ERROR, 67, at, "invalid serviceLabel"); return SCORE_BAD_ARGUMENT }
         if name == 0 { score_log(LOG_ERROR, 71, at, "selfNpId is null"); return SCORE_MISSING_ARGUMENT }
         guest.Kernel.lock(SCORE_LOCK)
         defer guest.Kernel.unlock(SCORE_LOCK)
         let place = score_free_place(SCORE_CONTEXTS)
         if place == 0 { score_log(LOG_ERROR, 76, at, "Too many title contexts already exist ($SCORE_MOST)"); return SCORE_TOO_MANY }
-        let user = ScoreOwn.user_of(guest.r64(SCORE_USER_OF), name)
+        let user = handler_user_of(name)
         let id = score_next(SCORE_LAST_CONTEXT)
         guest.wi32(place, id)
         guest.w32(place + 4, label)
@@ -437,7 +391,7 @@ pub fn score_character(id: i32, character: i32) -> u32 {
 @c_fn("bb_np_score_record")
 pub fn score_record(id: i32, board: u32, score: i64, comment: u64, info: u64, rank: u64, date: u64, option: u64) -> u32 {
     let at = "sceNpScoreRecordScore"
-    provide { std.Unsafe } { provide { guest.Os, ScoreOwn } {
+    provide { std.Unsafe } { provide { OnlineOs } {
         score_log(LOG_INFO, 244, at, "reqId=$id boardId=$board score=$score scoreComment=${score_at(comment)} gameInfo=${score_at(info)} tmpRank=${score_at(rank)} compareDate=${score_at(date)} option=${score_at(option)}")
         if option != 0 { return SCORE_BAD_ARGUMENT }
         let n = if info != 0 { guest.r64(info + SCORE_GAME_INFO_INFO_SIZE) } else { 0 }
@@ -468,7 +422,7 @@ pub fn score_record(id: i32, board: u32, score: i64, comment: u64, info: u64, ra
 @c_fn("bb_np_score_record_data")
 pub fn score_record_data(id: i32, board: u32, score: i64, total: u64, n: u64, data: u64, option: u64) -> u32 {
     let at = "RecordGameDataImpl"
-    provide { std.Unsafe } { provide { guest.Os, ScoreOwn } {
+    provide { std.Unsafe } { provide { OnlineOs } {
         score_log(LOG_INFO, 1416, "sceNpScoreRecordGameData", "called reqId=$id, boardId=$board, score=$score, totalSize=$total, sendSize=$n, data=${score_at(data)}, option=${score_at(option)}")
         if option != 0 { score_log(LOG_ERROR, 1362, at, "RecordGameData: option must be null, got ${score_at(option)}"); return SCORE_BAD_ARGUMENT }
         if data == 0 { score_log(LOG_ERROR, 1366, at, "RecordGameData: data must be non-null"); return SCORE_MISSING_ARGUMENT }
@@ -496,7 +450,7 @@ pub fn score_record_data(id: i32, board: u32, score: i64, total: u64, n: u64, da
 @c_fn("bb_np_score_get_data")
 pub fn score_get_data(id: i32, board: u32, name: u64, size: u64, room: u64, data: u64, option: u64) -> u32 {
     let at = "GetGameDataImpl"
-    provide { std.Unsafe } { provide { guest.Os, ScoreOwn } {
+    provide { std.Unsafe } { provide { OnlineOs } {
         score_log(LOG_INFO, 1320, "sceNpScoreGetGameData", "called reqId=$id, boardId=$board, npId=${score_at(name)}, totalSize=${score_at(size)}, recvSize=$room, data=${score_at(data)}, option=${score_at(option)}")
         if name == 0 { score_log(LOG_ERROR, 1232, at, "GetGameData: npId must be non-null"); return SCORE_MISSING_ARGUMENT }
         if option != 0 { score_log(LOG_ERROR, 1236, at, "GetGameData: option must be null, got ${score_at(option)}"); return SCORE_BAD_ARGUMENT }
@@ -526,7 +480,7 @@ pub fn score_get_data(id: i32, board: u32, name: u64, size: u64, room: u64, data
 @c_fn("bb_np_score_board")
 pub fn score_board(id: i32, board: u32, to: u64, option: u64) -> u32 {
     let at = "GetBoardInfoImpl"
-    provide { std.Unsafe } { provide { guest.Os, ScoreOwn } {
+    provide { std.Unsafe } { provide { OnlineOs } {
         score_log(LOG_INFO, 1215, "sceNpScoreGetBoardInfo", "called reqId=$id, boardId=$board, boardInfo=${score_at(to)}, option=${score_at(option)}")
         if option != 0 { score_log(LOG_ERROR, 1171, at, "GetBoardInfo: option must be null, got ${score_at(option)}"); return SCORE_BAD_ARGUMENT }
         let sdk = guest.r32(SCORE_SDK)
@@ -565,7 +519,7 @@ priv fn score_asked_lists(r: u64, command: u16, l: ScoreLists) -> u64 needs { gu
 @c_fn("bb_np_score_range")
 pub fn score_range(id: i32, board: u32, start: u32, ranks: u64, ranks_size: u64, comments: u64, comments_size: u64, infos: u64, infos_size: u64, n: u64, date: u64, total: u64, option: u64) -> u32 {
     let at = "GetRankingByRangeImpl"
-    provide { std.Unsafe } { provide { guest.Os, ScoreOwn } {
+    provide { std.Unsafe } { provide { OnlineOs } {
         score_log(LOG_INFO, 451, "sceNpScoreGetRankingByRange", "called reqId=$id, boardId=$board, startSerialRank=$start, arrayNum=$n")
         if option != 0 { score_log(LOG_ERROR, 355, at, "option argument is not supported"); return SCORE_BAD_ARGUMENT }
         if n > 100 { score_log(LOG_ERROR, 360, at, "arrayNum $n exceeds max 100"); return SCORE_BAD_ARGUMENT }
@@ -610,7 +564,7 @@ pub fn score_range(id: i32, board: u32, start: u32, ranks: u64, ranks_size: u64,
 @c_fn("bb_np_score_names")
 pub fn score_names(id: i32, board: u32, names: u64, names_size: u64, ranks: u64, ranks_size: u64, comments: u64, comments_size: u64, infos: u64, infos_size: u64, n: u64, date: u64, total: u64, option: u64) -> u32 {
     let at = "GetRankingByNpIdPcIdImpl"
-    provide { std.Unsafe } { provide { guest.Os, ScoreOwn } {
+    provide { std.Unsafe } { provide { OnlineOs } {
         score_log(LOG_ERROR, 1023, "sceNpScoreGetRankingByNpIdPcId", "called reqId=$id, boardId=$board, idArray=${score_at(names)}, idArraySize=$names_size, rankArray=${score_at(ranks)}, rankArraySize=$ranks_size, arrayNum=$n")
         if option != 0 { score_log(LOG_ERROR, 943, at, "Invalid argument: option must be NULL"); return SCORE_BAD_ARGUMENT }
         if names == 0 || n == 0 || ranks == 0 {

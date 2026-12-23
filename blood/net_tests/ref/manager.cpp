@@ -66,15 +66,15 @@ REF u64 ref_np_call(u64 function, const u64 *a) {
     return reinterpret_cast<u64 PS4_SYSV_ABI (*)(u64, u64, u64, u64)>(function)(a[0], a[1], a[2], a[3]);
 }
 /// Signs in, as the start of the game does. sceNpAuth looks once whether online play is on.
+void ref_user(); // handler.cpp
 REF void ref_np_start() {
+    ref_user();
     bbnet_configure("no such folder", "TEST00000", "Test", "01.00");
     Core::Loader::SymbolsResolver sym;
     NpAuth::RegisterLib(&sym);
     NpManager::InitializeRuntime();
 }
 REF void ref_np_sign_out() { NpHandler::GetInstance().Shutdown(); }
-REF u32 ref_np_account(s32 user, u64 *to) { return NpManager::sceNpGetAccountIdA(user, to); }
-REF u32 ref_np_name_valid(const OrbisNpOnlineId *id) { return NpCommon::sceNpIntIsValidOnlineId(id); }
 
 /// The game's callback for sign-in: notes in `to` how often it was called, and each time user, state and NP id.
 struct Heard {
