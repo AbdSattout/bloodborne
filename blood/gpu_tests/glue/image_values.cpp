@@ -1,6 +1,5 @@
 // texture_cache/image.cpp, image_info.cpp, image_view.cpp, sampler.cpp, host_compatibility.cpp and tile_manager.cpp
-// are gpu/image*.blood and gpu/tile_manager.blood now. Here: their functions for the C++ that calls them, and what
-// they call in C++ (ImageCpp in gpu/image_info.blood).
+// are gpu/image*.blood and gpu/tile_manager.blood now. Here: their functions for the tests' C++.
 #include "common/assert.h"
 #include "core/libraries/kernel/process.h"
 #include "core/libraries/videoout/buffer.h"
@@ -27,8 +26,6 @@ BLOOD(void, gpu_image_view_depth, (void *view, const void *db, u32 slices, u32 w
 BLOOD(void, gpu_image_view_new, (void *at, const void *instance, const void *view, const void *image))
 BLOOD(void, gpu_image_view_free, (void *at))
 BLOOD(VkSampler, gpu_image_sampler, (const void *sharp, u64 borders, u32 compare, float extra_bias, const void *can))
-BLOOD(void, gpu_image_destroy, (void *own))
-BLOOD(u32, gpu_image_try, (void *own, const void *from, u32 must))
 BLOOD(void, gpu_image_new, (void *image, const void *instance, void *runtime, void *views, const void *info))
 BLOOD(u32, gpu_image_retry, (void *image))
 BLOOD(u32, gpu_image_find_view, (void *image, const void *view, u32 own_samples))
@@ -37,6 +34,8 @@ BLOOD(void, gpu_tile_open, (void *out))
 BLOOD(void, gpu_tile_close, ())
 BLOOD(void, gpu_tile_detile, (void *manager, VkBuffer from, u64 offset, const void *info, u32 front, u64 *out))
 BLOOD(void, gpu_tile_tile, (void *manager, void *image, void *copies, u64 n, const void *to, VkBuffer handle, u64 offset))
+
+namespace Libraries::Kernel { s32 PS4_SYSV_ABI sceKernelIsNeoMode() { return 0; } }
 
 namespace VideoCore {
 using namespace Vulkan;
@@ -92,11 +91,6 @@ Sampler::Sampler(const Instance &instance, const AmdGpu::Sampler &sampler, const
 }
 Sampler::~Sampler() = default;
 
-UniqueImage::~UniqueImage() { Destroy(); }
-void UniqueImage::Destroy() { if (image) gpu_image_destroy(this); }
-void UniqueImage::Create(const vk::ImageCreateInfo &ci) { gpu_image_try(this, &ci, 1); }
-bool UniqueImage::TryCreate(const vk::ImageCreateInfo &ci) { return gpu_image_try(this, &ci, 0); }
-
 Image::Image(const Instance &instance, Runtime &runtime_, Common::SlotVector<ImageView> &slot_image_views_, const ImageInfo &info_) {
     gpu_image_new(this, &instance, &runtime_, &slot_image_views_, &info_);
 }
@@ -136,16 +130,3 @@ void TileManager::TileImage(Image &image, std::span<vk::BufferImageCopy> copies,
     gpu_tile_tile(this, &image, copies.data(), copies.size(), to, to->Handle(), offset);
 }
 } // namespace VideoCore
-
-using namespace VideoCore;
-
-extern "C" {
-void bb_image_text(u32 what, u64 value, char *to) {
-    const std::string text = what == 0   ? vk::to_string(vk::Format(value))
-                             : what == 1 ? vk::to_string(vk::ImageType(value))
-                             : what == 2 ? vk::to_string(vk::ImageCreateFlags(u32(value)))
-                             : what == 3 ? vk::to_string(vk::ImageUsageFlags(u32(value)))
-                                         : vk::to_string(vk::Result(s32(value)));
-    std::snprintf(to, 512, "%s", text.c_str());
-}
-}
