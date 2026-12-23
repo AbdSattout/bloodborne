@@ -3,6 +3,13 @@
 /// server hears must be equal. Requests and contexts are counted from 1 on both sides, so their numbers agree too.
 namespace net_tests
 
+@target(os: "windows")
+pub shareable extern service ScoreTestOwn {
+    fn folder(@ptr name: [u16], security: u64) -> i32 = "CreateDirectoryW";
+    fn file(@ptr name: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, like: u64) -> u64 = "CreateFileW";
+    fn write(file: u64, @ptr b: [u8], n: u32, mut done: u32, overlapped: u64) -> i32 = "WriteFile";
+}
+
 /// The memory that the calls get, and where in it each thing goes.
 const SCORE_ROOM: u64 = 0x1_4000
 const AT_NAMES: u64 = 0
@@ -41,7 +48,7 @@ const SCORE_FUNCTIONS: [str; 14] = [
 priv fn score_pack(blood: bool, c: ScoreCall, memory: u64, to: u64) needs { Os, std.Unsafe } {
     let full = if c.name == "end" { "end" } else { "sceNpScore${c.name}" }
     guest.w64(to, guest.cstr(full))
-    guest.w64(to + 8, 0)
+    guest.w64(to + 8, if blood && c.name == "end" { DoorsOwn.sign_out().raw() } else { 0 })
     if blood { for i in net.score_imports() { if i.name == full { guest.w64(to + 8, i.at) } } }
     for i in 0u64..14 {
         let a = if i < c.args.len() { c.args[i] } else { 0 }
@@ -61,11 +68,52 @@ priv fn score_run(mut t: Test, blood: bool, steps: [ScoreStep], memory: u64) -> 
         let l = log_catch()
         let result = Ref.call(t.original("ref_score_call"), calls, n, 0, 0, 0) & 0xffff_ffff
         let lines = log_caught(l).lines()
+        // Blood's sign-out is that of the whole game.
+        if blood && s.call.name == "end" || s.then is .Some(_) { lines = [l.clone() for l in lines if !l.contains("Shutdown complete")] }
         // The reader's and the caller's lines have no order.
         lines.sort()
         all.push(ScoreSeen { result: result, memory: guest.bytes(memory, SCORE_ROOM), log: std.text.join(lines, "\n") })
     }
     all
+}
+
+/// Signs "Tester" in; with port 0 they are there, but not signed in. Blood's way there is `handler_start`.
+priv fn score_connect(t: Test, blood: bool, port: u16) -> u64 needs { Os, std.Unsafe } {
+    if !blood { return Ref.call(t.original("ref_score_connect"), port.to_u64(), 0, 0, 0, 0) & 0xffff }
+    if port == 0 {
+        let _ = guest.Kernel.fill(net.H_ID, 0, net.NP_ID_BYTES)
+        guest.put_bytes(net.H_ID, b"Tester")
+        guest.w32(net.H_NAME_KNOWN, 1)
+        guest.w64(net.H_CLIENT, net.client_new(0, 0))
+        guest.w32(net.H_ON, 1)
+        return 0
+    }
+    for v in [("BB_ONLINE", "1"), ("BB_UPNP", "0"), ("BB_SHADNET_SERVER", "127.0.0.1:$port"), ("BB_SHADNET_NPID", "Tester"), ("BB_SHADNET_PASSWORD", "a password")] { pc_setting(t, v.0, v.1) }
+    net.handler_start()
+    pc_setting(t, "BB_ONLINE", "0")
+    if net.handler_signed_in(net.HANDLER_USER) { 0 } else { 1 }
+}
+
+/// The game's communication ids for both sides: for Blood's from an npbind.dat.
+priv fn score_ids(t: Test, ids: str) needs { Os, std.Unsafe } {
+    let _ = Ref.call(t.original("ref_score_ids"), guest.cstr(ids), 0, 0, 0, 0)
+    let b: Vec<u8> = Vec.zeroed_u8(128)
+    let all = ids.split(",")
+    for i in 0..all.len() {
+        // The last comma has nothing behind it.
+        if i + 1 == all.len() && all[i] == "" { break }
+        let id = std.bytes.of_str(all[i])
+        id.push(0)
+        b.push_bytes([0u8, 16, 0, id.len().to_u8()])
+        b.push_bytes(id)
+    }
+    let _ = ScoreTestOwn.folder(bridge.wide("../net-test"), 0)
+    let _ = ScoreTestOwn.folder(bridge.wide("../net-test/sce_sys"), 0)
+    let f = ScoreTestOwn.file(bridge.wide("../net-test/sce_sys/npbind.dat"), 0x4000_0000, 0, 0, 2, 0x80, 0)
+    let done: u32 = 0
+    if f == 0xffff_ffff_ffff_ffff || ScoreTestOwn.write(f, b, b.len().to_u32(), mut done, 0) == 0 { guest.halt("cannot write out/net-test/sce_sys/npbind.dat") }
+    let _ = guest.Kernel.close(f)
+    ManagerTestOwn.configure(guest.cstr("../net-test"), guest.cstr("CUSA03173"), guest.cstr("Bloodborne™"), guest.cstr("01.09"))
 }
 
 /// How the user is while the plan runs.
@@ -82,8 +130,8 @@ priv fn score_both(mut t: Test, what: str, move p: ScorePlan, user: ScoreUser) n
         let s = talk(Talk { answers: p.answers.clone() })
         let l = log_catch()
         match user {
-            .SignedIn => t.same("$what: signed in", Ref.call(t.original("ref_score_connect"), s.port.to_u64(), if blood { 1 } else { 0 }, 0, 0, 0) & 0xffff, 0),
-            .NotSignedIn => { let _ = Ref.call(t.original("ref_score_connect"), 0, if blood { 1 } else { 0 }, 0, 0, 0) },
+            .SignedIn => t.same("$what: signed in", score_connect(t, blood, s.port), 0),
+            .NotSignedIn => { let _ = score_connect(t, blood, 0) },
             .Absent => {},
         }
         for line in log_caught(l).lines() { if line.contains("OnScoreReply") { nobody.push(line.clone()) } }
@@ -290,10 +338,8 @@ priv fn ScorePlan.each(mut p: ScorePlan, context: u64) {
 }
 
 pub fn score(mut t: Test) needs { Os, std.Unsafe } {
-    for p in net.ports() { let _ = Ref.call(t.original("glue_give"), guest.cstr(p.name), p.at, 0, 0, 0) }
-    let _ = Ref.call(t.original("ref_score_ids"), guest.cstr("NPWR05818_00,NPWR05819_00"), 0, 0, 0, 0)
+    score_ids(t, "NPWR05818_00,NPWR05819_00")
     let _ = Ref.call(t.original("ref_client_game"), guest.cstr("CUSA03173"), guest.cstr("Bloodborne™"), 0, 0, 0)
-    let _ = Ref.call(t.original("ref_score_open"), 0, 0, 0, 0, 0)
 
     // Contexts, requests and characters; bad arguments.
     let p = score_plan(1, 0, 0)
@@ -403,14 +449,14 @@ pub fn score(mut t: Test) needs { Os, std.Unsafe } {
         score_both(mut t, "no user", p, user)
     }
     for ids in ["", ",", "NPWR1", "NPWR05818_00_and_more"] {
-        let _ = Ref.call(t.original("ref_score_ids"), guest.cstr(ids), 0, 0, 0, 0)
+        score_ids(t, ids)
         let p = score_plan(8, contexts, requests)
         for command in [30u16, 31, 32, 33, 34, 36] { p.answers.push(Answer { command: command, body: blob([]) }) }
         p.each(a)
         requests = p.request
         score_both(mut t, "ids '$ids'", p, .SignedIn)
     }
-    let _ = Ref.call(t.original("ref_score_ids"), guest.cstr("NPWR05818_00"), 0, 0, 0, 0)
+    score_ids(t, "NPWR05818_00")
 
     score_alone(mut t, a)
 }
@@ -426,14 +472,15 @@ priv fn score_alone(mut t: Test, context: u64) needs { Os, std.Unsafe } {
     answers.push(Answer { command: 34, silent: true })
     answers.push(Answer { command: 34, silent: true, after: net.packet(net.PACKET_REPLY, 31, 6, answer) })
     let s = talk(Talk { answers: move answers })
-    let _ = Ref.call(t.original("ref_score_connect"), s.port.to_u64(), 1, 0, 0, 0)
+    let _ = score_connect(t, true, s.port)
 
     // An answer to a request that was given up: nothing is written any more.
     let step = ScoreStep { call: score_range_call(first), then: .Some(ScoreCall { name: "AbortRequest", args: [first] }) }
     let seen = score_run(mut t, true, [step], memory)
     t.same("given up", seen[0].result, 0x8055_0707)
     let l = log_catch()
-    s.push(0, net.packet(net.PACKET_REPLY, 34, 5, answer))
+    // The first connection was that of the probe.
+    s.push(1, net.packet(net.PACKET_REPLY, 34, 5, answer))
     guest.Kernel.sleep(300)
     let log = log_caught(l)
     t.same_text("given up: log", if log.contains("GetScoreRange user_id=1 pkt_id=5 found=1/2 totalRecord=1") { "as it should be" } else { log }, "as it should be")
@@ -445,7 +492,7 @@ priv fn score_alone(mut t: Test, context: u64) needs { Os, std.Unsafe } {
     t.same_text("another question: log", if seen[0].log.contains("unexpected cmd=31 pkt_id=6") { "as it should be" } else { seen[0].log }, "as it should be")
 
     // A newer game must give a place for the board's data; a size nobody could mean.
-    let _ = Ref.call(net.score_ports()[0].at, net.V_SCORE + 24, 0x450_0000, 0, 0, 0)
+    guest.w32(net.SCORE_SDK, 0x450_0000)
     let seen = score_run(mut t, true, [
         ScoreStep { call: ScoreCall { name: "GetBoardInfo", args: [second, 1, 0, 0] } },
         ScoreStep { call: ScoreCall { name: "RecordGameData", args: [second, 1, 0, 1 << 60, 1 << 60, MEM, 0] } },
@@ -456,5 +503,6 @@ priv fn score_alone(mut t: Test, context: u64) needs { Os, std.Unsafe } {
     t.same("no place for the board", seen[0].result, 0x8055_070c)
     t.same("a size nobody means", seen[1].result, 0x8055_0709)
     let _ = s.end()
+    guest.w32(net.SCORE_SDK, 0)
     guest.Kernel.free(memory)
 }

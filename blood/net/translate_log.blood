@@ -1,0 +1,224 @@
+/// Names for the log, and what it says about sockets: failed calls, and how much went over each. From
+/// core/libraries/net/net_log.cpp.
+namespace net
+
+/// By number, from 1; `-` where there is none.
+const ERRNO_NAMES: str = "EPERM ENOENT ESRCH EINTR EIO ENXIO E2BIG ENOEXEC EBADF ECHILD EDEADLK ENOMEM EACCES EFAULT ENOTBLK EBUSY EEXIST EXDEV ENODEV ENOTDIR EISDIR EINVAL ENFILE EMFILE ENOTTY ETXTBSY EFBIG ENOSPC ESPIPE EROFS EMLINK EPIPE EDOM ERANGE EWOULDBLOCK EINPROGRESS EALREADY ENOTSOCK EDESTADDRREQ EMSGSIZE EPROTOTYPE ENOPROTOOPT EPROTONOSUPPORT ESOCKTNOSUPPORT EOPNOTSUPP EPFNOSUPPORT EAFNOSUPPORT EADDRINUSE EADDRNOTAVAIL ENETDOWN ENETUNREACH ENETRESET ECONNABORTED ECONNRESET ENOBUFS EISCONN ENOTCONN ESHUTDOWN ETOOMANYREFS ETIMEDOUT ECONNREFUSED ELOOP ENAMETOOLONG EHOSTDOWN EHOSTUNREACH ENOTEMPTY EPROCLIM EUSERS EDQUOT ESTALE EREMOTE EBADRPC ERPCMISMATCH EPROGUNAVAIL EPROGMISMATCH EPROCUNAVAIL ENOLCK ENOSYS EFTYPE EAUTH ENEEDAUTH EIDRM ENOMS EOVERFLOW ECANCELED"
+/// From 160.
+const ERRNO_NAMES_160: str = "EADHOC ERESERVED161 ERESERVED162 EINACTIVEDISABLED ENODATA EDESC EDESCTIMEDOUT ENETINTR"
+/// From 200.
+const ERRNO_NAMES_200: str = "ENOTINIT ENOLIBMEM ERESERVED202 ECALLBACK EINTERNAL ERETURN ENOALLOCMEM"
+/// From 220, each after `RESOLVER_`.
+const ERRNO_NAMES_220: str = "EINTERNAL EBUSY ENOSPACE EPACKET ERESERVED224 ENODNS ETIMEDOUT ENOSUPPORT EFORMAT ESERVERFAILURE ENOHOST ENOTIMPLEMENTED ESERVERREFUSED ENORECORD EALIGNMENT ENOTFOUND ENOTINIT"
+
+pub fn errno_name(e: i32) -> str {
+    for (names, first, before) in [(ERRNO_NAMES, 1i32, ""), (ERRNO_NAMES_160, 160, ""), (ERRNO_NAMES_200, 200, ""), (ERRNO_NAMES_220, 220, "RESOLVER_")] {
+        if e < first { continue }
+        let all = names.split(" ")
+        let i = (e - first).to_u64()
+        if i < all.len() { return "$before${all[i]}" }
+    }
+    if e == 92 { "EPROTO" } else { "E$e" }
+}
+
+const ERROR_BASE: u32 = 0x8041_0100
+
+/// What a `sceNet` function gave back.
+pub fn error_code_name(code: i32) -> str {
+    let u = code.to_u32()
+    if u & 0xffff_ff00 == ERROR_BASE { errno_name((u & 0xff).to_i32()) } else { hex_u32(u) }
+}
+priv fn hex_u32(v: u32) -> str { "0x${std.text.fmt_hex_u64(v.to_u64(), 1)}" }
+/// As the original writes a number with a sign.
+pub fn hex_i32(v: i32) -> str { if v < 0 { "-0x${std.text.fmt_hex_u64((-v.to_i64()).to_u64(), 1)}" } else { hex_u32(v.to_u32()) } }
+
+/// 0 is part of a game's day, 1 the network's fault, 2 suspicious.
+priv fn translate_severity(e: i32) -> u32 {
+    match e {
+        35 | 36 | 37 | 56 | 4 | 15 => 0,
+        61 | 54 | 53 | 57 | 32 | 60 | 65 | 64 | 51 | 50 | 52 | 48 | 49 | 55 | 13 | 58 => 1,
+        _ => if e >= 0xdc && e <= 0xec { 1 } else { 2 },
+    }
+}
+
+/// Of the block: a lock, the list of sockets' counts, and how often each function failed in each way.
+const TR_LOCK: u64 = V_TRANSLATE
+const TR_TRAFFIC: u64 = V_TRANSLATE + 8
+const TR_FAILED: u64 = V_TRANSLATE + 0x1000
+const TR_FAILED_KINDS: u64 = 1024
+
+/// Counts a failure of this kind; the first is 1. When the table is full, all further kinds count as one.
+@overflow(wrap) priv fn translate_count_failure(function: str, e: i32) -> u64 needs { guest.Sys } {
+    let key: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..function.len() { key = (key ^ function.byte(i).to_u64()) * 0x100_0000_01b3 }
+    key = ((key ^ e.to_u32().to_u64()) * 0x100_0000_01b3) | 1
+    guest.Kernel.lock(TR_LOCK)
+    defer guest.Kernel.unlock(TR_LOCK)
+    let i = (key >> 20) % TR_FAILED_KINDS
+    for _ in 1..TR_FAILED_KINDS {
+        let found = guest.r64(TR_FAILED + i * 16)
+        if found == key { break }
+        if found == 0 { guest.w64(TR_FAILED + i * 16, key); break }
+        i = (i + 1) % TR_FAILED_KINDS
+    }
+    let n = guest.r64(TR_FAILED + i * 16 + 8) + 1
+    guest.w64(TR_FAILED + i * 16 + 8, n)
+    n
+}
+
+/// Says that a function of the game's failed: the first 16 times, then every thousandth. `file` and `line` are where.
+pub fn log_failure(function: str, e: i32, file: str, line: u32) needs { guest.Sys } {
+    let severity = translate_severity(e)
+    if severity == 0 {
+        if log_on(LOG_TRACE) { log(LOG_TRACE, "Lib.Net", "net_log.cpp:225 LogFailure", "$function failed: ${errno_name(e)}") }
+        return
+    }
+    let n = translate_count_failure(function, e)
+    if n > 16 && n % 1000 != 0 { return }
+    let (level, own) = if severity == 1 { (LOG_DEBUG, 237u32) } else { (LOG_WARNING, 240u32) }
+    if !log_on(level) { return }
+    let repeat = if n > 16 { ", $n times so far" } else { "" }
+    log(level, "Lib.Net", "net_log.cpp:$own LogFailure", "$function failed: ${errno_name(e)} ($file:$line$repeat)")
+}
+
+/// A socket's counts, from its first packet until it is closed.
+const TF_NEXT: u64 = 0
+const TF_ID: u64 = 8
+const TF_PEERS: u64 = 12
+const TF_SENT: u64 = 16
+const TF_SENT_CALLS: u64 = 24
+const TF_RECEIVED: u64 = 32
+const TF_RECEIVED_CALLS: u64 = 40
+/// 16 of them: direction, two ports, address.
+const TF_PEER: u64 = 48
+const TF_MOST_PEERS: u32 = 16
+const TF_BYTES: u64 = TF_PEER + 16 * 16
+
+/// The caller holds the lock.
+priv fn traffic_of(id: i32) -> u64 needs { guest.Sys } {
+    let t = guest.r64(TR_TRAFFIC)
+    while t != 0 && guest.ri32(t + TF_ID) != id { t = guest.r64(t + TF_NEXT) }
+    if t == 0 {
+        t = guest.Kernel.calloc(1, TF_BYTES)
+        if t == 0 { return 0 }
+        guest.wi32(t + TF_ID, id)
+        guest.w64(t + TF_NEXT, guest.r64(TR_TRAFFIC))
+        guest.w64(TR_TRAFFIC, t)
+    }
+    t
+}
+
+@overflow(wrap) pub fn count_traffic(id: i32, sent: bool, bytes: i64) needs { guest.Sys } {
+    guest.Kernel.lock(TR_LOCK)
+    defer guest.Kernel.unlock(TR_LOCK)
+    let t = traffic_of(id)
+    if t == 0 { return }
+    let at = t + (if sent { TF_SENT } else { TF_RECEIVED })
+    guest.w64(at, guest.r64(at) + bytes.to_u64())
+    guest.w64(at + 8, guest.r64(at + 8) + 1)
+}
+
+/// Says so when a socket hears from another player, or writes to him, for the first time.
+pub fn note_peer(id: i32, sent: bool, at: u64, n: u32) needs { guest.Sys } {
+    if at == 0 || guest.r8(at + NET_SOCKADDR_SA_FAMILY).to_u32() != G_INET || n.to_u64() < NET_SOCKADDR_IN_BYTES { return }
+    let vport = guest.r16(at + NET_SOCKADDR_IN_SIN_VPORT)
+    if vport == 0 { return }
+    let who = (guest.r32(at + NET_SOCKADDR_IN_SIN_ADDR).to_u64() << 32) | (guest.r16(at + NET_SOCKADDR_IN_SIN_PORT).to_u64() << 16) | vport.to_u64()
+    if !traffic_new_peer(id, if sent { 1 } else { 2 }, who) { return }
+    if log_on(LOG_INFO) {
+        log(LOG_INFO, "Lib.Net", "net_log.cpp:290 NoteP2PPeer", "socket $id: first P2P packet ${if sent { "to" } else { "from" }} ${address_text(at, n)}")
+    }
+}
+
+priv fn traffic_new_peer(id: i32, direction: u64, who: u64) -> bool needs { guest.Sys } {
+    guest.Kernel.lock(TR_LOCK)
+    defer guest.Kernel.unlock(TR_LOCK)
+    let t = traffic_of(id)
+    if t == 0 { return false }
+    let known = guest.r32(t + TF_PEERS)
+    if known >= TF_MOST_PEERS { return false }
+    for i in 0..known.to_u64() {
+        if guest.r64(t + TF_PEER + i * 16) == direction && guest.r64(t + TF_PEER + i * 16 + 8) == who { return false }
+    }
+    guest.w64(t + TF_PEER + known.to_u64() * 16, direction)
+    guest.w64(t + TF_PEER + known.to_u64() * 16 + 8, who)
+    guest.w32(t + TF_PEERS, known + 1)
+    true
+}
+
+pub fn log_socket_closed(id: i32) needs { guest.Sys } {
+    guest.Kernel.lock(TR_LOCK)
+    let link = TR_TRAFFIC
+    while guest.r64(link) != 0 && guest.ri32(guest.r64(link) + TF_ID) != id { link = guest.r64(link) + TF_NEXT }
+    let t = guest.r64(link)
+    if t != 0 { guest.w64(link, guest.r64(t + TF_NEXT)) }
+    guest.Kernel.unlock(TR_LOCK)
+    if log_on(LOG_DEBUG) {
+        let n = [0u64; 4]
+        if t != 0 { for i in 0..4 { n[i] = guest.r64(t + TF_SENT + i * 8) } }
+        log(LOG_DEBUG, "Lib.Net", "net_log.cpp:304 LogSocketClosed", "socket $id closed: sent ${n[0]} bytes in ${n[1]} calls, received ${n[2]} bytes in ${n[3]} calls")
+    }
+    if t != 0 { guest.Kernel.free(t) }
+}
+
+/// The game's address in words.
+pub fn address_text(at: u64, n: u32) -> str needs { guest.Sys } {
+    if at == 0 { return "null" }
+    if n < 2 { return "(length $n)" }
+    let family = guest.r8(at + NET_SOCKADDR_SA_FAMILY).to_u32()
+    if family == G_INET && n.to_u64() >= NET_SOCKADDR_IN_BYTES {
+        let b = at + NET_SOCKADDR_IN_SIN_ADDR
+        let vport = swap16(guest.r16(at + NET_SOCKADDR_IN_SIN_VPORT))
+        let end = if vport != 0 { " vport $vport" } else { "" }
+        return "${guest.r8(b)}.${guest.r8(b + 1)}.${guest.r8(b + 2)}.${guest.r8(b + 3)}:${swap16(guest.r16(at + NET_SOCKADDR_IN_SIN_PORT))}$end"
+    }
+    if family == G_UNIX {
+        let path = at + NET_SOCKADDR_UN_SUN_PATH
+        return "unix:${std.text.from_utf8_lossy(guest.bytes(path, text_length(path, n.to_u64() - 2)))}"
+    }
+    "family $family (length $n)"
+}
+
+pub fn socket_type_name(kind: i32) -> str {
+    match kind { 1 => "STREAM", 2 => "DGRAM", 3 => "RAW", 6 => "DGRAM_P2P", 10 => "STREAM_P2P", _ => "unknown" }
+}
+
+pub fn option_text(level: i32, name: i32) -> str {
+    let (group, option) = match level {
+        0xffff => ("SOL_SOCKET", match name {
+            0x4 => "SO_REUSEADDR", 0x8 => "SO_KEEPALIVE", 0x20 => "SO_BROADCAST", 0x80 => "SO_LINGER", 0x200 => "SO_REUSEPORT"
+            0x1_0000 => "SO_ONESBCAST", 0x2_0000 => "SO_USECRYPTO", 0x4_0000 => "SO_USESIGNATURE"
+            0x1001 => "SO_SNDBUF", 0x1002 => "SO_RCVBUF", 0x1003 => "SO_SNDLOWAT", 0x1004 => "SO_RCVLOWAT"
+            0x1005 => "SO_SNDTIMEO (BSD)", 0x1006 => "SO_RCVTIMEO (BSD)", 0x1007 => "SO_ERROR", 0x1008 => "SO_TYPE"
+            0x1105 => "SO_SNDTIMEO", 0x1106 => "SO_RCVTIMEO", 0x1107 => "SO_ERROR_EX", 0x1108 => "SO_ACCEPTTIMEO", 0x1109 => "SO_CONNECTTIMEO"
+            0x1200 => "SO_NBIO", 0x1201 => "SO_POLICY", 0x1202 => "SO_NAME", 0x1203 => "SO_PRIORITY"
+            _ => ""
+        }),
+        0 => ("IPPROTO_IP", match name {
+            2 => "IP_HDRINCL", 3 => "IP_TOS", 4 => "IP_TTL", 9 => "IP_MULTICAST_IF", 10 => "IP_MULTICAST_TTL", 11 => "IP_MULTICAST_LOOP"
+            12 => "IP_ADD_MEMBERSHIP", 13 => "IP_DROP_MEMBERSHIP", 30 => "IP_TTLCHK", 31 => "IP_MAXTTL", 67 => "IP_DONTFRAG"
+            _ => ""
+        }),
+        6 => ("IPPROTO_TCP", match name { 1 => "TCP_NODELAY", 2 => "TCP_MAXSEG", 3 => "TCP_MSS_TO_ADVERTISE", 128 => "TCP_KEEPLISTEN", _ => "" }),
+        17 => ("IPPROTO_UDP", if name == 128 { "UDP_SND_ON_SUSPEND" } else { "" }),
+        _ => return "level ${hex_i32(level)}/option ${hex_i32(name)}",
+    }
+    if option == "" { "$group/option ${hex_i32(name)}" } else { "$group/$option" }
+}
+
+/// Events as the game has them.
+pub fn events_text(events: u32) -> str {
+    let out = ""
+    let rest = events
+    for (bit, name) in [(1u32, "IN"), (2, "OUT"), (8, "ERR"), (16, "HUP"), (0x1_0000, "DESCID")] {
+        if events & bit == 0 { continue }
+        if out != "" { out.push("|") }
+        out.push(name)
+        rest &= ~bit
+    }
+    if rest != 0 {
+        if out != "" { out.push("|") }
+        out.push(hex_u32(rest))
+    }
+    if out == "" { "0" } else { out }
+}

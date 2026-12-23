@@ -1,0 +1,718 @@
+/// `sceNet`: the game's sockets, epolls and lookups of names. From core/libraries/net/net.cpp, but only the 35 functions
+/// that the game imports. What they do is in objects*.blood, translate.blood and resolver.blood; here is what the
+/// console allows, which error it gives, and the log. Options of sockets are in net_options.blood.
+///
+/// A result is a number of 31 bits or an error, 0x804101xx, and the errno is the thread's too.
+namespace net
+
+@target(os: "windows")
+pub shareable extern service NetOwn {
+    @c_symbol("bb_net_call_init") fn init() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_term") fn term() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_errno") fn errno() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_pool_new") fn pool_new() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_pool_end") fn pool_end() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_epoll_new") fn epoll_new() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_epoll_end") fn epoll_end() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_epoll_control") fn epoll_control() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_epoll_wait") fn epoll_wait() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_epoll_abort") fn epoll_abort() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_resolver_new") fn resolver_new() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_resolver_end") fn resolver_end() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_resolver_ntoa") fn resolver_ntoa() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_resolver_aton") fn resolver_aton() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_socket") fn socket() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_connect") fn connect() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_bind") fn bind() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_listen") fn listen() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_accept") fn accept() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_send") fn send() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_send_to") fn send_to() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_recv") fn recv() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_recv_from") fn recv_from() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_set_option") fn set_option() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_option") fn option() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_name") fn name() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_shutdown") fn shutdown() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_close") fn close() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_abort") fn abort() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_swap16") fn swap16() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_swap32") fn swap32() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_pton") fn pton() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_net_call_ntop") fn ntop() -> std.ffi.CFn<u64>;
+
+    fn address_of(family: i32, text: u64, to: u64) -> i32 = "inet_pton";
+    fn text_of(family: i32, address: u64, to: u64, room: u64) -> u64 = "inet_ntop";
+}
+pub bundle NetSys = { NetOwn, ResolverSys, P2pSys }
+/// The same for `provide`.
+priv bundle NetOs = { guest.Os, NetOwn, ResolverOwn, ObjectsOwn, HostSock, Sock, CodecCrypt, StreamCall, TransportSock, TransportCalls, PcOwn }
+
+const POOL_LOCK: u64 = V_NET
+/// 31 of size and users; the size is 0 for one that is free.
+const POOLS: u64 = V_NET + 0x100
+/// For each id the pool of the resolver that has it, plus one. A byte each.
+const POOL_OF: u64 = V_NET + 0x1000
+const POOLS_MOST: u32 = 31
+const POOL_FIRST: i32 = 3000
+const POOL_LEAST: i32 = 4096
+
+const NAME_MOST: u64 = 31
+/// More than this is no datagram for a raw socket.
+const RAW_MOST: i32 = 8192
+const PEEK_MOST: u64 = 0x8_0000
+
+pub fn net_imports() -> Vec<guest.Import> needs { NetOwn } {
+    [
+        guest.Import { name: "sceNetInit", at: NetOwn.init().raw() },
+        guest.Import { name: "sceNetTerm", at: NetOwn.term().raw() },
+        guest.Import { name: "sceNetErrnoLoc", at: NetOwn.errno().raw() },
+        guest.Import { name: "sceNetPoolCreate", sig: "iii", at: NetOwn.pool_new().raw() },
+        guest.Import { name: "sceNetPoolDestroy", sig: "i", at: NetOwn.pool_end().raw() },
+        guest.Import { name: "sceNetEpollCreate", sig: "ii", at: NetOwn.epoll_new().raw() },
+        guest.Import { name: "sceNetEpollDestroy", sig: "i", at: NetOwn.epoll_end().raw() },
+        guest.Import { name: "sceNetEpollControl", sig: "iiii", at: NetOwn.epoll_control().raw() },
+        guest.Import { name: "sceNetEpollWait", sig: "iiii", at: NetOwn.epoll_wait().raw() },
+        guest.Import { name: "sceNetEpollAbort", sig: "ii", at: NetOwn.epoll_abort().raw() },
+        guest.Import { name: "sceNetResolverCreate", sig: "iii", at: NetOwn.resolver_new().raw() },
+        guest.Import { name: "sceNetResolverDestroy", sig: "i", at: NetOwn.resolver_end().raw() },
+        guest.Import { name: "sceNetResolverStartNtoa", sig: "iiiiii", at: NetOwn.resolver_ntoa().raw() },
+        guest.Import { name: "sceNetResolverStartAton", sig: "iiiiiii", at: NetOwn.resolver_aton().raw() },
+        guest.Import { name: "sceNetSocket", sig: "iiii", at: NetOwn.socket().raw() },
+        guest.Import { name: "sceNetConnect", sig: "iii", at: NetOwn.connect().raw() },
+        guest.Import { name: "sceNetBind", sig: "iii", at: NetOwn.bind().raw() },
+        guest.Import { name: "sceNetListen", sig: "ii", at: NetOwn.listen().raw() },
+        guest.Import { name: "sceNetAccept", sig: "iii", at: NetOwn.accept().raw() },
+        guest.Import { name: "sceNetSend", sig: "iiii", at: NetOwn.send().raw() },
+        guest.Import { name: "sceNetSendto", sig: "iiiiii", at: NetOwn.send_to().raw() },
+        guest.Import { name: "sceNetRecv", sig: "iiii", at: NetOwn.recv().raw() },
+        guest.Import { name: "sceNetRecvfrom", sig: "iiiiii", at: NetOwn.recv_from().raw() },
+        guest.Import { name: "sceNetSetsockopt", sig: "iiiii", at: NetOwn.set_option().raw() },
+        guest.Import { name: "sceNetGetsockopt", sig: "iiiii", at: NetOwn.option().raw() },
+        guest.Import { name: "sceNetGetsockname", sig: "iii", at: NetOwn.name().raw() },
+        guest.Import { name: "sceNetShutdown", sig: "ii", at: NetOwn.shutdown().raw() },
+        guest.Import { name: "sceNetSocketClose", sig: "i", at: NetOwn.close().raw() },
+        guest.Import { name: "sceNetSocketAbort", sig: "ii", at: NetOwn.abort().raw() },
+        guest.Import { name: "sceNetHtons", sig: "i", at: NetOwn.swap16().raw() },
+        guest.Import { name: "sceNetNtohs", sig: "i", at: NetOwn.swap16().raw() },
+        guest.Import { name: "sceNetHtonl", sig: "i", at: NetOwn.swap32().raw() },
+        guest.Import { name: "sceNetNtohl", sig: "i", at: NetOwn.swap32().raw() },
+        guest.Import { name: "sceNetInetPton", sig: "iii", at: NetOwn.pton().raw() },
+        guest.Import { name: "sceNetInetNtop", sig: "iiii", at: NetOwn.ntop().raw() },
+    ]
+}
+/// Where the original's log lines come from.
+priv fn net_log(level: u32, at: str, message: str) needs { guest.Sys } { log(level, "Lib.Net", "net.cpp:$at", message) }
+
+pub fn net_bad(r: u32) -> bool { r >= 0x8000_0000 }
+/// A result for the log.
+priv fn net_said(r: u32) -> str { if net_bad(r) { error_code_name((r.to_i64() - 0x1_0000_0000).to_i32()) } else { "$r" } }
+/// The game's text, or an empty one.
+priv fn net_text(at: u64) -> str needs { guest.Sys } { if at == 0 { "" } else { guest.text(at) } }
+priv fn net_name_too_long(at: u64) -> bool needs { guest.Sys } { at != 0 && text_length(at, NAME_MOST + 1) > NAME_MOST }
+
+pub fn net_set_errno(e: u32) needs { ObjectSys } { guest.w32(object_thread() + OT_ERRNO, e) }
+/// The error for a function of the game's that failed with this errno; `line` is the original's.
+priv fn net_fail(function: str, e: u32, line: u32) -> u32 needs { ObjectSys } {
+    net_set_errno(e)
+    log_failure(function, e.to_i32(), "net.cpp", line)
+    ERROR_BASE | e
+}
+/// What the layer below gave, for the game.
+priv fn net_return(function: str, r: i64, line: u32) -> u32 needs { ObjectSys } {
+    if r >= 0 { (r & 0x7fff_ffff).to_u32() } else { net_fail(function, to_guest_errno((-r).to_u32()), line) }
+}
+
+// Pools: the game wants to give memory, we take none.
+
+/// Where a pool is, or 0. With the lock.
+priv fn pool_at(id: i32) -> u64 needs { guest.Sys } {
+    if id < POOL_FIRST || id >= POOL_FIRST + POOLS_MOST.to_i32() { return 0 }
+    let p = POOLS + (id - POOL_FIRST).to_u64() * 8
+    if guest.r32(p) == 0 { 0 } else { p }
+}
+
+/// Unlike the others these two leave the errno alone.
+pub fn net_pool_new(name: u64, size: i32, flags: i32) -> u32 needs { NetSys } {
+    if log_on(LOG_INFO) { net_log(LOG_INFO, "1916 sceNetPoolCreate", "name = ${net_text(name)}, size = $size, flags = ${hex_i32(flags)}") }
+    if net_name_too_long(name) { return ERROR_BASE | ENAMETOOLONG }
+    if flags != 0 || size < POOL_LEAST { return ERROR_BASE | EINVAL }
+    guest.Kernel.lock(POOL_LOCK)
+    defer guest.Kernel.unlock(POOL_LOCK)
+    for i in 0..POOLS_MOST {
+        let p = POOLS + i.to_u64() * 8
+        if guest.r32(p) != 0 { continue }
+        guest.wi32(p, size)
+        guest.w32(p + 4, 0)
+        return POOL_FIRST.to_u32() + i
+    }
+    ERROR_BASE | ENFILE
+}
+pub fn net_pool_end(id: i32) -> u32 needs { NetSys } {
+    if log_on(LOG_INFO) { net_log(LOG_INFO, "1935 sceNetPoolDestroy", "pool_id = $id") }
+    guest.Kernel.lock(POOL_LOCK)
+    defer guest.Kernel.unlock(POOL_LOCK)
+    let p = pool_at(id)
+    if p == 0 { return ERROR_BASE | EBADF }
+    if guest.r32(p + 4) != 0 { return ERROR_BASE | ENOTEMPTY }
+    guest.w32(p, 0)
+    0
+}
+
+// Lookups of names. Their results are errors already.
+
+priv fn net_resolver_return(r: u32) -> u32 needs { NetSys } {
+    if net_bad(r) { net_set_errno(r & 0xff) }
+    r
+}
+/// A resolver holds its pool until it is destroyed.
+pub fn net_resolver_new(name: u64, pool: i32, flags: i32) -> u32 needs { NetSys } {
+    let f = "sceNetResolverCreate"
+    if log_on(LOG_INFO) { net_log(LOG_INFO, "2105 $f", "name = ${net_text(name)}, poolid = $pool, flags = ${hex_i32(flags)}") }
+    if flags != 0 { return net_fail(f, EINVAL, 2107) }
+    if net_name_too_long(name) { return net_fail(f, ENAMETOOLONG, 2111) }
+    guest.Kernel.lock(POOL_LOCK)
+    defer guest.Kernel.unlock(POOL_LOCK)
+    let p = pool_at(pool)
+    if p == 0 {
+        if log_on(LOG_ERROR) { net_log(LOG_ERROR, "2116 $f", "unknown memory pool id $pool") }
+        return net_fail(f, EBADF, 2117)
+    }
+    let id = resolver_new()
+    if id < 0 { return net_fail(f, (-id).to_u32(), 2121) }
+    guest.w32(p + 4, guest.r32(p + 4) + 1)
+    guest.w8(POOL_OF + id.to_u64(), (pool - POOL_FIRST + 1).to_u8())
+    id.to_u32()
+}
+pub fn net_resolver_end(id: i32) -> u32 needs { NetSys } {
+    let f = "sceNetResolverDestroy"
+    if log_on(LOG_DEBUG) { net_log(LOG_DEBUG, "2130 $f", "rid = $id") }
+    // Its id may be another's as soon as it is destroyed.
+    guest.Kernel.lock(POOL_LOCK)
+    let e = resolver_destroy(id)
+    if e == 0 {
+        let pool = guest.r8(POOL_OF + id.to_u64()).to_u64()
+        guest.w8(POOL_OF + id.to_u64(), 0)
+        if pool != 0 { guest.w32(POOLS + pool * 8 - 4, guest.r32(POOLS + pool * 8 - 4) - 1) }
+    }
+    guest.Kernel.unlock(POOL_LOCK)
+    if e == 0 { 0 } else { net_fail(f, e, 2133) }
+}
+/// `flags`: 1 at once, 0x10000 no numbers.
+pub fn net_resolver_ntoa(id: i32, name: u64, to: u64, timeout: i32, retry: i32, flags: i32) -> u32 needs { NetSys } {
+    if log_on(LOG_INFO) {
+        net_log(LOG_INFO, "2165 sceNetResolverStartNtoa", "rid = $id, hostname = ${net_text(name)}, timeout = $timeout, retry = $retry, flags = ${hex_i32(flags)}")
+    }
+    net_resolver_return(resolver_ntoa(id, name, to, 0, flags & 1 != 0, flags & 0x1_0000 == 0))
+}
+pub fn net_resolver_aton(id: i32, address: u64, to: u64, room: i32, timeout: i32, retry: i32, flags: i32) -> u32 needs { NetSys } {
+    if log_on(LOG_INFO) { net_log(LOG_INFO, "2151 sceNetResolverStartAton", "rid = $id, timeout = $timeout, retry = $retry, flags = ${hex_i32(flags)}") }
+    net_resolver_return(resolver_aton(id, address, to, room, flags & 1 != 0))
+}
+
+// Epolls.
+
+pub fn net_epoll_new(name: u64, flags: i32) -> u32 needs { NetSys } {
+    let f = "sceNetEpollCreate"
+    if log_on(LOG_DEBUG) { net_log(LOG_DEBUG, "1205 $f", "name = ${net_text(name)}, flags = ${hex_i32(flags)}") }
+    if flags != 0 { return net_fail(f, EINVAL, 1207) }
+    if net_name_too_long(name) { return net_fail(f, ENAMETOOLONG, 1211) }
+    net_return(f, epoll_new(), 1213)
+}
+pub fn net_epoll_end(eid: i32) -> u32 needs { NetSys } {
+    let f = "sceNetEpollDestroy"
+    if log_on(LOG_DEBUG) { net_log(LOG_DEBUG, "1217 $f", "eid = $eid") }
+    let kind = object_kind(eid)
+    if kind != KIND_NONE && kind != KIND_EPOLL { return net_fail(f, EPERM, 1220) }
+    net_return(f, epoll_end(eid), 1222)
+}
+pub fn net_epoll_abort(eid: i32, flags: i32) -> u32 needs { NetSys } {
+    let f = "sceNetEpollAbort"
+    if log_on(LOG_DEBUG) { net_log(LOG_DEBUG, "1142 $f", "eid = $eid, flags = ${hex_i32(flags)}") }
+    if object_kind(eid) != KIND_EPOLL { return net_fail(f, EBADF, 1144) }
+    if flags != 0 && flags != 1 { return net_fail(f, EINVAL, 1147) }
+    net_return(f, epoll_abort(eid, flags.to_u32()), 1149)
+}
+
+pub fn net_epoll_control(eid: i32, op: i32, id: i32, event: u64) -> u32 needs { NetSys } {
+    let f = "sceNetEpollControl"
+    if log_on(LOG_DEBUG) {
+        let what = match op { 1 => "ADD", 2 => "MOD", 3 => "DEL", _ => "invalid" }
+        net_log(LOG_DEBUG, "1159 $f", "eid = $eid, op = $what, id = $id, events = ${if event != 0 { events_text(guest.r32(event + NET_EPOLL_EVENT_EVENTS)) } else { "none" }}")
+    }
+    if op < 1 || op > 3 { return net_fail(f, EINVAL, 1172) }
+    if (op == 3) != (event == 0) { return net_fail(f, EINVAL, 1175) }
+    let kind = object_kind(id)
+    if object_kind(eid) != KIND_EPOLL || kind == KIND_NONE { return net_fail(f, EBADF, 1180) }
+    if kind == KIND_EPOLL { return net_fail(f, EPERM, 1183) }
+    let wanted: u32 = if event != 0 { guest.r32(event + NET_EPOLL_EVENT_EVENTS) } else { 0 }
+    if event != 0 && wanted == 0 { return net_fail(f, EINVAL, 1186) }
+    let events = to_host_events(wanted & (EV_IN | EV_OUT))
+    let data: u64 = if event != 0 { guest.r64(event + NET_EPOLL_EVENT_DATA) } else { 0 }
+    let r = epoll_control(eid, if op == 1 { EpollOp.Add } else if op == 2 { EpollOp.Modify } else { EpollOp.Delete }, id, events, data)
+    if r == host_no(ENOENT) && op == 2 { r = epoll_control(eid, .Add, id, events, data) }
+    // The console says EBADF for one that is not registered.
+    if r == host_no(ENOENT) { return net_fail(f, EBADF, 1199) }
+    net_return(f, r, 1201)
+}
+
+pub fn net_epoll_wait(eid: i32, events: u64, most: i32, us: i32) -> u32 needs { NetSys } {
+    let f = "sceNetEpollWait"
+    let r: u32 = 0
+    if object_kind(eid) != KIND_EPOLL {
+        r = net_fail(f, EBADF, 1228)
+    } else if events == 0 || most <= 0 {
+        r = net_fail(f, EINVAL, 1231)
+    } else {
+        r = net_return(f, epoll_wait(eid, most.to_u64(), if us < 0 { -1i64 } else { us.to_i64() }), 1236)
+        let found = object_thread() + OT_READY
+        for i in 0..(if net_bad(r) { 0u64 } else { r.to_u64() }) {
+            let from = found + i * READY_BYTES
+            let to = events + i * NET_EPOLL_EVENT_BYTES
+            guest.w64(to, to_guest_events(guest.r32(from)).to_u64())
+            guest.w64(to + NET_EPOLL_EVENT_IDENT, guest.r32(from + 4).to_u64())
+            guest.w64(to + NET_EPOLL_EVENT_DATA, guest.r64(from + 8))
+        }
+    }
+    if log_on(LOG_TRACE) {
+        if r == 0 || net_bad(r) {
+            net_log(LOG_TRACE, "1255 $f", "eid = $eid, timeout = $us us -> ${if r == 0 { "timed out" } else { net_said(r) }}")
+        } else {
+            net_log(LOG_TRACE, "1252 $f", "eid = $eid, timeout = $us us -> $r (first: id ${guest.r64(events + NET_EPOLL_EVENT_IDENT)} ${events_text(guest.r32(events))})")
+        }
+    }
+    r
+}
+
+// Sockets.
+
+pub fn net_socket(name: u64, family: i32, kind: i32, protocol: i32) -> u32 needs { NetSys } {
+    let r = net_socket_new(name, family, kind, protocol)
+    if log_on(LOG_INFO) { net_log(LOG_INFO, "2685 sceNetSocket", "'${net_text(name)}' family $family ${socket_type_name(kind)} protocol $protocol -> ${net_said(r)}") }
+    r
+}
+priv fn net_socket_new(name: u64, family: i32, kind: i32, protocol: i32) -> u32 needs { NetSys } {
+    let f = "sceNetSocket"
+    let k = to_host_kind(family, kind, protocol)
+    if k.errno != 0 { return net_fail(f, k.errno, 2661) }
+    if net_name_too_long(name) { return net_fail(f, ENAMETOOLONG, 2666) }
+    if k.p2p && !p2p_ensure() { return net_fail(f, EADDRINUSE, 2669) }
+    let id = socket_new(k)
+    if id >= 0 && name != 0 { let _ = socket_set_label(id.to_i32(), name, text_length(name, NAME_MOST)) }
+    net_return(f, id, 2679)
+}
+
+/// Whether one between players has its port.
+priv fn net_peer_bound(s: i32) -> bool needs { NetSys } {
+    let ports = socket_peer_ports(s)
+    ports >= 0 && ports & 0xffff != 0
+}
+/// Whether an address of a player has all that it takes to reach him.
+priv fn net_peer_complete(at: u64, stream: bool) -> bool needs { guest.Sys } {
+    guest.r32(at + NET_SOCKADDR_IN_SIN_ADDR) != 0 && guest.r16(at + NET_SOCKADDR_IN_SIN_PORT) != 0
+        && (stream || guest.r16(at + NET_SOCKADDR_IN_SIN_VPORT) != 0)
+}
+/// An errno. All of these sockets share one UDP port, so a stream may name only that one. For datagrams any will do:
+/// the game's channel to other players names port 0, and gave up when it was refused.
+priv fn net_peer_bind_check(at: u64, stream: bool) -> u32 needs { NetSys } {
+    if guest.r8(at + NET_SOCKADDR_IN_SIN_ADDR) & 0xf0 == 0xe0 { return EADDRNOTAVAIL }
+    if !stream { return 0 }
+    let udp = swap16(guest.r16(at + NET_SOCKADDR_IN_SIN_VPORT)).to_u32()
+    if udp == 0 || udp == P2P_PORT.to_u32() { return 0 }
+    if udp == p2p_port().to_u32() || udp == p2p_port_wanted().to_u32() { 0 } else { EINVAL }
+}
+
+pub fn net_bind(s: i32, at: u64, n: u32) -> u32 needs { NetSys } {
+    let f = "sceNetBind"
+    if log_on(LOG_INFO) { net_log(LOG_INFO, "618 $f", "s = $s, addr = ${address_text(at, n)}") }
+    let i = socket_info(s)
+    if i.errno != 0 { return net_fail(f, i.errno, 621) }
+    let host = object_thread() + OT_ADDRESS
+    if i.p2p {
+        let stream = i.kind == SOCK_STREAM
+        let to = to_peer_address(at, n, stream, host)
+        if to.errno != 0 { return net_fail(f, to.errno, 628) }
+        let e = net_peer_bind_check(at, stream)
+        if e != 0 { return net_fail(f, e, 632) }
+        if to.port != 0 && (if stream { reserved_port(to.port) } else { reserved_p2p_port(to.port) }) { return net_fail(f, EACCES, 638) }
+        let r = socket_bind_peer(s, to.port)
+        if r >= 0 && stream && to.port != 0 { let _ = socket_set(s, .PortBound, 1) }
+        return net_return(f, r, 646)
+    }
+    let length = to_host_address(at, n, host)
+    if length < 0 { return net_fail(f, (-length).to_u32(), 651) }
+    // Both families have the port at the same place.
+    let port = if guest.r16(host) == 1 { 0u16 } else { swap16(guest.r16(host + 2)) }
+    if reserved_port(port) { return net_fail(f, EACCES, 660) }
+    let r = socket_bind(s, host, length)
+    if r >= 0 {
+        // What joined a group before.
+        let value = object_thread() + OT_ADDRESS3
+        for m in socket_members(s) {
+            guest.w64(value, m)
+            let joined = socket_set_option(s, 0, IP_ADD_MEMBERSHIP, value, 8)
+            if joined < 0 && log_on(LOG_WARNING) { net_log(LOG_WARNING, "363 ApplyPendingMemberships", "multicast join after bind failed: ${-joined}") }
+        }
+    }
+    net_return(f, r, 666)
+}
+
+pub fn net_listen(s: i32, waiting: i32) -> u32 needs { NetSys } {
+    let f = "sceNetListen"
+    if log_on(LOG_INFO) { net_log(LOG_INFO, "1878 $f", "s = $s, backlog = $waiting") }
+    let i = socket_info(s)
+    if i.errno != 0 { return net_fail(f, i.errno, 1881) }
+    if i.p2p && !net_peer_bound(s) { return net_fail(f, EINVAL, 1884) }
+    net_return(f, socket_listen(s, waiting), 1886)
+}
+
+pub fn net_connect(s: i32, at: u64, n: u32) -> u32 needs { NetSys } {
+    let f = "sceNetConnect"
+    if log_on(LOG_DEBUG) { net_log(LOG_DEBUG, "1010 $f", "s = $s, addr = ${address_text(at, n)}") }
+    let i = socket_info(s)
+    if i.errno != 0 { return net_fail(f, i.errno, 1013) }
+    let host = object_thread() + OT_ADDRESS
+    if i.p2p { return net_connect_peer(s, i, at, n, host) }
+    let length = to_host_address(at, n, host)
+    if length < 0 { return net_fail(f, (-length).to_u32(), 1057) }
+    if i.kind == SOCK_DGRAM && net_stored(s, G_UDP, UDP_SND_ON_SUSPEND, i.p2p) != 0 { return net_fail(f, EPROCUNAVAIL, 1061) }
+    if i.kind == SOCK_STREAM && guest.r16(host).to_i32() == AF_INET && guest.r32(host + 4) == 0xffff_ffff { return net_fail(f, EACCES, 1066) }
+    net_return(f, socket_connect(s, host, length, 0), 1068)
+}
+priv fn net_connect_peer(s: i32, i: SocketInfo, at: u64, n: u32, host: u64) -> u32 needs { NetSys } {
+    let f = "sceNetConnect"
+    let stream = i.kind == SOCK_STREAM
+    let bound = net_peer_bound(s)
+    if !bound && !stream { return net_fail(f, EINVAL, 1019) }
+    let to = to_peer_address(at, n, stream, host)
+    if to.errno != 0 { return net_fail(f, to.errno, 1024) }
+    if !net_peer_complete(at, stream) { return net_fail(f, EADDRNOTAVAIL, 1027) }
+    if i.listening { return net_fail(f, EOPNOTSUPP, 1030) }
+    if stream {
+        if socket_get(s, .PortBound) != 0 { return net_fail(f, EPROTO, 1036) }
+        if !bound {
+            let r = socket_bind_peer(s, 0)
+            if r < 0 { return net_return(f, r, 1040) }
+            if log_on(LOG_DEBUG) { net_log(LOG_DEBUG, "1042 $f", "s = $s: connect on an unbound P2P stream, bound implicitly") }
+        }
+    } else if socket_peer_name(s, object_thread() + OT_ADDRESS2) >= 0 {
+        return net_fail(f, EISCONN, 1049)
+    }
+    net_return(f, socket_connect(s, host, HOST_IN_BYTES.to_i32(), to.port), 1052)
+}
+
+/// Whom something came from, for the game: Windows' address in the thread's OT_ADDRESS, with the port for a player.
+priv fn net_tell(i: SocketInfo, length: i32, port: u16, address: u64, room: u64) needs { ObjectSys } {
+    let t = object_thread()
+    if i.p2p { from_peer_address(t + OT_ADDRESS, port, i.kind == SOCK_STREAM, address, room, t + OT_ADDRESS2) } else { to_guest_address(t + OT_ADDRESS, length, address, room, t + OT_ADDRESS2) }
+}
+
+pub fn net_accept(s: i32, address: u64, room: u64) -> u32 needs { NetSys } {
+    let r = net_accept_on(s, address, room)
+    if !net_bad(r) && log_on(LOG_DEBUG) {
+        let from = if address != 0 && room != 0 { " from ${address_text(address, guest.r32(room))}" } else { "" }
+        net_log(LOG_DEBUG, "557 sceNetAccept", "s = $s -> new socket $r$from")
+    }
+    r
+}
+priv fn net_accept_on(s: i32, address: u64, room: u64) -> u32 needs { NetSys } {
+    let f = "sceNetAccept"
+    if address != 0 && room == 0 { return net_fail(f, EFAULT, 527) }
+    let i = socket_info(s)
+    if i.errno != 0 { return net_fail(f, i.errno, 531) }
+    let a = socket_accept(s, object_thread() + OT_ADDRESS)
+    if a.id >= 0 && address != 0 { net_tell(i, a.length, a.port, address, room) }
+    net_return(f, a.id, if i.p2p { 540 } else { 548 })
+}
+
+pub fn net_send(s: i32, at: u64, n: u64, flags: i32, address: u64, length: u32) -> u32 needs { NetSys } {
+    let r = net_send_on(s, at, n, flags, address, length)
+    if r != 0 && !net_bad(r) {
+        count_traffic(s, true, r.to_i64())
+        note_peer(s, true, address, length)
+    }
+    if log_on(LOG_TRACE) {
+        let to = if address != 0 { address_text(address, length) } else { "connected peer" }
+        net_log(LOG_TRACE, "2314 sceNetSendto", "s = $s, len = $n, flags = ${hex_i32(flags)}, to = $to -> ${net_said(r)}")
+    }
+    r
+}
+priv fn net_send_on(s: i32, at: u64, n: u64, flags: i32, whom: u64, length: u32) -> u32 needs { NetSys } {
+    let f = "sceNetSendto"
+    if at == 0 && n != 0 { return net_fail(f, EFAULT, 2247) }
+    let m = to_host_flags(net_bits(flags))
+    if m.unsupported != 0 && log_on(LOG_WARNING) { net_log(LOG_WARNING, "2251 sceNetSendtoImpl", "ignoring flags ${net_hex(m.unsupported)}") }
+    let i = socket_info(s)
+    if i.errno != 0 { return net_fail(f, i.errno, 2255) }
+    let stream = i.kind == SOCK_STREAM
+    if !stream {
+        let set = socket_get(s, .SendBuffer)
+        let most = if i.kind == SOCK_RAW { RAW_MOST } else if set != 0 { set } else { default_send_buffer(i.kind) }
+        if n > most.to_u64() { return net_fail(f, EMSGSIZE, 2264) }
+    }
+    let address = whom
+    if address != 0 && i.connected {
+        if !stream { return net_fail(f, EISCONN, 2269) }
+        address = 0
+    }
+    let host = object_thread() + OT_ADDRESS
+    if i.p2p {
+        let to = PeerPort {}
+        if address != 0 {
+            to = to_peer_address(address, length, stream, host)
+            if to.errno != 0 { return net_fail(f, to.errno, 2279) }
+            if !stream && !net_peer_complete(address, false) { return net_fail(f, EADDRNOTAVAIL, 2282) }
+        }
+        if (m.crypto || m.signature) && stream && log_on(LOG_WARNING) {
+            net_log(LOG_WARNING, "2287 sceNetSendtoImpl", "per-message protection ignored on a stream (fixed per connection)")
+        }
+        let how: u32 = (if m.crypto { 1 } else { 0 }) | (if m.signature { 2 } else { 0 })
+        return net_return(f, socket_send(s, at, n, 0, m.dontwait, To { at: if address != 0 { host } else { 0 }, length: HOST_IN_BYTES.to_i32(), port: to.port, how: how }), 2289)
+    }
+    let to = To {}
+    if address != 0 {
+        let r = to_host_address(address, length, host)
+        if r < 0 { return net_fail(f, (-r).to_u32(), 2297) }
+        to = To { at: host, length: r }
+    }
+    net_return(f, socket_send(s, at, n, m.host, m.dontwait, to), 2300)
+}
+
+/// `address` and `room`, its length, may be 0.
+pub fn net_recv(s: i32, at: u64, n: u64, flags: i32, address: u64, room: u64) -> u32 needs { NetSys } {
+    let r = net_recv_on(s, at, n, flags, address, room)
+    if r != 0 && !net_bad(r) {
+        count_traffic(s, false, r.to_i64())
+        if address != 0 && room != 0 { note_peer(s, false, address, guest.r32(room)) }
+    }
+    if log_on(LOG_TRACE) {
+        let from = if !net_bad(r) && address != 0 && room != 0 { " from ${address_text(address, guest.r32(room))}" } else { "" }
+        net_log(LOG_TRACE, "2020 sceNetRecvfrom", "s = $s, len = $n, flags = ${hex_i32(flags)} -> ${net_said(r)}$from")
+    }
+    r
+}
+priv fn net_recv_on(s: i32, at: u64, n: u64, flags: i32, whose: u64, room: u64) -> u32 needs { NetSys } {
+    let f = "sceNetRecvfrom"
+    let m = to_host_flags(net_bits(flags))
+    if m.peeklen && at == 0 {
+        // The game only asks how much there is.
+        let most = std.num.min(n, PEEK_MOST)
+        let scratch = guest.Kernel.calloc(1, most + 1)
+        if scratch == 0 { return net_fail(f, ENOBUFS, 1967) }
+        let r = net_recv(s, scratch, most, (flags & ~G_PEEKLEN.to_i32()) | G_PEEK.to_i32(), whose, room)
+        guest.Kernel.free(scratch)
+        return r
+    }
+    if at == 0 && n != 0 { return net_fail(f, EFAULT, 1973) }
+    if m.unsupported != 0 && log_on(LOG_WARNING) { net_log(LOG_WARNING, "1979 sceNetRecvfromImpl", "ignoring flags ${net_hex(m.unsupported)}") }
+    let i = socket_info(s)
+    if i.errno != 0 { return net_fail(f, i.errno, 1983) }
+    let address = if room == 0 { 0u64 } else { whose }
+    let host: u64 = 0
+    if address != 0 {
+        host = object_thread() + OT_ADDRESS
+        // Windows leaves it alone when it does not know.
+        let _ = guest.Kernel.fill(host, 0, HOST_ADDRESS_BYTES)
+    }
+    let r = socket_recv(s, at, n, m.host, m.dontwait, host)
+    if r.n >= 0 && address != 0 { net_tell(i, r.length, r.port, address, room) }
+    net_return(f, r.n, if i.p2p { 1994 } else { 2004 })
+}
+/// The flags without their sign.
+priv fn net_bits(v: i32) -> u32 { (v.to_i64() & 0xffff_ffff).to_u32() }
+priv fn net_hex(v: u32) -> str { hex_i32((if v >= 0x8000_0000 { v.to_i64() - 0x1_0000_0000 } else { v.to_i64() }).to_i32()) }
+
+pub fn net_name(s: i32, address: u64, room: u64) -> u32 needs { NetSys } {
+    let f = "sceNetGetsockname"
+    if address == 0 || room == 0 { return net_fail(f, EFAULT, 1533) }
+    let i = socket_info(s)
+    if i.errno != 0 { return net_fail(f, i.errno, 1537) }
+    let host = object_thread() + OT_ADDRESS
+    if i.p2p {
+        let ports = socket_peer_ports(s)
+        if ports >= 0 {
+            // Which of this PC's addresses it is nobody can say.
+            let _ = guest.Kernel.fill(host, 0, HOST_ADDRESS_BYTES)
+            guest.w16(host, AF_INET.to_u16())
+            guest.w16(host + 2, swap16((ports >> 16 & 0xffff).to_u16()))
+            net_tell(i, HOST_IN_BYTES.to_i32(), (ports & 0xffff).to_u16(), address, room)
+        }
+        return net_return(f, std.num.min(ports, 0), 1548)
+    }
+    let n = socket_name(s, false, host)
+    if n >= 0 { net_tell(i, n.to_i32(), 0, address, room) }
+    net_return(f, std.num.min(n, 0), 1556)
+}
+
+pub fn net_shutdown(s: i32, how: i32) -> u32 needs { NetSys } {
+    let f = "sceNetShutdown"
+    if log_on(LOG_DEBUG) { net_log(LOG_DEBUG, "2650 $f", "s = $s, how = $how") }
+    if how < 0 || how > 2 { return net_fail(f, EINVAL, 2652) }
+    net_return(f, socket_shutdown(s, how), 2654)
+}
+pub fn net_abort(s: i32, flags: i32) -> u32 needs { NetSys } {
+    let f = "sceNetSocketAbort"
+    if log_on(LOG_DEBUG) { net_log(LOG_DEBUG, "2690 $f", "s = $s, flags = ${hex_i32(flags)}") }
+    net_return(f, socket_abort(s, net_bits(flags)), 2691)
+}
+pub fn net_close(s: i32) -> u32 needs { NetSys } {
+    let r = socket_close(s)
+    if r >= 0 { log_socket_closed(s) }
+    net_return("sceNetSocketClose", r, 2699)
+}
+
+/// Only signaling uses it, for the keys between players.
+pub fn net_ioctl(s: i32, command: u64, data: u64) -> u32 needs { NetSys } {
+    let f = "sceNetIoctl"
+    if log_on(LOG_DEBUG) { net_log(LOG_DEBUG, "1839 $f", "s = $s, cmd = ${net_hex64(command)}") }
+    let i = socket_info(s)
+    if i.errno != 0 { return net_fail(f, i.errno, 1842) }
+    if i.p2p {
+        let e = p2p_keys(swap16(p2p_port()), command, data).to_u32()
+        if e == 0 { return 0 }
+        if log_on(LOG_WARNING) { net_log(LOG_WARNING, "1871 $f", "P2P ioctl ${net_hex64(command)} failed: $e") }
+        return net_fail(f, e, 1872)
+    }
+    let which = command & 0xffff_ffff
+    if which != FIONBIO.to_u64() && which != FIONREAD.to_u64() {
+        if log_on(LOG_WARNING) { net_log(LOG_WARNING, "1865 $f", "unsupported ioctl ${net_hex64(command)} on a non-P2P socket") }
+        return net_fail(f, EINVAL, 1866)
+    }
+    if data == 0 { return net_fail(f, EFAULT, if which == FIONBIO.to_u64() { 1850 } else { 1855 }) }
+    if which == FIONBIO.to_u64() { return net_return(f, socket_set(s, .NonBlocking, if guest.r32(data) != 0 { 1 } else { 0 }), 1852) }
+    let r = socket_readable(s)
+    if r < 0 { return net_return(f, r, 1859) }
+    guest.w32(data, (r & 0xffff_ffff).to_u32())
+    0
+}
+priv fn net_hex64(v: u64) -> str { "0x${std.text.fmt_hex_u64(v, 1)}" }
+
+/// 1, or 0 when the text is no address.
+pub fn net_pton(family: i32, text: u64, to: u64) -> u32 needs { NetSys } {
+    let f = "sceNetInetPton"
+    if text == 0 || to == 0 { return net_fail(f, EFAULT, 1792) }
+    let host = to_host_family(family)
+    if host != AF_INET && host != HOST_INET6 { return net_fail(f, EAFNOSUPPORT, 1796) }
+    if NetOwn.address_of(host, text, to) == 1 { 1 } else { 0 }
+}
+/// `to`, or 0 with an errno that the log does not hear of.
+pub fn net_ntop(family: i32, address: u64, to: u64, room: u32) -> u64 needs { NetSys } {
+    let host = to_host_family(family)
+    let e: u32 = if address == 0 || to == 0 { EFAULT } else if host != AF_INET && host != HOST_INET6 { EAFNOSUPPORT } else if NetOwn.text_of(host, address, to, room.to_u64()) == 0 { ENOSPC } else { 0 }
+    if e == 0 { return to }
+    net_set_errno(e)
+    0
+}
+
+// As the game calls them.
+
+@target(os: "windows")
+@c_fn("bb_net_call_init")
+pub fn net_init_c() -> u32 {
+    provide { std.Unsafe } { provide { NetOs } {
+        net_log(LOG_INFO, "1825 sceNetInit", "called")
+        sock_start()
+    } }
+    0
+}
+@target(os: "windows")
+@c_fn("bb_net_call_term")
+pub fn net_term_c() -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } { net_log(LOG_INFO, "2733 sceNetTerm", "called") } }
+    0
+}
+@target(os: "windows")
+@c_fn("bb_net_call_errno")
+pub fn net_errno_c() -> u64 { provide { std.Unsafe } { provide { NetOs } { object_thread() + OT_ERRNO } } }
+@target(os: "windows")
+@c_fn("bb_net_call_pool_new")
+pub fn net_pool_new_c(name: u64, size: i32, flags: i32) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_pool_new(name, size, flags) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_pool_end")
+pub fn net_pool_end_c(id: i32) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_pool_end(id) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_epoll_new")
+pub fn net_epoll_new_c(name: u64, flags: i32) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_epoll_new(name, flags) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_epoll_end")
+pub fn net_epoll_end_c(eid: i32) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_epoll_end(eid) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_epoll_control")
+pub fn net_epoll_control_c(eid: i32, op: i32, id: i32, event: u64) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_epoll_control(eid, op, id, event) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_epoll_wait")
+pub fn net_epoll_wait_c(eid: i32, events: u64, most: i32, us: i32) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_epoll_wait(eid, events, most, us) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_epoll_abort")
+pub fn net_epoll_abort_c(eid: i32, flags: i32) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_epoll_abort(eid, flags) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_resolver_new")
+pub fn net_resolver_new_c(name: u64, pool: i32, flags: i32) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_resolver_new(name, pool, flags) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_resolver_end")
+pub fn net_resolver_end_c(id: i32) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_resolver_end(id) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_resolver_ntoa")
+pub fn net_resolver_ntoa_c(id: i32, name: u64, to: u64, timeout: i32, retry: i32, flags: i32) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_resolver_ntoa(id, name, to, timeout, retry, flags) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_resolver_aton")
+pub fn net_resolver_aton_c(id: i32, address: u64, to: u64, room: i32, timeout: i32, retry: i32, flags: i32) -> u32 {
+    provide { std.Unsafe } { provide { NetOs } { net_resolver_aton(id, address, to, room, timeout, retry, flags) } }
+}
+@target(os: "windows")
+@c_fn("bb_net_call_socket")
+pub fn net_socket_c(name: u64, family: i32, kind: i32, protocol: i32) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_socket(name, family, kind, protocol) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_connect")
+pub fn net_connect_c(s: i32, at: u64, n: u32) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_connect(s, at, n) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_bind")
+pub fn net_bind_c(s: i32, at: u64, n: u32) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_bind(s, at, n) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_listen")
+pub fn net_listen_c(s: i32, waiting: i32) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_listen(s, waiting) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_accept")
+pub fn net_accept_c(s: i32, address: u64, room: u64) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_accept(s, address, room) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_send")
+pub fn net_send_c(s: i32, at: u64, n: u64, flags: i32) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_send(s, at, n, flags, 0, 0) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_send_to")
+pub fn net_send_to_c(s: i32, at: u64, n: u64, flags: i32, address: u64, length: u32) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_send(s, at, n, flags, address, length) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_recv")
+pub fn net_recv_c(s: i32, at: u64, n: u64, flags: i32) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_recv(s, at, n, flags, 0, 0) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_recv_from")
+pub fn net_recv_from_c(s: i32, at: u64, n: u64, flags: i32, address: u64, room: u64) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_recv(s, at, n, flags, address, room) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_set_option")
+pub fn net_set_option_c(s: i32, level: i32, name: i32, at: u64, n: u32) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_set_option(s, level, name, at, n) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_option")
+pub fn net_option_c(s: i32, level: i32, name: i32, at: u64, room: u64) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_option(s, level, name, at, room) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_name")
+pub fn net_name_c(s: i32, address: u64, room: u64) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_name(s, address, room) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_shutdown")
+pub fn net_shutdown_c(s: i32, how: i32) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_shutdown(s, how) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_close")
+pub fn net_close_c(s: i32) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_close(s) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_abort")
+pub fn net_abort_c(s: i32, flags: i32) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_abort(s, flags) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_swap16")
+pub fn net_swap16_c(v: u32) -> u32 { swap16((v & 0xffff).to_u16()).to_u32() }
+@target(os: "windows")
+@c_fn("bb_net_call_swap32")
+pub fn net_swap32_c(v: u32) -> u32 { swap32(v) }
+@target(os: "windows")
+@c_fn("bb_net_call_pton")
+pub fn net_pton_c(family: i32, text: u64, to: u64) -> u32 { provide { std.Unsafe } { provide { NetOs } { net_pton(family, text, to) } } }
+@target(os: "windows")
+@c_fn("bb_net_call_ntop")
+pub fn net_ntop_c(family: i32, address: u64, to: u64, room: u32) -> u64 { provide { std.Unsafe } { provide { NetOs } { net_ntop(family, address, to, room) } } }

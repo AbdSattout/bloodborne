@@ -1,0 +1,262 @@
+/// Windows' sockets as the console's: every one non-blocking, errors as errnos, and waits that another thread can end.
+/// From core/net/host_net.cpp. A result is what BSD gives, or minus the errno. Addresses and bytes are in memory.
+namespace net
+
+@target(os: "windows")
+pub shareable extern service HostSock {
+    fn new(family: i32, kind: i32, protocol: i32, info: u64, group: u32, flags: u32) -> u64 = "WSASocketW";
+    fn control(s: u64, code: u32, @ptr input: [u32], n: u32, out: u64, room: u32, mut done: u32, overlapped: u64, completion: u64) -> i32 = "WSAIoctl";
+    fn bind(s: u64, at: u64, n: i32) -> i32 = "bind";
+    fn connect(s: u64, at: u64, n: i32) -> i32 = "connect";
+    fn name(s: u64, at: u64, mut n: i32) -> i32 = "getsockname";
+    fn peer(s: u64, at: u64, mut n: i32) -> i32 = "getpeername";
+    fn accept(s: u64, at: u64, mut n: i32) -> u64 = "accept";
+    fn option(s: u64, level: i32, name: i32, at: u64, mut n: i32) -> i32 = "getsockopt";
+    fn set_option(s: u64, level: i32, name: i32, at: u64, n: i32) -> i32 = "setsockopt";
+    fn send(s: u64, at: u64, n: i32, flags: u32) -> i32 = "send";
+    fn send_to(s: u64, at: u64, n: i32, flags: u32, address: u64, room: i32) -> i32 = "sendto";
+    fn recv(s: u64, at: u64, n: i32, flags: u32) -> i32 = "recv";
+    fn recv_from(s: u64, at: u64, n: i32, flags: u32, address: u64, mut room: i32) -> i32 = "recvfrom";
+    fn poll(list: u64, n: u32, ms: i32) -> i32 = "WSAPoll";
+}
+
+pub bundle HostSys = { HostSock, SockSys }
+
+const WSA_OVERLAPPED: u32 = 0x1
+const WSA_NO_INHERIT: u32 = 0x80
+const FIONREAD: u32 = 0x4004_667f
+const SIO_UDP_CONNRESET: u32 = 0x9800_000c
+const SO_REUSEADDR: i32 = 0x4
+const SO_EXCLUSIVEADDRUSE: i32 = -5
+pub const SO_LINGER: i32 = 0x80
+pub const HOST_POLL_READ: u32 = 0x100
+pub const HOST_POLL_ANY_READ: u32 = 0x300
+pub const HOST_POLL_WRITE: u32 = 0x10
+pub const HOST_POLL_ERROR: u32 = 0x1
+pub const HOST_POLL_HANGUP: u32 = 0x2
+const HOST_INT_MOST: u64 = 0x7fff_ffff
+
+/// An errno as a result; 0 is no error.
+@inline pub fn host_no(e: u32) -> i64 { -(e.to_i64()) }
+
+/// Windows' number for an error as an errno; 204 for one BSD does not have.
+pub fn native_errno(code: i32) -> u32 {
+    match code {
+        0 => 0,
+        8 => 12,
+        // From WSAEWOULDBLOCK to WSAEHOSTUNREACH both have BSD's order.
+        10004 => EINTR,
+        10009 => EBADF,
+        10013 => EACCES,
+        10014 => EFAULT,
+        10022 => EINVAL,
+        10024 => EMFILE,
+        10035 => EWOULDBLOCK,
+        10036 => EINPROGRESS,
+        10037 => 37,
+        10038 => ENOTSOCK,
+        10039 => EDESTADDRREQ,
+        10040 => EMSGSIZE,
+        10041 => EPROTOTYPE,
+        10042 => ENOPROTOOPT,
+        10043 => EPROTONOSUPPORT,
+        10044 => 44,
+        10045 => EOPNOTSUPP,
+        10046 => 46,
+        10047 => EAFNOSUPPORT,
+        10048 => EADDRINUSE,
+        10049 => EADDRNOTAVAIL,
+        10050 => ENETDOWN,
+        10051 => 51,
+        10052 => 52,
+        10053 => 53,
+        10054 => 54,
+        10055 => ENOBUFS,
+        10056 => EISCONN,
+        10057 => ENOTCONN,
+        // BSD says EPIPE after a shutdown.
+        10058 => 32,
+        10059 => ETOOMANYREFS,
+        10060 => 60,
+        10061 => 61,
+        10062 => 62,
+        10063 => ENAMETOOLONG,
+        10064 => 64,
+        10065 => 65,
+        10066 => ENOTEMPTY,
+        10103 => 85,
+        _ => EINTERNAL,
+    }
+}
+@inline pub fn host_errno() -> u32 needs { Sock } { native_errno(Sock.last_error()) }
+
+/// Microseconds of a clock that only runs forward.
+pub fn host_clock() -> i64 needs { guest.Kernel } {
+    let c: u64 = 0
+    let f: u64 = 1
+    let _ = guest.Kernel.counter(mut c)
+    let _ = guest.Kernel.frequency(mut f)
+    ((c / f) * 1_000_000 + (c % f) * 1_000_000 / f).to_i64()
+}
+
+pub const HOST_NEVER: i64 = -1
+/// When a socket's timeout is over; 0 or less is none.
+pub fn host_deadline(us: i64) -> i64 needs { guest.Kernel } {
+    if us <= 0 { return HOST_NEVER }
+    let now = host_clock()
+    if us > 0x7fff_ffff_ffff_ffff - now { HOST_NEVER } else { now + us }
+}
+pub fn host_over(deadline: i64) -> bool needs { guest.Kernel } { deadline != HOST_NEVER && host_clock() >= deadline }
+/// For WSAPoll: -1 forever. Rounded up, so that nobody wakes early.
+pub fn host_left_ms(deadline: i64) -> i32 needs { guest.Kernel } {
+    if deadline == HOST_NEVER { return -1 }
+    let left = deadline - host_clock()
+    if left <= 0 { 0 } else { std.num.min(((left - 1) / 1000 + 1).to_u64(), HOST_INT_MOST).to_i32() }
+}
+
+/// What every socket gets.
+priv fn host_configure(s: u64, kind: i32) -> bool needs { HostSys } {
+    let on: u32 = 1
+    if Sock.control(s, FIONBIO, mut on) != 0 { return false }
+    if kind == SOCK_DGRAM {
+        // Or a player who is not there makes the next receive fail. BSD does not do that.
+        let done: u32 = 0
+        let _ = HostSock.control(s, SIO_UDP_CONNRESET, [0u32], 4, 0, 0, mut done, 0, 0)
+    }
+    true
+}
+
+/// A handle, or minus the errno.
+pub fn host_socket(family: i32, kind: i32, protocol: i32) -> i64 needs { HostSys } {
+    let s = HostSock.new(family, kind, protocol, 0, 0, WSA_OVERLAPPED | WSA_NO_INHERIT)
+    if s == NO_SOCKET { return host_no(host_errno()) }
+    if !host_configure(s, kind) {
+        let e = host_errno()
+        host_close(s)
+        return host_no(e)
+    }
+    s.to_i64()
+}
+pub fn host_close(s: u64) needs { HostSys } { if s != NO_SOCKET { let _ = Sock.close(s) } }
+
+/// Before `bind`. Windows' SO_REUSEADDR is BSD's SO_REUSEPORT, which is also what games want; without either,
+/// SO_EXCLUSIVEADDRUSE comes closest to BSD.
+pub fn host_prepare_bind(s: u64, reuse: bool) -> u32 needs { HostSys } {
+    if Sock.set_option(s, SOL_SOCKET, if reuse { SO_REUSEADDR } else { SO_EXCLUSIVEADDRUSE }, [1u32], 4) == 0 { 0 } else { host_errno() }
+}
+pub fn host_bind(s: u64, at: u64, n: i32) -> u32 needs { HostSys } { if HostSock.bind(s, at, n) == 0 { 0 } else { host_errno() } }
+/// EINPROGRESS, never EWOULDBLOCK, while it connects.
+pub fn host_connect(s: u64, at: u64, n: i32) -> u32 needs { HostSys } {
+    if HostSock.connect(s, at, n) == 0 { return 0 }
+    let e = host_errno()
+    if e == EWOULDBLOCK { EINPROGRESS } else { e }
+}
+
+/// Before a stream is closed: whether that waits for what is not sent yet (SO_LINGER) depends on the game's mode.
+pub fn host_prepare_close(s: u64, blocking: bool) needs { HostSys } {
+    // `linger` is two numbers of 16 bits: on, seconds.
+    let l: u32 = 0
+    let n: i32 = 4
+    if Sock.option(s, SOL_SOCKET, SO_LINGER, mut l, mut n) != 0 || l & 0xffff == 0 || l >> 16 == 0 { return }
+    if blocking {
+        let off: u32 = 0
+        let _ = Sock.control(s, FIONBIO, mut off)
+        return
+    }
+    let _ = Sock.set_option(s, SOL_SOCKET, SO_LINGER, [l & 0xffff_0000], 4)
+}
+
+/// Reads and clears SO_ERROR.
+pub fn host_pending_error(s: u64) -> u32 needs { HostSys } {
+    let v: u32 = 0
+    let n: i32 = 4
+    if Sock.option(s, SOL_SOCKET, SO_ERROR, mut v, mut n) != 0 { return host_errno() }
+    native_errno(v.to_i32())
+}
+pub fn host_readable(s: u64) -> i64 needs { HostSys } {
+    let n: u32 = 0
+    if Sock.control(s, FIONREAD, mut n) != 0 { host_no(host_errno()) } else { n.to_i64() }
+}
+
+/// `n` is the room at `at`, then the address's length. A handle, or minus the errno.
+pub fn host_accept(s: u64, at: u64, mut n: i32) -> i64 needs { HostSys } {
+    loop {
+        let c = HostSock.accept(s, at, mut n)
+        if c == NO_SOCKET {
+            let e = host_errno()
+            if e == EINTR { continue }
+            return host_no(e)
+        }
+        if !host_configure(c, SOCK_STREAM) {
+            let e = host_errno()
+            host_close(c)
+            return host_no(e)
+        }
+        return c.to_i64()
+    }
+    0
+}
+
+/// To `address`, or with 0 to whom the socket is connected.
+pub fn host_send(s: u64, at: u64, n: u64, flags: u32, address: u64, length: i32) -> i64 needs { HostSys } {
+    let most = std.num.min(n, HOST_INT_MOST).to_i32()
+    let r = if address != 0 { HostSock.send_to(s, at, most, flags, address, length) } else { HostSock.send(s, at, most, flags) }
+    if r < 0 { host_no(host_errno()) } else { r.to_i64() }
+}
+/// With `address` 0 nobody asks who sent it. A datagram that is too long is cut, as in BSD.
+pub fn host_recv(s: u64, at: u64, n: u64, flags: u32, address: u64, mut length: i32) -> i64 needs { HostSys } {
+    let most = std.num.min(n, HOST_INT_MOST).to_i32()
+    let r = if address != 0 { HostSock.recv_from(s, at, most, flags, address, mut length) } else { HostSock.recv(s, at, most, flags) }
+    if r >= 0 { return r.to_i64() }
+    let e = host_errno()
+    if e == EMSGSIZE { most.to_i64() } else { host_no(e) }
+}
+
+/// Something to wait on that another thread can ring: WSAPoll takes only sockets, so it is two UDP sockets on
+/// 127.0.0.1 that hear only each other.
+@derive(Copy)
+pub struct Bell { pub hears: u64 = NO_SOCKET, pub rings: u64 = NO_SOCKET }
+
+/// Without sockets when Windows has none left.
+pub fn Bell.new() -> Bell needs { HostSys } {
+    let b = Bell { hears: Sock.socket(AF_INET, SOCK_DGRAM, 17), rings: Sock.socket(AF_INET, SOCK_DGRAM, 17) }
+    if b.hears == NO_SOCKET || b.rings == NO_SOCKET { b.end(); return Bell {} }
+    let a = address([127, 0, 0, 1], 0)
+    let other = address([127, 0, 0, 1], 0)
+    let n: i32 = 16
+    let m: i32 = 16
+    let ok = Sock.bind(b.hears, a[0..16], 16) == 0 && Sock.name(b.hears, mut a[0..16], mut n) == 0
+        && Sock.connect(b.rings, a[0..16], 16) == 0 && Sock.name(b.rings, mut other[0..16], mut m) == 0
+        && Sock.connect(b.hears, other[0..16], 16) == 0 && host_configure(b.hears, SOCK_DGRAM) && host_configure(b.rings, SOCK_DGRAM)
+    if !ok { b.end(); return Bell {} }
+    b
+}
+pub fn Bell.end(b: Bell) needs { HostSys } { host_close(b.hears); host_close(b.rings) }
+/// From any thread. It rings until `quiet`.
+pub fn bell_ring(rings: u64) needs { HostSys } { let _ = Sock.send(rings, [1u8], 1, 0) }
+pub fn bell_quiet(hears: u64) needs { HostSys } {
+    let b: [u8; 64] = [0u8; 64]
+    while Sock.recv(hears, mut b[0..64], 64, 0) > 0 {}
+}
+
+@derive(Copy, Eq)
+pub enum Waited {
+    /// Also for an error or the other side's end: trying again tells.
+    Ready
+    TimedOut
+    Rung
+    /// `host_errno` says why.
+    Failed
+}
+
+/// Until the socket is ready for `events` (POLL_...), the bell rings or the time is over.
+pub fn host_wait(s: u64, events: u32, bell: u64, deadline: i64) -> Waited needs { HostSys } {
+    loop {
+        let list: [u64; 4] = [s, events.to_u64(), bell, HOST_POLL_ANY_READ.to_u64()]
+        if Sock.poll(mut list[0..4], 2, host_left_ms(deadline)) < 0 { return .Failed }
+        if list[3] >> 16 & 0xffff != 0 { return .Rung }
+        if list[1] >> 16 & 0xffff != 0 { return .Ready }
+        if host_over(deadline) { return .TimedOut }
+    }
+    .Failed
+}

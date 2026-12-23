@@ -5,7 +5,7 @@
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/libs.h"
-#include "core/libraries/net/net.h"
+#include "core/libraries/net/net_kernel.h"
 #include "core/libraries/net/net_upnp.h"
 #include "core/libraries/np/np_handler/np_handler.h"
 #include "shadnet/client.h"
@@ -35,15 +35,6 @@ extern "C" void host_handler_router(u32 rooms, u32 start) {
     auto &upnp = Libraries::Net::UPnPClient::Instance();
     upnp.SetP2PFeaturesEnabled(rooms != 0);
     if (start) upnp.Start();
-}
-extern "C" u64 host_handler_echo() {
-    using namespace Libraries::Net;
-    const auto s = sceNetSocket("SceNpSignalingIoctl", ORBIS_NET_AF_INET, ORBIS_NET_SOCK_DGRAM_P2P, 0);
-    if (s < 0) return u32(s) | 1ull << 32;
-    u8 data[36]{};
-    const u32 result = sceNetIoctl(s, 0xc02450ca, data);
-    sceNetSocketClose(s);
-    return result;
 }
 // Its header, which is the original's, keeps these private. An explicit instantiation may name them all the same.
 struct Inside {
@@ -143,8 +134,11 @@ NONE(NpTus)
 NONE(NpWebApi2)
 } // namespace Libraries::Np
 namespace Libraries {
+NONE(Net)
+NONE(NetCtl)
 NONE(Http2)
 NONE(Ssl2)
+void Net::InstallSystemHooks() {}
 } // namespace Libraries
 
 namespace Libraries::Np::NpManager {

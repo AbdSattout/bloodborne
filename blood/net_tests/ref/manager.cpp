@@ -73,8 +73,6 @@ REF void ref_np_start() {
     NpManager::InitializeRuntime();
 }
 REF void ref_np_sign_out() { NpHandler::GetInstance().Shutdown(); }
-REF u32 ref_np_account(s32 user, u64 *to) { return NpManager::sceNpGetAccountIdA(user, to); }
-REF u32 ref_np_name_valid(const OrbisNpOnlineId *id) { return NpCommon::sceNpIntIsValidOnlineId(id); }
 
 /// The game's callback for sign-in: notes in `to` how often it was called, and each time user, state and NP id.
 struct Heard {
