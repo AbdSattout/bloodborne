@@ -92,8 +92,8 @@ equal. Only Blood refuses: opcodes the game has not (float and some 64-bit buffe
 of pixel shaders, a patch of impossible size. Only the C++ fails where its walker follows wild pointers. Code without an end hangs it.
 Small tests of the same without the game's data: `blood test shader/refusal_tests.blood`.
 
-The slowest are `CS_VFX_SparkParticle` (5,811 words of code, 78,000 of SPIR-V) with 66 to 98 ms and `CS_VFX_StandardParticle` with 73 to
-76, where the C++ takes 141 to 188 and 123 to 131 (several processes at once, so all times are too long). The average is 0.6 ms, C++ 1.4.
+The slowest are `CS_VFX_SparkParticle` (5,811 words of code, 78,000 of SPIR-V) with 52 to 103 ms and `CS_VFX_StandardParticle` with 47 to
+76, where the C++ takes 75 to 188 and 58 to 131 (several processes at once and a busy PC, so all times are too long). The average is 0.6 ms, C++ 1.4.
 
 ## Design
 
@@ -209,7 +209,9 @@ that `flatten.blood` writes are x86 code, called with C++'s convention for them.
 
 The C++ recompiler is not in `bbhost.dll` any more, nor are the modes that ran it (`BB_SHADER_BLOOD=0` and `2`) and
 `BB_SHADER_CAPTURE`. Commit `d1919ad` has them all: new golden files are made with that. What Blood has no translation for is
-named once in the log ("Shaders: ... is left out"), and its draws are skipped; so are those whose fetch shader cannot be read. The tests still have the C++:
+named once in the log ("Shaders: ... is left out"), and its draws are skipped; so are those whose fetch shader cannot be
+read. If that, or a table, is not there when a shader is new, the shader stays left out until the game is started again (the C++
+ends the game there). The tests still have the C++:
 `bb-shader-ref.exe`, and `bbgpuref.dll`, where `pipeline_cache` compares both sides' SPIR-V, Info and flat tables.
 
 In the game, from an empty cache (title, loading, the clinic; 340 to 396 shaders, the PC busy with other work): Blood 329

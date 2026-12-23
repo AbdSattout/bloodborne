@@ -885,6 +885,59 @@ static void Later(const fs::path &root) {
 }
 
 /// What a draw pays for a pipeline that is known.
+/// Fetch shaders that cannot be read, with Blood alone: C++ ends the game there. Such a draw has no pipeline, and one again as
+/// soon as its fetch shader is there. A shader that is new then stays left out.
+static void Unreadable(const fs::path &root) {
+    shared->quiet = true;
+    constexpr u64 nowhere = 0x9'5000'0000, apart = 0x10000, most = 256; // the last: bytes of a fetch shader that count here
+    const auto draws = Draws(false);
+    u32 bad = 0, known = 0;
+    for (u32 session = 0; session < 2; ++session) {
+        Setting("BB_CACHE_DIR=" + (root / ("unreadable" + std::to_string(session))).string());
+        void *cache = blood_cache.make(PipelinesDevice(), shared->scheduler, cp, 16);
+        auto &user = cp->regs.vs_program.user_data;
+        const auto draw = [&](const Draw &d, bool works, auto &&change) {
+            DrawIndirectParams params{};
+            Apply(d, params);
+            change();
+            const auto *p = blood_cache.graphics(cache, params, nullptr);
+            ++shared->checks;
+            bad += (p != nullptr) != works;
+            return p;
+        };
+        for (u32 n = 0; const auto &d : draws) {
+            if (d.Compute() || d.stages.size() != 2 || n == 40) continue;
+            u32 at = 0;
+            const auto address = [&] { return reinterpret_cast<u8 *>(user[at] | u64(user[at + 1]) << 32); };
+            const auto point = [&](u64 to) { user[at] = u32(to), user[at + 1] = u32(to >> 32); };
+            const auto spoil = [&] { std::memset(address(), 0xff, 16); };
+            const auto *p = draw(d, true, [] {});
+            const auto *vs = p ? p->stages[u32(SwStage::Vertex)] : nullptr;
+            if (!vs || !vs->has_fetch_shader) continue;
+            at = vs->fetch_shader_sgpr_base;
+            const u64 later = nowhere + (session * 40 + n++) * apart;
+            for (u32 turn = 0; turn < 2; ++turn) {
+                draw(d, false, spoil);
+                draw(d, false, [&] { point(0); });
+                draw(d, false, [&] { point(later); });
+            }
+            draw(d, true, [&] {
+                Commit(later, most);
+                std::memcpy(reinterpret_cast<void *>(later), address(), most);
+                point(later);
+            });
+            draw(d, true, [] {});
+            ++known;
+        }
+        blood_cache.drop(cache);
+        BloodCacheFilesClose();
+    }
+    ++shared->checks;
+    shared->bad += bad + !known;
+    std::printf("  fetch shaders that cannot be read: %u, %u draws wrong\n", known, bad);
+    shared->quiet = false;
+}
+
 static void Times(const fs::path &root) {
     Both both;
     for (u32 side = 0; side < 2; ++side) both.Open(side, root / (side ? "blood" : "original"));
@@ -947,6 +1000,7 @@ REF u64 ref_pcache_run(u32 what, const char *shaders, u64 *out) {
     case 5: Damaged(root); break;
     case 6: Later(root); break;
     case 7: Times(root); break;
+    case 8: Unreadable(root); break;
     }
     std::fflush(stdout);
     fs::remove_all(root);
