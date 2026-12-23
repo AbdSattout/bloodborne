@@ -101,8 +101,10 @@ inline const u64 *All() {
     Sdks(doors);
     doors[7] = u64(&DeferPriority);
     doors[33] = u64(&Mark);
+    // Blood's own but with BB_TEST_FSR4=c++.
+    static const bool original = [] { const char *v = std::getenv("BB_TEST_FSR4"); return v && !std::strcmp(v, "c++"); }();
     u64 *fsr4 = doors + 34;
-    for (u64 door : {u64(&Fsr4New), u64(&Fsr4Free), u64(&Fsr4Record), u64(&Fsr4Release), u64(&Fsr4Problem), u64(&Fsr4Fatal)}) *fsr4++ = door;
+    for (u64 door : {u64(&Fsr4New), u64(&Fsr4Free), u64(&Fsr4Record), u64(&Fsr4Release), u64(&Fsr4Problem), u64(&Fsr4Fatal)}) *fsr4++ = original ? door : 0;
     u64 *at = doors + 1;
     for (u64 door : {u64(&Commands), u64(&EndRendering), u64(&Finish), u64(&WaitSubmitted), u64(&Record), u64(&Defer)}) *at++ = door;
     at = doors + 8;
