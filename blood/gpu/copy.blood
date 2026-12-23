@@ -1,0 +1,495 @@
+/// The threads that copy the game's memory for the GPU. Streaming a new area copies 50 to 400 MB in a frame, and
+/// besides there are thousands of small copies a frame, which go to the threads by the batch. What must see
+/// copies done (a fence the game waits for) waits for them, or is run after them, in order. From
+/// gpu/shim/bbport_copy.cpp.
+///
+/// What is handed over lies in nodes and batches that are used again: nothing is allocated once there are enough.
+namespace gpu
+
+const COPY: u64 = V_PAGES + 0x1000
+/// 0 before the first use, 1 while it starts, 2 from then on.
+const COPY_STATE: u64 = COPY + 0
+const COPY_THREADS: u64 = COPY + 8
+/// Where C++ keeps which optimizations are switched off.
+const COPY_TOGGLES: u64 = COPY + 16
+/// Where a thread has its batch, and whether it is running a copy, from `gs`.
+const COPY_BATCH: u64 = COPY + 24
+const COPY_INSIDE: u64 = COPY + 32
+/// The slot that says when a thread with a batch ends.
+const COPY_END: u64 = COPY + 40
+/// For all that follows.
+const COPY_LOCK: u64 = COPY + 64
+/// Threads without work wait here.
+const COPY_WAKE: u64 = COPY + 72
+const COPY_NODES: u64 = COPY + 80
+const COPY_BATCHES: u64 = COPY + 88
+/// Tasks nobody has begun, oldest first.
+const COPY_TASK_FIRST: u64 = COPY + 96
+const COPY_TASK_LAST: u64 = COPY + 104
+/// Tasks not done.
+const COPY_TASKS_PENDING: u64 = COPY + 112
+/// Epochs: the tasks between two callbacks, then the callback that waits for them and all before. The last is
+/// open: new tasks belong to it, and it has no callback yet.
+const COPY_EPOCH_FIRST: u64 = COPY + 120
+const COPY_EPOCH_LAST: u64 = COPY + 128
+/// 1 while a thread runs callbacks: one at a time, so they keep their order.
+const COPY_DRAINING: u64 = COPY + 136
+/// The loop to be shared, and the number of loops so far.
+const COPY_JOB: u64 = COPY + 144
+const COPY_JOBS: u64 = COPY + 152
+
+// A task, an epoch or a loop.
+const COPY_N_NEXT: u64 = 0
+const COPY_N_RUN: u64 = 8
+/// A task's epoch; an epoch's tasks not done.
+const COPY_N_EPOCH: u64 = 16
+/// What `COPY_N_RUN` is called with the address of: room for a std::function.
+const COPY_N_PAYLOAD: u64 = 32
+pub const COPY_PAYLOAD_BYTES: u64 = 48
+const COPY_J_CONTEXT: u64 = 16
+const COPY_J_COUNT: u64 = 24
+/// Threads that may still look at it. Under the lock.
+const COPY_J_USERS: u64 = 32
+const COPY_J_STARTED: u64 = 64
+const COPY_J_DONE: u64 = 72
+const COPY_NODE_BYTES: u64 = 128
+const COPY_NODES_AT_ONCE: u64 = 64
+
+// Small copies of one thread (`struct Item`: function, context, source, destination, size, one more).
+const COPY_B_NEXT: u64 = 0
+const COPY_B_COUNT: u64 = 8
+const COPY_B_BYTES: u64 = 16
+/// Its own address, for the thread that runs it.
+const COPY_B_SELF: u64 = 24
+const COPY_B_ITEMS: u64 = 32
+const COPY_ITEM_BYTES: u64 = 48
+const COPY_ITEM_SIZE: u64 = 32
+const COPY_BATCH_ITEMS: u64 = 256
+const COPY_BATCH_BYTES: u64 = 0x8_0000
+
+/// BbToggle::ParallelCopies
+const PARALLEL_COPIES: u64 = 0x2_0000
+
+@target(os: "windows")
+pub shareable extern service CopyOs {
+    @indirect fn run(fp: u64, with: u64);
+    @indirect fn run_one(fp: u64, context: u64, i: u64);
+    @indirect fn move_to(fp: u64, to: u64, from: u64);
+    fn thread(sec: u64, stack: u64, start: std.ffi.CFn<u64>, arg: u64, flags: u32, id: u64) -> u64 = "CreateThread";
+    fn describe(thread: u64, @ptr name: [u16]) -> i32 = "SetThreadDescription";
+    fn affinity(process: u64, mut of_process: u64, mut of_system: u64) -> i32 = "GetProcessAffinityMask";
+    fn toggles() -> u64 = "host_memory_toggles";
+    @c_symbol("bb_gpu_copy_thread") fn start() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_copy_thread_end") fn end() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_copy_batch") fn batch() -> std.ffi.CFn<u64>;
+}
+pub bundle CopySys = { guest.Sys, CopyOs }
+
+/// Once, before the graphics drivers take the slots of the thread information block.
+priv fn copy_prepare() needs { CopySys } {
+    for at in [COPY_BATCH, COPY_INSIDE] {
+        let slot = guest.Kernel.tls_new()
+        if slot >= 64 { guest.halt("no TEB TLS slot below 64 (got $slot)") }
+        guest.w64(at, 0x1480 + slot.to_u64() * 8)
+    }
+    guest.w64(COPY_END, guest.Kernel.fls_new(CopyOs.end().raw()).to_u64())
+}
+
+/// Starts the threads the first time. Fences wait for copies, so the threads have normal priority; a quarter of
+/// the processors the program may use, up to 4.
+@inline priv fn copy_open() needs { CopySys } { if guest.r32(COPY_STATE) != 2 { copy_start() } }
+
+@cold priv fn copy_start() needs { CopySys } {
+    if guest.cas32(COPY_STATE, 0, 1) != 0 {
+        while guest.load32(COPY_STATE) != 2 { let _ = guest.Kernel.yield() }
+        return
+    }
+    let mine: u64 = 0
+    let system: u64 = 0
+    let _ = CopyOs.affinity(COPY_THIS_PROCESS, mut mine, mut system)
+    let threads = std.num.clamp(mine.popcount() / 4, 1, 4)
+    if guest.env("BB_COPY_THREADS") is .Some(v) { threads = std.num.clamp(copy_atoi(v), 0, 16).to_u64() }
+    guest.w64(COPY_TOGGLES, CopyOs.toggles())
+    guest.Kernel.lock(COPY_LOCK)
+    let epoch = copy_node_take()
+    guest.w64(COPY_EPOCH_FIRST, epoch)
+    guest.w64(COPY_EPOCH_LAST, epoch)
+    guest.Kernel.unlock(COPY_LOCK)
+    let started: u64 = 0
+    for i in 0..threads {
+        let h = CopyOs.thread(0, 0, CopyOs.start(), i, 0, 0)
+        if h == 0 { continue }
+        let _ = guest.Kernel.close(h)
+        started += 1
+    }
+    guest.w64(COPY_THREADS, started)
+    guest.store32(COPY_STATE, 2)
+}
+const COPY_THIS_PROCESS: u64 = 0xffff_ffff_ffff_ffff
+
+/// As C's: leading digits, 0 when there are none.
+@overflow(wrap) priv fn copy_atoi(text: str) -> i64 {
+    let v: i64 = 0
+    let minus = text.starts_with("-")
+    for i in (if minus || text.starts_with("+") { 1u64 } else { 0 })..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' || v > 0x7fff_ffff { break }
+        v = v * 10 + (c - '0').to_i64()
+    }
+    if minus { -v } else { v }
+}
+
+/// Whether copies go to other threads.
+@inline pub fn copy_enabled() -> bool needs { CopySys } {
+    copy_open()
+    guest.r64(COPY_THREADS) != 0 && guest.r64(guest.r64(COPY_TOGGLES)) & PARALLEL_COPIES == 0
+}
+
+// ---- under the lock ----
+
+priv fn copy_node_take() -> u64 needs { guest.Sys } {
+    let n = guest.r64(COPY_NODES)
+    if n == 0 {
+        let more = guest.Kernel.alloc(0, COPY_NODE_BYTES * COPY_NODES_AT_ONCE, 0x3000, 4)
+        if more == 0 { guest.halt("no memory for the copy threads") }
+        for i in 0..COPY_NODES_AT_ONCE { copy_node_give(more + i * COPY_NODE_BYTES) }
+        n = guest.r64(COPY_NODES)
+    }
+    guest.w64(COPY_NODES, guest.r64(n + COPY_N_NEXT))
+    guest.w64(n + COPY_N_NEXT, 0)
+    guest.w64(n + COPY_N_EPOCH, 0)
+    n
+}
+
+@inline priv fn copy_node_give(n: u64) needs { std.Unsafe } {
+    guest.w64(n + COPY_N_NEXT, guest.r64(COPY_NODES))
+    guest.w64(COPY_NODES, n)
+}
+
+/// The payload is made there from what `from` points to by `move`, or, if that is 0, its bytes are copied.
+@inline priv fn copy_node_fill(n: u64, run: u64, move_with: u64, from: u64) needs { CopySys } {
+    guest.w64(n + COPY_N_RUN, run)
+    if move_with != 0 { CopyOs.move_to(move_with, n + COPY_N_PAYLOAD, from); return }
+    for i in 0..COPY_PAYLOAD_BYTES / 8 { guest.w64(n + COPY_N_PAYLOAD + i * 8, guest.r64(from + i * 8)) }
+}
+
+priv fn copy_task_add(run: u64, move_with: u64, from: u64) needs { CopySys } {
+    let n = copy_node_take()
+    copy_node_fill(n, run, move_with, from)
+    let epoch = guest.r64(COPY_EPOCH_LAST)
+    guest.w64(n + COPY_N_EPOCH, epoch)
+    guest.w64(epoch + COPY_N_EPOCH, guest.r64(epoch + COPY_N_EPOCH) + 1)
+    guest.w64(COPY_TASKS_PENDING, guest.r64(COPY_TASKS_PENDING) + 1)
+    if guest.r64(COPY_TASK_FIRST) == 0 { guest.w64(COPY_TASK_FIRST, n) } else { guest.w64(guest.r64(COPY_TASK_LAST) + COPY_N_NEXT, n) }
+    guest.w64(COPY_TASK_LAST, n)
+}
+
+/// The oldest task, 0 when there is none.
+@inline priv fn copy_task_next() -> u64 needs { std.Unsafe } {
+    let n = guest.r64(COPY_TASK_FIRST)
+    if n != 0 { guest.w64(COPY_TASK_FIRST, guest.r64(n + COPY_N_NEXT)) }
+    n
+}
+
+/// Runs a task that `copy_task_next` gave, then the callbacks of the epochs with nothing left, oldest first. Leaves the
+/// lock meanwhile.
+priv fn copy_task_run(n: u64) needs { CopySys } {
+    guest.Kernel.unlock(COPY_LOCK)
+    let inside = guest.r64(COPY_INSIDE)
+    let was = guest.gs(inside)
+    guest.set_gs(inside, 1)
+    CopyOs.run(guest.r64(n + COPY_N_RUN), n + COPY_N_PAYLOAD)
+    guest.set_gs(inside, was)
+    guest.Kernel.lock(COPY_LOCK)
+    let epoch = guest.r64(n + COPY_N_EPOCH)
+    copy_node_give(n)
+    guest.w64(epoch + COPY_N_EPOCH, guest.r64(epoch + COPY_N_EPOCH) - 1)
+    guest.w64(COPY_TASKS_PENDING, guest.r64(COPY_TASKS_PENDING) - 1)
+    if guest.r64(COPY_DRAINING) != 0 { return }
+    guest.w64(COPY_DRAINING, 1)
+    loop {
+        let e = guest.r64(COPY_EPOCH_FIRST)
+        if e == guest.r64(COPY_EPOCH_LAST) || guest.r64(e + COPY_N_EPOCH) != 0 { break }
+        guest.w64(COPY_EPOCH_FIRST, guest.r64(e + COPY_N_NEXT))
+        guest.Kernel.unlock(COPY_LOCK)
+        CopyOs.run(guest.r64(e + COPY_N_RUN), e + COPY_N_PAYLOAD)
+        guest.Kernel.lock(COPY_LOCK)
+        copy_node_give(e)
+    }
+    guest.w64(COPY_DRAINING, 0)
+}
+
+// ---- tasks ----
+
+/// Starts `run(payload)` on a copy thread; see `copy_node_fill` for the payload. Tasks run in any order and at the same
+/// time. False when copies do not go to other threads: the caller does it.
+pub fn copy_async(run: u64, move_with: u64, from: u64) -> bool needs { CopySys } {
+    if !copy_enabled() { return false }
+    guest.Kernel.lock(COPY_LOCK)
+    copy_task_add(run, move_with, from)
+    guest.Kernel.unlock(COPY_LOCK)
+    guest.Kernel.wake(COPY_WAKE)
+    true
+}
+
+/// Starts the calling thread's batch, and runs `run(payload)` once every task so far is done, on whichever thread
+/// ends last, in the order of the calls. False when all are done: the caller does it.
+pub fn copy_after(run: u64, move_with: u64, from: u64) -> bool needs { CopySys } {
+    copy_flush()
+    copy_open()
+    guest.Kernel.lock(COPY_LOCK)
+    let epoch = guest.r64(COPY_EPOCH_LAST)
+    let wait = guest.r64(COPY_EPOCH_FIRST) != epoch || guest.r64(epoch + COPY_N_EPOCH) != 0 || guest.r64(COPY_DRAINING) != 0
+    if wait {
+        copy_node_fill(epoch, run, move_with, from)
+        let next = copy_node_take()
+        guest.w64(epoch + COPY_N_NEXT, next)
+        guest.w64(COPY_EPOCH_LAST, next)
+    }
+    guest.Kernel.unlock(COPY_LOCK)
+    wait
+}
+
+/// Returns when every task so far is done, and the calling thread's batch. The thread helps meanwhile.
+pub fn copy_wait() needs { CopySys } {
+    // Its own batch at once: to hand it over only to wait for it costs a wakeup.
+    let b = guest.gs(guest.r64(COPY_BATCH))
+    if b != 0 && guest.r64(b + COPY_B_COUNT) != 0 {
+        copy_batch_run(b)
+        guest.w64(b + COPY_B_COUNT, 0)
+        guest.w64(b + COPY_B_BYTES, 0)
+    }
+    copy_open()
+    guest.Kernel.lock(COPY_LOCK)
+    while guest.r64(COPY_TASKS_PENDING) != 0 || guest.r64(COPY_EPOCH_FIRST) != guest.r64(COPY_EPOCH_LAST) || guest.r64(COPY_DRAINING) != 0 {
+        let n = copy_task_next()
+        if n != 0 { copy_task_run(n); continue }
+        guest.Kernel.unlock(COPY_LOCK)
+        let _ = guest.Kernel.yield()
+        guest.Kernel.lock(COPY_LOCK)
+    }
+    guest.Kernel.unlock(COPY_LOCK)
+}
+
+// ---- small copies ----
+
+@inline priv fn copy_batch_run(b: u64) needs { CopySys } {
+    for i in 0..guest.r64(b + COPY_B_COUNT) {
+        let item = b + COPY_B_ITEMS + i * COPY_ITEM_BYTES
+        CopyOs.run(guest.r64(item), item)
+    }
+}
+
+@cold priv fn copy_batch_take() -> u64 needs { CopySys } {
+    let slot = guest.r64(COPY_END).to_u32()
+    if guest.Kernel.fls_get(slot) == 0 { let _ = guest.Kernel.fls_set(slot, 1) }
+    guest.Kernel.lock(COPY_LOCK)
+    let b = guest.r64(COPY_BATCHES)
+    if b != 0 { guest.w64(COPY_BATCHES, guest.r64(b + COPY_B_NEXT)) }
+    guest.Kernel.unlock(COPY_LOCK)
+    if b == 0 {
+        b = guest.Kernel.malloc(COPY_B_ITEMS + COPY_BATCH_ITEMS * COPY_ITEM_BYTES)
+        if b == 0 { guest.halt("no memory for a batch of copies") }
+    }
+    guest.w64(b + COPY_B_COUNT, 0)
+    guest.w64(b + COPY_B_BYTES, 0)
+    guest.set_gs(guest.r64(COPY_BATCH), b)
+    b
+}
+
+/// Under the lock.
+@inline priv fn copy_batch_give(b: u64) needs { std.Unsafe } {
+    guest.w64(b + COPY_B_NEXT, guest.r64(COPY_BATCHES))
+    guest.w64(COPY_BATCHES, b)
+}
+
+/// Adds a small copy to the calling thread's batch, which starts when it has 512 KiB or 256 of them, or by
+/// `copy_flush`. Smaller batches were slower.
+@overflow(wrap) pub fn copy_queue(item: u64) needs { CopySys } {
+    if !copy_enabled() { CopyOs.run(guest.r64(item), item); return }
+    let b = guest.gs(guest.r64(COPY_BATCH))
+    if b == 0 { b = copy_batch_take() }
+    let count = guest.r64(b + COPY_B_COUNT)
+    let to = b + COPY_B_ITEMS + count * COPY_ITEM_BYTES
+    for i in 0..COPY_ITEM_BYTES / 8 { guest.w64(to + i * 8, guest.r64(item + i * 8)) }
+    let bytes = guest.r64(b + COPY_B_BYTES) + guest.r64(item + COPY_ITEM_SIZE)
+    guest.w64(b + COPY_B_COUNT, count + 1)
+    guest.w64(b + COPY_B_BYTES, bytes)
+    if bytes >= COPY_BATCH_BYTES || count + 1 >= COPY_BATCH_ITEMS { copy_flush() }
+}
+
+/// Starts the calling thread's batch.
+pub fn copy_flush() needs { CopySys } {
+    let b = guest.gs(guest.r64(COPY_BATCH))
+    if b == 0 || guest.r64(b + COPY_B_COUNT) == 0 { return }
+    if !copy_enabled() {
+        copy_batch_run(b)
+        guest.w64(b + COPY_B_COUNT, 0)
+        guest.w64(b + COPY_B_BYTES, 0)
+        return
+    }
+    guest.set_gs(guest.r64(COPY_BATCH), 0)
+    guest.Kernel.lock(COPY_LOCK)
+    // Only the first word of the payload counts, and the batch is longer than one.
+    guest.w64(b + COPY_B_SELF, b)
+    copy_task_add(CopyOs.batch().raw(), 0, b + COPY_B_SELF)
+    guest.Kernel.unlock(COPY_LOCK)
+    guest.Kernel.wake(COPY_WAKE)
+}
+
+// ---- loops ----
+
+/// Runs `run(context, i)` for every i below `count` on the copy threads and this one, and returns when all are
+/// done. On this one alone when it is itself running a copy.
+pub fn copy_each(count: u64, run: u64, context: u64) needs { CopySys } {
+    if count <= 1 || guest.gs(guest.r64(COPY_INSIDE)) != 0 || !copy_enabled() {
+        for i in 0..count { CopyOs.run_one(run, context, i) }
+        return
+    }
+    guest.Kernel.lock(COPY_LOCK)
+    let job = copy_node_take()
+    guest.w64(job + COPY_N_RUN, run)
+    guest.w64(job + COPY_J_CONTEXT, context)
+    guest.w64(job + COPY_J_COUNT, count)
+    guest.w64(job + COPY_J_USERS, 1)
+    guest.w64(job + COPY_J_STARTED, 0)
+    guest.w64(job + COPY_J_DONE, 0)
+    guest.w64(COPY_JOB, job)
+    guest.w64(COPY_JOBS, guest.r64(COPY_JOBS) + 1)
+    guest.Kernel.unlock(COPY_LOCK)
+    guest.Kernel.wake_all(COPY_WAKE)
+    copy_job_work(job)
+    while guest.load64(job + COPY_J_DONE) < count { let _ = guest.Kernel.yield() }
+    guest.Kernel.lock(COPY_LOCK)
+    if guest.r64(COPY_JOB) == job { guest.w64(COPY_JOB, 0) }
+    copy_job_leave(job)
+    guest.Kernel.unlock(COPY_LOCK)
+}
+
+priv fn copy_job_work(job: u64) needs { CopySys } {
+    let inside = guest.r64(COPY_INSIDE)
+    let was = guest.gs(inside)
+    guest.set_gs(inside, 1)
+    let count = guest.r64(job + COPY_J_COUNT)
+    loop {
+        let i = guest.add64(job + COPY_J_STARTED, 1)
+        if i >= count { break }
+        CopyOs.run_one(guest.r64(job + COPY_N_RUN), guest.r64(job + COPY_J_CONTEXT), i)
+        let _ = guest.add64(job + COPY_J_DONE, 1)
+    }
+    guest.set_gs(inside, was)
+}
+
+/// Under the lock.
+priv fn copy_job_leave(job: u64) needs { std.Unsafe } {
+    let users = guest.r64(job + COPY_J_USERS) - 1
+    guest.w64(job + COPY_J_USERS, users)
+    if users == 0 { copy_node_give(job) }
+}
+
+// ---- the threads ----
+
+@target(os: "windows")
+@c_fn("bb_gpu_copy_thread")
+pub fn copy_thread(index: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, CopyOs } {
+        let _ = CopyOs.describe(COPY_THIS_THREAD, guest.wide("bb:Copy$index"))
+        let seen: u64 = 0
+        guest.Kernel.lock(COPY_LOCK)
+        while true {
+            let n = copy_task_next()
+            if n != 0 { copy_task_run(n); continue }
+            let job = guest.r64(COPY_JOB)
+            if job != 0 && guest.r64(COPY_JOBS) != seen {
+                seen = guest.r64(COPY_JOBS)
+                guest.w64(job + COPY_J_USERS, guest.r64(job + COPY_J_USERS) + 1)
+                guest.Kernel.unlock(COPY_LOCK)
+                copy_job_work(job)
+                guest.Kernel.lock(COPY_LOCK)
+                copy_job_leave(job)
+                continue
+            }
+            let _ = guest.Kernel.sleep_on(COPY_WAKE, COPY_LOCK, 0xffff_ffff, 0)
+        }
+    } }
+    0
+}
+const COPY_THIS_THREAD: u64 = 0xffff_ffff_ffff_fffe
+
+/// A thread with a batch ends: copies it has not started are lost, as before.
+@target(os: "windows")
+@c_fn("bb_gpu_copy_thread_end")
+pub fn copy_thread_end(_value: u64) {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let b = guest.gs(guest.r64(COPY_BATCH))
+        // At the end of the program a thread that is gone may have the lock.
+        if b == 0 || guest.Kernel.try_lock(COPY_LOCK) == 0 { return }
+        guest.set_gs(guest.r64(COPY_BATCH), 0)
+        copy_batch_give(b)
+        guest.Kernel.unlock(COPY_LOCK)
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_copy_batch")
+pub fn copy_batch_c(payload: u64) {
+    provide { std.Unsafe } { provide { guest.Os, CopyOs } {
+        let b = guest.r64(payload)
+        copy_batch_run(b)
+        guest.Kernel.lock(COPY_LOCK)
+        copy_batch_give(b)
+        guest.Kernel.unlock(COPY_LOCK)
+    } }
+}
+
+// ---- for C++ ----
+
+@target(os: "windows")
+@c_fn("bb_gpu_copy_enabled")
+pub fn copy_enabled_c() -> u32 { provide { std.Unsafe } { provide { guest.Os, CopyOs } { if copy_enabled() { 1 } else { 0 } } } }
+@target(os: "windows")
+@c_fn("bb_gpu_copy_async")
+pub fn copy_async_c(run: u64, move_with: u64, from: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os, CopyOs } { if copy_async(run, move_with, from) { 1 } else { 0 } } } }
+@target(os: "windows")
+@c_fn("bb_gpu_copy_after")
+pub fn copy_after_c(run: u64, move_with: u64, from: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os, CopyOs } { if copy_after(run, move_with, from) { 1 } else { 0 } } } }
+@target(os: "windows")
+@c_fn("bb_gpu_copy_wait")
+pub fn copy_wait_c() { provide { std.Unsafe } { provide { guest.Os, CopyOs } { copy_wait() } } }
+@target(os: "windows")
+@c_fn("bb_gpu_copy_queue")
+pub fn copy_queue_c(item: u64) { provide { std.Unsafe } { provide { guest.Os, CopyOs } { copy_queue(item) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_copy_flush")
+pub fn copy_flush_c() { provide { std.Unsafe } { provide { guest.Os, CopyOs } { copy_flush() } } }
+@target(os: "windows")
+@c_fn("bb_gpu_copy_each")
+pub fn copy_each_c(count: u64, run: u64, context: u64) { provide { std.Unsafe } { provide { guest.Os, CopyOs } { copy_each(count, run, context) } } }
+
+@target(os: "windows")
+pub shareable extern service CopyOwn {
+    @c_symbol("bb_gpu_copy_enabled") fn enabled() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_copy_async") fn start() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_copy_after") fn after() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_copy_wait") fn wait() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_copy_queue") fn queue() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_copy_flush") fn flush() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_copy_each") fn each() -> std.ffi.CFn<u64>;
+}
+
+pub fn copy_ports() -> Vec<guest.Port> needs { CopySys, CopyOwn } {
+    copy_prepare()
+    copy_table()
+}
+
+pub fn copy_table() -> Vec<guest.Port> needs { CopyOwn } {
+    [
+        guest.Port { name: "gpu_copy_enabled", at: CopyOwn.enabled().raw() }
+        guest.Port { name: "gpu_copy_async", at: CopyOwn.start().raw() }
+        guest.Port { name: "gpu_copy_after", at: CopyOwn.after().raw() }
+        guest.Port { name: "gpu_copy_wait", at: CopyOwn.wait().raw() }
+        guest.Port { name: "gpu_copy_queue", at: CopyOwn.queue().raw() }
+        guest.Port { name: "gpu_copy_flush", at: CopyOwn.flush().raw() }
+        guest.Port { name: "gpu_copy_each", at: CopyOwn.each().raw() }
+    ]
+}
