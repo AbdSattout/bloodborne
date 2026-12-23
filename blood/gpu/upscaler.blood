@@ -1,0 +1,545 @@
+/// The temporal upscaler: TAA, FSR 3.1, FSR 4 and DLSS on the game's scene, then the game's UI at the output's size.
+/// The whole of vk_temporal_upscaler.cpp. `u` is the C++ object, whose header others still read.
+///
+///     upscaler.blood          when what happens in a frame, as the rasterizer reports it
+///     upscaler_run.blood      one frame through the chosen method
+///     upscaler_methods.blood  the methods
+///     upscaler_ui.blood       the UI at the output's size, and frame generation
+///     upscaler_record.blood   images, pipelines, barriers
+///     upscaler_doors.blood    what stays C++
+///     upscaler_dump.blood     pictures for checking it offline
+///
+/// At 1920 x 1080 the scene's light is replaced before the game's post-processing. At other sizes the finished
+/// picture without UI goes to an image of the output's size, and the game's UI is drawn there. The game's own
+/// images keep their size: what is drawn smaller goes to images of the scene targets. BB_RENDER_RES is the older way,
+/// where the start's patches change the game's images themselves (`scaled_session`).
+namespace gpu
+
+const UP_VARS: u64 = V_UPSCALER + 0x400
+/// Over the displays: the presenter asks for them on its own thread.
+const UP_LOCK: u64 = UP_VARS + 0
+/// A vector of UP_DISPLAY: the picture at the output's size for each of the game's display buffers.
+const UP_DISPLAYS: u64 = UP_VARS + 8
+/// BB_PRESET_FILE, a C string; 0 without.
+const UP_PRESET_FILE: u64 = UP_VARS + 32
+/// Not BB_FRAME_GEN_HUDLESS=0, for diagnosis: frames are generated from the picture without UI.
+const UP_HUDLESS: u64 = UP_VARS + 40
+
+const UP_SWITCH_ALL: u64 = 0x100_0000
+const UP_SWITCH_JITTER: u64 = 0x200_0000
+const UP_SWITCH_REACTIVE: u64 = 0x800_0000
+
+/// "WxH" of the environment, when both are numbers over 0.
+fn up_env_size(name: str) -> Option<(u32, u32)> needs { UpSys } {
+    let text = up_env_text(name)
+    if text == 0 { return .None }
+    let end = guest.Kernel.calloc(1, 8)
+    let w = (UpscalerOs.number(text, end, 10) & 0xffff_ffff).to_u32()
+    let at = guest.r64(end)
+    let h = if at != text && guest.r8(at) == 0x78 { (UpscalerOs.number(at + 1, end, 10) & 0xffff_ffff).to_u32() } else { 0 } // 'x'
+    guest.Kernel.free(end)
+    guest.Kernel.free(text)
+    if w == 0 || h == 0 { .None } else { .Some((w, h)) }
+}
+fn up_env_hash(u: u64, at: u64, name: str) needs { UpSys } {
+    let text = up_env_text(name)
+    if text != 0 { guest.w64(u + at, UpscalerOs.number(text, 0, 16)) }
+    guest.Kernel.free(text)
+}
+
+/// `around`: the instance, scheduler, texture cache, runtime, camera and scene targets. `u` has the zeros and the
+/// defaults of its C++ members.
+fn upscaler_new(u: u64, around: u64, doors: u64) needs { UpSys } {
+    for i in 0..UP_DOOR_COUNT { guest.w64(UP_DOORS + i * 8, guest.r64(doors + i * 8)) }
+    for i in 0u64..6 { guest.w64(u + TU_INSTANCE + i * 8, guest.r64(around + i * 8)) }
+    for at in [TU_APPLIED_PRESET, TU_APPLIED_UPSCALER, TU_APPLIED_FSR_BACKEND, TU_APPLIED_OUTPUT] { guest.wi32(u + at, -1) }
+    for at in [TU_SCENE_COLOR, TU_LDR_TARGET, TU_UI_COLOR, TU_UI_DEPTH] { guest.w32(u + at, UP_NO_IMAGE) }
+    guest.w64(u + TU_TRIGGER_HASH, 0x9a9c_f8a9)
+    guest.w64(u + TU_UI_TRIGGER_VS, 0x34e8_a281)
+    up_set(u, TU_RESET, true)
+    up_set(u, TU_CONTEXT_HDR, true)
+
+    let instance_ = guest.r64(u + TU_INSTANCE)
+    // Before anything is made for a method this GPU cannot run.
+    upscaler_support(up_yes(UP_INT8, instance_), up_yes(UP_FSR411, instance_), up_call(UP_FSR411_WHY, instance_))
+    guest.wi32(u + TU_APPLIED_UPSCALER, set_i(SETTINGS_UPSCALER))
+    guest.wi32(u + TU_APPLIED_UPSCALER_REQUEST, set_i(SETTINGS_UPSCALER_REQUEST))
+    guest.w64(u + TU_FSR4, up_call(UP_FSR4_NEW, instance_, guest.r64(u + TU_SCHEDULER), 0))
+    let dlss = up_call(UP_DLSS_GET, 0)
+    if dlss != 0 {
+        dlss_support(up_yes(UP_DLSS_AVAILABLE, dlss), up_call(UP_DLSS_PROBLEM, dlss))
+    } else {
+        let why = guest.cstr("bbport_dlss.dll and nvngx_dlss.dll are not installed")
+        dlss_support(false, why)
+        guest.Kernel.free(why)
+    }
+
+    up_set(u, TU_ENABLED, (guest.env("BB_UPSCALER") ?? "") != "none")
+    up_env_hash(u, TU_TRIGGER_HASH, "BB_UPSCALE_BEFORE_CS")
+    up_env_hash(u, TU_UI_TRIGGER_VS, "BB_UI_TRIGGER_VS")
+    let (tw, th) = up_env_size("BB_OUTPUT_RES") ?? (1920, 1080)
+    guest.w32(u + TU_TARGET_WIDTH, tw)
+    guest.w32(u + TU_TARGET_HEIGHT, th)
+    up_set(u, TU_SCALED_SESSION, (guest.env("BB_RENDER_RES") ?? "") != "")
+    let (rw, rh) = up_env_size("BB_RENDER_RES") ?? (1920, 1080)
+    guest.w32(u + TU_RENDER_WIDTH, rw)
+    guest.w32(u + TU_RENDER_HEIGHT, rh)
+    guest.w64(UP_PRESET_FILE, up_env_text("BB_PRESET_FILE"))
+    guest.w8(UP_HUDLESS, if std.text.starts_with(guest.env("BB_FRAME_GEN_HUDLESS") ?? "", "0") { 0 } else { 1 })
+    guest.w32(UP_TAA_MODE, match guest.env("BB_TAA_DIAGNOSTICS") { .None => 0u32, .Some(_) => set_clamp(up_env_count("BB_TAA_DIAGNOSTICS", 1).to_i32(), 1, 3).to_u32() })
+    up_dump_open()
+
+    // Whether the scene's depth can be scaled into that of the UI.
+    let s = up_scratch()
+    let format = s.room(12)
+    vk.get_physical_device_format_properties(physical_device(), UP_DEPTH_STENCIL, format)
+    let both = vk.FORMAT_FEATURE_BLIT_SRC_BIT | vk.FORMAT_FEATURE_BLIT_DST_BIT
+    up_set(u, TU_DEPTH_BLIT, vk.get<vk.FormatProperties>(format).optimal_tiling_features & both == both)
+    up_done(mut s)
+    if up_is(u, TU_ENABLED) && !up_yes(UP_WRITES_WITHOUT_FORMAT, instance_) {
+        guest.say("Upscaler: shaderStorageImageWriteWithoutFormat unsupported, FSR 3 off")
+        up_set(u, TU_ENABLED, false)
+    }
+    if up_is(u, TU_ENABLED) {
+        guest.say("Upscaler: FSR 3.1 available (${if set_i(SETTINGS_UPSCALER) != UPSCALER_OFF { "on" } else { "off" }}) on scene color before compute shader ${std.text.fmt_hex_u64(guest.r64(u + TU_TRIGGER_HASH), 16)}")
+    }
+}
+
+/// Leaves nothing for the destructors of the C++ members.
+fn upscaler_free(u: u64) needs { UpSys } {
+    if up_is(u, TU_RESOURCES_READY) || guest.r64(u + TU_VIEW_USES) != 0 || guest.r64(u + TU_CONTEXT) != 0 { up_finish(u) }
+    up_drop_fsr3(u)
+    for i in 0u64..6 {
+        let view = u + TU_VIEW_CACHE + i * TU_VIEW_BYTES + TU_VIEW_VIEW
+        if guest.r64(view) != 0 { vk.destroy_image_view(device(), guest.r64(view), 0) }
+        guest.w64(view, 0)
+    }
+    if guest.r64(u + TU_FSR4) != 0 { let _ = up_call(UP_FSR4_FREE, guest.r64(u + TU_FSR4)) }
+    guest.w64(u + TU_FSR4, 0)
+    for at in [TU_UI_VIEW, TU_UI_DEPTH_VIEW, TU_UI_STORAGE_VIEW, TU_MOTION_VIEW, TU_OUTPUT_VIEW, TU_OPAQUE_VIEW, TU_REACTIVE_VIEW,
+        TU_TAA_HISTORY_VIEWS, TU_TAA_HISTORY_VIEWS + 32, TU_DIRECT_SHARPEN_VIEW, TU_EXTRA_SHARPEN_VIEW] { up_drop_view(u, at) }
+    up_drop_mirrors(u + TU_UI_VIEWS)
+    vector_free(u + TU_UI_VIEWS)
+    for at in [TU_UI_IMAGE, TU_UI_DEPTH_IMAGE, TU_MOTION_IMAGE, TU_OUTPUT_IMAGE, TU_OPAQUE_IMAGE, TU_REACTIVE_IMAGE,
+        TU_TAA_HISTORY, TU_TAA_HISTORY + UNIQUE_IMAGE_BYTES, TU_DIRECT_SHARPEN_IMAGE, TU_EXTRA_SHARPEN_IMAGE] { up_drop_image(u + at) }
+    up_drop_displays()
+    let d = device()
+    for at in [TU_REACTIVE_PIPELINE, TU_MERGE_PIPELINE, TU_MOTION_DEBUG_PIPELINE, TU_TAA_PIPELINE, TU_TAA_SHARPEN_PIPELINE,
+        TU_TAA_SHARPEN_LDR_PIPELINE, TU_TAA_SHARPEN_DIRECT_PIPELINE, TU_TAA_SHARPEN_FUSED_PIPELINE] {
+        if up_held(u, at) != 0 { vk.destroy_pipeline(d, up_held(u, at), 0) }
+        guest.w64(u + at + GROUND_UNIQUE_HANDLE, 0)
+    }
+    for at in [TU_REACTIVE_PIPELINE_LAYOUT, TU_MERGE_PIPELINE_LAYOUT, TU_MOTION_DEBUG_PIPELINE_LAYOUT, TU_TAA_PIPELINE_LAYOUT, TU_TAA_SHARPEN_PIPELINE_LAYOUT] {
+        if up_held(u, at) != 0 { vk.destroy_pipeline_layout(d, up_held(u, at), 0) }
+        guest.w64(u + at + GROUND_UNIQUE_HANDLE, 0)
+    }
+    for at in [TU_REACTIVE_DESC_LAYOUT, TU_MERGE_DESC_LAYOUT, TU_MOTION_DEBUG_DESC_LAYOUT, TU_TAA_DESC_LAYOUT, TU_TAA_SHARPEN_DESC_LAYOUT] {
+        if up_held(u, at) != 0 { vk.destroy_descriptor_set_layout(d, up_held(u, at), 0) }
+        guest.w64(u + at + GROUND_UNIQUE_HANDLE, 0)
+    }
+    if up_held(u, TU_TAA_SAMPLER) != 0 { vk.destroy_sampler(d, up_held(u, TU_TAA_SAMPLER), 0) }
+    guest.w64(u + TU_TAA_SAMPLER + GROUND_UNIQUE_HANDLE, 0)
+}
+
+// ---- what is on
+
+/// Available, chosen, and not failed.
+fn up_active(u: u64) -> bool needs { UpSys } {
+    up_is(u, TU_ENABLED) && !up_is(u, TU_FAILED) && set_i(SETTINGS_UPSCALER) >= UPSCALER_FSR3 && set_i(SETTINGS_UPSCALER) <= UPSCALER_FSR412 && !up_off(UP_SWITCH_ALL)
+}
+/// The reactive mask is wanted. Only FSR 3.1 takes one. Off by default: on the game's thin mist it trades trails for
+/// shimmer, which looks worse.
+fn up_reactive_on(u: u64) -> bool needs { UpSys } {
+    set_b(SETTINGS_REACTIVE) && !up_off(UP_SWITCH_REACTIVE) && !up_use_fsr4(u) && !up_use_dlss(u) && set_i(SETTINGS_UPSCALER) != UPSCALER_TAA
+}
+/// The output is not the game's own size.
+@inline fn up_scaled(u: u64) -> bool needs { std.Unsafe } {
+    up_is(u, TU_SCALED_SESSION) || guest.r32(u + TU_TARGET_WIDTH) != 1920 || guest.r32(u + TU_TARGET_HEIGHT) != 1080
+}
+/// This image of the game is drawn smaller, into an image of the scene targets.
+fn up_reduced_scene(u: u64, image: u64) -> bool needs { UpSys } { !up_is(u, TU_SCALED_SESSION) && up_reduced(u) && up_eligible(u, image) }
+/// The scene's size inside a target of `w` x `h`: the game's viewport.
+fn up_scene_size(u: u64, w: u32, h: u32) -> (u32, u32) needs { UpSys } {
+    let rw = guest.r32(u + TU_RENDER_WIDTH)
+    let rh = guest.r32(u + TU_RENDER_HEIGHT)
+    if !up_is(u, TU_SCALED_SESSION) { return (rw, rh) }
+    // BB_RENDER_RES until there is a camera.
+    let cw = guest.r32(up_camera(u) + CAM_RENDER_SIZE)
+    let ch = guest.r32(up_camera(u) + CAM_RENDER_SIZE + 4)
+    let (sw, sh) = if cw == 0 || ch == 0 { (rw, rh) } else { (cw, ch) }
+    (std.num.min(sw, w), std.num.min(sh, h))
+}
+@inline fn upscaler_raster_scaling(u: u64) -> bool needs { std.Unsafe } { !up_is(u, TU_SCALED_SESSION) && up_reduced(u) && !up_is(u, TU_DONE_THIS_FRAME) }
+/// For the scene's textures: log2 of the scene's size over the output's.
+fn upscaler_mip_bias(u: u64) -> f32 needs { UpSys } {
+    if !up_active(u) || set_i(SETTINGS_UPSCALER) == UPSCALER_TAA { return 0.0 }
+    let render = set_i(SETTINGS_ACTIVE_RENDER_WIDTH).to_f32()
+    let output = (if up_scaled(u) { guest.r32(u + TU_TARGET_WIDTH) } else { 1920u32 }).to_f32()
+    if render > 0.0 && render < output { UpscalerOs.log2(render / output) } else { 0.0 }
+}
+
+// ---- a frame
+
+/// The game shows the frame before. True when something changed that throws the history away.
+fn upscaler_frame_start(u: u64) -> bool needs { UpSys } {
+    up_poll_presets(u)
+    let preset = render_preset()
+    let failed_before = guest.ri32(u + TU_APPLIED_PRESET) == preset && set_i(SETTINGS_UPSCALER) != UPSCALER_OFF
+    if !failed_before { up_set(u, TU_FAILED, false) }
+    let active = up_active(u)
+    let jitter_on = active && set_b(SETTINGS_JITTER) && !up_off(UP_SWITCH_JITTER)
+    let upscaler = set_i(SETTINGS_UPSCALER)
+    let request = set_i(SETTINGS_UPSCALER_REQUEST)
+    let same_upscaler = guest.ri32(u + TU_APPLIED_UPSCALER) == upscaler
+    let same_request = guest.ri32(u + TU_APPLIED_UPSCALER_REQUEST) == request
+    let backend = set_i(SETTINGS_FSR411_BACKEND)
+    let method_changed = (upscaler == UPSCALER_FSR411 || upscaler == UPSCALER_FSR412) && guest.ri32(u + TU_APPLIED_FSR_BACKEND) != backend
+    if method_changed { guest.w32(u + TU_REPORTED_SHARPEN_PATH, 0) }
+    // Wider outputs need the start's patches.
+    let output = set_i(SETTINGS_OUTPUT_RES)
+    let o = set_clamp(output, 0, 9).to_u64()
+    let output_changed = !up_is(u, TU_SCALED_SESSION) && guest.ri32(u + TU_APPLIED_OUTPUT) != output && OUTPUT_WIDTHS[o] * 9 <= OUTPUT_HEIGHTS[o] * 16
+    if output_changed {
+        guest.wi32(u + TU_TARGET_WIDTH, OUTPUT_WIDTHS[o])
+        guest.wi32(u + TU_TARGET_HEIGHT, OUTPUT_HEIGHTS[o])
+        guest.say("Output resolution: ${OUTPUT_WIDTHS[o]}x${OUTPUT_HEIGHTS[o]} (live)")
+        up_set(u, TU_FAILED, false)
+    }
+    // What failed is only tried again when the player chooses it again, with everything new.
+    let retry = !same_upscaler || !same_request || (method_changed && up_is(u, TU_FSR4_FAILED))
+    let changed = output_changed || guest.ri32(u + TU_APPLIED_PRESET) != preset || active != up_is(u, TU_LAST_ACTIVE) || jitter_on != up_is(u, TU_LAST_JITTER) || retry || method_changed
+    if retry {
+        let refresh = same_upscaler && (!same_request || up_is(u, TU_FSR4_FAILED))
+        guest.w32(u + TU_REPORTED_SHARPEN_PATH, 0)
+        up_finish(u)
+        up_set(u, TU_FSR4_FAILED, false)
+        put_i(SETTINGS_FSR4_FALLBACK_SOURCE, -1)
+        let old = guest.r64(u + TU_FSR4)
+        guest.w64(u + TU_FSR4, up_call(UP_FSR4_NEW, guest.r64(u + TU_INSTANCE), guest.r64(u + TU_SCHEDULER), if refresh { 1 } else { 0 }))
+        if old != 0 { let _ = up_call(UP_FSR4_FREE, old) }
+        if up_use_fsr4(u) { put_text(SETTINGS_FSR4_PROBLEM, 0) }
+    }
+    if is_fsr4(upscaler) && !up_use_fsr4(u) { upscaler_failure(upscaler) } else { put_i(SETTINGS_FSR4_FALLBACK_SOURCE, -1) }
+    if !up_is(u, TU_SCALED_SESSION) {
+        let scale = UP_SCALES[if active { set_clamp(preset, 0, 4).to_u64() } else { 0u64 }]
+        let _ = up_call(UP_SET_SIZE, guest.r64(u + TU_SCENE_TARGETS), up_even(guest.r32(u + TU_TARGET_WIDTH), scale), up_even(guest.r32(u + TU_TARGET_HEIGHT), scale))
+        guest.w32(u + TU_RENDER_WIDTH, up_scene_width(u))
+        guest.w32(u + TU_RENDER_HEIGHT, up_scene_height(u))
+    }
+    let scaled = up_scaled(u)
+    let w = if scaled { guest.r32(u + TU_RENDER_WIDTH) } else { up_scene_width(u) }
+    let h = if scaled { guest.r32(u + TU_RENDER_HEIGHT) } else { up_scene_height(u) }
+    guest.w32(SETTINGS + SETTINGS_ACTIVE_RENDER_WIDTH, w)
+    guest.w32(SETTINGS + SETTINGS_ACTIVE_RENDER_HEIGHT, h)
+    if changed || !up_is(u, TU_DISPATCHED_LAST_FRAME) { up_set(u, TU_RESET, true) }
+    if changed { guest.w32(u + TU_JITTER_INDEX, 0) }
+    guest.wi32(u + TU_APPLIED_PRESET, preset)
+    guest.wi32(u + TU_APPLIED_OUTPUT, output)
+    guest.wi32(u + TU_APPLIED_UPSCALER, upscaler)
+    guest.wi32(u + TU_APPLIED_UPSCALER_REQUEST, request)
+    guest.wi32(u + TU_APPLIED_FSR_BACKEND, backend)
+    up_set(u, TU_LAST_ACTIVE, active)
+    up_set(u, TU_LAST_JITTER, jitter_on)
+
+    // The game's last pass of an upscaled frame reads the UI image instead of its own.
+    up_set(u, TU_DISPLAY_REDIRECT, up_is(u, TU_UI_PHASE))
+    for at in [TU_DISPATCHED_LAST_FRAME, TU_UI_PHASE, TU_UI_READ_BARRIER, TU_DONE_THIS_FRAME, TU_FRAME_GEN_CAPTURED, TU_HUDLESS_PENDING,
+        TU_SNAPSHOT_TAKEN, TU_OPAQUE_VALID, TU_MASK_READY] { up_set(u, at, false) }
+    guest.w32(u + TU_LDR_TARGET, UP_NO_IMAGE)
+    guest.w32(u + TU_SCENE_COLOR, UP_NO_IMAGE)
+    if !jitter_on {
+        guest.w64(u + TU_JITTER, 0)
+        return changed
+    }
+    let index = guest.r32(u + TU_JITTER_INDEX) % up_phases(w, if scaled { guest.r32(u + TU_TARGET_WIDTH) } else { 1920 }) + 1
+    guest.w32(u + TU_JITTER_INDEX, index)
+    guest.wf32(u + TU_JITTER, up_halton(index, 2) - 0.5)
+    guest.wf32(u + TU_JITTER + 4, up_halton(index, 3) - 0.5)
+    changed
+}
+const UP_SCALES: [f64; 5] = [1.0, 1.5, 1.7, 2.0, 3.0]
+/// Even, for the game's effects of half the size.
+fn up_even(size: u32, scale: f64) -> u64 { std.num.max(std.f64.round(size.to_f64() / scale / 2.0).to_u64(), 1) * 2 }
+/// Frames until the jitter begins again.
+fn up_phases(render: u32, output: u32) -> u32 {
+    if render == 0 || output == 0 { return 8 }
+    let ratio = output.to_f64() / render.to_f64()
+    std.f64.clamp(std.f64.ceil(8.0 * ratio * ratio), 8.0, 256.0).to_u32()
+}
+fn up_halton(index: u32, base: u32) -> f32 {
+    let f: f32 = 1.0
+    let result: f32 = 0.0
+    let i = index
+    while i > 0 {
+        f /= base.to_f32()
+        result += f * (i % base).to_f32()
+        i /= base
+    }
+    result
+}
+
+/// BB_PRESET_FILE=FILE for tests, read about once a second: a preset, then maybe an output size and an upscaler, by
+/// their numbers in the menu.
+fn up_poll_presets(u: u64) needs { UpSys } {
+    let path = guest.r64(UP_PRESET_FILE)
+    if path == 0 { return }
+    let frames = std.u32.wrapping_add(guest.r32(u + TU_PRESET_FILE_FRAMES), 1)
+    guest.w32(u + TU_PRESET_FILE_FRAMES, frames)
+    if frames % 64 != 0 { return }
+    let file = UpscalerOs.file_open(path, b"r\0")
+    if file == 0 { return }
+    let text = guest.Kernel.calloc(1, 264)
+    let _ = UpscalerOs.file_read(text + 8, 1, 255, file)
+    let _ = UpscalerOs.file_close(file)
+    let at = text + 8
+    let limits: [i32; 3] = [5, 10, 7]
+    let settings = [SETTINGS_PRESET, SETTINGS_OUTPUT_RES, SETTINGS_UPSCALER]
+    for i in 0u64..3 {
+        let v = UpscalerOs.integer(at, text, 10)
+        if guest.r64(text) == at { break }
+        at = guest.r64(text)
+        if v >= 0 && v < limits[i] { put_i(settings[i], v) }
+    }
+    guest.Kernel.free(text)
+}
+
+/// Before a compute shader: that of the game's post-processing is where the scene's light is finished.
+fn upscaler_dispatch(u: u64, hash: u64) needs { UpSys } {
+    if hash != guest.r64(u + TU_TRIGGER_HASH) || up_is(u, TU_DONE_THIS_FRAME) { return }
+    // Also without an upscaler, and before it: it changes the color.
+    if up_generates(u) && !up_is(u, TU_FRAME_GEN_CAPTURED) {
+        up_set(u, TU_FRAME_GEN_CAPTURED, true)
+        up_capture_motion(u)
+    }
+    if up_is(u, TU_FAILED) || up_scaled(u) { return }
+    up_set(u, TU_DONE_THIS_FRAME, true)
+    if guest.r32(u + TU_SCENE_COLOR) == UP_NO_IMAGE || !up_ready(u) || !up_active(u) {
+        up_set(u, TU_RESET, true)
+        return
+    }
+    up_run(u)
+}
+
+// ---- the reactive mask
+
+/// The size the upscaler reads the scene at, and whether that is an image of the scene targets.
+fn up_mask_size(u: u64, color: u64) -> (u32, u32, bool) needs { UpSys } {
+    if up_reduced_scene(u, color) { return (up_scene_width(u), up_scene_height(u), true) }
+    let (w, h) = if up_scaled(u) { up_scene_size(u, up_width(color), up_height(color)) } else { (up_width(color), up_height(color)) }
+    (w, h, false)
+}
+
+/// Before a transparent draw into the scene: the first one of a frame keeps the scene as it is without.
+fn upscaler_blended_draw(u: u64) needs { UpSys } {
+    if up_is(u, TU_SNAPSHOT_TAKEN) || guest.r32(u + TU_SCENE_COLOR) == UP_NO_IMAGE || !up_active(u) || !up_reactive_on(u) { return }
+    up_set(u, TU_SNAPSHOT_TAKEN, true)
+    let id = guest.r32(u + TU_SCENE_COLOR)
+    let color = up_image(u, id)
+    let (w, h, reduced) = up_mask_size(u, color)
+    if up_format(color) != UP_HDR || up_usage(color) & vk.IMAGE_USAGE_TRANSFER_SRC_BIT == 0 { return }
+    let scaled = up_scaled(u)
+    let ow = if scaled { guest.r32(u + TU_TARGET_WIDTH) } else { up_width(color) }
+    let oh = if scaled { guest.r32(u + TU_TARGET_HEIGHT) } else { up_height(color) }
+    if !up_ensure(u, w, h, ow, oh, !scaled) {
+        up_set(u, TU_FAILED, true)
+        return
+    }
+    up_end_rendering(u)
+    let source = up_handle(color)
+    let layout = vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+    if reduced {
+        source = up_read(u, id, UP_HDR, UP_TRANSFER, vk.ACCESS_2_TRANSFER_READ_BIT).image
+        layout = vk.IMAGE_LAYOUT_GENERAL
+    } else {
+        up_transit(u, color, layout, UP_TRANSFER, vk.ACCESS_2_TRANSFER_READ_BIT)
+        up_flush_barriers(u)
+    }
+    // On the recording thread, where the rest of the scene is recorded too.
+    let s = up_scratch()
+    let words = s.room(UP_WORDS * 8)
+    guest.w64(words, guest.r64(u + TU_OPAQUE_IMAGE_IMAGE))
+    guest.w64(words + 8, source)
+    guest.w32(words + 16, layout)
+    guest.w32(words + 20, w)
+    guest.w32(words + 24, h)
+    up_record(u, UpscalerOs.record_snapshot(), words)
+    up_done(mut s)
+    up_set(u, TU_OPAQUE_VALID, true)
+}
+fn up_record_snapshot(cmd: u64, words: u64) needs { UpSys } {
+    let opaque = guest.r64(words)
+    let general = vk.IMAGE_LAYOUT_GENERAL
+    let s = up_scratch()
+    // The mask of the last frame may still read it.
+    up_barrier(cmd, mut s, opaque, vk.IMAGE_LAYOUT_UNDEFINED, UP_COMPUTE, 0, UP_TRANSFER, vk.ACCESS_2_TRANSFER_WRITE_BIT)
+    s.reset()
+    let part = s.put(vk.ImageCopy {
+        src_subresource: up_layer(vk.IMAGE_ASPECT_COLOR_BIT), dst_subresource: up_layer(vk.IMAGE_ASPECT_COLOR_BIT),
+        extent: vk.Extent3D { width: guest.r32(words + 20), height: guest.r32(words + 24), depth: 1 },
+    })
+    vk.cmd_copy_image(cmd, guest.r64(words + 8), guest.r32(words + 16), opaque, general, 1, part)
+    up_barrier(cmd, mut s, opaque, general, UP_TRANSFER, vk.ACCESS_2_TRANSFER_WRITE_BIT, UP_COMPUTE, vk.ACCESS_2_SHADER_READ_BIT)
+    up_done(mut s)
+}
+
+/// Before a pass over the whole scene, as the game's fog: the mask is taken before that changes every pixel.
+fn upscaler_composite(u: u64) needs { UpSys } {
+    if !up_is(u, TU_OPAQUE_VALID) || up_is(u, TU_MASK_READY) || up_is(u, TU_FAILED) || !up_reactive_on(u) { return }
+    let id = guest.r32(u + TU_SCENE_COLOR)
+    let color = up_image(u, id)
+    let (w, h, reduced) = up_mask_size(u, color)
+    if w != guest.r32(u + TU_WIDTH) || h != guest.r32(u + TU_HEIGHT) || up_usage(color) & vk.IMAGE_USAGE_STORAGE_BIT == 0 { return }
+    up_end_rendering(u)
+    if reduced {
+        up_set(u, TU_MASK_READY, up_reactive(u, up_read(u, id, up_format(color)).view))
+        return
+    }
+    let s = up_scratch()
+    let view = up_new_view(mut s, up_handle(color), UP_HDR, vk.IMAGE_ASPECT_COLOR_BIT)
+    up_done(mut s)
+    up_transit(u, color, vk.IMAGE_LAYOUT_GENERAL, UP_COMPUTE, vk.ACCESS_2_SHADER_READ_BIT)
+    up_flush_barriers(u)
+    up_set(u, TU_MASK_READY, up_reactive(u, view))
+    up_drop_view_later(u, view)
+}
+
+/// The mask from what the transparent draws changed. False without the scene before them.
+fn up_reactive(u: u64, color: u64) -> bool needs { UpSys } {
+    if !up_is(u, TU_OPAQUE_VALID) || !up_reactive_on(u) { return false }
+    let s = up_scratch()
+    let words = s.room(UP_WORDS * 8)
+    guest.w64(words, guest.r64(u + TU_REACTIVE_IMAGE_IMAGE))
+    guest.w64(words + 8, up_held(u, TU_OPAQUE_VIEW))
+    guest.w64(words + 16, color)
+    guest.w64(words + 24, up_held(u, TU_REACTIVE_VIEW))
+    guest.w64(words + 32, up_held(u, TU_REACTIVE_PIPELINE))
+    guest.w64(words + 40, up_held(u, TU_REACTIVE_PIPELINE_LAYOUT))
+    guest.w32(words + 48, guest.r32(u + TU_WIDTH))
+    guest.w32(words + 52, guest.r32(u + TU_HEIGHT))
+    // The change times the scale, 0 below the threshold and never over the maximum: as AMD's own generator.
+    guest.wf32(words + 56, set_f(SETTINGS_REACTIVE_SCALE))
+    guest.wf32(words + 60, set_f(SETTINGS_REACTIVE_MAX))
+    guest.wf32(words + 64, set_f(SETTINGS_REACTIVE_THRESHOLD))
+    up_record(u, UpscalerOs.record_reactive(), words)
+    up_done(mut s)
+    true
+}
+fn up_record_reactive(cmd: u64, words: u64) needs { UpSys } {
+    let mask = guest.r64(words)
+    let layout = guest.r64(words + 40)
+    let s = up_scratch()
+    up_barrier(cmd, mut s, mask, vk.IMAGE_LAYOUT_UNDEFINED, UP_ALL, 0, UP_COMPUTE, vk.ACCESS_2_SHADER_WRITE_BIT)
+    up_bind(cmd, mut s, guest.r64(words + 32), layout, [guest.r64(words + 8), guest.r64(words + 16), guest.r64(words + 24)], 3, UP_STORAGE, UP_STORAGE)
+    up_push(cmd, layout, 12, words + 56)
+    up_dispatch(cmd, guest.r32(words + 48), guest.r32(words + 52))
+    up_barrier(cmd, mut s, mask, vk.IMAGE_LAYOUT_GENERAL, UP_COMPUTE, vk.ACCESS_2_SHADER_WRITE_BIT, UP_ALL, vk.ACCESS_2_SHADER_READ_BIT)
+    up_done(mut s)
+}
+
+// ---- for C++
+
+@target(os: "windows")
+@c_fn("bb_gpu_upscaler_new")
+pub fn upscaler_new_c(u: u64, around: u64, doors: u64) { provide { std.Unsafe } { provide { vk.Os, UpscalerOs, SettingsWin } { upscaler_new(u, around, doors) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_upscaler_free")
+pub fn upscaler_free_c(u: u64) { provide { std.Unsafe } { provide { vk.Os, UpscalerOs, SettingsWin } { upscaler_free(u) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_upscaler_scene_color")
+pub fn upscaler_scene_color_c(u: u64, id: u32) { provide { std.Unsafe } { guest.w32(u + TU_SCENE_COLOR, id) } }
+@target(os: "windows")
+@c_fn("bb_gpu_upscaler_blended_draw")
+pub fn upscaler_blended_draw_c(u: u64) { provide { std.Unsafe } { provide { vk.Os, UpscalerOs, SettingsWin } { upscaler_blended_draw(u) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_upscaler_composite")
+pub fn upscaler_composite_c(u: u64) { provide { std.Unsafe } { provide { vk.Os, UpscalerOs, SettingsWin } { upscaler_composite(u) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_upscaler_dispatch")
+pub fn upscaler_dispatch_c(u: u64, hash: u64) { provide { std.Unsafe } { provide { vk.Os, UpscalerOs, SettingsWin } { upscaler_dispatch(u, hash) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_upscaler_frame_start")
+pub fn upscaler_frame_start_c(u: u64) -> u32 { provide { std.Unsafe } { provide { vk.Os, UpscalerOs, SettingsWin } { if upscaler_frame_start(u) { 1 } else { 0 } } } }
+@target(os: "windows")
+@c_fn("bb_gpu_upscaler_raster_scaling")
+pub fn upscaler_raster_scaling_c(u: u64) -> u32 { provide { std.Unsafe } { if upscaler_raster_scaling(u) { 1 } else { 0 } } }
+@target(os: "windows")
+@c_fn("bb_gpu_upscaler_mip_bias")
+pub fn upscaler_mip_bias_c(u: u64) -> f32 { provide { std.Unsafe } { provide { vk.Os, UpscalerOs, SettingsWin } { upscaler_mip_bias(u) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_upscaler_draw")
+pub fn upscaler_draw_c(u: u64, hash: u64, color: u32, depth: u32, native: u32) {
+    provide { std.Unsafe } { provide { vk.Os, UpscalerOs, SettingsWin } { upscaler_draw(u, hash, color, depth, native != 0) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_upscaler_color_target")
+pub fn upscaler_color_target_c(u: u64, color: u32) { provide { std.Unsafe } { provide { vk.Os, UpscalerOs, SettingsWin } { upscaler_color_target(u, color) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_upscaler_redirect_color")
+pub fn upscaler_redirect_color_c(u: u64, color: u32, format: u32, target: u64) -> u32 {
+    provide { std.Unsafe } { provide { vk.Os, UpscalerOs, SettingsWin } { if upscaler_redirect_color(u, color, format, target) { 1 } else { 0 } } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_upscaler_redirect_depth")
+pub fn upscaler_redirect_depth_c(u: u64, depth: u32, target: u64) -> u32 { provide { std.Unsafe } { if upscaler_redirect_depth(u, depth, target) { 1 } else { 0 } } }
+@target(os: "windows")
+@c_fn("bb_gpu_upscaler_redirect_sampled")
+pub fn upscaler_redirect_sampled_c(u: u64, image: u32, info: u64, view: u64, layout: u64) -> u32 {
+    provide { std.Unsafe } { provide { vk.Os, UpscalerOs, SettingsWin } { if upscaler_redirect_sampled(u, image, info, view, layout) { 1 } else { 0 } } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_upscaler_display")
+pub fn upscaler_display_c(u: u64, address: u64, display: u64) -> u32 {
+    provide { std.Unsafe } { provide { vk.Os, UpscalerOs, SettingsWin } { if upscaler_display(u, address, display) { 1 } else { 0 } } }
+}
+
+// On the recording thread.
+@target(os: "windows")
+@c_fn("bb_gpu_upscaler_record_snapshot")
+pub fn upscaler_record_snapshot_c(cmd: u64, words: u64) { provide { std.Unsafe } { provide { vk.Os, UpscalerOs, SettingsWin } { up_record_snapshot(cmd, words) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_upscaler_record_reactive")
+pub fn upscaler_record_reactive_c(cmd: u64, words: u64) { provide { std.Unsafe } { provide { vk.Os, UpscalerOs, SettingsWin } { up_record_reactive(cmd, words) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_upscaler_record_barrier")
+pub fn upscaler_record_barrier_c(cmd: u64, words: u64) { provide { std.Unsafe } { provide { vk.Os, UpscalerOs, SettingsWin } { up_record_barrier(cmd, words) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_upscaler_drop_view")
+pub fn upscaler_drop_view_c(words: u64) { provide { std.Unsafe } { provide { vk.Os } { vk.destroy_image_view(device(), guest.r64(words), 0) } } }
+
+@target(os: "windows")
+pub shareable extern service UpscalerOwn {
+    @c_symbol("bb_gpu_upscaler_new") fn new() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_upscaler_free") fn free() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_upscaler_scene_color") fn scene_color() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_upscaler_blended_draw") fn blended_draw() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_upscaler_composite") fn composite() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_upscaler_dispatch") fn dispatch() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_upscaler_frame_start") fn frame_start() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_upscaler_raster_scaling") fn raster_scaling() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_upscaler_mip_bias") fn mip_bias() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_upscaler_draw") fn draw() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_upscaler_color_target") fn color_target() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_upscaler_redirect_color") fn redirect_color() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_upscaler_redirect_depth") fn redirect_depth() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_upscaler_redirect_sampled") fn redirect_sampled() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_upscaler_display") fn display() -> std.ffi.CFn<u64>;
+}
+pub fn upscaler_ports() -> Vec<guest.Port> needs { UpscalerOwn } {
+    [
+        guest.Port { name: "gpu_upscaler_new", at: UpscalerOwn.new().raw() }
+        guest.Port { name: "gpu_upscaler_free", at: UpscalerOwn.free().raw() }
+        guest.Port { name: "gpu_upscaler_scene_color", at: UpscalerOwn.scene_color().raw() }
+        guest.Port { name: "gpu_upscaler_blended_draw", at: UpscalerOwn.blended_draw().raw() }
+        guest.Port { name: "gpu_upscaler_composite", at: UpscalerOwn.composite().raw() }
+        guest.Port { name: "gpu_upscaler_dispatch", at: UpscalerOwn.dispatch().raw() }
+        guest.Port { name: "gpu_upscaler_frame_start", at: UpscalerOwn.frame_start().raw() }
+        guest.Port { name: "gpu_upscaler_raster_scaling", at: UpscalerOwn.raster_scaling().raw() }
+        guest.Port { name: "gpu_upscaler_mip_bias", at: UpscalerOwn.mip_bias().raw() }
+        guest.Port { name: "gpu_upscaler_draw", at: UpscalerOwn.draw().raw() }
+        guest.Port { name: "gpu_upscaler_color_target", at: UpscalerOwn.color_target().raw() }
+        guest.Port { name: "gpu_upscaler_redirect_color", at: UpscalerOwn.redirect_color().raw() }
+        guest.Port { name: "gpu_upscaler_redirect_depth", at: UpscalerOwn.redirect_depth().raw() }
+        guest.Port { name: "gpu_upscaler_redirect_sampled", at: UpscalerOwn.redirect_sampled().raw() }
+        guest.Port { name: "gpu_upscaler_display", at: UpscalerOwn.display().raw() }
+    ]
+}

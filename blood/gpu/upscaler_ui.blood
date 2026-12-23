@@ -1,0 +1,479 @@
+/// The game's UI at the output's size: where it starts in a frame, the images it is drawn into, and the picture that
+/// stands for the game's display buffer. Also what frame generation takes from a frame.
+namespace gpu
+
+/// Shaders of the UI's movies, besides the one of BB_UI_TRIGGER_VS. The last five draw the title while its highlight
+/// moves: without them its frames changed between 1080p and the output's size.
+const UP_MOVIES: [u64; 10] = [0x34e8_a281, 0x81d3_36ce, 0x0995_7251, 0x2404_2a9b, 0xa400_228b, 0xbb4d_5f8c, 0xe94b_5b06, 0x9951_d199, 0x4407_2322, 0xa334_a845]
+fn up_movie(hash: u64) -> bool {
+    for m in UP_MOVIES { if m == hash { return true } }
+    false
+}
+
+/// A display buffer: valid (0 or 1), the size and format of its image, the VideoCore::UniqueImage, and a vector of
+/// TU_MIRROR.
+const DISPLAY_VALID: u64 = 8
+const DISPLAY_FORMAT: u64 = 12
+const DISPLAY_WIDTH: u64 = 16
+const DISPLAY_HEIGHT: u64 = 20
+const DISPLAY_IMAGE: u64 = 24
+const DISPLAY_VIEWS: u64 = DISPLAY_IMAGE + UNIQUE_IMAGE_BYTES
+const UP_DISPLAY_BYTES: u64 = DISPLAY_VIEWS + VECTOR_BYTES
+
+// ---- where the UI starts
+
+/// A pass's first color target. The last of the scene's size before the UI is the finished picture.
+fn upscaler_color_target(u: u64, id: u32) needs { UpSys } {
+    if up_is(u, TU_UI_PHASE) || up_depth(u) == UP_NO_IMAGE { return }
+    let image = up_image(u, id)
+    if up_format(image) != UP_LDR { return }
+    let depth = up_image(u, up_depth(u))
+    if up_width(image) == up_width(depth) && up_height(image) == up_height(depth) { guest.w32(u + TU_LDR_TARGET, id) }
+}
+
+/// Before a draw whose targets are known.
+fn upscaler_draw(u: u64, hash: u64, color: u32, depth: u32, native: bool) needs { UpSys } {
+    let scaled = up_scaled(u)
+    if !scaled && hash == guest.r64(u + TU_UI_TRIGGER_VS) {
+        up_set(u, TU_DONE_THIS_FRAME, true)
+        up_set(u, TU_HUDLESS_PENDING, true)
+    }
+    // That first draw is a mask without a color target; the next with one has the picture without UI.
+    if up_is(u, TU_HUDLESS_PENDING) && color != UP_NO_IMAGE {
+        up_set(u, TU_HUDLESS_PENDING, false)
+        up_capture_picture(u, color)
+    }
+    let ui = up_is(u, TU_UI_PHASE)
+    let ui_color = guest.r32(u + TU_UI_COLOR)
+    let new_depth = depth != UP_NO_IMAGE && depth != guest.r32(u + TU_UI_DEPTH)
+    // A mask writes the stencil that the next draws of the UI test, so it belongs into the UI's depth as they do. In
+    // the game's it was lost with the next change of depth, and with it what it masked, as the loading screen's item.
+    // By bmy (deadinside28/bloodborne_pc issue 67), via parsifal295 (PR 62).
+    if ui && color == UP_NO_IMAGE && new_depth && ui_color != UP_NO_IMAGE {
+        let d = up_image(u, depth)
+        let target = up_image(u, ui_color)
+        if up_width(d) == up_width(target) && up_height(d) == up_height(target) { up_take_depth(u, depth, up_format(d)) }
+        return
+    }
+    if !scaled || color == UP_NO_IMAGE { return }
+    if ui {
+        // A movie may begin without stencil and want it later, for text and masks.
+        if color == ui_color && new_depth { up_take_depth(u, depth, up_format(up_image(u, depth))) }
+        return
+    }
+    let session = up_is(u, TU_SCALED_SESSION)
+    if hash != guest.r64(u + TU_UI_TRIGGER_VS) && !up_movie(hash) && !(session && native) { return }
+    let image = up_image(u, color)
+    let format = up_format(image)
+    if (format != UP_LDR && format != vk.FORMAT_R8G8B8A8_SRGB) || !up_render_target(u, up_width(image), up_height(image)) || up_is_display(image) { return }
+    if up_ready(u) && guest.r32(u + TU_LDR_TARGET) == color && up_active(u) {
+        up_run_scaled(u)
+        if up_is(u, TU_UI_PHASE) {
+            up_capture_ui(u)
+            return
+        }
+        // It failed: the UI still gets the output's size.
+    }
+    up_run_ui_only(u, color, depth)
+    up_capture_ui(u)
+}
+fn up_take_depth(u: u64, depth: u32, format: u32) needs { UpSys } {
+    up_ensure_ui(u, guest.r32(u + TU_UI_WIDTH), guest.r32(u + TU_UI_HEIGHT), guest.r32(u + TU_UI_FORMAT), format)
+    up_prepare_ui_depth(u, depth)
+    guest.w32(u + TU_UI_DEPTH, depth)
+}
+fn up_is_display(image: u64) -> bool needs { UpSys } { up_yes(UP_IS_DISPLAY, guest.r64(image + IMAGE_INFO + INFO_GUEST_ADDRESS)) }
+/// The scene's size, or what the game rounds it up to for an image: a scene of 1916 x 1078 is in one of 1916 x 1080.
+@overflow(wrap) fn up_render_target(u: u64, w: u32, h: u32) -> bool needs { std.Unsafe } {
+    if !up_is(u, TU_SCALED_SESSION) { return w == 1920 && h == 1080 }
+    let rw = guest.r32(u + TU_RENDER_WIDTH)
+    let rh = guest.r32(u + TU_RENDER_HEIGHT)
+    w >= rw && h >= rh && w < rw + 8 && h < rh + 8
+}
+
+// ---- the UI's images
+
+fn up_depth_aspect(format: u32) -> u32 { if format == UP_DEPTH_STENCIL { vk.IMAGE_ASPECT_DEPTH_BIT | vk.IMAGE_ASPECT_STENCIL_BIT } else { vk.IMAGE_ASPECT_DEPTH_BIT } }
+
+fn up_ensure_ui(u: u64, w: u32, h: u32, color: u32, depth: u32) needs { UpSys } {
+    let resized = w != guest.r32(u + TU_UI_WIDTH) || h != guest.r32(u + TU_UI_HEIGHT)
+    let new_color = resized || guest.r64(u + TU_UI_IMAGE_IMAGE) == 0 || color != guest.r32(u + TU_UI_FORMAT)
+    let new_depth = resized || guest.r64(u + TU_UI_DEPTH_IMAGE_IMAGE) == 0 || depth != guest.r32(u + TU_UI_DEPTH_FORMAT)
+    if !new_color && !new_depth { return }
+    up_finish(u)
+    guest.w32(u + TU_UI_WIDTH, w)
+    guest.w32(u + TU_UI_HEIGHT, h)
+    let s = up_scratch()
+    if new_color {
+        up_drop_mirrors(u + TU_UI_VIEWS)
+        up_drop_view(u, TU_UI_STORAGE_VIEW)
+        up_make_image(u + TU_UI_IMAGE, mut s, color, w, h, vk.IMAGE_USAGE_STORAGE_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+            | vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_TRANSFER_SRC_BIT, vk.IMAGE_CREATE_MUTABLE_FORMAT_BIT | vk.IMAGE_CREATE_EXTENDED_USAGE_BIT)
+        guest.w32(u + TU_UI_FORMAT, color)
+    }
+    if new_depth {
+        up_drop_view(u, TU_UI_DEPTH_VIEW)
+        up_make_image(u + TU_UI_DEPTH_IMAGE, mut s, depth, w, h, vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT)
+        up_make_view(u, mut s, TU_UI_DEPTH_VIEW, guest.r64(u + TU_UI_DEPTH_IMAGE_IMAGE), depth, up_depth_aspect(depth))
+        guest.w32(u + TU_UI_DEPTH_FORMAT, depth)
+    }
+    up_done(mut s)
+    guest.say("UI: native composition ${w}x$h (scene ${guest.r32(u + TU_RENDER_WIDTH)}x${guest.r32(u + TU_RENDER_HEIGHT)}), independent of FSR history")
+}
+
+/// The scene's depth in that of the UI, which is only cleared when the GPU cannot scale it.
+fn up_prepare_ui_depth(u: u64, id: u32) needs { UpSys } {
+    up_end_rendering(u)
+    let format = guest.r32(u + TU_UI_DEPTH_FORMAT)
+    let aspect = up_depth_aspect(format)
+    let to = guest.r64(u + TU_UI_DEPTH_IMAGE_IMAGE)
+    let depth = if id != UP_NO_IMAGE && up_is(u, TU_DEPTH_BLIT) { up_image(u, id) } else { 0u64 }
+    let copy = depth != 0 && up_format(depth) == format
+    let from_layout = vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+    let layout = vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+    let write = vk.ACCESS_2_TRANSFER_WRITE_BIT
+    if copy {
+        up_transit(u, depth, from_layout, UP_TRANSFER, vk.ACCESS_2_TRANSFER_READ_BIT)
+        up_flush_barriers(u)
+    }
+    let cmd = up_commands(u)
+    let s = up_scratch()
+    up_barrier(cmd, mut s, to, vk.IMAGE_LAYOUT_UNDEFINED, UP_ALL, UP_ANY, UP_TRANSFER, write, layout, aspect)
+    s.reset()
+    let range = s.put(up_range(aspect))
+    vk.cmd_clear_depth_stencil_image(cmd, to, layout, s.put(vk.ClearDepthStencilValue { depth: 1.0 }), 1, range)
+    if copy {
+        up_barrier(cmd, mut s, to, layout, UP_TRANSFER, write, UP_TRANSFER, write, layout, aspect)
+        up_blit(cmd, mut s, up_handle(depth), from_layout, UpArea { side: 0, w: up_width(depth), h: up_height(depth) },
+            to, layout, UpArea { side: 0, w: guest.r32(u + TU_UI_WIDTH), h: guest.r32(u + TU_UI_HEIGHT) }, vk.FILTER_NEAREST, vk.IMAGE_ASPECT_DEPTH_BIT)
+    }
+    up_barrier(cmd, mut s, to, layout, UP_TRANSFER, write, vk.PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | vk.PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+        vk.ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | vk.ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, vk.IMAGE_LAYOUT_GENERAL, aspect)
+    up_done(mut s)
+}
+
+/// Menus and loading screens, and a scene without an upscaler: what is behind the UI is scaled as it is, and the
+/// draws that follow have the output's size.
+fn up_run_ui_only(u: u64, color_id: u32, depth_id: u32) needs { UpSys } {
+    up_mark(0xf5a1_0000, "upscaler RunUiOnly", false)
+    let color = up_image(u, color_id)
+    let format = up_format(color)
+    let depth_format = if depth_id != UP_NO_IMAGE { up_format(up_image(u, depth_id)) } else { UP_DEPTH_STENCIL }
+    let w = guest.r32(u + TU_TARGET_WIDTH)
+    let h = guest.r32(u + TU_TARGET_HEIGHT)
+    up_ensure_ui(u, w, h, format, depth_format)
+    up_prepare_ui_depth(u, depth_id)
+    let read = vk.ACCESS_2_TRANSFER_READ_BIT
+    let write = vk.ACCESS_2_TRANSFER_WRITE_BIT
+    let source = up_handle(color)
+    let source_layout = vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+    let sw = up_width(color)
+    let sh = up_height(color)
+    let has_depth = up_depth(u) != UP_NO_IMAGE
+    if has_depth && up_reduced_scene(u, color) {
+        let t = up_read(u, color_id, format, UP_TRANSFER, read)
+        source = t.image
+        source_layout = t.layout
+        sw = guest.r32(u + TU_RENDER_WIDTH)
+        sh = guest.r32(u + TU_RENDER_HEIGHT)
+    } else {
+        up_transit(u, color, source_layout, UP_TRANSFER, read)
+        up_flush_barriers(u)
+    }
+    let cmd = up_commands(u)
+    let to = guest.r64(u + TU_UI_IMAGE_IMAGE)
+    let layout = vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+    let s = up_scratch()
+    up_barrier(cmd, mut s, to, vk.IMAGE_LAYOUT_UNDEFINED, UP_ALL, UP_ANY, UP_TRANSFER, write, layout)
+    // On wide outputs a menu without a scene covers 1920 of the game's units and leaves the grey it cleared with beside
+    // them: black instead. With a scene the whole width is drawn.
+    let c = up_camera(u)
+    let scene = has_depth || (guest.r8(c + CAM_DEBUG_OVERLAY) == 0 && guest.r8(c + CAM_FOR_UPSCALER) == 0)
+    let side: f32 = 0.0
+    if !scene { side = 0.5f32 * (1.0f32 - 1920.0f32 * UpscalerOs.real(up_door(UP_STAGE_SCALE), 0) / (up_call(UP_CANVAS_WIDTH, 0) & 0xffff_ffff).to_f32()) }
+    let from_side = std.f64.round((sw.to_f32() * side).to_f64()).to_i32()
+    let to_side = std.f64.round((w.to_f32() * side).to_f64()).to_i32()
+    if to_side > 0 {
+        s.reset()
+        let range = s.put(up_range(vk.IMAGE_ASPECT_COLOR_BIT))
+        let black: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+        vk.cmd_clear_color_image(cmd, to, layout, s.put(black), 1, range)
+        up_memory_barrier(cmd, mut s, UP_TRANSFER, write, UP_TRANSFER, write)
+    }
+    up_blit(cmd, mut s, source, source_layout, UpArea { side: from_side, w: sw, h: sh }, to, layout, UpArea { side: to_side, w, h }, vk.FILTER_LINEAR)
+    up_barrier(cmd, mut s, to, layout, UP_TRANSFER, write, UP_COLOR_OUT, UP_COLOR)
+    up_done(mut s)
+    // The scene after a menu has nothing to do with the one before.
+    up_set(u, TU_RESET, true)
+    up_set(u, TU_DONE_THIS_FRAME, true)
+    up_set(u, TU_UI_PHASE, true)
+    guest.w32(u + TU_UI_COLOR, color_id)
+    guest.w32(u + TU_UI_DEPTH, depth_id)
+    up_prepare_scaled(u)
+}
+
+/// Makes what the first frame of the world needs on a menu's frame before it, once: made there, it was a frame of
+/// 126 ms on an RTX 5080. The size is what the game asks for: BB_RENDER_RES with the width rounded up to 4. If it asks
+/// for another, that frame makes them again.
+fn up_prepare_scaled(u: u64) needs { UpSys } {
+    if up_is(u, TU_SCALED_PREPARED) || !up_scaled(u) || !up_active(u) || set_i(SETTINGS_UPSCALER) == UPSCALER_TAA { return }
+    up_set(u, TU_SCALED_PREPARED, true)
+    let w = guest.r32(up_camera(u) + CAM_RENDER_SIZE)
+    let h = guest.r32(up_camera(u) + CAM_RENDER_SIZE + 4)
+    if w == 0 || h == 0 {
+        w = guest.r32(u + TU_RENDER_WIDTH)
+        if up_is(u, TU_SCALED_SESSION) { w = (w + 3) / 4 * 4 }
+        h = guest.r32(u + TU_RENDER_HEIGHT)
+    }
+    let ow = guest.r32(u + TU_TARGET_WIDTH)
+    let oh = guest.r32(u + TU_TARGET_HEIGHT)
+    if w == 0 || h == 0 || w > ow || h > oh { return }
+    let start = std.perf.now_ns()
+    if !up_ensure(u, w, h, ow, oh, false) { return }
+    let made = ""
+    if up_use_dlss(u) {
+        let dlss = up_call(UP_DLSS_GET, 0)
+        let s = up_scratch()
+        let wanted = s.put(up_dlss_feature(w, h, ow, oh, false))
+        if !up_yes(UP_DLSS_HAS, dlss, wanted) {
+            up_wait_submitted(u)
+            let _ = up_call(UP_DLSS_RELEASE, dlss)
+            made = if up_yes(UP_DLSS_CREATE, dlss, up_commands(u), wanted) { " and DLSS feature" } else { " (DLSS feature failed; the first world frame retries)" }
+        }
+        up_done(mut s)
+    }
+    guest.say("Upscaler: ${w}x$h -> ${ow}x$oh images$made made ahead on a menu frame in ${up_one((std.perf.now_ns() - start).to_f64() / 1e6)} ms")
+}
+
+// ---- instead of the game's images
+
+/// A TemporalUpscaler::Target.
+@inline fn up_put_target(target: u64, view: u64, w: u32, h: u32, ui: bool) needs { std.Unsafe } {
+    guest.w64(target, view)
+    guest.w32(target + 8, vk.IMAGE_LAYOUT_GENERAL)
+    guest.w32(target + 12, w)
+    guest.w32(target + 16, h)
+    guest.w8(target + 20, if ui { 1 } else { 0 })
+}
+
+/// A barrier in what is recorded later, on the recording thread.
+fn up_barrier_later(u: u64, image: u64, old: u32, src: u64, src_access: u64, dst: u64, dst_access: u64) needs { UpSys } {
+    let s = vk.Scratch.new(UP_WORDS * 8)
+    let words = s.room(UP_WORDS * 8)
+    guest.w64(words, image)
+    guest.w32(words + 8, old)
+    guest.w64(words + 16, src)
+    guest.w64(words + 24, src_access)
+    guest.w64(words + 32, dst)
+    guest.w64(words + 40, dst_access)
+    up_record(u, UpscalerOs.record_barrier(), words)
+    up_done(mut s)
+}
+fn up_record_barrier(cmd: u64, words: u64) needs { UpSys } {
+    let s = up_scratch()
+    up_barrier(cmd, mut s, guest.r64(words), guest.r32(words + 8), guest.r64(words + 16), guest.r64(words + 24), guest.r64(words + 32), guest.r64(words + 40))
+    up_done(mut s)
+}
+
+/// The UI's draws, and the game's last pass into its display buffer.
+fn upscaler_redirect_color(u: u64, id: u32, format: u32, target: u64) -> bool needs { UpSys } {
+    let w = guest.r32(u + TU_UI_WIDTH)
+    let h = guest.r32(u + TU_UI_HEIGHT)
+    if up_is(u, TU_UI_PHASE) && id == guest.r32(u + TU_UI_COLOR) {
+        up_put_target(target, up_mirror(u + TU_UI_VIEWS, guest.r64(u + TU_UI_IMAGE_IMAGE), format, vk.ComponentMapping {}), w, h, true)
+        return true
+    }
+    let image = up_image(u, id)
+    if !up_is_display(image) {
+        up_set(u, TU_DISPLAY_REDIRECT, false)
+        return false
+    }
+    guest.Kernel.lock(UP_LOCK)
+    let view = up_redirect_display(u, guest.r64(image + IMAGE_INFO + INFO_GUEST_ADDRESS), up_format(image), format, w, h)
+    guest.Kernel.unlock(UP_LOCK)
+    if view == 0 { return false }
+    up_put_target(target, view, w, h, false)
+    true
+}
+/// The view to draw into instead of the display buffer at `address`, or 0. Under the lock.
+fn up_redirect_display(u: u64, address: u64, format: u32, view_format: u32, w: u32, h: u32) -> u64 needs { UpSys } {
+    let d = up_find_display(address)
+    if !up_is(u, TU_DISPLAY_REDIRECT) {
+        // Nothing upscaled: the game's own is shown.
+        if d != 0 { guest.w8(d + DISPLAY_VALID, 0) }
+        return 0
+    }
+    if d == 0 {
+        d = vector_push(UP_DISPLAYS, UP_DISPLAY_BYTES)
+        let _ = guest.Kernel.fill(d, 0, UP_DISPLAY_BYTES)
+        guest.w64(d, address)
+    }
+    let views = d + DISPLAY_VIEWS
+    if guest.r64(d + DISPLAY_IMAGE + UNIQUE_IMAGE_IMAGE) == 0 || guest.r32(d + DISPLAY_FORMAT) != format || guest.r32(d + DISPLAY_WIDTH) != w || guest.r32(d + DISPLAY_HEIGHT) != h {
+        up_finish(u)
+        up_drop_mirrors(views)
+        guest.say("Display: host buffer ${w}x$h (live)")
+        guest.w32(d + DISPLAY_FORMAT, format)
+        guest.w32(d + DISPLAY_WIDTH, w)
+        guest.w32(d + DISPLAY_HEIGHT, h)
+        let s = up_scratch()
+        up_make_image(d + DISPLAY_IMAGE, mut s, format, w, h, vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_TRANSFER_SRC_BIT, vk.IMAGE_CREATE_MUTABLE_FORMAT_BIT)
+        up_done(mut s)
+    }
+    let image = guest.r64(d + DISPLAY_IMAGE + UNIQUE_IMAGE_IMAGE)
+    up_end_rendering(u)
+    up_barrier_later(u, image, vk.IMAGE_LAYOUT_UNDEFINED, UP_ALL, 0, UP_COLOR_OUT, vk.ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT)
+    guest.w8(d + DISPLAY_VALID, 1)
+    up_mirror(views, image, view_format, vk.ComponentMapping {})
+}
+fn up_find_display(address: u64) -> u64 needs { std.Unsafe } {
+    let at = vector_begin(UP_DISPLAYS)
+    while at < vector_end(UP_DISPLAYS) {
+        if guest.r64(at) == address { return at }
+        at += UP_DISPLAY_BYTES
+    }
+    0
+}
+fn up_drop_displays() needs { UpSys } {
+    guest.Kernel.lock(UP_LOCK)
+    let at = vector_begin(UP_DISPLAYS)
+    while at < vector_end(UP_DISPLAYS) {
+        up_drop_mirrors(at + DISPLAY_VIEWS)
+        vector_free(at + DISPLAY_VIEWS)
+        up_drop_image(at + DISPLAY_IMAGE)
+        at += UP_DISPLAY_BYTES
+    }
+    vector_free(UP_DISPLAYS)
+    guest.Kernel.unlock(UP_LOCK)
+}
+
+@inline fn upscaler_redirect_depth(u: u64, depth: u32, target: u64) -> bool needs { std.Unsafe } {
+    if !up_is(u, TU_UI_PHASE) || depth != guest.r32(u + TU_UI_DEPTH) { return false }
+    up_put_target(target, up_held(u, TU_UI_DEPTH_VIEW), guest.r32(u + TU_UI_WIDTH), guest.r32(u + TU_UI_HEIGHT), true)
+    true
+}
+
+/// What the game's last pass reads.
+fn upscaler_redirect_sampled(u: u64, id: u32, info: u64, view: u64, layout: u64) -> bool needs { UpSys } {
+    if !up_is(u, TU_DISPLAY_REDIRECT) || id != guest.r32(u + TU_UI_COLOR) { return false }
+    let image = guest.r64(u + TU_UI_IMAGE_IMAGE)
+    if !up_is(u, TU_UI_READ_BARRIER) {
+        up_set(u, TU_UI_READ_BARRIER, true)
+        up_end_rendering(u)
+        up_barrier_later(u, image, vk.IMAGE_LAYOUT_GENERAL, UP_COLOR_OUT, vk.ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, UP_ALL, vk.ACCESS_2_SHADER_READ_BIT)
+    }
+    guest.w64(view, up_mirror(u + TU_UI_VIEWS, image, guest.r32(info + VIEW_FORMAT), vk.get<vk.ComponentMapping>(info + VIEW_MAPPING)))
+    guest.w32(layout, vk.IMAGE_LAYOUT_GENERAL)
+    true
+}
+
+/// The presenter's question, on its own thread: what stands for the display buffer at `address`. `display`: a
+/// TemporalUpscaler::Display.
+fn upscaler_display(u: u64, address: u64, display: u64) -> bool needs { UpSys } {
+    guest.Kernel.lock(UP_LOCK)
+    let d = up_find_display(address)
+    let found = d != 0 && guest.r8(d + DISPLAY_VALID) != 0
+    if found {
+        let image = guest.r64(d + DISPLAY_IMAGE + UNIQUE_IMAGE_IMAGE)
+        let format = guest.r32(d + DISPLAY_FORMAT)
+        let w = guest.r32(d + DISPLAY_WIDTH)
+        let h = guest.r32(d + DISPLAY_HEIGHT)
+        guest.w64(display, image)
+        guest.w32(display + 8, format)
+        guest.w32(display + 12, w)
+        guest.w32(display + 16, h)
+        let frame = up_dump_shown()
+        if frame >= 0 {
+            up_end_rendering(u)
+            let bgra = format == vk.FORMAT_B8G8R8A8_UNORM || format == vk.FORMAT_B8G8R8A8_SRGB
+            up_dump(u, up_commands(u), frame, [UpDump { image, w, h, pixel: 4, name: "present", format: if bgra { "bgra" } else { "rgba" } }])
+        }
+    }
+    guest.Kernel.unlock(UP_LOCK)
+    found
+}
+
+// ---- frame generation
+
+fn up_generates(u: u64) -> bool needs { UpSys } { guest.r64(u + TU_FRAME_GENERATOR) != 0 && up_yes(UP_GEN_WANTED, guest.r64(u + TU_FRAME_GENERATOR)) }
+
+/// The scene's depth and motion, and the camera, as the upscalers get them.
+fn up_capture_motion(u: u64) needs { UpSys } {
+    let id = up_depth(u)
+    if id == UP_NO_IMAGE { return }
+    let depth = up_image(u, id)
+    let w = up_width(depth)
+    let h = up_height(depth)
+    let format = up_format(depth)
+    let view = 0u64
+    up_end_rendering(u)
+    if up_reduced_scene(u, depth) {
+        view = up_read(u, id, format).view
+        w = up_scene_width(u)
+        h = up_scene_height(u)
+    } else {
+        if up_is(u, TU_SCALED_SESSION) {
+            let (sw, sh) = up_scene_size(u, w, h)
+            w = sw
+            h = sh
+        }
+        view = up_cached_view(u, depth, format, vk.IMAGE_ASPECT_DEPTH_BIT)
+        up_transit(u, depth, vk.IMAGE_LAYOUT_GENERAL, UP_COMPUTE, vk.ACCESS_2_SHADER_READ_BIT)
+        up_flush_barriers(u)
+    }
+    let cmd = up_commands(u)
+    let g = guest.r64(u + TU_FRAME_GENERATOR)
+    let motion = up_call(UP_GEN_BEGIN, g, cmd, view, w.to_u64(), h.to_u64())
+    if motion == 0 { return }
+    up_record_motion(u, cmd, view, motion, w, h)
+    let c = up_camera(u)
+    let s = up_scratch()
+    let jitter = s.room(8)
+    if up_active(u) { guest.w64(jitter, guest.r64(u + TU_JITTER)) }
+    let camera = s.room(UP_GEN_CAMERA_BYTES)
+    guest.wf32(camera, up_near(u))
+    guest.wf32(camera + 4, UpscalerOs.real_or(up_door(UP_FAR), c, 3000.0))
+    guest.wf32(camera + 8, up_vertical_fov(u))
+    let _ = up_call(UP_CAMERA, c, camera)
+    let _ = up_call(UP_GEN_END, g, cmd, jitter, if up_ready(u) { 1 } else { 0 }, camera)
+    up_done(mut s)
+}
+
+fn up_eight_bit(format: u32) -> bool {
+    format == UP_LDR || format == vk.FORMAT_R8G8B8A8_SRGB || format == vk.FORMAT_B8G8R8A8_UNORM || format == vk.FORMAT_B8G8R8A8_SRGB
+}
+/// The picture without UI, out of the game's image that the UI is about to be drawn into.
+fn up_capture_picture(u: u64, id: u32) needs { UpSys } {
+    if !up_generates(u) || guest.r8(UP_HUDLESS) == 0 { return }
+    let image = up_image(u, id)
+    if !up_eight_bit(up_format(image)) { return }
+    up_end_rendering(u)
+    up_transit(u, image, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, UP_TRANSFER, vk.ACCESS_2_TRANSFER_READ_BIT)
+    up_flush_barriers(u)
+    up_give_picture(u, up_commands(u), up_handle(image), up_format(image), up_width(image), up_height(image))
+}
+/// The same out of the UI image.
+fn up_capture_ui(u: u64) needs { UpSys } {
+    let image = guest.r64(u + TU_UI_IMAGE_IMAGE)
+    let format = guest.r32(u + TU_UI_FORMAT)
+    if !up_is(u, TU_UI_PHASE) || image == 0 || !up_generates(u) || guest.r8(UP_HUDLESS) == 0 || !up_eight_bit(format) { return }
+    up_end_rendering(u)
+    let cmd = up_commands(u)
+    let layout = vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+    let read = vk.ACCESS_2_TRANSFER_READ_BIT
+    let s = up_scratch()
+    up_barrier(cmd, mut s, image, vk.IMAGE_LAYOUT_GENERAL, UP_ALL, vk.ACCESS_2_MEMORY_WRITE_BIT, UP_TRANSFER, read, layout)
+    up_give_picture(u, cmd, image, format, guest.r32(u + TU_UI_WIDTH), guest.r32(u + TU_UI_HEIGHT))
+    up_barrier(cmd, mut s, image, layout, UP_TRANSFER, read, UP_COLOR_OUT, UP_COLOR)
+    up_done(mut s)
+}
+fn up_give_picture(u: u64, cmd: u64, image: u64, format: u32, w: u32, h: u32) needs { UpSys } {
+    let s = up_scratch()
+    let picture = s.room(32)
+    guest.w64(picture, image)
+    guest.w64(picture + 8, format.to_u64())
+    guest.w64(picture + 16, w.to_u64())
+    guest.w64(picture + 24, h.to_u64())
+    let _ = up_call(UP_GEN_HUDLESS, guest.r64(u + TU_FRAME_GENERATOR), cmd, picture)
+    up_done(mut s)
+}

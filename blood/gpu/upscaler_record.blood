@@ -1,0 +1,244 @@
+/// The upscaler's own images, pipelines and barriers.
+///
+/// A place `at` is that of a field in the C++ object `u` (layout_upscaler.blood). Of a `vk::UniqueHandle` only the
+/// handle is used, at GROUND_UNIQUE_HANDLE: Blood makes and destroys what it stands for.
+namespace gpu
+
+@inline fn up_is(u: u64, at: u64) -> bool needs { std.Unsafe } { guest.r8(u + at) != 0 }
+@inline fn up_set(u: u64, at: u64, v: bool) needs { std.Unsafe } { guest.w8(u + at, if v { 1 } else { 0 }) }
+@inline fn up_held(u: u64, at: u64) -> u64 needs { std.Unsafe } { guest.r64(u + at + GROUND_UNIQUE_HANDLE) }
+
+const UP_ALL: u64 = vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT
+const UP_COMPUTE: u64 = vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+const UP_TRANSFER: u64 = vk.PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+const UP_COLOR_OUT: u64 = vk.PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+/// Any access to memory; any of a shader; any as a color target.
+const UP_ANY: u64 = vk.ACCESS_2_MEMORY_READ_BIT | vk.ACCESS_2_MEMORY_WRITE_BIT
+const UP_SHADER: u64 = vk.ACCESS_2_SHADER_READ_BIT | vk.ACCESS_2_SHADER_WRITE_BIT
+const UP_COLOR: u64 = vk.ACCESS_2_COLOR_ATTACHMENT_READ_BIT | vk.ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+
+const UP_HDR: u32 = vk.FORMAT_R16G16B16A16_SFLOAT
+const UP_LDR: u32 = vk.FORMAT_R8G8B8A8_UNORM
+const UP_MOTION: u32 = vk.FORMAT_R16G16_SFLOAT
+const UP_DEPTH_STENCIL: u32 = vk.FORMAT_D32_SFLOAT_S8_UINT
+
+fn up_range(aspect: u32) -> vk.ImageSubresourceRange { vk.ImageSubresourceRange { aspect_mask: aspect, level_count: 1, layer_count: 1 } }
+
+// ---- barriers
+
+fn up_change(image: u64, old: u32, src: u64, src_access: u64, dst: u64, dst_access: u64, new: u32 = vk.IMAGE_LAYOUT_GENERAL, aspect: u32 = vk.IMAGE_ASPECT_COLOR_BIT) -> vk.ImageMemoryBarrier2 {
+    vk.ImageMemoryBarrier2 {
+        src_stage_mask: src, src_access_mask: src_access, dst_stage_mask: dst, dst_access_mask: dst_access,
+        old_layout: old, new_layout: new, image, subresource_range: up_range(aspect),
+    }
+}
+fn up_barriers(cmd: u64, mut s: vk.Scratch, all: [vk.ImageMemoryBarrier2]) needs { UpSys } {
+    s.reset()
+    let at = s.put_all(all)
+    vk.cmd_pipeline_barrier2(cmd, s.put(vk.DependencyInfo { image_memory_barrier_count: all.len().to_u32(), p_image_memory_barriers: at }))
+}
+fn up_barrier(cmd: u64, mut s: vk.Scratch, image: u64, old: u32, src: u64, src_access: u64, dst: u64, dst_access: u64, new: u32 = vk.IMAGE_LAYOUT_GENERAL, aspect: u32 = vk.IMAGE_ASPECT_COLOR_BIT) needs { UpSys } {
+    up_barriers(cmd, mut s, [up_change(image, old, src, src_access, dst, dst_access, new, aspect)])
+}
+fn up_memory_barrier(cmd: u64, mut s: vk.Scratch, src: u64, src_access: u64, dst: u64, dst_access: u64) needs { UpSys } {
+    s.reset()
+    let at = s.put(vk.MemoryBarrier2 { src_stage_mask: src, src_access_mask: src_access, dst_stage_mask: dst, dst_access_mask: dst_access })
+    vk.cmd_pipeline_barrier2(cmd, s.put(vk.DependencyInfo { memory_barrier_count: 1, p_memory_barriers: at }))
+}
+
+fn up_layer(aspect: u32) -> vk.ImageSubresourceLayers { vk.ImageSubresourceLayers { aspect_mask: aspect, layer_count: 1 } }
+/// From x `side` to `w - side`, the whole height.
+@derive(Copy)
+struct UpArea { side: i32, w: u32, h: u32 }
+fn up_corners(a: UpArea) -> [vk.Offset3D; 2] {
+    [vk.Offset3D { x: a.side }, vk.Offset3D { x: a.w.to_i32() - a.side, y: a.h.to_i32(), z: 1 }]
+}
+fn up_blit(cmd: u64, mut s: vk.Scratch, from: u64, from_layout: u32, a: UpArea, to: u64, to_layout: u32, b: UpArea, filter: u32, aspect: u32 = vk.IMAGE_ASPECT_COLOR_BIT) needs { UpSys } {
+    s.reset()
+    let part = s.put(vk.ImageBlit { src_subresource: up_layer(aspect), src_offsets: up_corners(a), dst_subresource: up_layer(aspect), dst_offsets: up_corners(b) })
+    vk.cmd_blit_image(cmd, from, from_layout, to, to_layout, 1, part, filter)
+}
+
+// ---- images and views
+
+fn up_drop_view(u: u64, at: u64) needs { UpSys } {
+    if up_held(u, at) != 0 { vk.destroy_image_view(device(), up_held(u, at), 0) }
+    guest.w64(u + at + GROUND_UNIQUE_HANDLE, 0)
+}
+/// `p_next` and `mapping` (4 words of 32 bits) are 0 for none.
+fn up_new_view(mut s: vk.Scratch, image: u64, format: u32, aspect: u32, mapping: vk.ComponentMapping = vk.ComponentMapping {}, usage: u32 = 0) -> u64 needs { UpSys } {
+    s.reset()
+    let next = if usage != 0 { s.put(vk.ImageViewUsageCreateInfo { usage }) } else { 0u64 }
+    let view = s.room(8)
+    vk.check(vk.create_image_view(device(), s.put(vk.ImageViewCreateInfo {
+        p_next: next, image, view_type: vk.IMAGE_VIEW_TYPE_2D, format, components: mapping, subresource_range: up_range(aspect),
+    }), 0, view), "create image view")
+    guest.r64(view)
+}
+/// The view held at `at`, instead of the one before.
+fn up_make_view(u: u64, mut s: vk.Scratch, at: u64, image: u64, format: u32, aspect: u32 = vk.IMAGE_ASPECT_COLOR_BIT) needs { UpSys } {
+    up_drop_view(u, at)
+    guest.w64(u + at + GROUND_UNIQUE_HANDLE, up_new_view(mut s, image, format, aspect))
+}
+/// The VideoCore::UniqueImage at `image` without its image.
+fn up_drop_image(image: u64) needs { UpSys } {
+    let _ = up_call(UP_IMAGE_DESTROY, image)
+    let _ = guest.Kernel.fill(image, 0, UNIQUE_IMAGE_IMAGE_CI)
+}
+/// A new image there, instead of the one before; its views must be gone.
+fn up_make_image(image: u64, mut s: vk.Scratch, format: u32, w: u32, h: u32, usage: u32, flags: u32 = 0) needs { UpSys } {
+    up_drop_image(image)
+    guest.w64(image + UNIQUE_IMAGE_DEVICE, device())
+    guest.w64(image + UNIQUE_IMAGE_ALLOCATOR, allocator())
+    s.reset()
+    let _ = up_call(UP_IMAGE_CREATE, image, s.put(vk.ImageCreateInfo {
+        flags, image_type: vk.IMAGE_TYPE_2D, format, extent: vk.Extent3D { width: w, height: h, depth: 1 }, mip_levels: 1, array_layers: 1,
+        samples: vk.SAMPLE_COUNT_1_BIT, tiling: vk.IMAGE_TILING_OPTIMAL, usage, initial_layout: vk.IMAGE_LAYOUT_UNDEFINED,
+    }))
+}
+/// An image and the view of all of it.
+fn up_make_pair(u: u64, mut s: vk.Scratch, image: u64, view: u64, format: u32, w: u32, h: u32, usage: u32) needs { UpSys } {
+    up_drop_view(u, view)
+    up_make_image(u + image, mut s, format, w, h, usage)
+    up_make_view(u, mut s, view, guest.r64(u + image + UNIQUE_IMAGE_IMAGE), format)
+}
+
+/// Views of the game's images, kept over frames: FSR 4 has room for eight views, and a new one in every frame would
+/// fill it.
+fn up_cached_view(u: u64, image: u64, format: u32, aspect: u32) -> u64 needs { UpSys } {
+    let handle = up_handle(image)
+    let uid = guest.r64(image + IMAGE_IMAGE_UID)
+    let use_ = guest.r64(u + TU_VIEW_USES) + 1
+    guest.w64(u + TU_VIEW_USES, use_)
+    let oldest = u + TU_VIEW_CACHE
+    for i in 0u64..6 {
+        let e = u + TU_VIEW_CACHE + i * TU_VIEW_BYTES
+        if guest.r64(e + TU_VIEW_VIEW) != 0 && guest.r64(e + TU_VIEW_IMAGE) == handle && guest.r64(e + TU_VIEW_UID) == uid
+            && guest.r32(e + TU_VIEW_FORMAT) == format && guest.r32(e + TU_VIEW_ASPECT) == aspect {
+            guest.w64(e + TU_VIEW_LAST_USE, use_)
+            return guest.r64(e + TU_VIEW_VIEW)
+        }
+        if guest.r64(e + TU_VIEW_LAST_USE) < guest.r64(oldest + TU_VIEW_LAST_USE) { oldest = e }
+    }
+    if guest.r64(oldest + TU_VIEW_VIEW) != 0 { up_drop_view_later(u, guest.r64(oldest + TU_VIEW_VIEW)) }
+    let s = up_scratch()
+    let view = up_new_view(mut s, handle, format, aspect)
+    up_done(mut s)
+    guest.w64(oldest + TU_VIEW_IMAGE, handle)
+    guest.w64(oldest + TU_VIEW_UID, uid)
+    guest.w32(oldest + TU_VIEW_FORMAT, format)
+    guest.w32(oldest + TU_VIEW_ASPECT, aspect)
+    guest.w64(oldest + TU_VIEW_VIEW, view)
+    guest.w64(oldest + TU_VIEW_LAST_USE, use_)
+    view
+}
+
+/// The view of one of the port's images in the format and channel order that the game's own view has. `views`: a
+/// std::vector of TU_MIRROR.
+fn up_mirror(views: u64, image: u64, format: u32, mapping: vk.ComponentMapping) -> u64 needs { UpSys } {
+    let at = vector_begin(views)
+    while at < vector_end(views) {
+        let m = vk.get<vk.ComponentMapping>(at + TU_MIRROR_MAPPING)
+        if guest.r32(at + TU_MIRROR_FORMAT) == format && m.r == mapping.r && m.g == mapping.g && m.b == mapping.b && m.a == mapping.a {
+            return up_held(at, TU_MIRROR_VIEW)
+        }
+        at += TU_MIRROR_BYTES
+    }
+    let s = up_scratch()
+    let view = up_new_view(mut s, image, format, vk.IMAGE_ASPECT_COLOR_BIT, mapping, vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+    up_done(mut s)
+    let e = vector_push(views, TU_MIRROR_BYTES)
+    let _ = guest.Kernel.fill(e, 0, TU_MIRROR_BYTES)
+    guest.w32(e + TU_MIRROR_FORMAT, format)
+    guest.w32(e + TU_MIRROR_MAPPING, mapping.r)
+    guest.w32(e + TU_MIRROR_MAPPING + 4, mapping.g)
+    guest.w32(e + TU_MIRROR_MAPPING + 8, mapping.b)
+    guest.w32(e + TU_MIRROR_MAPPING + 12, mapping.a)
+    guest.w64(e + TU_MIRROR_VIEW + GROUND_UNIQUE_HANDLE, view)
+    view
+}
+fn up_drop_mirrors(views: u64) needs { UpSys } {
+    let at = vector_begin(views)
+    while at < vector_end(views) {
+        up_drop_view(at, TU_MIRROR_VIEW)
+        at += TU_MIRROR_BYTES
+    }
+    vector_clear(views)
+}
+
+// ---- pipelines
+
+const UP_STORAGE: u32 = vk.DESCRIPTOR_TYPE_STORAGE_IMAGE
+const UP_SAMPLED: u32 = vk.DESCRIPTOR_TYPE_SAMPLED_IMAGE
+const UP_COMBINED: u32 = vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+
+/// A set of `count` images, the first `first` of the kind `a`, the others of `b`, and the layout with it.
+fn up_make_layout(u: u64, mut s: vk.Scratch, set: u64, layout: u64, count: u32, first: u32, a: u32, b: u32, push_bytes: u32) needs { UpSys } {
+    s.reset()
+    let all: Vec<vk.DescriptorSetLayoutBinding> = []
+    for i in 0..count {
+        all.push(vk.DescriptorSetLayoutBinding { binding: i, descriptor_type: if i < first { a } else { b }, descriptor_count: 1, stage_flags: vk.SHADER_STAGE_COMPUTE_BIT })
+    }
+    let bindings = s.put_all(all)
+    vk.check(vk.create_descriptor_set_layout(device(), s.put(vk.DescriptorSetLayoutCreateInfo {
+        flags: vk.DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT, binding_count: count, p_bindings: bindings,
+    }), 0, u + set + GROUND_UNIQUE_HANDLE), "create descriptor set layout")
+    let push = s.put(vk.PushConstantRange { stage_flags: vk.SHADER_STAGE_COMPUTE_BIT, size: push_bytes })
+    vk.check(vk.create_pipeline_layout(device(), s.put(vk.PipelineLayoutCreateInfo {
+        set_layout_count: 1, p_set_layouts: u + set + GROUND_UNIQUE_HANDLE,
+        push_constant_range_count: if push_bytes != 0 { 1 } else { 0 }, p_push_constant_ranges: if push_bytes != 0 { push } else { 0 },
+    }), 0, u + layout + GROUND_UNIQUE_HANDLE), "create pipeline layout")
+}
+fn up_make_pipeline(u: u64, mut s: vk.Scratch, at: u64, shader: u64, layout: u64) needs { UpSys } {
+    s.reset()
+    let code = s.room(8)
+    vk.check(vk.create_shader_module(device(), s.put(vk.ShaderModuleCreateInfo { code_size: up_door(shader + 1), p_code: up_door(shader) }), 0, code), "compile SPIR-V shader")
+    let stage = vk.PipelineShaderStageCreateInfo { stage: vk.SHADER_STAGE_COMPUTE_BIT, r#module: guest.r64(code), p_name: s.put(0x6e69_616du64) } // "main"
+    vk.check(vk.create_compute_pipelines(device(), 0, 1, s.put(vk.ComputePipelineCreateInfo { stage, layout: up_held(u, layout) }), 0, u + at + GROUND_UNIQUE_HANDLE), "create compute pipeline")
+    vk.destroy_shader_module(device(), guest.r64(code), 0)
+}
+
+fn up_make_pipelines(u: u64) needs { UpSys } {
+    if up_held(u, TU_MERGE_PIPELINE) != 0 { return }
+    let s = up_scratch()
+    // Three images to write, then the motion and object motion images (debug).
+    up_make_layout(u, mut s, TU_MERGE_DESC_LAYOUT, TU_MERGE_PIPELINE_LAYOUT, 5, 3, UP_STORAGE, UP_SAMPLED, 4)
+    up_make_pipeline(u, mut s, TU_MERGE_PIPELINE, UP_SHADER_MERGE, TU_MERGE_PIPELINE_LAYOUT)
+    up_make_layout(u, mut s, TU_REACTIVE_DESC_LAYOUT, TU_REACTIVE_PIPELINE_LAYOUT, 3, 3, UP_STORAGE, UP_STORAGE, 12)
+    up_make_pipeline(u, mut s, TU_REACTIVE_PIPELINE, UP_SHADER_REACTIVE, TU_REACTIVE_PIPELINE_LAYOUT)
+    up_make_layout(u, mut s, TU_TAA_SHARPEN_DESC_LAYOUT, TU_TAA_SHARPEN_PIPELINE_LAYOUT, 2, 2, UP_STORAGE, UP_STORAGE, 4)
+    up_make_pipeline(u, mut s, TU_TAA_SHARPEN_PIPELINE, UP_SHADER_SHARPEN, TU_TAA_SHARPEN_PIPELINE_LAYOUT)
+    up_make_pipeline(u, mut s, TU_TAA_SHARPEN_LDR_PIPELINE, UP_SHADER_SHARPEN_LDR, TU_TAA_SHARPEN_PIPELINE_LAYOUT)
+    up_make_pipeline(u, mut s, TU_TAA_SHARPEN_DIRECT_PIPELINE, UP_SHADER_SHARPEN_DIRECT, TU_TAA_SHARPEN_PIPELINE_LAYOUT)
+    up_make_pipeline(u, mut s, TU_TAA_SHARPEN_FUSED_PIPELINE, UP_SHADER_SHARPEN_FUSED, TU_TAA_SHARPEN_PIPELINE_LAYOUT)
+    up_make_layout(u, mut s, TU_TAA_DESC_LAYOUT, TU_TAA_PIPELINE_LAYOUT, 7, 4, UP_COMBINED, UP_STORAGE, 64)
+    s.reset()
+    let edge = vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+    vk.check(vk.create_sampler(device(), s.put(vk.SamplerCreateInfo { address_mode_u: edge, address_mode_v: edge, address_mode_w: edge }), 0, u + TU_TAA_SAMPLER + GROUND_UNIQUE_HANDLE), "create sampler")
+    up_make_pipeline(u, mut s, TU_TAA_PIPELINE, UP_SHADER_TAA, TU_TAA_PIPELINE_LAYOUT)
+    up_done(mut s)
+}
+
+/// Binds the pipeline with these images, all in the general layout: the first `first` of the kind `a`, the others
+/// of `b`.
+fn up_bind(cmd: u64, mut s: vk.Scratch, pipeline: u64, layout: u64, views: [u64], first: u64, a: u32, b: u32, sampler: u64 = 0) needs { UpSys } {
+    s.reset()
+    let n = views.len()
+    let infos: Vec<vk.DescriptorImageInfo> = []
+    for i in 0..n { infos.push(vk.DescriptorImageInfo { sampler: if i < first { sampler } else { 0 }, image_view: views[i], image_layout: vk.IMAGE_LAYOUT_GENERAL }) }
+    let info = s.put_all(infos)
+    let writes: Vec<vk.WriteDescriptorSet> = []
+    for i in 0..n {
+        writes.push(vk.WriteDescriptorSet { dst_binding: i.to_u32(), descriptor_count: 1, descriptor_type: if i < first { a } else { b }, p_image_info: info + i * 24 })
+    }
+    let all = s.put_all(writes)
+    vk.cmd_bind_pipeline(cmd, vk.PIPELINE_BIND_POINT_COMPUTE, pipeline)
+    vk.cmd_push_descriptor_set(cmd, vk.PIPELINE_BIND_POINT_COMPUTE, layout, 0, n.to_u32(), all)
+}
+fn up_push(cmd: u64, layout: u64, bytes: u32, at: u64) needs { UpSys } { vk.cmd_push_constants(cmd, layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, bytes, at) }
+fn up_push_f(cmd: u64, mut s: vk.Scratch, layout: u64, v: f32) needs { UpSys } {
+    s.reset()
+    up_push(cmd, layout, 4, s.put(v))
+}
+/// Groups of 8 x 8 over `w` x `h`.
+fn up_dispatch(cmd: u64, w: u32, h: u32) needs { UpSys } { vk.cmd_dispatch(cmd, (w + 7) / 8, (h + 7) / 8, 1) }
