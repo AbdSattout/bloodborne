@@ -2,7 +2,8 @@
 # Rebuilds out/bin/bbhost.dll in seconds: compiles only the C of the runtime and links it with the graphics
 # libraries that host/build.sh has built, in this checkout or in $BB_BUILT (another checkout's blood
 # folder). With `ref` it builds out/ref/bbref.dll instead: the unchanged C, for tests/. Runs in an MSYS2
-# CLANG64 shell.
+# CLANG64 shell. $BB_GPU_OBJECTS: objects that take the place of the same ones in the graphics library
+# (shader/ref/build.sh makes them).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 built=${BB_BUILT:-$PWD}; tree=$built/..; obj=out/quick; ref=${1:-}; [[ -z $ref ]] || obj=out/quick-ref
@@ -34,7 +35,7 @@ if [[ -n $ref ]]; then
     clang++ -O2 -g -shared -mwindows "$obj/bbref.def" -o out/ref/bbref.dll "${objects[@]}" $libs
     echo "Built out/ref/bbref.dll"; exit
 fi
-clang++ -O2 -g -shared -mwindows host/bbhost.def -o "$obj/bbhost.dll" "${objects[@]}" $libs
+clang++ -O2 -g -shared -mwindows host/bbhost.def -o "$obj/bbhost.dll" "${objects[@]}" ${BB_GPU_OBJECTS:-} $libs
 llvm-strip --strip-debug -o out/bin/bbhost.dll "$obj/bbhost.dll"
 llvm-dlltool -m i386:x86-64 -d host/bbhost.def -l guest/lib/bbhost.lib
 # The other DLLs, from the checkout that has them.

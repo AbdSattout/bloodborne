@@ -1,0 +1,189 @@
+/// A whole `Ir` as words, to test one stage alone: ref/replay.cpp writes the C++ program after every stage in
+/// this form, a test reads it, runs the stage in Blood and compares what comes out with the next image.
+/// Instructions are numbered block by block, blocks in the program's order.
+///   counts: instructions, blocks, post order, syntax nodes, next virtual register
+///   blocks: graph block, instructions, predecessors, successors, condition (3 words), then both lists
+///   the post order; the syntax nodes: kind, condition, three blocks
+///   instructions: opcode, flags (2), tag, its index (2), scc, arguments, uses; for each argument its block (phi
+///   only) and value (3 words); for each use, newest first, the instruction and which argument
+/// A value is its type and 64 bits, an instruction not in the program 0xffff_ffff.
+namespace shader
+
+priv fn image_value(w: [u32], mut at: u64) -> Value {
+    let t = next_word(w, mut at)
+    let bits = next_long(w, mut at)
+    Value { ty: t, bits: bits }
+}
+pub fn Ir.read_image(mut ir: Ir, w: [u32]) {
+    ir.clear()
+    let at: u64 = 0
+    let insts = next_word(w, mut at)
+    let blocks = next_word(w, mut at)
+    let post = next_word(w, mut at)
+    let nodes = next_word(w, mut at)
+    ir.next_reg = next_word(w, mut at)
+    for _ in 0..blocks { ir.new_block() }
+    for _ in 0..insts { ir.insts.push(Inst {}) }
+    let next: u32 = 0
+    for b in 0..blocks {
+        ir.order.push(b)
+        ir.blocks[b].cfg = next_word(w, mut at)
+        let count = next_word(w, mut at)
+        let preds = next_word(w, mut at)
+        let succs = next_word(w, mut at)
+        ir.blocks[b].cond = image_value(w, mut at)
+        for _ in 0..count { ir.link(next, b, NIL); next += 1 }
+        // The predecessors' order is made below: it is that of the edges.
+        ir.blocks[b].pred_count = preds
+        ir.blocks[b].succ_count = succs
+        at += (preds + succs).to_u64()
+    }
+    // Again for the edges, now that all blocks are there.
+    at = 5
+    for b in 0..blocks {
+        at += 2
+        let preds = next_word(w, mut at)
+        let succs = next_word(w, mut at)
+        at += 3
+        let from = at
+        at += preds.to_u64()
+        for k in 0..succs { ir.blocks[b].succ[k] = next_word(w, mut at) }
+        for k in 0..preds {
+            let p = w[from + k.to_u64()]
+            // Which successor of p this is: its word is behind p's predecessors, not read yet for later blocks.
+            ir.stack.push(p)
+            ir.stack.push(b)
+        }
+    }
+    for k in 0..ir.stack.len() / 2 {
+        let p = ir.stack[k * 2]
+        let b = ir.stack[k * 2 + 1]
+        let edge = p * 2 + if ir.blocks[p].succ[0] == b { 0u32 } else { 1u32 }
+        let last = ir.blocks[b].pred_last
+        if last == NIL { ir.blocks[b].pred_first = edge } else { ir.blocks[last / 2].edge_next[last % 2] = edge }
+        ir.blocks[b].pred_last = edge
+    }
+    ir.stack.clear()
+    for k in 0..post {
+        let b = next_word(w, mut at)
+        ir.blocks[b].po_index = k
+        ir.post_order.push(b)
+    }
+    for _ in 0..nodes {
+        let kind = next_word(w, mut at)
+        let cond = image_value(w, mut at)
+        let a = next_word(w, mut at)
+        let b = next_word(w, mut at)
+        let c = next_word(w, mut at)
+        ir.syntax.push(Node { kind: kind, cond: cond, blocks: [a, b, c] })
+    }
+    let uses_from = at
+    for i in 0..insts {
+        let o = next_word(w, mut at)
+        ir.insts[i].op = o
+        ir.insts[i].flags = next_long(w, mut at)
+        ir.insts[i].tag = next_word(w, mut at)
+        ir.insts[i].tag_index = next_long(w, mut at)
+        ir.insts[i].scc = next_word(w, mut at)
+        let args = next_word(w, mut at)
+        let uses = next_word(w, mut at)
+        let slots = ir.slots.len().to_u32()
+        ir.insts[i].slots = slots
+        ir.insts[i].room = args
+        if o == op.Phi { ir.insts[i].count = args }
+        for n in 0..args {
+            let block = if o == op.Phi { next_word(w, mut at) } else { NIL }
+            let v = image_value(w, mut at)
+            ir.slots.push(Slot { user: i, operand: n, ty: v.ty, bits: v.bits, block: block })
+        }
+        at += uses.to_u64() * 2
+    }
+    at = uses_from
+    for i in 0..insts {
+        let phi = w[at] == op.Phi
+        let args = w[at + 7].to_u64()
+        let uses = w[at + 8]
+        at += 9 + args * if phi { 4u64 } else { 3u64 }
+        let last = NIL
+        for _ in 0..uses {
+            let user = next_word(w, mut at)
+            let n = next_word(w, mut at)
+            if user == NIL { continue }
+            let slot = ir.insts[user].slots + n
+            ir.slots[slot].prev = last
+            if last == NIL { ir.insts[i].uses = slot } else { ir.slots[last].next = slot }
+            ir.insts[i].use_count += 1
+            last = slot
+        }
+    }
+}
+/// Numbers for an image: in `ir.scratch` the instructions', then the blocks'.
+priv fn image_put(ir: Ir, v: Value, mut out: Vec<u32>) {
+    out.push(v.ty)
+    if v.ty == ty.Opaque {
+        out.push(image_inst(ir, v.inst()))
+        out.push(0)
+    } else {
+        push_long(mut out, v.bits)
+    }
+}
+priv fn image_inst(ir: Ir, i: u32) -> u32 { if i == NIL { NIL } else { ir.scratch[i] } }
+priv fn image_block(ir: Ir, b: u32) -> u32 { if b == NIL { NIL } else { ir.scratch[ir.insts.len() + b.to_u64()] } }
+pub fn Ir.write_image(mut ir: Ir, mut out: Vec<u32>) {
+    out.clear()
+    fill(mut ir.scratch, ir.insts.len() + ir.blocks.len(), NIL)
+    let next: u32 = 0
+    for k in 0..ir.order.len() {
+        let b = ir.order[k]
+        ir.scratch[ir.insts.len() + b.to_u64()] = k.to_u32()
+        let i = ir.blocks[b].first
+        while i != NIL { ir.scratch[i] = next; next += 1; i = ir.insts[i].next }
+    }
+    out.push(next)
+    out.push(ir.order.len().to_u32())
+    out.push(ir.post_order.len().to_u32())
+    out.push(ir.syntax.len().to_u32())
+    out.push(ir.next_reg)
+    for b in ir.order {
+        let x = ir.blocks[b]
+        out.push(x.cfg)
+        out.push(x.count)
+        out.push(x.pred_count)
+        out.push(x.succ_count)
+        image_put(ir, x.cond, mut out)
+        let e = x.pred_first
+        while e != NIL { out.push(image_block(ir, e / 2)); e = ir.next_pred(e) }
+        for k in 0..x.succ_count { out.push(image_block(ir, x.succ[k])) }
+    }
+    for b in ir.post_order { out.push(image_block(ir, b)) }
+    for n in ir.syntax {
+        out.push(n.kind)
+        image_put(ir, n.cond, mut out)
+        for b in n.blocks { out.push(image_block(ir, b)) }
+    }
+    for b in ir.order {
+        let i = ir.blocks[b].first
+        while i != NIL {
+            let x = ir.insts[i]
+            let args = ir.num_args(i)
+            out.push(x.op)
+            push_long(mut out, x.flags)
+            out.push(x.tag)
+            push_long(mut out, x.tag_index)
+            out.push(x.scc)
+            out.push(args)
+            out.push(x.use_count)
+            for n in 0..args {
+                if x.op == op.Phi { out.push(image_block(ir, ir.phi_block(i, n))) }
+                image_put(ir, ir.arg(i, n), mut out)
+            }
+            let u = x.uses
+            while u != NIL {
+                out.push(image_inst(ir, ir.slots[u].user))
+                out.push(ir.slots[u].operand)
+                u = ir.slots[u].next
+            }
+            i = x.next
+        }
+    }
+}

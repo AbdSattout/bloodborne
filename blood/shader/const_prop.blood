@@ -1,0 +1,243 @@
+/// Constants folded, and instructions that undo each other (constant_propagation_pass.cpp).
+namespace shader
+
+/// The result when all arguments are constants; NONE when this stage does not know it.
+@overflow(wrap)
+priv fn fold_constants(ir: Ir, i: u32) -> Value {
+    let n = ir.num_args(i)
+    let a = if n > 0 { ir.arg(i, 0) } else { NONE }
+    let b = if n > 1 { ir.arg(i, 1) } else { NONE }
+    let x = a.u()
+    let y = b.u()
+    let sx = x.cast_signed()
+    let sy = y.cast_signed()
+    let lx = a.bits.cast_signed()
+    let ly = b.bits.cast_signed()
+    match ir.insts[i].op {
+        op.ISub32 => imm(x - y)
+        op.ConvertF32U32 => immf(x.to_f32())
+        op.UDiv32 => if y == 0 { NONE } else { imm(x / y) }
+        op.UMod32 => if y == 0 { NONE } else { imm(x % y) }
+        op.ShiftLeftLogical32 => imm(x << (y & 31))
+        op.ShiftRightLogical32 => imm(x >> (y & 31))
+        op.ShiftRightArithmetic32 => imm((sx >> (y & 31).cast_signed()).cast_unsigned())
+        op.FPNeg32 => Value { ty: ty.F32, bits: (x ^ 0x8000_0000).to_u64() }
+        op.UMin32 => imm(if x > y { y } else { x })
+        op.UMax32 => imm(if x > y { x } else { y })
+        op.SLessThan32 => imm1(sx < sy)
+        op.SLessThan64 => imm1(lx < ly)
+        op.ULessThan32 => imm1(x < y)
+        op.ULessThan64 => imm1(a.bits < b.bits)
+        op.SLessThanEqual32 => imm1(sx <= sy)
+        op.SLessThanEqual64 => imm1(lx <= ly)
+        op.ULessThanEqual32 => imm1(x <= y)
+        op.ULessThanEqual64 => imm1(a.bits <= b.bits)
+        op.SGreaterThan32 => imm1(sx > sy)
+        op.SGreaterThan64 => imm1(lx > ly)
+        op.UGreaterThan32 => imm1(x > y)
+        op.UGreaterThan64 => imm1(a.bits > b.bits)
+        op.SGreaterThanEqual32 => imm1(sx >= sy)
+        op.SGreaterThanEqual64 => imm1(lx >= ly)
+        op.UGreaterThanEqual32 => imm1(x >= y)
+        op.UGreaterThanEqual64 => imm1(a.bits >= b.bits)
+        op.IEqual32 => imm1(x == y)
+        op.IEqual64 => imm1(a.bits == b.bits)
+        op.INotEqual32 => imm1(x != y)
+        op.INotEqual64 => imm1(a.bits != b.bits)
+        op.BitwiseAnd32 => imm(x & y)
+        op.BitwiseAnd64 => imm64(a.bits & b.bits)
+        op.BitwiseOr32 => imm(x | y)
+        op.BitwiseOr64 => imm64(a.bits | b.bits)
+        op.BitwiseXor32 => imm(x ^ y)
+        op.BitwiseNot32 => imm(~x)
+        op.BitReverse32 => { let r: u32 = 0; for k in 0..32u32 { r = r << 1 | (x >> k & 1) }; imm(r) }
+        op.BitCount32 => imm(x.popcount())
+        op.BitCount64 => imm(a.bits.popcount().to_u32())
+        op.BitFieldUExtract => {
+            let count = ir.arg(i, 2).u()
+            if y.to_u64() + count.to_u64() > 32 { return NONE }
+            imm(x >> (y & 31) & ((1u32 << (count & 31)) - 1))
+        }
+        op.BitFieldSExtract => {
+            let count = ir.arg(i, 2).u()
+            let end = y.to_u64() + count.to_u64()
+            if end > 32 || end == 0 || count == 0 { return NONE }
+            imm(((x << (32 - end).to_u32()).cast_signed() >> (32 - count).cast_signed()).cast_unsigned())
+        }
+        op.BitFieldInsert32 => {
+            let offset = ir.arg(i, 2).u()
+            let count = ir.arg(i, 3).u()
+            if count >= 32 || offset >= 32 { return NONE }
+            imm(x & ~(~(0xffff_ffffu32 << count) << offset) | y << offset)
+        }
+        op.BitFieldInsert64 => {
+            let offset = ir.arg(i, 2).u()
+            let count = ir.arg(i, 3).u()
+            if count >= 64 || offset >= 64 { return NONE }
+            imm64(a.bits & ~(~(0xffff_ffff_ffff_ffffu64 << count) << offset) | b.bits << offset)
+        }
+        _ => NONE
+    }
+}
+priv fn fold_all(mut ir: Ir, i: u32) {
+    for n in 0..ir.num_args(i) { if !ir.arg(i, n).is_imm() { return () } }
+    let r = fold_constants(ir, i)
+    if !r.is_none() { ir.replace_uses(i, r) }
+}
+@overflow(wrap)
+priv fn fold_two(o: u32, a: Value, b: Value) -> Value {
+    match o {
+        op.IAdd32 => imm(a.u() + b.u())
+        op.IMul32 => imm(a.u() * b.u())
+        op.LogicalAnd => imm1(a.b() && b.b())
+        _ => imm1(a.b() || b.b())
+    }
+}
+/// The constant to the right, joined with one further up. False when the instruction is gone.
+priv fn fold_commutative(mut ir: Ir, i: u32) -> bool {
+    let o = ir.insts[i].op
+    let a = ir.arg(i, 0)
+    let b = ir.arg(i, 1)
+    if a.is_imm() && b.is_imm() { ir.replace_uses(i, fold_two(o, a, b)); return false }
+    if !a.is_imm() && !b.is_imm() { return true }
+    let known = if a.is_imm() { a } else { b }
+    let other = if a.is_imm() { b.inst() } else { a.inst() }
+    if ir.insts[other].op == o && ir.arg(other, 1).is_imm() {
+        let both = fold_two(o, known, ir.arg(other, 1))
+        ir.set_arg(i, 0, ir.arg(other, 0))
+        ir.set_arg(i, 1, both)
+    } else if a.is_imm() {
+        ir.set_arg(i, 0, b)
+        ir.set_arg(i, 1, a)
+    }
+    true
+}
+/// `i` does the opposite of what made its argument.
+priv fn fold_inverse(mut ir: Ir, i: u32, opposite: u32) {
+    let a = ir.arg(i, 0).inst()
+    if a != NIL && ir.insts[a].op == opposite { ir.replace_uses(i, ir.arg(a, 0)) }
+}
+priv fn fold_bit_cast(mut ir: Ir, i: u32, opposite: u32, t: u32) {
+    let a = ir.arg(i, 0)
+    if a.is_imm() { ir.replace_uses(i, Value { ty: t, bits: a.bits }) } else { fold_inverse(mut ir, i, opposite) }
+}
+priv fn fold_unpack(mut ir: Ir, i: u32, opposite: u32) {
+    let a = ir.arg(i, 0)
+    if !a.is_imm() { fold_inverse(mut ir, i, opposite); return () }
+    ir.at_inst(i)
+    let both = ir.construct([imm(a.u()), imm(a.high())])
+    ir.replace_uses(i, both)
+}
+priv fn fold_extract(mut ir: Ir, i: u32, construct: u32, insert: u32) {
+    let index = ir.arg(i, 1)
+    if !index.is_imm() { return () }
+    let from = ir.arg(i, 0).inst()
+    while from != NIL {
+        if ir.insts[from].op == construct { ir.replace_uses(i, ir.arg(from, index.u())); return () }
+        if ir.insts[from].op != insert { return () }
+        let at = ir.arg(from, 2)
+        if !at.is_imm() { return () }
+        if at.u() == index.u() { ir.replace_uses(i, ir.arg(from, 1)); return () }
+        from = ir.arg(from, 0).inst()
+    }
+}
+/// All components of one vector put together again.
+priv fn fold_construct(mut ir: Ir, i: u32, extract: u32) {
+    let whole = NONE
+    for n in 0..ir.num_args(i) {
+        let a = ir.arg(i, n).inst()
+        if a == NIL || ir.insts[a].op != extract || ir.arg(a, 1).u() != n { return () }
+        if whole.is_none() { whole = ir.arg(a, 0) } else if whole != ir.arg(a, 0) { return () }
+    }
+    ir.replace_uses(i, whole)
+}
+priv fn fold_visit(mut ir: Ir, i: u32) {
+    match ir.insts[i].op {
+        op.IAdd32 => { if fold_commutative(mut ir, i) && ir.arg(i, 1).is_imm() && ir.arg(i, 1).u() == 0 { ir.replace_uses(i, ir.arg(i, 0)) } }
+        op.IMul32 => {
+            if fold_commutative(mut ir, i) && ir.arg(i, 1).is_imm() {
+                let by = ir.arg(i, 1).u()
+                if by == 0 { ir.replace_uses(i, imm(0)) } else if by == 1 { ir.replace_uses(i, ir.arg(i, 0)) }
+            }
+        }
+        op.LogicalAnd => { if fold_commutative(mut ir, i) && ir.arg(i, 1).is_imm() { ir.replace_uses(i, if ir.arg(i, 1).b() { ir.arg(i, 0) } else { imm1(false) }) } }
+        op.LogicalOr => { if fold_commutative(mut ir, i) && ir.arg(i, 1).is_imm() { ir.replace_uses(i, if ir.arg(i, 1).b() { imm1(true) } else { ir.arg(i, 0) }) } }
+        op.LogicalNot => {
+            let a = ir.arg(i, 0)
+            if a.is_imm() { ir.replace_uses(i, imm1(!a.b())) } else { fold_inverse(mut ir, i, op.LogicalNot) }
+        }
+        op.SelectU1 | op.SelectU32 | op.SelectF32 => {
+            let c = ir.arg(i, 0)
+            if c.is_imm() { ir.replace_uses(i, if c.b() { ir.arg(i, 1) } else { ir.arg(i, 2) }) }
+            else if ir.insts[i].op == op.SelectU1 && ir.arg(i, 1) == imm1(true) && ir.arg(i, 2) == imm1(false) { ir.replace_uses(i, c) }
+        }
+        op.DiscardCond => {
+            let c = ir.arg(i, 0)
+            if c.is_imm() { if c.b() { ir.clear_args(i); ir.set_op(i, op.Discard) } else { ir.invalidate(i) } }
+        }
+        op.InverseBallot => {
+            let a = ir.arg(i, 0)
+            if !a.is_imm() { fold_inverse(mut ir, i, op.Ballot) }
+            else if a.bits == 0 { ir.replace_uses(i, imm1(false)) }
+            else if a.bits == 0xffff_ffff_ffff_ffff { ir.replace_uses(i, imm1(true)) }
+        }
+        op.BitCastF32U32 => { fold_bit_cast(mut ir, i, op.BitCastU32F32, ty.F32) }
+        op.BitCastU32F32 => { fold_bit_cast(mut ir, i, op.BitCastF32U32, ty.U32) }
+        op.UnpackUint2x32 => { fold_unpack(mut ir, i, op.PackUint2x32) }
+        op.UnpackDouble2x32 => { fold_unpack(mut ir, i, op.PackDouble2x32) }
+        op.PackUint2x32 => { fold_inverse(mut ir, i, op.UnpackUint2x32) }
+        op.PackDouble2x32 => { fold_inverse(mut ir, i, op.UnpackDouble2x32) }
+        op.PackUnorm2x16 => { fold_inverse(mut ir, i, op.UnpackUnorm2x16) }
+        op.UnpackUnorm2x16 => { fold_inverse(mut ir, i, op.PackUnorm2x16) }
+        op.PackSnorm2x16 => { fold_inverse(mut ir, i, op.UnpackSnorm2x16) }
+        op.UnpackSnorm2x16 => { fold_inverse(mut ir, i, op.PackSnorm2x16) }
+        op.PackUint2x16 => { fold_inverse(mut ir, i, op.UnpackUint2x16) }
+        op.UnpackUint2x16 => { fold_inverse(mut ir, i, op.PackUint2x16) }
+        op.PackSint2x16 => { fold_inverse(mut ir, i, op.UnpackSint2x16) }
+        op.UnpackSint2x16 => { fold_inverse(mut ir, i, op.PackSint2x16) }
+        op.PackHalf2x16 => { fold_inverse(mut ir, i, op.UnpackHalf2x16) }
+        op.UnpackHalf2x16 => { fold_inverse(mut ir, i, op.PackHalf2x16) }
+        op.PackUnorm4x8 => { fold_inverse(mut ir, i, op.UnpackUnorm4x8) }
+        op.UnpackUnorm4x8 => { fold_inverse(mut ir, i, op.PackUnorm4x8) }
+        op.PackSnorm4x8 => { fold_inverse(mut ir, i, op.UnpackSnorm4x8) }
+        op.UnpackSnorm4x8 => { fold_inverse(mut ir, i, op.PackSnorm4x8) }
+        op.PackUint4x8 => { fold_inverse(mut ir, i, op.UnpackUint4x8) }
+        op.UnpackUint4x8 => { fold_inverse(mut ir, i, op.PackUint4x8) }
+        op.PackSint4x8 => { fold_inverse(mut ir, i, op.UnpackSint4x8) }
+        op.UnpackSint4x8 => { fold_inverse(mut ir, i, op.PackSint4x8) }
+        op.PackUfloat10_11_11 => { fold_inverse(mut ir, i, op.UnpackUfloat10_11_11) }
+        op.UnpackUfloat10_11_11 => { fold_inverse(mut ir, i, op.PackUfloat10_11_11) }
+        op.PackUnorm2_10_10_10 => { fold_inverse(mut ir, i, op.UnpackUnorm2_10_10_10) }
+        op.UnpackUnorm2_10_10_10 => { fold_inverse(mut ir, i, op.PackUnorm2_10_10_10) }
+        op.PackSnorm2_10_10_10 => { fold_inverse(mut ir, i, op.UnpackSnorm2_10_10_10) }
+        op.UnpackSnorm2_10_10_10 => { fold_inverse(mut ir, i, op.PackSnorm2_10_10_10) }
+        op.PackUint2_10_10_10 => { fold_inverse(mut ir, i, op.UnpackUint2_10_10_10) }
+        op.UnpackUint2_10_10_10 => { fold_inverse(mut ir, i, op.PackUint2_10_10_10) }
+        op.PackSint2_10_10_10 => { fold_inverse(mut ir, i, op.UnpackSint2_10_10_10) }
+        op.UnpackSint2_10_10_10 => { fold_inverse(mut ir, i, op.PackSint2_10_10_10) }
+        op.ConvertF32F16 => { fold_inverse(mut ir, i, op.ConvertF16F32) }
+        op.ConvertF16F32 => { fold_inverse(mut ir, i, op.ConvertF32F16) }
+        op.CompositeExtractU32x2 => { fold_extract(mut ir, i, op.CompositeConstructU32x2, op.CompositeInsertU32x2) }
+        op.CompositeExtractU32x3 => { fold_extract(mut ir, i, op.CompositeConstructU32x3, op.CompositeInsertU32x3) }
+        op.CompositeExtractU32x4 => { fold_extract(mut ir, i, op.CompositeConstructU32x4, op.CompositeInsertU32x4) }
+        op.CompositeExtractF32x2 => { fold_extract(mut ir, i, op.CompositeConstructF32x2, op.CompositeInsertF32x2) }
+        op.CompositeExtractF32x3 => { fold_extract(mut ir, i, op.CompositeConstructF32x3, op.CompositeInsertF32x3) }
+        op.CompositeExtractF32x4 => { fold_extract(mut ir, i, op.CompositeConstructF32x4, op.CompositeInsertF32x4) }
+        op.CompositeConstructU32x2 => { fold_construct(mut ir, i, op.CompositeExtractU32x2) }
+        op.CompositeConstructU32x3 => { fold_construct(mut ir, i, op.CompositeExtractU32x3) }
+        op.CompositeConstructU32x4 => { fold_construct(mut ir, i, op.CompositeExtractU32x4) }
+        op.Phi | op.Void => {}
+        _ => { fold_all(mut ir, i) }
+    }
+}
+pub fn pass_const_prop(mut u: Unit) fails { Missing } {
+    let k = u.ir.post_order.len()
+    while k > 0 {
+        k -= 1
+        let i = u.ir.blocks[u.ir.post_order[k]].first
+        while i != NIL {
+            fold_visit(mut u.ir, i)
+            i = u.ir.insts[i].next
+        }
+    }
+}
