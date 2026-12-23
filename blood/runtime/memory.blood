@@ -1,0 +1,1430 @@
+/// The game's virtual memory: direct (physical) memory, flexible memory, reservations, protection and queries.
+/// One section backs all of it, so mappings of the same physical range share their storage. Addresses lie
+/// below 1 TiB: the graphics hardware's descriptors have room for 40 bits.
+/// Replaces src/runtime_memory.c.
+///
+/// What the game passes in is computed with wrapping, as in C: sizes and addresses may be anything.
+namespace runtime
+
+const MEMORY: u64 = guest.V_MEMORY
+/// Lookups share the lock, changes take it alone. The thread that has it alone may take it again either
+/// way: under it, a write to a page the GPU watches faults into `memory_gpu_protect`. What the game passes
+/// pointers to is read before the lock and written after it: handling such a fault can wait for a thread
+/// that looks up regions here.
+const MEM_LOCK: u64 = MEMORY
+const MEM_OWNER: u64 = MEMORY + 8
+const MEM_DEPTH: u64 = MEMORY + 16
+/// Odd while the table changes. What threads keep of the table is good for one even value.
+const MEM_GENERATION: u64 = MEMORY + 64
+const MEM_QUERIES: u64 = MEMORY + 128
+/// The game's mappings by address, `VMA_BYTES` each.
+const MEM_VMAS: u64 = MEMORY + 192
+const MEM_VMA_COUNT: u64 = MEMORY + 200
+const MEM_VMA_ROOM: u64 = MEMORY + 208
+/// What Windows has in the PS4 range, `HOST_BYTES` each, without gaps.
+const MEM_HOSTS: u64 = MEMORY + 216
+const MEM_HOST_COUNT: u64 = MEMORY + 224
+const MEM_HOST_ROOM: u64 = MEMORY + 232
+/// Allocations of direct memory in no order, `BLOCK_BYTES` each. Slots from `MEM_BLOCK_END` on are free.
+const MEM_BLOCKS: u64 = MEMORY + 240
+const MEM_BLOCK_END: u64 = MEMORY + 248
+const MEM_SECTION: u64 = MEMORY + 256
+/// A second view of the whole section, which page protection does not touch.
+const MEM_BACKING: u64 = MEMORY + 264
+const MEM_POOL: u64 = MEMORY + 272
+/// Not 0 when all of the memory at once was more than Windows would commit.
+const MEM_COMMIT_ON_MAP: u64 = MEMORY + 280
+/// The graphics library's functions by `HOOK_...`.
+const MEM_HOOKS: u64 = MEMORY + 288
+/// The slot of the threads' kept regions, plus 1.
+const MEM_KEPT: u64 = MEMORY + 312
+const MEM_WATCHER: u64 = MEMORY + 320
+const MEM_DISABLED: u64 = MEMORY + 328
+const MEM_LOW_USED: u64 = MEMORY + 336
+const MEM_ALLOCATIONS: u64 = MEMORY + 344
+const MEM_MAPS: u64 = MEMORY + 352
+const MEM_FLEXIBLE_MAPS: u64 = MEMORY + 360
+const MEM_PROTECTS: u64 = MEMORY + 368
+const MEM_LIVE: u64 = MEMORY + 376
+const MEM_FLEXIBLE: u64 = MEMORY + 384
+const MEM_PENDING_COUNT: u64 = MEMORY + 392
+/// What the graphics library has yet to hear: kind, address, size.
+const MEM_PENDING: u64 = MEMORY + 0x400
+const PENDING_BYTES: u64 = 24
+const PENDING_MAX: u64 = 64
+/// A bit for each page of flexible memory.
+const MEM_FLEX_USED: u64 = MEMORY + 0x1000
+
+// A mapping. For a reservation, only the addresses mean something.
+const VMA_START: u64 = 0
+const VMA_END: u64 = 8
+const VMA_KIND: u64 = 16
+const VMA_PROT: u64 = 20
+const VMA_TYPE: u64 = 24
+const VMA_PHYS: u64 = 32
+const VMA_BYTES: u64 = 40
+const RESERVED: u32 = 1
+const DIRECT: u32 = 2
+const FLEXIBLE: u32 = 3
+// A placeholder, or a view of the section.
+const HOST_START: u64 = 0
+const HOST_END: u64 = 8
+const HOST_PHYS: u64 = 16
+const HOST_MAPPED: u64 = 24
+const HOST_BYTES: u64 = 32
+// An allocation of direct memory.
+const BLOCK_START: u64 = 0
+const BLOCK_SIZE: u64 = 8
+const BLOCK_TYPE: u64 = 16
+const BLOCK_USED: u64 = 20
+const BLOCK_BYTES: u64 = 24
+const BLOCK_MAX: u64 = 4096
+// A thread's regions found last: the next to replace, then `KEPT_MAX` of generation, start, end, kind.
+const KEPT_MAX: u64 = 8
+
+const HOOK_MAP: u64 = 0
+const HOOK_UNMAP: u64 = 1
+const HOOK_INVALIDATE: u64 = 2
+
+const MEM_PAGE: u64 = 0x4000
+const FLEXIBLE_SIZE: u64 = 0x1c00_0000
+/// Flexible memory comes after the direct memory in the section, with room for fragments.
+const FLEX_SPAN: u64 = 0x4000_0000
+/// The program itself, stacks and other memory of ours that the game sees, up to `bridge.USER_MIN`.
+const LOW_MIN: u64 = 0x8_0000_0000
+
+const MEM_INVALID: u32 = 0x8002_0016
+const MEM_NONE_LEFT: u32 = 0x8002_000c
+const MEM_ACCESS: u32 = 0x8002_000d
+const MEM_NO_SPACE: u32 = 0x8002_0023
+const MAP_FIXED: u32 = 0x10
+const MAP_NO_OVERWRITE: u32 = 0x80
+/// Protection bits no mapping may have.
+const PROT_UNKNOWN: u32 = 0xffff_ffc8
+
+@target(os: "windows")
+pub shareable extern service MemoryOs {
+    fn alloc2(process: u64, at: u64, bytes: u64, kind: u32, protect: u32, extra: u64, n: u32) -> u64 = "VirtualAlloc2";
+    fn free(at: u64, bytes: u64, kind: u32) -> i32 = "VirtualFree";
+    fn section(file: u64, sec: u64, access: u32, protect: u32, kind: u32, bytes: u64, name: u64, extra: u64, n: u32) -> u64 = "CreateFileMapping2";
+    fn map(section: u64, process: u64, at: u64, offset: u64, bytes: u64, kind: u32, protect: u32, extra: u64, n: u32) -> u64 = "MapViewOfFile3";
+    fn unmap(process: u64, at: u64, flags: u32) -> i32 = "UnmapViewOfFile2";
+    fn query(at: u64, @ptr mut out: [u64], n: u64) -> u64 = "VirtualQuery";
+    fn module_file(module: u64, @ptr mut out: [u8], n: u32) -> u32 = "GetModuleFileNameA";
+    fn thread(sec: u64, stack: u64, start: std.ffi.CFn<u64>, arg: u64, flags: u32, id: u64) -> u64 = "CreateThread";
+    fn realloc(at: u64, bytes: u64) -> u64 = "realloc";
+    @c_symbol("free") fn free_at() -> std.ffi.CFn<u64>;
+    fn getenv(name: u64) -> u64 = "getenv";
+    fn putenv(line: u64) -> i32 = "_putenv";
+    fn strtoull(text: u64, end: u64, base: i32) -> u64 = "strtoull";
+    fn open(path: u64, mode: u64) -> u64 = "fopen";
+    fn read(to: u64, size: u64, n: u64, file: u64) -> u64 = "fread";
+    fn close(file: u64) -> i32 = "fclose";
+    /// Where C++ reads which optimizations are switched off.
+    fn toggles() -> u64 = "host_memory_toggles";
+    @c_symbol("bb_memory_watch") fn watch() -> std.ffi.CFn<u64>;
+    @indirect fn hook(fp: u64, address: u64, size: u64);
+}
+
+pub bundle MemorySys = { guest.Sys, MemoryOs }
+
+/// `INVALID_HANDLE_VALUE` for a file and the pseudo handle of this process.
+const NO_FILE: u64 = 0xffff_ffff_ffff_ffff
+const THIS_PROCESS: u64 = 0xffff_ffff_ffff_ffff
+
+// ---- the lock ----
+
+// Plain reads will do: only this thread writes its own number to `MEM_OWNER`, and a generation read late is
+// only an older one.
+
+priv fn memory_lock() needs { guest.Sys } {
+    let me = guest.Kernel.thread_id()
+    if guest.r32(MEM_OWNER) == me { bump(MEM_DEPTH); return }
+    guest.Kernel.lock(MEM_LOCK)
+    guest.store32(MEM_OWNER, me)
+    guest.w64(MEM_DEPTH, 1)
+    let _ = guest.add64(MEM_GENERATION, 1)
+}
+
+priv fn memory_unlock() needs { guest.Sys } {
+    let depth = guest.r64(MEM_DEPTH) - 1
+    guest.w64(MEM_DEPTH, depth)
+    if depth != 0 { return }
+    let _ = guest.add64(MEM_GENERATION, 1)
+    guest.store32(MEM_OWNER, 0)
+    guest.Kernel.unlock(MEM_LOCK)
+}
+
+@inline priv fn memory_share() needs { guest.Sys } {
+    if guest.r32(MEM_OWNER) != guest.Kernel.thread_id() { guest.Kernel.lock_shared(MEM_LOCK) }
+}
+@inline priv fn memory_unshare() needs { guest.Sys } {
+    if guest.r32(MEM_OWNER) != guest.Kernel.thread_id() { guest.Kernel.unlock_shared(MEM_LOCK) }
+}
+
+// ---- numbers and text ----
+
+/// Direct memory: 5056 MiB as on the PS4. `BB_DMEM_MB` raises it, for resolutions above 1080p.
+priv fn pool_size() -> u64 needs { MemorySys } {
+    let size = guest.r64(MEM_POOL)
+    if size != 0 { return size }
+    let text = memory_env("BB_DMEM_MB")
+    let mb = if text == 0 { 0 } else { MemoryOs.strtoull(text, 0, 10) }
+    if mb < 5056 || mb > 16384 { mb = 5056 }
+    guest.w64(MEM_POOL, mb << 20)
+    mb << 20
+}
+
+priv fn memory_env(name: str) -> u64 needs { MemorySys } {
+    let at = guest.cstr(name)
+    defer guest.Kernel.free(at)
+    MemoryOs.getenv(at)
+}
+
+@overflow(wrap) @inline priv fn memory_round(n: u64, alignment: u64) -> u64 { (n + alignment - 1) & (0 - alignment) }
+
+@overflow(wrap)
+priv fn memory_alignment_ok(a: u64) -> bool needs { MemorySys } { a >= MEM_PAGE && a <= pool_size() && (a & (a - 1)) == 0 }
+
+/// The game's protection as read 1, write 2, execute 4. The GPU's bits count like the CPU's.
+priv fn memory_access(prot: u32) -> u32 {
+    let a: u32 = if (prot & 0x11) != 0 { 1 } else { 0 }
+    if (prot & 0x22) != 0 { a |= 3 }
+    if (prot & 4) != 0 { a |= 5 }
+    a
+}
+
+/// That as Windows' page protection.
+priv fn memory_page(access: u32) -> u32 {
+    if (access & 4) != 0 { return if (access & 2) != 0 { 0x40 } else if (access & 1) != 0 { 0x20 } else { 0x10 } }
+    if (access & 2) != 0 { 4 } else if (access & 1) != 0 { 2 } else { 1 }
+}
+
+/// An address as C's `%p` prints it.
+priv fn pointer(v: u64) -> str { std.text.fmt_hex_u64(v, 16) }
+priv fn hex_of(v: u64) -> str { std.text.fmt_hex_u64(v, 1) }
+
+priv fn memory_fail(what: str, address: u64, size: u64) needs { guest.Sys } {
+    let error = guest.Kernel.last_error()
+    guest.halt("$what failed at ${pointer(address)} (+0x${hex_of(size)}), error $error")
+}
+
+// ---- Windows' mappings ----
+// The PS4 range is covered by regions, each one placeholder or one view of the section. To map a range it
+// is first made one placeholder: views that overlap it are unmapped, placeholders joined and split, and the
+// parts of views outside the range mapped again with the page protection they had, the GPU's included.
+
+@inline priv fn host_at(i: u64) -> u64 needs { std.Unsafe } { guest.r64(MEM_HOSTS) + i * HOST_BYTES }
+
+/// The first region that ends after `a`.
+priv fn host_index(a: u64) -> u64 needs { std.Unsafe } {
+    let lo: u64 = 0
+    let hi = guest.r64(MEM_HOST_COUNT)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if guest.r64(host_at(mid) + HOST_END) <= a { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Makes room for one more element at `at`. False when memory is out.
+priv fn table_open(table: u64, count_at: u64, room_at: u64, bytes: u64, at: u64) -> bool needs { MemorySys } {
+    let count = guest.r64(count_at)
+    let room = guest.r64(room_at)
+    if count == room {
+        let more = if room == 0 { 256 } else { room * 2 }
+        let next = MemoryOs.realloc(guest.r64(table), more * bytes)
+        if next == 0 { return false }
+        guest.w64(table, next)
+        guest.w64(room_at, more)
+    }
+    let from = guest.r64(table) + at * bytes
+    let _ = guest.Kernel.copy(from + bytes, from, (count - at) * bytes)
+    guest.w64(count_at, count + 1)
+    true
+}
+
+priv fn table_erase(table: u64, count_at: u64, bytes: u64, at: u64, n: u64) needs { guest.Sys } {
+    let count = guest.r64(count_at)
+    let from = guest.r64(table) + at * bytes
+    let _ = guest.Kernel.copy(from, from + n * bytes, (count - at - n) * bytes)
+    guest.w64(count_at, count - n)
+}
+
+priv fn host_insert(at: u64, start: u64, end: u64) needs { MemorySys } {
+    if !table_open(MEM_HOSTS, MEM_HOST_COUNT, MEM_HOST_ROOM, HOST_BYTES, at) {
+        guest.complain("Out of memory (host regions)")
+        guest.Kernel.exit(1)
+    }
+    let r = host_at(at)
+    guest.w64(r + HOST_START, start)
+    guest.w64(r + HOST_END, end)
+    guest.w64(r + HOST_PHYS, 0)
+    guest.w64(r + HOST_MAPPED, 0)
+}
+
+/// Says what holds parts of the PS4 range: a DLL, often an antivirus' or overlay's, or its memory.
+priv fn report_range_users() needs { MemorySys } {
+    let shown: u64 = 0
+    let at = bridge.USER_MIN
+    while at < bridge.USER_MAX && shown < 16 {
+        let m: [u64; 6] = [0u64; 6]
+        if MemoryOs.query(at, mut m[0..6], 48) == 0 || m[3] == 0 { break }
+        let state = m[4] & 0xffff_ffff
+        let kind = m[5] & 0xffff_ffff
+        if state != 0x1_0000 {
+            let name = ""
+            if kind == 0x100_0000 {
+                let file: [u8; 260] = [0u8; 260]
+                let n = MemoryOs.module_file(m[1], mut file[0..260], 260).to_u64()
+                name = std.text.from_utf8_lossy(file[0..n])
+            }
+            let what = if kind == 0x100_0000 { "module " } else if kind == 0x4_0000 { "mapped file" } else { "memory" }
+            guest.complain("Runtime: in the PS4 range: ${pointer(m[0])}, ${m[3] / 1024} KiB, $what$name${if state == 0x2000 { " (reserved)" } else { "" }}")
+            shown += 1
+        }
+        at = m[0] + m[3]
+    }
+}
+
+/// Takes over the PS4 range. `bridge.claim_range` has reserved it, before any DLL was in this process.
+@target(os: "windows")
+@c_fn("bb_memory_reserve")
+pub fn memory_reserve() {
+    provide { std.Unsafe } { provide { guest.Os, MemoryOs } { memory_open() } }
+}
+
+priv fn memory_open() needs { MemorySys } {
+    if guest.r64(MEM_HOST_COUNT) != 0 { return }
+    let slot = guest.Kernel.fls_new(MemoryOs.free_at().raw())
+    if slot != 0xffff_ffff { guest.w64(MEM_KEPT, slot.to_u64() + 1) }
+    let reserved = memory_env("BB_RANGE_RESERVED")
+    if reserved != 0 && guest.r8(reserved) == '1' {
+        // Not for a program this one starts.
+        let _ = MemoryOs.putenv(guest.cstr("BB_RANGE_RESERVED="))
+        let m: [u64; 6] = [0u64; 6]
+        if MemoryOs.query(bridge.USER_MIN, mut m[0..6], 48) != 0 && (m[4] & 0xffff_ffff) == 0x2000 && m[1] == bridge.USER_MIN && m[3] == bridge.USER_MAX - bridge.USER_MIN {
+            guest.say("Runtime: the PS4 range was reserved before the program's DLLs loaded")
+            host_insert(0, bridge.USER_MIN, bridge.USER_MAX)
+            return
+        }
+    }
+    // MEM_RESERVE | MEM_RESERVE_PLACEHOLDER
+    if MemoryOs.alloc2(0, bridge.USER_MIN, bridge.USER_MAX - bridge.USER_MIN, 0x4_2000, 1, 0, 0) == 0 {
+        let error = guest.Kernel.last_error()
+        report_range_users()
+        guest.Kernel.set_last_error(error)
+        memory_fail("reserving the PS4 address range", bridge.USER_MIN, bridge.USER_MAX - bridge.USER_MIN)
+    }
+    host_insert(0, bridge.USER_MIN, bridge.USER_MAX)
+}
+
+priv fn commit_backing(phys: u64, size: u64) needs { guest.Sys } {
+    if guest.r64(MEM_COMMIT_ON_MAP) == 0 { return }
+    let at = guest.r64(MEM_BACKING) + phys
+    if guest.Kernel.alloc(at, size, 0x1000, 4) != 0 { return }
+    let error = guest.Kernel.last_error()
+    guest.complain("Runtime: cannot commit ${size >> 20} MiB more guest memory (error $error): Windows' page file is too small for this resolution; let Windows manage its size, or use a lower output resolution")
+    guest.Kernel.set_last_error(error)
+    memory_fail("committing guest memory", at, size)
+}
+
+/// Puts the view of region `r` in its placeholder.
+priv fn host_view(r: u64, protect: u32) needs { MemorySys } {
+    let start = guest.r64(r + HOST_START)
+    let size = guest.r64(r + HOST_END) - start
+    let phys = guest.r64(r + HOST_PHYS)
+    // A view cannot start without access.
+    let first: u32 = if protect == 1 { 4 } else { protect }
+    commit_backing(phys, size)
+    // MEM_REPLACE_PLACEHOLDER
+    if MemoryOs.map(guest.r64(MEM_SECTION), THIS_PROCESS, start, phys, size, 0x4000, first, 0, 0) == 0 { memory_fail("MapViewOfFile3", start, size) }
+    let old: u32 = 0
+    if first != protect && guest.Kernel.protect(start, size, protect, mut old) == 0 { memory_fail("VirtualProtect", start, size) }
+}
+
+@derive(Copy) struct ProtRun { start: u64, end: u64, protect: u32 }
+
+priv fn save_protection(start: u64, end: u64, mut runs: Vec<ProtRun>) needs { MemorySys } {
+    let at = start
+    while at < end {
+        let m: [u64; 6] = [0u64; 6]
+        if MemoryOs.query(at, mut m[0..6], 48) == 0 { memory_fail("VirtualQuery", at, 0) }
+        let next = std.num.min(m[0] + m[3], end)
+        runs.push(ProtRun { start: at, end: next, protect: (m[4] >> 32).to_u32() })
+        at = next
+    }
+}
+
+/// Makes `[a, b)` exactly one placeholder. Returns its index.
+@overflow(wrap)
+priv fn host_carve(a: u64, b: u64) -> u64 needs { MemorySys } {
+    let count = guest.r64(MEM_HOST_COUNT)
+    let first = host_index(a)
+    if first == count || guest.r64(host_at(first) + HOST_START) > a { memory_fail("guest range outside the reservation", a, b - a) }
+    let last = first
+    while last < count && guest.r64(host_at(last) + HOST_START) < b { last += 1 }
+    if last == first || guest.r64(host_at(last - 1) + HOST_END) < b { memory_fail("guest range outside the reservation", a, b - a) }
+    let left = host_at(first)
+    let right = host_at(last - 1)
+    let lo = guest.r64(left + HOST_START)
+    let hi = guest.r64(right + HOST_END)
+    let keep_left = guest.r64(left + HOST_MAPPED) != 0 && lo < a
+    let keep_right = guest.r64(right + HOST_MAPPED) != 0 && b < hi
+    let left_phys = guest.r64(left + HOST_PHYS)
+    let right_phys = guest.r64(right + HOST_PHYS) + (b - guest.r64(right + HOST_START))
+    if first == last - 1 && guest.r64(left + HOST_MAPPED) == 0 && lo == a && hi == b { return first }
+    let runs: Vec<ProtRun> = []
+    if keep_left { save_protection(lo, a, mut runs) }
+    if keep_right { save_protection(b, hi, mut runs) }
+    for i in first..last {
+        let r = host_at(i)
+        // MEM_PRESERVE_PLACEHOLDER
+        if guest.r64(r + HOST_MAPPED) != 0 && MemoryOs.unmap(THIS_PROCESS, guest.r64(r + HOST_START), 2) == 0 {
+            memory_fail("UnmapViewOfFile2", guest.r64(r + HOST_START), guest.r64(r + HOST_END) - guest.r64(r + HOST_START))
+        }
+    }
+    // MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS, and below MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER.
+    if last - first > 1 && MemoryOs.free(lo, hi - lo, 0x8001) == 0 { memory_fail("coalescing placeholders", lo, hi - lo) }
+    table_erase(MEM_HOSTS, MEM_HOST_COUNT, HOST_BYTES, first, last - first)
+    host_insert(first, lo, hi)
+    let at = first
+    if lo < a {
+        if MemoryOs.free(lo, a - lo, 0x8002) == 0 { memory_fail("splitting a placeholder", lo, a - lo) }
+        guest.w64(host_at(at) + HOST_END, a)
+        host_insert(at + 1, a, hi)
+        if keep_left { host_put(at, left_phys, 4) }
+        at += 1
+    }
+    if b < hi {
+        if MemoryOs.free(a, b - a, 0x8002) == 0 { memory_fail("splitting a placeholder", a, b - a) }
+        guest.w64(host_at(at) + HOST_END, b)
+        host_insert(at + 1, b, hi)
+        if keep_right { host_put(at + 1, right_phys, 4) }
+    }
+    for r in runs {
+        let old: u32 = 0
+        if r.protect != 4 && guest.Kernel.protect(r.start, r.end - r.start, r.protect, mut old) == 0 {
+            memory_fail("restoring page protection", r.start, r.end - r.start)
+        }
+    }
+    at
+}
+
+/// Region `i`, a placeholder, becomes a view of the section from `phys`.
+priv fn host_put(i: u64, phys: u64, protect: u32) needs { MemorySys } {
+    let r = host_at(i)
+    guest.w64(r + HOST_PHYS, phys)
+    guest.w64(r + HOST_MAPPED, 1)
+    host_view(r, protect)
+}
+
+@overflow(wrap)
+priv fn host_protect(address: u64, size: u64, access: u32) -> bool needs { guest.Sys } {
+    let protect = memory_page(access)
+    let end = address + size
+    let i = host_index(address)
+    while i < guest.r64(MEM_HOST_COUNT) && guest.r64(host_at(i) + HOST_START) < end {
+        let r = host_at(i)
+        i += 1
+        if guest.r64(r + HOST_MAPPED) == 0 { continue }
+        let a = std.num.max(guest.r64(r + HOST_START), address)
+        let b = std.num.min(guest.r64(r + HOST_END), end)
+        let old: u32 = 0
+        if guest.Kernel.protect(a, b - a, protect, mut old) == 0 { return false }
+    }
+    true
+}
+
+/// Released memory reads as zeros when it is used again.
+priv fn host_discard(phys: u64, size: u64) needs { guest.Sys } {
+    commit_backing(phys, size)
+    let _ = guest.Kernel.fill(guest.r64(MEM_BACKING) + phys, 0, size)
+}
+
+/// Makes the section and its second view, once. False when Windows has no memory for it.
+priv fn memory_pool() -> bool needs { MemorySys } {
+    if guest.r64(MEM_BACKING) != 0 { return true }
+    memory_open()
+    let bytes = pool_size() + FLEX_SPAN
+    let section: u64 = 0
+    // `BB_GUEST_COMMIT_ON_MAP=1` tests the way out below. ERROR_COMMITMENT_LIMIT
+    let on_map = memory_env("BB_GUEST_COMMIT_ON_MAP")
+    if on_map != 0 && guest.r8(on_map) == '1' { guest.Kernel.set_last_error(1455) }
+    // FILE_MAP_ALL_ACCESS, PAGE_EXECUTE_READWRITE, SEC_COMMIT
+    else { section = MemoryOs.section(NO_FILE, 0, 0xf_001f, 0x40, 0x800_0000, bytes, 0, 0, 0) }
+    let error = guest.Kernel.last_error()
+    if section == 0 && (error == 1450 || error == 1455) {
+        // The game maps much less than the largest resolutions need: reserve all, commit what it maps.
+        section = MemoryOs.section(NO_FILE, 0, 0xf_001f, 0x40, 0x400_0000, bytes, 0, 0, 0)
+        if section != 0 {
+            guest.w64(MEM_COMMIT_ON_MAP, 1)
+            guest.say("Runtime: ${bytes >> 20} MiB of guest memory do not fit Windows' commit limit at once (error $error): committed as the game maps it")
+        }
+    }
+    if section == 0 {
+        let why = guest.Kernel.last_error()
+        guest.complain("Runtime: cannot create ${bytes >> 20} MiB of guest memory (error $why); is the page file large enough?")
+        return false
+    }
+    guest.w64(MEM_SECTION, section)
+    guest.w64(MEM_BACKING, MemoryOs.map(section, THIS_PROCESS, 0, 0, bytes, 0, 4, 0, 0))
+    guest.r64(MEM_BACKING) != 0
+}
+
+// ---- telling the graphics library ----
+
+/// Notes something for `flush_hooks`. Under the lock.
+priv fn queue_hook(kind: u64, address: u64, size: u64) needs { guest.Sys } {
+    if guest.r64(MEM_HOOKS + kind * 8) == 0 { return }
+    let n = guest.r64(MEM_PENDING_COUNT)
+    if n == PENDING_MAX { guest.halt("GPU hook queue overflow") }
+    let p = MEM_PENDING + n * PENDING_BYTES
+    guest.w64(p, kind)
+    guest.w64(p + 8, address)
+    guest.w64(p + 16, size)
+    guest.w64(MEM_PENDING_COUNT, n + 1)
+}
+
+/// Tells it, in order. After the lock is released.
+priv fn flush_hooks() needs { MemorySys } {
+    while true {
+        memory_lock()
+        let n = guest.r64(MEM_PENDING_COUNT)
+        if n == 0 { memory_unlock(); return }
+        let hook = guest.r64(MEM_HOOKS + guest.r64(MEM_PENDING) * 8)
+        let address = guest.r64(MEM_PENDING + 8)
+        let size = guest.r64(MEM_PENDING + 16)
+        let _ = guest.Kernel.copy(MEM_PENDING, MEM_PENDING + PENDING_BYTES, (n - 1) * PENDING_BYTES)
+        guest.w64(MEM_PENDING_COUNT, n - 1)
+        memory_unlock()
+        if hook != 0 { MemoryOs.hook(hook, address, size) }
+    }
+}
+
+// ---- flexible memory ----
+
+priv fn flex_set(first: u64, count: u64, used: bool) needs { std.Unsafe } {
+    for p in first..first + count {
+        let at = MEM_FLEX_USED + p / 64 * 8
+        let bit = 1u64 << (p % 64)
+        guest.w64(at, if used { guest.r64(at) | bit } else { guest.r64(at) & (bit ^ 0xffff_ffff_ffff_ffffu64) })
+    }
+}
+
+/// The first room for `size` bytes, as an offset in the section. Nothing when there is none.
+priv fn flex_alloc(size: u64) -> Option<u64> needs { MemorySys } {
+    let pages = size / MEM_PAGE
+    let run: u64 = 0
+    for p in 0..FLEX_SPAN / MEM_PAGE {
+        run = if ((guest.r64(MEM_FLEX_USED + p / 64 * 8) >> (p % 64)) & 1) != 0 { 0 } else { run + 1 }
+        if run == pages {
+            flex_set(p + 1 - pages, pages, true)
+            return .Some(pool_size() + (p + 1 - pages) * MEM_PAGE)
+        }
+    }
+    .None
+}
+
+priv fn flex_free(phys: u64, size: u64) needs { MemorySys } {
+    flex_set((phys - pool_size()) / MEM_PAGE, size / MEM_PAGE, false)
+    host_discard(phys, size)
+}
+
+// ---- the game's mappings ----
+
+@inline priv fn vma_at(i: u64) -> u64 needs { std.Unsafe } { guest.r64(MEM_VMAS) + i * VMA_BYTES }
+
+/// The first mapping that ends after `a`.
+priv fn vma_index(a: u64) -> u64 needs { std.Unsafe } {
+    let table = guest.r64(MEM_VMAS)
+    let lo: u64 = 0
+    let hi = guest.r64(MEM_VMA_COUNT)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if guest.r64(table + mid * VMA_BYTES + VMA_END) <= a { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Splits the mapping that `a` lies inside. False when memory is out.
+priv fn vma_split(a: u64) -> bool needs { MemorySys } {
+    let i = vma_index(a)
+    if i == guest.r64(MEM_VMA_COUNT) || guest.r64(vma_at(i) + VMA_START) >= a { return true }
+    if !table_open(MEM_VMAS, MEM_VMA_COUNT, MEM_VMA_ROOM, VMA_BYTES, i + 1) { return false }
+    let left = vma_at(i)
+    let right = vma_at(i + 1)
+    let _ = guest.Kernel.copy(right, left, VMA_BYTES)
+    guest.w64(right + VMA_START, a)
+    if guest.r32(right + VMA_KIND) == DIRECT { guest.w64(right + VMA_PHYS, guest.r64(right + VMA_PHYS) + a - guest.r64(left + VMA_START)) }
+    guest.w64(left + VMA_END, a)
+    true
+}
+
+/// Whether mappings cover all of `[start, end)`.
+priv fn vma_covered(start: u64, end: u64) -> bool needs { std.Unsafe } {
+    let i = vma_index(start)
+    let at = start
+    while at < end {
+        if i == guest.r64(MEM_VMA_COUNT) { return false }
+        let v = vma_at(i)
+        if guest.r64(v + VMA_START) > at || guest.r32(v + VMA_KIND) == RESERVED { return false }
+        at = guest.r64(v + VMA_END)
+        i += 1
+    }
+    true
+}
+
+priv fn vma_overlaps(start: u64, end: u64, ignore_reserved: bool) -> bool needs { std.Unsafe } {
+    let i = vma_index(start)
+    while i < guest.r64(MEM_VMA_COUNT) && guest.r64(vma_at(i) + VMA_START) < end {
+        if !ignore_reserved || guest.r32(vma_at(i) + VMA_KIND) != RESERVED { return true }
+        i += 1
+    }
+    false
+}
+
+/// The first gap of `size` bytes from `hint` on, 0 when there is none.
+@overflow(wrap)
+priv fn vma_gap(hint: u64, size: u64, alignment: u64) -> u64 needs { std.Unsafe } {
+    let at = memory_round(std.num.max(hint, bridge.USER_MIN), alignment)
+    let i = vma_index(at)
+    while at + size <= bridge.USER_MAX {
+        if i >= guest.r64(MEM_VMA_COUNT) || guest.r64(vma_at(i) + VMA_START) >= at + size { return at }
+        at = memory_round(guest.r64(vma_at(i) + VMA_END), alignment)
+        i += 1
+    }
+    0
+}
+
+/// Forgets the mappings in `[start, end)`.
+priv fn vma_drop(start: u64, end: u64) needs { MemorySys } {
+    let _ = vma_split(start) && vma_split(end)
+    let first = vma_index(start)
+    let n: u64 = 0
+    while first + n < guest.r64(MEM_VMA_COUNT) {
+        let v = vma_at(first + n)
+        let from = guest.r64(v + VMA_START)
+        let to = guest.r64(v + VMA_END)
+        if to > end || from < start { break }
+        if guest.r32(v + VMA_KIND) == FLEXIBLE {
+            guest.w64(MEM_FLEXIBLE, guest.r64(MEM_FLEXIBLE) - (to - from))
+            flex_free(guest.r64(v + VMA_PHYS), to - from)
+        }
+        n += 1
+    }
+    table_erase(MEM_VMAS, MEM_VMA_COUNT, VMA_BYTES, first, n)
+}
+
+/// Maps at `address`, or at the first gap from there when `flags` do not fix it. `address` gets the place.
+@overflow(wrap)
+priv fn memory_place(mut address: u64, size: u64, prot: u32, flags: u32, alignment: u64, kind: u32, type: i32, phys: u64) -> u32 needs { MemorySys } {
+    let at = address
+    if (flags & MAP_FIXED) != 0 {
+        if at == 0 || at % MEM_PAGE != 0 { return MEM_INVALID }
+        if (flags & MAP_NO_OVERWRITE) != 0 && vma_overlaps(at, at + size, true) { return MEM_NONE_LEFT }
+    } else {
+        at = vma_gap(at, size, alignment)
+        if at == 0 { return MEM_NONE_LEFT }
+    }
+    // Not in the section's pages of a reservation: `phys` is 0 there.
+    let i = host_carve(at, at + size)
+    if kind != RESERVED { host_put(i, phys, memory_page(memory_access(prot))) }
+    vma_drop(at, at + size)
+    let n = vma_index(at)
+    if !table_open(MEM_VMAS, MEM_VMA_COUNT, MEM_VMA_ROOM, VMA_BYTES, n) { return MEM_NONE_LEFT }
+    let v = vma_at(n)
+    guest.w64(v + VMA_START, at)
+    guest.w64(v + VMA_END, at + size)
+    guest.w32(v + VMA_KIND, kind)
+    guest.w32(v + VMA_PROT, prot)
+    guest.wi32(v + VMA_TYPE, type)
+    guest.w64(v + VMA_PHYS, phys)
+    if kind == FLEXIBLE { guest.w64(MEM_FLEXIBLE, guest.r64(MEM_FLEXIBLE) + size) }
+    if kind != RESERVED { queue_hook(HOOK_MAP, at, size) }
+    address = at
+    0
+}
+
+// ---- direct memory ----
+
+@inline priv fn block_at(i: u64) -> u64 needs { std.Unsafe } { guest.r64(MEM_BLOCKS) + i * BLOCK_BYTES }
+
+/// The allocation that `phys` lies in, 0 when there is none.
+@overflow(wrap)
+priv fn block_of(phys: u64) -> u64 needs { std.Unsafe } {
+    for i in 0..guest.r64(MEM_BLOCK_END) {
+        let b = block_at(i)
+        let start = guest.r64(b + BLOCK_START)
+        if guest.r32(b + BLOCK_USED) != 0 && phys >= start && phys - start < guest.r64(b + BLOCK_SIZE) { return b }
+    }
+    0
+}
+
+/// Whether allocations cover all of the range.
+@overflow(wrap)
+priv fn blocks_cover(phys: u64, size: u64) -> bool needs { std.Unsafe } {
+    let at = phys
+    while at < phys + size {
+        let b = block_of(at)
+        if b == 0 { return false }
+        at = guest.r64(b + BLOCK_START) + guest.r64(b + BLOCK_SIZE)
+    }
+    true
+}
+
+/// A free slot, 0 when all are taken.
+priv fn block_free() -> u64 needs { guest.Sys } {
+    if guest.r64(MEM_BLOCKS) == 0 { guest.w64(MEM_BLOCKS, guest.Kernel.calloc(BLOCK_MAX, BLOCK_BYTES)) }
+    if guest.r64(MEM_BLOCKS) == 0 { return 0 }
+    let end = guest.r64(MEM_BLOCK_END)
+    for i in 0..end { if guest.r32(block_at(i) + BLOCK_USED) == 0 { return block_at(i) } }
+    if end == BLOCK_MAX { return 0 }
+    guest.w64(MEM_BLOCK_END, end + 1)
+    block_at(end)
+}
+
+priv fn block_set(b: u64, start: u64, size: u64, type: i32) needs { std.Unsafe } {
+    guest.w64(b + BLOCK_START, start)
+    guest.w64(b + BLOCK_SIZE, size)
+    guest.wi32(b + BLOCK_TYPE, type)
+    guest.w32(b + BLOCK_USED, 1)
+}
+
+@target(os: "windows")
+@c_fn("bb_memory_direct_size")
+pub fn direct_size() -> u64 {
+    provide { std.Unsafe } { provide { guest.Os, MemoryOs } { pool_size() } }
+}
+
+@target(os: "windows")
+@c_fn("bb_memory_direct_allocate")
+pub fn direct_allocate(low: i64, high: i64, size: u64, alignment: u64, type: i32, out: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, MemoryOs } {
+        let align = if alignment == 0 { MEM_PAGE } else { alignment }
+        if out == 0 || low < 0 || high < 0 || size == 0 || size % MEM_PAGE != 0 || !memory_alignment_ok(align) || type < 0 || type > 10 { return MEM_INVALID }
+        let end = std.num.min(high.to_u64(), pool_size())
+        let start = low.to_u64()
+        if start >= end || size > end - start { return MEM_NO_SPACE }
+        memory_lock()
+        let result = direct_find(mut start, end, size, align, type)
+        memory_unlock()
+        if result != 0 { return result }
+        guest.w64(out, start)
+        guest.say("Runtime: direct allocation offset=0x${hex_of(start)}, size=$size bytes, type=$type")
+        0
+    } }
+}
+
+/// The first free range from `start` on.
+priv fn direct_find(mut start: u64, end: u64, size: u64, alignment: u64, type: i32) -> u32 needs { MemorySys } {
+    if !memory_pool() { return MEM_NONE_LEFT }
+    start = memory_round(start, alignment)
+    let taken = true
+    while taken {
+        if start > end || size > end - start { return MEM_NO_SPACE }
+        taken = false
+        for i in 0..guest.r64(MEM_BLOCK_END) {
+            let b = block_at(i)
+            let from = guest.r64(b + BLOCK_START)
+            let to = from + guest.r64(b + BLOCK_SIZE)
+            if guest.r32(b + BLOCK_USED) != 0 && start < to && from < start + size {
+                start = memory_round(to, alignment)
+                taken = true
+                break
+            }
+        }
+    }
+    let slot = block_free()
+    if slot == 0 { return MEM_NO_SPACE }
+    block_set(slot, start, size, type)
+    bump(MEM_ALLOCATIONS)
+    guest.w64(MEM_LIVE, guest.r64(MEM_LIVE) + size)
+    0
+}
+
+priv fn direct_map_locked(mut address: u64, size: u64, prot: u32, flags: u32, phys: i64, alignment: u64) -> u32 needs { MemorySys } {
+    let align = if alignment == 0 { MEM_PAGE } else { alignment }
+    let from = phys.to_u64()
+    if phys < 0 || from % MEM_PAGE != 0 || size == 0 || size % MEM_PAGE != 0 || !memory_alignment_ok(align) || (prot & PROT_UNKNOWN) != 0 { return MEM_INVALID }
+    if !blocks_cover(from, size) { return MEM_INVALID }
+    let b = block_of(from)
+    let result = memory_place(mut address, size, prot, flags, align, DIRECT, if b == 0 { -1 } else { guest.ri32(b + BLOCK_TYPE) }, from)
+    if result == 0 { bump(MEM_MAPS) }
+    result
+}
+
+@target(os: "windows")
+@c_fn("bb_memory_direct_map")
+pub fn direct_map(inout: u64, size: u64, prot: u32, flags: u32, phys: i64, alignment: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, MemoryOs } {
+        if inout == 0 { return MEM_INVALID }
+        let address = guest.r64(inout)
+        memory_lock()
+        let result = direct_map_locked(mut address, size, prot, flags, phys, alignment)
+        memory_unlock()
+        flush_hooks()
+        if result == 0 {
+            guest.w64(inout, address)
+            guest.say("Runtime: mapped direct memory ${pointer(address)}, size=$size, prot=0x${hex_of(prot.to_u64())}")
+        }
+        result
+    } }
+}
+
+@overflow(wrap)
+priv fn unmap_locked(start: u64, size: u64) -> u32 needs { MemorySys } {
+    if start % MEM_PAGE != 0 || size == 0 { return MEM_INVALID }
+    let end = start + memory_round(size, MEM_PAGE)
+    let first = vma_index(start)
+    let i = first
+    while i < guest.r64(MEM_VMA_COUNT) && guest.r64(vma_at(i) + VMA_START) < end {
+        let v = vma_at(i)
+        let a = std.num.max(guest.r64(v + VMA_START), start)
+        if guest.r32(v + VMA_KIND) != RESERVED { queue_hook(HOOK_UNMAP, a, std.num.min(guest.r64(v + VMA_END), end) - a) }
+        i += 1
+    }
+    i = first
+    while i < guest.r64(MEM_VMA_COUNT) && guest.r64(vma_at(i) + VMA_START) < end {
+        let v = vma_at(i)
+        let _ = host_carve(std.num.max(guest.r64(v + VMA_START), start), std.num.min(guest.r64(v + VMA_END), end))
+        i += 1
+    }
+    vma_drop(start, end)
+    0
+}
+
+@target(os: "windows")
+@c_fn("bb_memory_unmap")
+pub fn memory_unmap(address: u64, size: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, MemoryOs } {
+        // The GPU forgets the range before it disappears.
+        let hook = guest.r64(MEM_HOOKS + HOOK_UNMAP * 8)
+        if hook != 0 && address % MEM_PAGE == 0 && size != 0 { MemoryOs.hook(hook, address, memory_round(size, MEM_PAGE)) }
+        memory_lock()
+        let told = guest.r64(MEM_PENDING_COUNT)
+        let result = unmap_locked(address, size)
+        guest.w64(MEM_PENDING_COUNT, told)
+        memory_unlock()
+        result
+    } }
+}
+
+@overflow(wrap)
+priv fn direct_release_locked(start: u64, size: u64) -> u32 needs { MemorySys } {
+    if !blocks_cover(start, size) { return MEM_INVALID }
+    let end = start + size
+    // What maps it goes too.
+    let i: u64 = 0
+    while i < guest.r64(MEM_VMA_COUNT) {
+        let v = vma_at(i)
+        let phys = guest.r64(v + VMA_PHYS)
+        let from = guest.r64(v + VMA_START)
+        let to = phys + (guest.r64(v + VMA_END) - from)
+        if guest.r32(v + VMA_KIND) != DIRECT || phys >= end || start >= to { i += 1; continue }
+        let a = std.num.max(phys, start)
+        let _ = unmap_locked(from + (a - phys), std.num.min(to, end) - a)
+        i = vma_index(from)
+    }
+    i = 0
+    while i < guest.r64(MEM_BLOCK_END) {
+        let b = block_at(i)
+        i += 1
+        let from = guest.r64(b + BLOCK_START)
+        let to = from + guest.r64(b + BLOCK_SIZE)
+        if guest.r32(b + BLOCK_USED) == 0 || from >= end || start >= to { continue }
+        let a = std.num.max(from, start)
+        let e = std.num.min(to, end)
+        let type = guest.ri32(b + BLOCK_TYPE)
+        guest.w32(b + BLOCK_USED, 0)
+        if a > from { block_set(b, from, a - from, type) }
+        if to > e {
+            let rest = block_free()
+            if rest != 0 { block_set(rest, e, to - e, type) }
+        }
+        guest.w64(MEM_LIVE, guest.r64(MEM_LIVE) - (e - a))
+    }
+    host_discard(start, size)
+    0
+}
+
+@target(os: "windows")
+@c_fn("bb_memory_direct_release")
+pub fn direct_release(start: u64, size: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, MemoryOs } {
+        if start % MEM_PAGE != 0 || size % MEM_PAGE != 0 { return MEM_INVALID }
+        if size == 0 { return 0 }
+        memory_lock()
+        let result = direct_release_locked(start, size)
+        memory_unlock()
+        if result == 0 { flush_hooks() }
+        result
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_memory_direct_type")
+pub fn direct_type(phys: u64, type: u64, start: u64, end: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        memory_share()
+        let b = block_of(phys)
+        if b == 0 { memory_unshare(); return MEM_ACCESS }
+        let its_type = guest.ri32(b + BLOCK_TYPE)
+        let from = guest.r64(b + BLOCK_START)
+        let to = from + guest.r64(b + BLOCK_SIZE)
+        memory_unshare()
+        if type != 0 { guest.wi32(type, its_type) }
+        if start != 0 { guest.w64(start, from) }
+        if end != 0 { guest.w64(end, to) }
+        0
+    } }
+}
+
+// ---- flexible memory, reservations, protection ----
+
+@overflow(wrap)
+priv fn flexible_map_locked(mut address: u64, size: u64, prot: u32, flags: u32) -> u32 needs { MemorySys } {
+    if size == 0 || size % MEM_PAGE != 0 || (prot & PROT_UNKNOWN) != 0 { return MEM_INVALID }
+    if guest.r64(MEM_FLEXIBLE) + size > FLEXIBLE_SIZE || !memory_pool() { return MEM_NONE_LEFT }
+    let phys = match flex_alloc(size) { .Some(p) => p, .None => { return MEM_NONE_LEFT } }
+    let result = memory_place(mut address, size, prot, flags, MEM_PAGE, FLEXIBLE, 0, phys)
+    if result != 0 { flex_free(phys, size) } else { bump(MEM_FLEXIBLE_MAPS) }
+    result
+}
+
+@target(os: "windows")
+@c_fn("bb_memory_flexible_map")
+pub fn flexible_map(inout: u64, size: u64, prot: u32, flags: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, MemoryOs } {
+        if inout == 0 { return MEM_INVALID }
+        let address = guest.r64(inout)
+        memory_lock()
+        let result = flexible_map_locked(mut address, size, prot, flags)
+        memory_unlock()
+        flush_hooks()
+        if result == 0 {
+            guest.w64(inout, address)
+            guest.say("Runtime: mapped flexible memory ${pointer(address)}, size=$size, prot=0x${hex_of(prot.to_u64())}")
+        } else {
+            guest.complain("Runtime: flexible map of $size bytes failed (0x${hex_of(result.to_u64())}), in use=${guest.r64(MEM_FLEXIBLE)}")
+        }
+        result
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_memory_reserve_range")
+@overflow(wrap)
+pub fn reserve_range(inout: u64, size: u64, flags: u32, alignment: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, MemoryOs } {
+        let align = if alignment == 0 { MEM_PAGE } else { alignment }
+        if inout == 0 || size == 0 || size % MEM_PAGE != 0 || !memory_alignment_ok(align) { return MEM_INVALID }
+        let address = guest.r64(inout)
+        memory_lock()
+        if (flags & MAP_FIXED) != 0 && vma_overlaps(address, address + size, false) { memory_unlock(); return MEM_NONE_LEFT }
+        let result = memory_place(mut address, size, 0, flags, align, RESERVED, 0, 0)
+        memory_unlock()
+        if result == 0 {
+            guest.w64(inout, address)
+            guest.say("Runtime: reserved virtual range ${pointer(address)}, size=$size")
+        }
+        result
+    } }
+}
+
+/// `type` below 0 leaves the memory type as it is.
+@overflow(wrap)
+priv fn protect_locked(address: u64, size: u64, prot: u32, type: i32) -> u32 needs { MemorySys } {
+    // An address inside a page: the end is not rounded, as in the original.
+    let end = address + memory_round(size, MEM_PAGE)
+    let start = address - address % MEM_PAGE
+    if (prot & PROT_UNKNOWN) != 0 || !vma_covered(start, end) { return MEM_INVALID }
+    if !host_protect(start, end - start, memory_access(prot)) { return MEM_INVALID }
+    if !(vma_split(start) && vma_split(end)) { return MEM_NONE_LEFT }
+    let i = vma_index(start)
+    while i < guest.r64(MEM_VMA_COUNT) && guest.r64(vma_at(i) + VMA_START) < end {
+        guest.w32(vma_at(i) + VMA_PROT, prot)
+        if type >= 0 { guest.wi32(vma_at(i) + VMA_TYPE, type) }
+        i += 1
+    }
+    queue_hook(HOOK_INVALIDATE, start, end - start)
+    bump(MEM_PROTECTS)
+    0
+}
+
+@target(os: "windows")
+@c_fn("bb_memory_protect")
+pub fn memory_protect(address: u64, size: u64, prot: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, MemoryOs } {
+        memory_lock()
+        let result = protect_locked(address, size, prot, -1)
+        memory_unlock()
+        flush_hooks()
+        result
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_memory_query_protection")
+pub fn query_protection(address: u64, start: u64, end: u64, prot: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        memory_share()
+        let i = vma_index(address)
+        let count = guest.r64(MEM_VMA_COUNT)
+        if i == count || guest.r64(vma_at(i) + VMA_START) > address || guest.r32(vma_at(i) + VMA_KIND) == RESERVED { memory_unshare(); return MEM_ACCESS }
+        // All neighbours with the same protection count.
+        let its_prot = guest.r32(vma_at(i) + VMA_PROT)
+        let from = guest.r64(vma_at(i) + VMA_START)
+        let to = guest.r64(vma_at(i) + VMA_END)
+        let k = i
+        while k > 0 {
+            let v = vma_at(k - 1)
+            if guest.r64(v + VMA_END) != from || guest.r32(v + VMA_KIND) == RESERVED || guest.r32(v + VMA_PROT) != its_prot { break }
+            from = guest.r64(v + VMA_START)
+            k -= 1
+        }
+        k = i + 1
+        while k < count {
+            let v = vma_at(k)
+            if guest.r64(v + VMA_START) != to || guest.r32(v + VMA_KIND) == RESERVED || guest.r32(v + VMA_PROT) != its_prot { break }
+            to = guest.r64(v + VMA_END)
+            k += 1
+        }
+        let _ = guest.add64(MEM_QUERIES, 1)
+        memory_unshare()
+        if start != 0 { guest.w64(start, from) }
+        if end != 0 { guest.w64(end, to) }
+        if prot != 0 { guest.w32(prot, its_prot) }
+        0
+    } }
+}
+
+/// `info`: start, end, offset, then 32 bits each of protection, type and flags (1 flexible, 2 direct, 16
+/// committed), and a name of 32 bytes. Flag 1 also finds the next mapping after a gap.
+@target(os: "windows")
+@c_fn("bb_memory_query")
+pub fn memory_query(address: u64, flags: u32, info: u64, info_size: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if info == 0 || info_size != 72 { return MEM_INVALID }
+        memory_share()
+        let i = vma_index(address)
+        if i == guest.r64(MEM_VMA_COUNT) || (guest.r64(vma_at(i) + VMA_START) > address && (flags & 1) == 0) { memory_unshare(); return MEM_ACCESS }
+        let v = vma_at(i)
+        let start = guest.r64(v + VMA_START)
+        let end = guest.r64(v + VMA_END)
+        let kind = guest.r32(v + VMA_KIND)
+        let prot = guest.r32(v + VMA_PROT)
+        let type = guest.r32(v + VMA_TYPE)
+        let phys = guest.r64(v + VMA_PHYS)
+        let _ = guest.add64(MEM_QUERIES, 1)
+        memory_unshare()
+        let _ = guest.Kernel.fill(info, 0, 72)
+        guest.w64(info, start)
+        guest.w64(info + 8, end)
+        guest.w64(info + 16, if kind == DIRECT { phys } else { 0 })
+        guest.w32(info + 24, prot)
+        guest.w32(info + 28, type)
+        guest.w32(info + 32, if kind == FLEXIBLE { 17 } else if kind == DIRECT { 18 } else { 0 })
+        if kind == RESERVED { guest.put_bytes(info + 36, b"reserved") }
+        else if kind == DIRECT { guest.put_bytes(info + 36, b"direct") }
+        else { guest.put_bytes(info + 36, b"flexible") }
+        0
+    } }
+}
+
+// An entry of a batch: 32 bytes.
+const BATCH_ADDRESS: u64 = 0
+const BATCH_PHYS: u64 = 8
+const BATCH_SIZE: u64 = 16
+const BATCH_PROT: u64 = 24
+const BATCH_TYPE: u64 = 25
+const BATCH_WHAT: u64 = 28
+const BATCH_BYTES: u64 = 32
+
+@target(os: "windows")
+@c_fn("bb_memory_batch2")
+pub fn memory_batch2(entries: u64, count: i32, processed: u64, flags: u32) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, MemoryOs } { memory_batch_run(entries, count, processed, flags) } }
+}
+
+@target(os: "windows")
+@c_fn("bb_memory_batch")
+pub fn memory_batch(entries: u64, count: i32, processed: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, MemoryOs } { memory_batch_run(entries, count, processed, MAP_FIXED) } }
+}
+
+priv fn memory_batch_run(entries: u64, count: i32, processed: u64, flags: u32) -> u32 needs { MemorySys } {
+    if entries == 0 || count < 0 { return MEM_INVALID }
+    let n = count.to_u64()
+    let copy = guest.Kernel.malloc(std.num.max(n, 1) * BATCH_BYTES)
+    if copy == 0 { return MEM_NONE_LEFT }
+    let _ = guest.Kernel.copy(copy, entries, n * BATCH_BYTES)
+    let result: u32 = 0
+    let done: u64 = 0
+    memory_lock()
+    while done < n {
+        let e = copy + done * BATCH_BYTES
+        let address = guest.r64(e + BATCH_ADDRESS)
+        let size = guest.r64(e + BATCH_SIZE)
+        let prot = guest.r8(e + BATCH_PROT).to_u32()
+        match guest.r32(e + BATCH_WHAT) {
+            0 => { result = direct_map_locked(mut address, size, prot, flags, guest.ri64(e + BATCH_PHYS), 0) },
+            1 => { result = unmap_locked(address, size) },
+            2 => { result = protect_locked(address, size, prot, -1) },
+            3 => { result = flexible_map_locked(mut address, size, prot, flags) },
+            4 => { result = protect_locked(address, size, prot, guest.r8(e + BATCH_TYPE).to_i8().to_i32()) },
+            _ => { result = MEM_INVALID },
+        }
+        if result != 0 { break }
+        guest.w64(e + BATCH_ADDRESS, address)
+        done += 1
+    }
+    memory_unlock()
+    flush_hooks()
+    // Only a map returns an address. An unmap or protect may just have taken the entries' own page away.
+    for i in 0..done {
+        let e = i * BATCH_BYTES
+        let what = guest.r32(copy + e + BATCH_WHAT)
+        if what == 0 || what == 3 { guest.w64(entries + e + BATCH_ADDRESS, guest.r64(copy + e + BATCH_ADDRESS)) }
+    }
+    guest.Kernel.free(copy)
+    if processed != 0 { guest.w32(processed, done.to_u32()) }
+    result
+}
+
+// ---- for the C and C++ side ----
+
+/// Memory of ours that the game sees. `access` is read 1, write 2, execute 4. 0 when there is no room.
+@target(os: "windows")
+@c_fn("bb_memory_low")
+pub fn memory_low(size: u64, access: u32) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let bytes = memory_round(size, MEM_PAGE)
+        memory_lock()
+        defer memory_unlock()
+        let p: u64 = 0
+        while p == 0 && bytes <= bridge.USER_MIN - LOW_MIN && guest.r64(MEM_LOW_USED) <= bridge.USER_MIN - LOW_MIN - bytes {
+            p = guest.Kernel.alloc(LOW_MIN + guest.r64(MEM_LOW_USED), bytes, 0x3000, memory_page(access))
+            // The gap catches overruns.
+            guest.w64(MEM_LOW_USED, guest.r64(MEM_LOW_USED) + bytes + 0x1_0000)
+        }
+        p
+    } }
+}
+
+/// Reads which optimizations are switched off (gpu/shim/bbport_toggles.h has the bits; bit 0 is the kept
+/// regions here) from the file at `path`, four times a second. For diagnosis.
+@target(os: "windows")
+@c_fn("bb_memory_watch")
+pub fn memory_watch(path: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, MemoryOs } {
+        let mode = guest.cstr("r")
+        let text = guest.Kernel.calloc(64, 1)
+        let last: Option<u64> = .None
+        while true {
+            let value: u64 = 0
+            let f = MemoryOs.open(path, mode)
+            if f != 0 {
+                let n = MemoryOs.read(text, 1, 63, f)
+                guest.w8(text + n, 0)
+                let _ = MemoryOs.close(f)
+                value = MemoryOs.strtoull(text, 0, 10)
+            }
+            if last != .Some(value) {
+                guest.store64(MEM_DISABLED, value)
+                guest.store64(MemoryOs.toggles(), value)
+                guest.say("Runtime: disabled optimizations mask=$value")
+                last = .Some(value)
+            }
+            guest.Kernel.sleep(250)
+        }
+        0
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_memory_hooks")
+pub fn memory_hooks(map: u64, unmap: u64, invalidate: u64) {
+    provide { std.Unsafe } { provide { guest.Os, MemoryOs } {
+        let toggles = memory_env("BB_TOGGLE_FILE")
+        if toggles != 0 && guest.r64(MEM_WATCHER) == 0 { guest.w64(MEM_WATCHER, MemoryOs.thread(0, 0, MemoryOs.watch(), toggles, 0, 0)) }
+        memory_lock()
+        guest.w64(MEM_HOOKS + HOOK_MAP * 8, map)
+        guest.w64(MEM_HOOKS + HOOK_UNMAP * 8, unmap)
+        guest.w64(MEM_HOOKS + HOOK_INVALIDATE * 8, invalidate)
+        for i in 0..guest.r64(MEM_VMA_COUNT) {
+            let v = vma_at(i)
+            let start = guest.r64(v + VMA_START)
+            if guest.r32(v + VMA_KIND) != RESERVED { queue_hook(HOOK_MAP, start, guest.r64(v + VMA_END) - start) }
+        }
+        memory_unlock()
+        flush_hooks()
+    } }
+}
+
+/// Writes through the second view. 0 when part of the range is not mapped; what comes before it is written.
+@target(os: "windows")
+@c_fn("bb_memory_write_backing")
+@overflow(wrap)
+pub fn memory_write_backing(address: u64, data: u64, size: u64) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        memory_share()
+        defer memory_unshare()
+        let at = address
+        let end = address + size
+        while at < end {
+            let i = vma_index(at)
+            if i == guest.r64(MEM_VMA_COUNT) { return 0 }
+            let v = vma_at(i)
+            let start = guest.r64(v + VMA_START)
+            if start > at || guest.r32(v + VMA_KIND) == RESERVED { return 0 }
+            let n = std.num.min(guest.r64(v + VMA_END), end) - at
+            let _ = guest.Kernel.copy(guest.r64(MEM_BACKING) + guest.r64(v + VMA_PHYS) + (at - start), data + (at - address), n)
+            at += n
+        }
+        1
+    } }
+}
+
+/// Reads through the second view, for the graphics library's own copies: where it protects pages against
+/// reads, a fault here would ask the GPU's thread for what waits for these copies. Gaps read as zeros.
+@target(os: "windows")
+@c_fn("bb_memory_read_backing")
+@overflow(wrap)
+pub fn memory_read_backing(address: u64, data: u64, size: u64) {
+    provide { std.Unsafe } { provide { guest.Os } {
+        memory_share()
+        defer memory_unshare()
+        let at = address
+        let end = address + size
+        while at < end {
+            let i = vma_index(at)
+            let to = data + (at - address)
+            let next = end
+            if i < guest.r64(MEM_VMA_COUNT) {
+                let v = vma_at(i)
+                let start = guest.r64(v + VMA_START)
+                if start > at { next = std.num.min(start, end) }
+                else {
+                    next = std.num.min(guest.r64(v + VMA_END), end)
+                    if guest.r32(v + VMA_KIND) != RESERVED {
+                        let _ = guest.Kernel.copy(to, guest.r64(MEM_BACKING) + guest.r64(v + VMA_PHYS) + (at - start), next - at)
+                        at = next
+                        continue
+                    }
+                }
+            }
+            let _ = guest.Kernel.fill(to, 0, next - at)
+            at = next
+        }
+    } }
+}
+
+/// Where this thread has kept the region of `address`, 0 if it has not. Its start, end and kind are at 8,
+/// 16 and 24. The graphics library asks for every draw, so this takes no lock.
+priv fn kept_region(address: u64) -> u64 needs { guest.Sys } {
+    if (guest.r64(MEM_DISABLED) & 1) != 0 || guest.r64(MEM_KEPT) == 0 { return 0 }
+    let kept = guest.Kernel.fls_get(guest.r64(MEM_KEPT).to_u32() - 1)
+    if kept == 0 { return 0 }
+    let generation = guest.r64(MEM_GENERATION)
+    if (generation & 1) != 0 { return 0 }
+    for i in 0..KEPT_MAX {
+        let c = kept + 8 + i * 32
+        if guest.r64(c) == generation && guest.r64(c + 8) <= address && address < guest.r64(c + 16) { return c }
+    }
+    0
+}
+
+/// Keeps mapping `i`. Under the shared lock.
+priv fn keep_region(i: u64) needs { guest.Sys } {
+    let generation = guest.r64(MEM_GENERATION)
+    if (generation & 1) != 0 || guest.r64(MEM_KEPT) == 0 { return }
+    let slot = guest.r64(MEM_KEPT).to_u32() - 1
+    let kept = guest.Kernel.fls_get(slot)
+    if kept == 0 {
+        kept = guest.Kernel.calloc(1, 8 + KEPT_MAX * 32)
+        if kept == 0 { return }
+        let _ = guest.Kernel.fls_set(slot, kept)
+    }
+    let next = guest.r64(kept)
+    let c = kept + 8 + next * 32
+    let v = vma_at(i)
+    guest.w64(kept, (next + 1) % KEPT_MAX)
+    guest.w64(c, generation)
+    guest.w64(c + 8, guest.r64(v + VMA_START))
+    guest.w64(c + 16, guest.r64(v + VMA_END))
+    guest.w64(c + 24, guest.r32(v + VMA_KIND).to_u64())
+}
+
+/// Whether the kept region of `address` is mapped for at least `size` bytes.
+@inline priv fn kept_covers(address: u64, size: u64) -> bool needs { guest.Sys } {
+    let c = kept_region(address)
+    c != 0 && guest.r64(c + 24) != RESERVED.to_u64() && size <= guest.r64(c + 16) - address
+}
+
+/// How much is mapped from `address` on without a gap, up to `size`.
+@target(os: "windows")
+@c_fn("bb_memory_clamp")
+@overflow(wrap)
+pub fn memory_clamp(address: u64, size: u64) -> u64 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if kept_covers(address, size) { return size }
+        memory_share()
+        let i = vma_index(address)
+        let count = guest.r64(MEM_VMA_COUNT)
+        if i < count && guest.r64(vma_at(i) + VMA_START) <= address { keep_region(i) }
+        let length: u64 = 0
+        while i < count && length < size {
+            let v = vma_at(i)
+            if guest.r64(v + VMA_START) > address + length || guest.r32(v + VMA_KIND) == RESERVED { break }
+            length = guest.r64(v + VMA_END) - address
+            i += 1
+        }
+        memory_unshare()
+        std.num.min(length, size)
+    } }
+}
+
+/// The mapping or gap around `address`. 0 after the last mapping.
+@target(os: "windows")
+@c_fn("bb_memory_region")
+pub fn memory_region(address: u64, start: u64, end: u64, mapped: u64) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let c = kept_region(address)
+        if c != 0 {
+            guest.w64(start, guest.r64(c + 8))
+            guest.w64(end, guest.r64(c + 16))
+            guest.w32(mapped, if guest.r64(c + 24) != RESERVED.to_u64() { 1 } else { 0 })
+            return 1
+        }
+        memory_share()
+        defer memory_unshare()
+        let i = vma_index(address)
+        if i == guest.r64(MEM_VMA_COUNT) { return 0 }
+        let v = vma_at(i)
+        let from = guest.r64(v + VMA_START)
+        if from <= address {
+            keep_region(i)
+            guest.w64(start, from)
+            guest.w64(end, guest.r64(v + VMA_END))
+            guest.w32(mapped, if guest.r32(v + VMA_KIND) != RESERVED { 1 } else { 0 })
+        } else {
+            guest.w64(start, if i > 0 { guest.r64(vma_at(i - 1) + VMA_END) } else { 0 })
+            guest.w64(end, from)
+            guest.w32(mapped, 0)
+        }
+        1
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_memory_is_mapped")
+@overflow(wrap)
+pub fn memory_is_mapped(address: u64, size: u64) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os } {
+        if kept_covers(address, size) { return 1 }
+        memory_share()
+        let i = vma_index(address)
+        if i < guest.r64(MEM_VMA_COUNT) && guest.r64(vma_at(i) + VMA_START) <= address { keep_region(i) }
+        let ok = vma_covered(address, address + size)
+        memory_unshare()
+        if ok { 1 } else { 0 }
+    } }
+}
+
+/// The GPU's watch on pages: takes access away, or gives back what the game's own protection allows.
+/// Also called while a fault is handled, on the thread that faulted.
+@target(os: "windows")
+@c_fn("bb_memory_gpu_protect")
+@overflow(wrap)
+pub fn memory_gpu_protect(address: u64, size: u64, read: i32, write: i32) {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let want: u32 = (if read != 0 { 1 } else { 0 }) | (if write != 0 { 3 } else { 0 }) | 4
+        let end = address + size
+        memory_share()
+        let i = vma_index(address)
+        while i < guest.r64(MEM_VMA_COUNT) && guest.r64(vma_at(i) + VMA_START) < end {
+            let v = vma_at(i)
+            i += 1
+            if guest.r32(v + VMA_KIND) == RESERVED { continue }
+            let a = std.num.max(guest.r64(v + VMA_START), address)
+            let b = std.num.min(guest.r64(v + VMA_END), end)
+            let _ = host_protect(a, b - a, memory_access(guest.r32(v + VMA_PROT)) & want)
+        }
+        memory_unshare()
+    } }
+}
+
+@target(os: "windows")
+@c_fn("bb_memory_report")
+pub fn memory_report() {
+    provide { std.Unsafe } { provide { guest.Os, MemoryOs } {
+        guest.say("Runtime: direct memory allocations=${guest.r64(MEM_ALLOCATIONS)}, maps=${guest.r64(MEM_MAPS)}, live=${guest.r64(MEM_LIVE)}, budget=${pool_size()}")
+        guest.say("Runtime: flexible maps=${guest.r64(MEM_FLEXIBLE_MAPS)}, in use=${guest.r64(MEM_FLEXIBLE)}, protects=${guest.r64(MEM_PROTECTS)}, queries=${guest.r64(MEM_QUERIES)}, regions=${guest.r64(MEM_VMA_COUNT)}")
+    } }
+}
+
+@target(os: "windows")
+pub shareable extern service MemoryOwn {
+    @c_symbol("bb_memory_direct_size") fn direct_size() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_direct_allocate") fn direct_allocate() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_direct_map") fn direct_map() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_direct_release") fn direct_release() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_direct_type") fn direct_type() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_unmap") fn unmap() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_flexible_map") fn flexible_map() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_reserve_range") fn reserve_range() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_protect") fn protect() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_query_protection") fn query_protection() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_query") fn query() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_batch") fn batch() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_batch2") fn batch2() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_reserve") fn reserve() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_low") fn low() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_hooks") fn hooks() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_write_backing") fn write_backing() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_read_backing") fn read_backing() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_clamp") fn clamp() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_region") fn find_region() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_is_mapped") fn is_mapped() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_gpu_protect") fn gpu_protect() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_memory_report") fn report() -> std.ffi.CFn<u64>;
+}
+
+/// The `Named` functions have the name as one more argument, which nothing uses.
+pub fn memory_imports() -> Vec<guest.Import> needs { MemoryOwn } {
+    [
+        guest.Import { name: "sceKernelGetDirectMemorySize", sig: "", at: MemoryOwn.direct_size().raw() }
+        guest.Import { name: "sceKernelAllocateDirectMemory", sig: "iiiiii", at: MemoryOwn.direct_allocate().raw() }
+        guest.Import { name: "sceKernelMapDirectMemory", sig: "iiiiii", at: MemoryOwn.direct_map().raw() }
+        guest.Import { name: "sceKernelMapNamedDirectMemory", sig: "iiiiii", at: MemoryOwn.direct_map().raw() }
+        guest.Import { name: "sceKernelReleaseDirectMemory", sig: "ii", at: MemoryOwn.direct_release().raw() }
+        guest.Import { name: "sceKernelMunmap", sig: "ii", at: MemoryOwn.unmap().raw() }
+        guest.Import { name: "munmap", sig: "ii", at: MemoryOwn.unmap().raw() }
+        guest.Import { name: "sceKernelMapFlexibleMemory", sig: "iiii", at: MemoryOwn.flexible_map().raw() }
+        guest.Import { name: "sceKernelMapNamedFlexibleMemory", sig: "iiii", at: MemoryOwn.flexible_map().raw() }
+        guest.Import { name: "sceKernelReleaseFlexibleMemory", sig: "ii", at: MemoryOwn.unmap().raw() }
+        guest.Import { name: "sceKernelReserveVirtualRange", sig: "iiii", at: MemoryOwn.reserve_range().raw() }
+        guest.Import { name: "sceKernelMprotect", sig: "iii", at: MemoryOwn.protect().raw() }
+        guest.Import { name: "sceKernelQueryMemoryProtection", sig: "iiii", at: MemoryOwn.query_protection().raw() }
+        guest.Import { name: "sceKernelVirtualQuery", sig: "iiii", at: MemoryOwn.query().raw() }
+        guest.Import { name: "sceKernelGetDirectMemoryType", sig: "iiii", at: MemoryOwn.direct_type().raw() }
+        guest.Import { name: "sceKernelBatchMap", sig: "iii", at: MemoryOwn.batch().raw() }
+        guest.Import { name: "sceKernelBatchMap2", sig: "iiii", at: MemoryOwn.batch2().raw() }
+    ]
+}
+
+pub fn memory_ports() -> Vec<guest.Port> needs { MemoryOwn } {
+    [
+        guest.Port { name: "runtime_memory_reserve", at: MemoryOwn.reserve().raw() }
+        guest.Port { name: "runtime_low_map", at: MemoryOwn.low().raw() }
+        guest.Port { name: "runtime_memory_set_gpu_hooks", at: MemoryOwn.hooks().raw() }
+        guest.Port { name: "runtime_memory_write_backing", at: MemoryOwn.write_backing().raw() }
+        guest.Port { name: "runtime_memory_read_backing", at: MemoryOwn.read_backing().raw() }
+        guest.Port { name: "runtime_memory_clamp", at: MemoryOwn.clamp().raw() }
+        guest.Port { name: "runtime_memory_region", at: MemoryOwn.find_region().raw() }
+        guest.Port { name: "runtime_memory_is_mapped", at: MemoryOwn.is_mapped().raw() }
+        guest.Port { name: "runtime_memory_gpu_protect", at: MemoryOwn.gpu_protect().raw() }
+        guest.Port { name: "runtime_memory_report", at: MemoryOwn.report().raw() }
+    ]
+}

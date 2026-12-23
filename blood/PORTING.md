@@ -18,6 +18,7 @@ example), `guest/*.blood`, `host/port.h`.
 3. `runtime/all.blood`: add the module to `Own`, `imports()` and `ports()`.
 4. `tests/x.blood` and its two lines in `tests/main.blood`: a series of calls whose results must be the
    same in Blood and in the original's C.
+   What a process can have only once runs each side in a program of its own (`alone` there, `tests/memory.blood`).
 5. Build, test, play (below).
 
 `src/` stays unchanged. Behaviour stays the same, down to error numbers and the log lines that tools

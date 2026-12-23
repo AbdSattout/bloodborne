@@ -1,0 +1,539 @@
+/// The game's memory. Its address range exists once in a process, so each scenario runs in one program for
+/// each side (`alone` in main.blood). Everything counts: results, what the calls print, what the queries say
+/// and what Windows says of every page.
+namespace tests
+
+const MEMORY: [str; 14] = ["calls", "game", "commit", "pool", "low", "random", "random2", "threads", "toggles", "outside", "wrapped", "hooks", "execute", "inside"]
+
+/// The environment variable a scenario runs with.
+priv fn memory_setting(scenario: str) -> (str, str) {
+    match scenario {
+        "commit" | "random2" => ("BB_GUEST_COMMIT_ON_MAP", "1"),
+        "pool" => ("BB_DMEM_MB", "9216"),
+        "toggles" => ("BB_TOGGLE_FILE", "bb-tests-toggles.txt"),
+        _ => ("", ""),
+    }
+}
+
+const PAGE: u64 = 0x4000
+const BASE: u64 = bridge.USER_MIN
+const MINUS: u64 = 0xffff_ffff_ffff_ffff
+
+const ALLOCATE: str = "sceKernelAllocateDirectMemory"
+const MAP: str = "sceKernelMapDirectMemory"
+const RELEASE: str = "sceKernelReleaseDirectMemory"
+const FLEXIBLE: str = "sceKernelMapFlexibleMemory"
+const RESERVE: str = "sceKernelReserveVirtualRange"
+const UNMAP: str = "sceKernelMunmap"
+const PROTECT: str = "sceKernelMprotect"
+const QUERY: str = "sceKernelVirtualQuery"
+const QUERY_PROTECTION: str = "sceKernelQueryMemoryProtection"
+const TYPE: str = "sceKernelGetDirectMemoryType"
+const BATCH: str = "sceKernelBatchMap"
+
+/// The import name: the original finds a function by nothing else.
+priv fn nid(symbol: str) -> str {
+    match symbol {
+        "sceKernelGetDirectMemorySize" => "pO96TwzOm5E#p#J",
+        "sceKernelAllocateDirectMemory" => "rTXw65xmLIA#p#J",
+        "sceKernelMapDirectMemory" => "L-Q3LEjIbgA#p#J",
+        "sceKernelReleaseDirectMemory" => "MBuItvba6z8#p#J",
+        "sceKernelMunmap" => "cQke9UuBQOk#p#J",
+        "sceKernelMapFlexibleMemory" => "IWIBBdTHit4#p#J",
+        "sceKernelMapNamedFlexibleMemory" => "mL8NDH86iQI#p#J",
+        "sceKernelReleaseFlexibleMemory" => "teiItL2boFw#p#J",
+        "sceKernelReserveVirtualRange" => "7oxv3PPCumo#p#J",
+        "sceKernelMprotect" => "vSMAm3cxYTY#p#J",
+        "sceKernelQueryMemoryProtection" => "WFcfL2lzido#p#J",
+        "sceKernelVirtualQuery" => "rVjRvHJ0X6c#p#J",
+        "sceKernelGetDirectMemoryType" => "BC+OG5m9+bw#p#J",
+        "sceKernelBatchMap" => "2SKEx6bSq-4#p#J",
+        "munmap" => "UqDGjXA5yUM#p#J",
+        _ => symbol.clone(),
+    }
+}
+
+priv fn low32(v: u64) -> u64 { v & 0xffff_ffff }
+
+/// Calls `name` and notes the 32-bit result.
+priv fn ask(mut s: Side, name: str, args: [u64]) -> u64 needs { Os, std.Unsafe } {
+    let r = low32(s.call(nid(name), args))
+    let line = name.clone()
+    for a in args { line = "$line ${hex(a)}" }
+    s.note("$line = ${hex(r)}")
+    r
+}
+
+/// Notes every region Windows knows in the PS4's range: address, reservation, size, state and protection.
+priv fn windows(mut s: Side) needs { Os, std.Unsafe } {
+    let at = BASE
+    while at < bridge.USER_MAX {
+        let m: [u64; 6] = [0u64; 6]
+        if Ref.query(at, mut m[0..6], 48) == 0 { break }
+        s.note("  windows ${hex(m[0])} of ${hex(m[1])} +${hex(m[3])} ${hex(m[4])} ${hex(low32(m[5]))}")
+        at = m[0] + m[3]
+    }
+}
+
+/// Notes what the game's queries say, and the counts.
+priv fn state(mut s: Side) needs { Os, std.Unsafe } {
+    let info = guest.Kernel.calloc(1, 128)
+    let query = s.find(nid(QUERY))
+    let protection = s.find(nid(QUERY_PROTECTION))
+    let at: u64 = 0
+    while low32(s.call_at(query, [at, 1, info, 72])) == 0 {
+        let line = "  map"
+        for i in 0..9 { line = "$line ${hex(guest.r64(info + i * 8))}" }
+        s.note(line)
+        let r = low32(s.call_at(protection, [guest.r64(info), info + 80, info + 88, info + 96]))
+        s.note("  protection ${hex(r)} ${hex(guest.r64(info + 80))} ${hex(guest.r64(info + 88))} ${hex(guest.r32(info + 96).to_u64())}")
+        at = guest.r64(info + 8)
+    }
+    windows(mut s)
+    let _ = s.host("runtime_memory_report", [])
+    guest.Kernel.free(info)
+}
+
+pub fn memory(mut s: Side, scenario: str) needs { Os, std.sys.Host, std.Unsafe } {
+    let _ = s.host("runtime_memory_reserve", [])
+    // At one address on both sides, as the lines name it.
+    let room = guest.Kernel.alloc(0x6_0000_0000, 0x1000, 0x3000, 4)
+    match scenario {
+        "calls" => { memory_calls(mut s, room); memory_batches(mut s, room) },
+        "game" | "commit" | "pool" => memory_game(mut s, room),
+        "low" => memory_low(mut s),
+        "random" => memory_random(mut s, room, 7, 4000),
+        "random2" => memory_random(mut s, room, 99, 1500),
+        "threads" => memory_threads(mut s, room),
+        "toggles" => memory_toggles(mut s, room),
+        "outside" => {
+            // Two pages, one of them past the end.
+            guest.w64(room, bridge.USER_MAX - PAGE)
+            let _ = ask(mut s, RESERVE, [room, PAGE * 2, 0x10, 0])
+        },
+        "wrapped" => {
+            let at = BASE + PAGE * 4
+            guest.w64(room, at)
+            let _ = ask(mut s, FLEXIBLE, [room, PAGE, 3, 0x10])
+            let _ = ask(mut s, UNMAP, [at, 0xffff_ffff_ffff_ff00])
+            let _ = ask(mut s, UNMAP, [at, 0xffff_ffff_0000_0000])
+            let _ = ask(mut s, PROTECT, [at, 0xffff_ffff_0000_0000, 1])
+            state(mut s)
+            let _ = ask(mut s, RESERVE, [room, 0xffff_ffff_0000_0000, 0x10, 0])
+        },
+        // More mappings than the queue for the graphics library holds.
+        "hooks" => {
+            for i in 0..65 {
+                guest.w64(room, BASE + i * PAGE * 2)
+                let _ = ask(mut s, FLEXIBLE, [room, PAGE, 3, 0x10])
+            }
+            watch(mut s)
+        },
+        // A part of executable memory goes. The original cannot give the rest its protection back, and stops.
+        "execute" => {
+            guest.w64(room, BASE)
+            let _ = ask(mut s, FLEXIBLE, [room, PAGE * 3, 5, 0x10])
+            let _ = ask(mut s, UNMAP, [BASE + PAGE, PAGE])
+        },
+        // Protection from inside a page splits the mapping there, which later stops an unmap.
+        "inside" => {
+            guest.w64(room, BASE)
+            let _ = ask(mut s, FLEXIBLE, [room, PAGE * 3, 3, 0x10])
+            let _ = ask(mut s, PROTECT, [BASE + 0x100, PAGE, 0])
+            let _ = ask(mut s, PROTECT, [BASE + PAGE + 1, 0, 1])
+            state(mut s)
+            let _ = ask(mut s, UNMAP, [BASE, PAGE])
+            let _ = ask(mut s, UNMAP, [BASE + PAGE, PAGE])
+        },
+        _ => guest.halt("no scenario $scenario"),
+    }
+}
+
+@target(os: "windows")
+@c_fn("bb_test_map")
+pub fn hook_map(at: u64, size: u64) { provide { std.Unsafe } { provide { guest.Os } { hooked("map", at, size) } } }
+@target(os: "windows")
+@c_fn("bb_test_unmap")
+pub fn hook_unmap(at: u64, size: u64) { provide { std.Unsafe } { provide { guest.Os } { hooked("unmap", at, size) } } }
+@target(os: "windows")
+@c_fn("bb_test_invalidate")
+pub fn hook_invalidate(at: u64, size: u64) { provide { std.Unsafe } { provide { guest.Os } { hooked("invalidate", at, size) } } }
+priv fn hooked(what: str, at: u64, size: u64) needs { guest.Sys } { guest.say("  hook $what ${hex(at)} +${hex(size)}") }
+
+@target(os: "windows")
+pub shareable extern service Hooks {
+    @c_symbol("bb_test_map") fn map() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_test_unmap") fn unmap() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_test_invalidate") fn invalidate() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_test_reader") fn reader() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_test_mapper") fn mapper() -> std.ffi.CFn<u64>;
+}
+
+priv fn watch(mut s: Side) needs { Os, std.Unsafe } {
+    let _ = s.host("runtime_memory_set_gpu_hooks", [Hooks.map().raw(), Hooks.unmap().raw(), Hooks.invalidate().raw()])
+}
+
+/// Each function with good and bad arguments.
+priv fn memory_calls(mut s: Side, room: u64) needs { Os, std.Unsafe } {
+    for name in ["sceKernelMapNamedFlexibleMemory", "sceKernelReleaseFlexibleMemory", "munmap", BATCH] { s.note("$name ${s.find(nid(name)) != 0}") }
+    s.note("size ${hex(s.call(nid("sceKernelGetDirectMemorySize"), []))}")
+    let top: u64 = 5056 << 20
+    // low, high, size, alignment, type, out
+    let allocations: Vec<[u64; 6]> = [
+        [0, top, PAGE, 0, 0, 0], [MINUS, top, PAGE, 0, 0, room], [0, MINUS, PAGE, 0, 0, room], [0, top, 0, 0, 0, room],
+        [0, top, 0x1000, 0, 0, room], [0, top, PAGE, 0x1000, 0, room], [0, top, PAGE, 0xc000, 0, room], [0, top, PAGE, 1 << 40, 0, room],
+        [0, top, PAGE, 0, 11, room], [0, top, PAGE, 0, 0xffff_ffff, room], [top, top + PAGE, PAGE, 0, 0, room], [PAGE, PAGE, PAGE, 0, 0, room],
+        [0, PAGE, PAGE * 2, 0, 0, room], [0, top * 2, top + PAGE, 0, 0, room],
+        [0, top, PAGE * 3, 0, 3, room], [0, top * 9, PAGE, 0x1_0000, 10, room], [PAGE, top, PAGE, 0, 0, room], [0x100, top, PAGE, 0, 5, room],
+        [0x10_0000, 0x10_0000 + PAGE * 2, PAGE * 2, 0, 1, room], [0x10_0000, 0x10_0000 + PAGE * 2, PAGE, 0, 1, room], [top - PAGE, top, PAGE, 0, 2, room],
+        [0x10_0000, 0x20_0000, PAGE, 0x20_0000, 0, room],
+    ]
+    for a in allocations {
+        guest.w64(room, 0x55)
+        let _ = ask(mut s, ALLOCATE, a[0..6])
+        s.note("  out ${hex(guest.r64(room))}")
+    }
+    let _ = s.host("runtime_memory_report", [])
+    for phys in [0u64, PAGE * 2, PAGE * 3, PAGE * 4, PAGE * 5, 0x10_0100, top - 1, top, MINUS] {
+        for i in 0..3 { guest.w64(room + i * 8, 0x77) }
+        let _ = ask(mut s, TYPE, [phys, room, room + 8, room + 16])
+        s.note("  out ${hex(guest.r64(room))} ${hex(guest.r64(room + 8))} ${hex(guest.r64(room + 16))}")
+    }
+    let _ = ask(mut s, TYPE, [0, 0, 0, 0])
+    // address (0: no pointer), size, protection, flags, physical, alignment
+    let end = bridge.USER_MAX
+    let maps: Vec<[u64; 6]> = [
+        [0, PAGE, 3, 0, 0, 0], [BASE, 0, 3, 0, 0, 0], [BASE, 0x1000, 3, 0, 0, 0], [BASE, PAGE, 0x40, 0, 0, 0], [BASE, PAGE, 8, 0, 0, 0],
+        [BASE, PAGE, 3, 0, MINUS, 0], [BASE, PAGE, 3, 0, 0x1000, 0], [BASE, PAGE, 3, 0, 0, 0x1000], [BASE, PAGE, 3, 0, PAGE * 16, 0],
+        [BASE, PAGE * 5, 3, 0, 0, 0], [BASE + 0x1000, PAGE, 3, 0x10, 0, 0], [0x10, PAGE, 3, 0x10, 0, 0],
+        [BASE + 5, PAGE, 3, 0, 0, 0], [BASE, PAGE * 3, 0x33, 0, 0, 0x1_0000], [BASE, PAGE, 5, 0, PAGE * 2, 0x20_0000],
+        [BASE + PAGE, PAGE, 7, 0x10, 0x10_0000, 0], [BASE + PAGE, PAGE, 7, 0x90, 0x10_0000, 0], [BASE + PAGE * 40, PAGE * 2, 0, 0x90, 0x10_0000, 0],
+        [BASE + PAGE * 50, PAGE, 0x10, 0x10, 0, 0], [BASE + PAGE * 51, PAGE, 0x20, 0x10, 0, 0], [BASE + PAGE * 52, PAGE, 4, 0x10, 0, 0],
+        [BASE + PAGE * 53, PAGE, 2, 0x10, 0, 0], [BASE + PAGE * 54, PAGE, 1, 0x10, 0, 0], [BASE + PAGE * 55, PAGE, 0x37, 0x10, 0, 0],
+        [end - PAGE, PAGE, 3, 0, 0, 0], [end - PAGE, PAGE, 3, 0, 0, 0], [end + PAGE, PAGE, 3, 0, 0, 0], [1, PAGE, 3, 0, 0, 0],
+    ]
+    for a in maps {
+        guest.w64(room, a[0])
+        let _ = ask(mut s, MAP, [if a[0] == 0 { 0 } else { room }, a[1], a[2], a[3], a[4], a[5]])
+        s.note("  at ${hex(guest.r64(room))}")
+    }
+    state(mut s)
+    let flexible: Vec<[u64; 4]> = [
+        [0, PAGE, 3, 0], [BASE, 0, 3, 0], [BASE, 0x1000, 3, 0], [BASE, PAGE, 0x40, 0], [BASE, 0x1c00_4000, 3, 0], [BASE, MINUS - PAGE + 1, 3, 0],
+        [BASE, PAGE * 2, 3, 0], [BASE + PAGE * 41, PAGE * 2, 1, 0x10], [BASE + PAGE * 41, PAGE * 2, 1, 0x90], [BASE + 0x100, PAGE, 1, 0x10],
+        [BASE, 0x1bff_0000, 3, 0], [BASE, 0x8000, 3, 0], [BASE, PAGE, 3, 0],
+    ]
+    for a in flexible {
+        guest.w64(room, a[0])
+        let _ = ask(mut s, FLEXIBLE, [if a[0] == 0 { 0 } else { room }, a[1], a[2], a[3]])
+        s.note("  at ${hex(guest.r64(room))}")
+    }
+    let far = BASE + (1u64 << 32)
+    let reserve: Vec<[u64; 4]> = [
+        [0, PAGE, 0, 0], [BASE, 0, 0, 0], [BASE, 0x100, 0, 0], [BASE, PAGE, 0, 0x2000], [BASE, PAGE, 0x10, 0], [BASE, PAGE * 4, 0, 0x4_0000],
+        [far, 1 << 33, 0x10, 0], [far, PAGE, 0x10, 0], [BASE, end - BASE, 0, 0], [BASE + 1, PAGE, 0x10, 0],
+    ]
+    for a in reserve {
+        guest.w64(room, a[0])
+        let _ = ask(mut s, RESERVE, [if a[0] == 0 { 0 } else { room }, a[1], a[2], a[3]])
+        s.note("  at ${hex(guest.r64(room))}")
+    }
+    state(mut s)
+    // Into the reservation, then queries inside it, before it and behind it.
+    guest.w64(room, far + PAGE * 3)
+    let _ = ask(mut s, MAP, [room, PAGE * 2, 3, 0x90, 0x10_0000, 0])
+    for at in [0u64, BASE, BASE + PAGE * 2 + 5, far + 5, far + PAGE * 4, BASE + (3u64 << 32), MINUS] {
+        for flags in 0..4 {
+            let _ = guest.Kernel.fill(room, 0x11, 80)
+            if ask(mut s, QUERY, [at, flags, room, 72]) == 0 { s.note("  ${guest.text(room + 36)} ${hex(guest.r64(room + 16))} ${hex(guest.r64(room + 72))}") }
+        }
+        let _ = ask(mut s, QUERY_PROTECTION, [at, 0, 0, 0])
+        for size in [0u64, 1, PAGE, 1 << 33] { asked_by_gpu(mut s, room, at, size) }
+    }
+    let _ = ask(mut s, QUERY, [BASE, 0, 0, 72])
+    let _ = ask(mut s, QUERY, [BASE, 0, room, 64])
+    let protect: Vec<[u64; 3]> = [
+        [BASE, PAGE, 0x40], [BASE, PAGE, 1], [BASE + 0x1000, PAGE, 2], [BASE + 0x1000, PAGE * 2 - 0x1000, 0x33], [BASE + PAGE, 0, 1],
+        [BASE + PAGE * 4, PAGE * 60, 1], [far, PAGE, 1], [BASE + (3u64 << 32), PAGE, 1], [BASE + PAGE * 50, PAGE * 4, 5], [BASE + PAGE * 52, 1, 0], [0, PAGE, 0],
+    ]
+    for a in protect { let _ = ask(mut s, PROTECT, a[0..3]) }
+    state(mut s)
+    let unmap: Vec<[u64; 2]> = [
+        [BASE + 1, PAGE], [BASE, 0], [BASE + PAGE, 1], [BASE + PAGE * 41, PAGE], [far + PAGE, PAGE * 3], [BASE + (3u64 << 32), PAGE], [0, PAGE], [MINUS - PAGE + 1, PAGE],
+    ]
+    for a in unmap { let _ = ask(mut s, UNMAP, a[0..2]) }
+    state(mut s)
+    let release: Vec<[u64; 2]> = [
+        [1, PAGE], [0, 1], [0, 0], [PAGE * 4, PAGE * 2], [PAGE, PAGE], [0, PAGE], [0, PAGE], [0x10_0000 + PAGE, PAGE], [top - PAGE, PAGE], [top, PAGE],
+    ]
+    for a in release {
+        let _ = ask(mut s, RELEASE, a[0..2])
+        let _ = s.host("runtime_memory_report", [])
+    }
+    state(mut s)
+}
+
+/// The graphics library's three questions.
+priv fn asked_by_gpu(mut s: Side, room: u64, at: u64, size: u64) needs { Os, std.Unsafe } {
+    for i in 0..3 { guest.w64(room + 16 + i * 8, 0) }
+    let r = low32(s.host("runtime_memory_region", [at, room + 16, room + 24, room + 32]))
+    let clamped = s.host("runtime_memory_clamp", [at, size])
+    s.note("region $r ${hex(guest.r64(room + 16))} ${hex(guest.r64(room + 24))} ${guest.r64(room + 32)}, clamp ${hex(clamped)}, mapped ${low32(s.host("runtime_memory_is_mapped", [at, size]))}")
+}
+
+/// Entries of address, physical, size, and in one word protection, type and operation.
+priv fn batch(mut s: Side, all: Vec<[u64; 4]>) needs { Os, std.Unsafe } {
+    let room = guest.Kernel.calloc(16, 32)
+    for i in 0..all.len() { for k in 0..4 { guest.w64(room + i * 32 + k * 8, all[i][k]) } }
+    guest.w32(room + 480, 77)
+    let r = low32(s.call(nid(BATCH), [room, all.len(), room + 480]))
+    s.note("batch of ${all.len()} = ${hex(r)}, ${guest.r32(room + 480)} done")
+    for i in 0..all.len() { s.note("  ${hex(guest.r64(room + i * 32))} ${hex(guest.r64(room + i * 32 + 24))}") }
+    guest.Kernel.free(room)
+}
+const B_MAP: u64 = 0
+const B_UNMAP: u64 = 1 << 32
+const B_PROTECT: u64 = 2 << 32
+const B_FLEXIBLE: u64 = 3 << 32
+const B_RETYPE: u64 = 4 << 32
+
+priv fn memory_batches(mut s: Side, room: u64) needs { Os, std.Unsafe } {
+    let _ = ask(mut s, ALLOCATE, [0x20_0000, 0x40_0000, PAGE * 16, 0, 4, room])
+    let phys = guest.r64(room)
+    let at = BASE + 0x100_0000
+    watch(mut s)
+    batch(mut s, [
+        [at, phys, PAGE * 4, B_MAP | 3], [at + PAGE * 4, 0, PAGE * 2, B_FLEXIBLE | 0x33], [at + PAGE, 0, PAGE, B_PROTECT | 1],
+        [at + PAGE * 2, 0, PAGE, B_RETYPE | 0x0702], [at + PAGE * 3, 0, PAGE, B_RETYPE | 0xff01], [at + PAGE * 4, 0, PAGE, B_UNMAP],
+    ])
+    state(mut s)
+    batch(mut s, [[at + PAGE * 8, phys, PAGE, B_MAP | 3], [at + PAGE * 9, 0, PAGE, 5 << 32], [at + PAGE * 9, phys, PAGE, B_MAP | 3]])
+    batch(mut s, [[at + PAGE * 8, phys, PAGE, B_MAP | 3], [at + PAGE * 9, phys + PAGE * 16, PAGE, B_MAP | 3]])
+    batch(mut s, [[at + PAGE * 8, 0, PAGE, B_MAP | 0x83]])
+    batch(mut s, [])
+    let _ = ask(mut s, BATCH, [0, 1, room])
+    let _ = ask(mut s, BATCH, [room, 0xffff_ffff, room])
+    let _ = ask(mut s, BATCH, [room, 0, 0])
+    state(mut s)
+}
+
+/// What the game itself does at its start: large areas, then parts of them.
+priv fn memory_game(mut s: Side, room: u64) needs { Os, std.Unsafe } {
+    let top = s.call(nid("sceKernelGetDirectMemorySize"), [])
+    s.note("size ${hex(top)}")
+    watch(mut s)
+    let areas: Vec<[u64; 3]> = [[121634816, 0, 3], [549453824, 0, 3], [291504128, 0, 3], [159383552, 0, 0x33], [2398093312, 3, 0x33], [10485760, 0, 3]]
+    for a in areas {
+        let _ = ask(mut s, ALLOCATE, [0, top, a[0], 0x20_0000, a[1], room])
+        guest.w64(room + 8, 0)
+        let _ = ask(mut s, MAP, [room + 8, a[0], a[2], 0, guest.r64(room), 0x20_0000])
+        let at = guest.r64(room + 8)
+        guest.w64(at, a[0])
+        guest.w64(at + a[0] - 8, at)
+        s.note("  at ${hex(at)}: ${sum(s, at, 64)} ${sum(s, at + a[0] - 64, 64)}")
+    }
+    guest.w64(room + 8, 0)
+    let _ = ask(mut s, FLEXIBLE, [room + 8, 50331648, 3, 0])
+    guest.w64(guest.r64(room + 8) + 4096, 12345)
+    s.note("flexible ${sum(s, guest.r64(room + 8), 8192)}")
+    let _ = ask(mut s, UNMAP, [guest.r64(room + 8), 50331648])
+    let _ = ask(mut s, FLEXIBLE, [room + 8, 50331648, 3, 0])
+    s.note("flexible again ${sum(s, guest.r64(room + 8), 8192)}")
+    // The same memory at a second address.
+    let second = BASE + (200u64 << 30)
+    guest.w64(room + 8, second)
+    let _ = ask(mut s, MAP, [room + 8, 0x40_0000, 3, 0x10, 0x20_0000, 0])
+    guest.w64(second + 0x1000, 777)
+    s.note("both ${guest.r64(BASE + 0x20_1000)}")
+    let _ = ask(mut s, RELEASE, [0x30_0000, 0x20_0000])
+    state(mut s)
+}
+
+/// A checksum of guest memory, read through the second view.
+priv fn sum(s: Side, at: u64, size: u64) -> str needs { Os, std.Unsafe } {
+    let copy = guest.Kernel.malloc(size)
+    let _ = guest.Kernel.fill(copy, 0xee, size)
+    let _ = s.host("runtime_memory_read_backing", [at, copy, size])
+    let h: u64 = 14695981039346656037
+    for i in 0..size / 8 { h = (h ^ guest.r64(copy + i * 8)).wrapping_mul(1099511628211) }
+    guest.Kernel.free(copy)
+    hex(h)
+}
+
+priv fn memory_low(mut s: Side) needs { Os, std.Unsafe } {
+    let asked: Vec<[u64; 2]> = [[1, 3], [PAGE, 1], [0x1_0000, 5], [0x123_4567, 7], [PAGE * 5, 0], [PAGE, 4], [1 << 40, 3], [PAGE, 2]]
+    for a in asked {
+        let at = s.host("runtime_low_map", a[0..2])
+        s.note("low ${hex(a[0])} ${a[1]} = ${hex(at)}")
+        let m: [u64; 6] = [0u64; 6]
+        if at != 0 && Ref.query(at, mut m[0..6], 48) != 0 { s.note("  ${hex(m[1])} +${hex(m[3])} ${hex(m[4])}") }
+    }
+    state(mut s)
+}
+
+struct Dice { at: u64 }
+@overflow(wrap)
+priv fn Dice.roll(mut d: Dice, n: u64) -> u64 {
+    d.at = d.at * 6364136223846793005 + 1442695040888963407
+    (d.at >> 33) % n
+}
+
+/// Whether the word at `at` can be read.
+priv fn readable(at: u64) -> bool needs { Os } {
+    let m: [u64; 6] = [0u64; 6]
+    Ref.query(at, mut m[0..6], 48) != 0 && low32(m[4]) == 0x1000 && ((m[4] >> 32) & 0x66) != 0
+}
+
+/// A long random series on 256 pages, so that everything overlaps.
+priv fn memory_random(mut s: Side, room: u64, seed: u64, steps: u64) needs { Os, std.Unsafe } {
+    let d = Dice { at: seed }
+    let prots: [u64; 10] = [0, 1, 2, 3, 0x33, 0x13, 0x11, 0x22, 0x30, 0x40]
+    let kinds: [u64; 4] = [0, 0x10, 0x10, 0x90]
+    watch(mut s)
+    for step in 0..steps {
+        let at = BASE + d.roll(256) * PAGE
+        let size = (d.roll(24) + 1) * PAGE
+        let phys = d.roll(200) * PAGE
+        let prot = prots[d.roll(10)]
+        let flags = kinds[d.roll(4)]
+        let x = d.roll(4)
+        guest.w64(room, at)
+        match d.roll(16) {
+            0 | 1 => { let _ = ask(mut s, ALLOCATE, [phys, 256 * PAGE, size, PAGE << x, step % 11, room]) },
+            2 => { let _ = ask(mut s, RELEASE, [phys, size]) },
+            3 | 4 | 5 => { let _ = ask(mut s, MAP, [room, size, prot, flags, phys, 0]) },
+            6 | 7 => { let _ = ask(mut s, FLEXIBLE, [room, size, prot, flags]) },
+            8 => { let _ = ask(mut s, RESERVE, [room, size, flags, PAGE << x]) },
+            9 => { let _ = ask(mut s, UNMAP, [at, size - x / 2 * 0x3000]) },
+            10 => { let _ = ask(mut s, PROTECT, [at + x / 3 * 0x1000, size, prot]) },
+            11 => { let _ = s.host("runtime_memory_gpu_protect", [at + step % 3 * 0x1000, size, x & 1, x >> 1]) },
+            12 | 13 => {
+                guest.w64(room + 16, step)
+                guest.w64(room + 24, at)
+                // Also across the end of a page.
+                let ok = low32(s.host("runtime_memory_write_backing", [at + x * 0x3ff8, room + 16, 16]))
+                s.note("write $ok, ${sum(s, at, size)}, ${if readable(at) { hex(guest.r64(at)) } else { "closed" }}")
+            },
+            14 => asked_by_gpu(mut s, room, at, size),
+            _ => batch(mut s, [[at, phys, PAGE, B_MAP | 3], [at + PAGE, 0, PAGE, B_FLEXIBLE | 3], [at, 0, PAGE * 2, B_PROTECT | (prot & 0x37)]]),
+        }
+        s.note("  $step: ${hex(guest.r64(room))}")
+        if step % 100 == 99 { state(mut s) }
+    }
+    s.note("all ${sum(s, BASE, 400 * PAGE)}")
+}
+
+// What a reader or mapper thread gets.
+const T_ENTER: u64 = 0
+const T_NUMBER: u64 = 8
+const T_STOP: u64 = 16
+const T_WRONG: u64 = 24
+const T_ROUNDS: u64 = 32
+const T_MAP: u64 = 40
+const T_UNMAP: u64 = 48
+const T_FLEXIBLE: u64 = 56
+const T_PROTECT: u64 = 64
+const T_REGION: u64 = 72
+const T_CLAMP: u64 = 80
+const T_MAPPED: u64 = 88
+const T_READ: u64 = 96
+/// The mapping that stays.
+const FIXED: u64 = BASE + 0x1_0000_0000
+
+priv fn right(t: u64, ok: bool) needs { std.Unsafe } { if !ok { guest.w64(t + T_WRONG, guest.r64(t + T_WRONG) + 1) } }
+
+/// Asks for one mapping that stays, and the gap behind it, while others change everything before it.
+@target(os: "windows")
+@c_fn("bb_test_reader")
+pub fn reader(t: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, Ref } {
+        let out = guest.Kernel.calloc(4, 8)
+        let copy = guest.Kernel.calloc(64, 8)
+        while guest.load64(guest.r64(t + T_STOP)) == 0 {
+            let r = low32(Ref.call(guest.r64(t + T_REGION), FIXED + 0x100, out, out + 8, out + 16))
+            right(t, r == 1 && guest.r64(out) == FIXED && guest.r64(out + 8) == FIXED + PAGE * 4 && guest.r32(out + 16) == 1)
+            right(t, Ref.call(guest.r64(t + T_CLAMP), FIXED + PAGE, PAGE * 9, 0, 0) == PAGE * 3)
+            right(t, low32(Ref.call(guest.r64(t + T_MAPPED), FIXED, PAGE * 4, 0, 0)) == 1)
+            right(t, low32(Ref.call(guest.r64(t + T_MAPPED), FIXED, PAGE * 5, 0, 0)) == 0)
+            let _ = Ref.call(guest.r64(t + T_READ), FIXED + PAGE * 4 - 256, copy, 512, 0)
+            right(t, guest.r64(copy) == 0x1234 && guest.r64(copy + 256) == 0)
+            guest.w64(t + T_ROUNDS, guest.r64(t + T_ROUNDS) + 1)
+        }
+        0
+    } }
+}
+
+priv fn asked(t: u64, what: u64, args: [u64]) -> u64 needs { Ref, std.Unsafe } {
+    let regs: [u64; 11] = [0u64; 11]
+    for i in 0..args.len() { regs[i] = args[i] }
+    low32(Ref.enter(guest.r64(t + T_ENTER), guest.r64(t + what), mut regs[0..11]))
+}
+
+/// Maps, writes, protects and unmaps in 1024 pages of its own.
+@target(os: "windows")
+@c_fn("bb_test_mapper")
+pub fn mapper(t: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, Ref } {
+        let room = guest.Kernel.calloc(1, 8)
+        let n = guest.r64(t + T_NUMBER)
+        for i in 0..1500 {
+            let at = BASE + n * PAGE * 1024 + i % 7 * PAGE * 3
+            guest.w64(room, at)
+            right(t, asked(t, if i % 2 == 0 { T_MAP } else { T_FLEXIBLE }, [room, PAGE * 2, 3, 0x10, n * PAGE * 16, 0]) == 0)
+            guest.w64(at + 8, i)
+            right(t, asked(t, T_PROTECT, [at, PAGE, 1]) == 0)
+            right(t, guest.r64(at + 8) == i)
+            if i % 5 != 0 {
+                right(t, asked(t, T_UNMAP, [at, PAGE * 2]) == 0)
+                right(t, low32(Ref.call(guest.r64(t + T_MAPPED), at, PAGE, 0, 0)) == 0)
+            }
+            guest.w64(t + T_ROUNDS, guest.r64(t + T_ROUNDS) + 1)
+        }
+        0
+    } }
+}
+
+priv fn memory_threads(mut s: Side, room: u64) needs { Os, std.Unsafe } {
+    let _ = ask(mut s, ALLOCATE, [0, 1 << 30, PAGE * 128, 0, 0, room])
+    guest.w64(room, FIXED)
+    let _ = ask(mut s, MAP, [room, PAGE * 4, 3, 0x10, PAGE * 124, 0])
+    guest.w64(FIXED + PAGE * 4 - 256, 0x1234)
+    let stop = guest.Kernel.calloc(1, 8)
+    let all: Vec<u64> = []
+    let threads: Vec<u64> = []
+    for n in 0..8 {
+        let t = guest.Kernel.calloc(16, 8)
+        guest.w64(t + T_ENTER, s.enter)
+        guest.w64(t + T_NUMBER, n)
+        guest.w64(t + T_STOP, stop)
+        guest.w64(t + T_MAP, s.find(nid(MAP)))
+        guest.w64(t + T_UNMAP, s.find(nid(UNMAP)))
+        guest.w64(t + T_FLEXIBLE, s.find(nid(FLEXIBLE)))
+        guest.w64(t + T_PROTECT, s.find(nid(PROTECT)))
+        guest.w64(t + T_REGION, s.host_at("runtime_memory_region"))
+        guest.w64(t + T_CLAMP, s.host_at("runtime_memory_clamp"))
+        guest.w64(t + T_MAPPED, s.host_at("runtime_memory_is_mapped"))
+        guest.w64(t + T_READ, s.host_at("runtime_memory_read_backing"))
+        all.push(t)
+        threads.push(Ref.thread(0, 0, if n < 4 { Hooks.mapper() } else { Hooks.reader() }, t, 0, 0))
+    }
+    for n in 0..4 { let _ = guest.Kernel.wait(threads[n], 0xffff_ffff) }
+    guest.store64(stop, 1)
+    for n in 4..8 { let _ = guest.Kernel.wait(threads[n], 0xffff_ffff) }
+    for n in 0..8 { s.note("thread $n: ${guest.r64(all[n] + T_WRONG)} wrong, worked ${guest.r64(all[n] + T_ROUNDS) > 100}") }
+    state(mut s)
+}
+
+/// The switch for the kept regions, and queries without them.
+priv fn memory_toggles(mut s: Side, room: u64) needs { Os, std.sys.Host, std.Unsafe } {
+    let file = "bb-tests-toggles.txt"
+    guest.w64(room, BASE)
+    let _ = ask(mut s, FLEXIBLE, [room, PAGE * 2, 3, 0x10])
+    for text in ["5\n", " 4096 x", "none", "18446744073709551615"] {
+        std.sys.Fs.write(file, std.bytes.of_str(text)) catch { _ => guest.halt("cannot write $file") }
+        // The first time, this starts the thread that reads the file.
+        if text == "5\n" { watch(mut s) }
+        guest.Kernel.sleep(600)
+        for i in 0..3 { asked_by_gpu(mut s, room, BASE + PAGE * i, PAGE * 2) }
+    }
+}

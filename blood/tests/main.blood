@@ -1,5 +1,6 @@
 /// `tests [module...]`: every scenario runs twice, once with Blood's functions and once with those of
-/// out/ref/bbref.dll, the unchanged original. The two transcripts must be equal.
+/// out/ref/bbref.dll, the unchanged original. The two transcripts must be equal. What exists once in a
+/// process (`memory`) runs in two programs, one for each side, and all they print is compared.
 namespace tests
 
 pub shareable extern service Ref {
@@ -7,21 +8,29 @@ pub shareable extern service Ref {
     fn proc(module: u64, @ptr name: [u8]) -> u64 = "GetProcAddress";
     @indirect fn enter(fp: u64, target: u64, @ptr mut regs: [u64]) -> u64;
     @indirect fn call(fp: u64, a: u64, b: u64, c: u64, d: u64) -> u64;
+    fn create(@ptr path: [u16], access: u32, share: u32, sec: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn set_std_handle(which: u32, handle: u64) -> i32 = "SetStdHandle";
+    fn thread(sec: u64, stack: u64, start: std.ffi.CFn<u64>, arg: u64, flags: u32, id: u64) -> u64 = "CreateThread";
+    fn query(at: u64, @ptr mut out: [u64], n: u64) -> u64 = "VirtualQuery";
+    fn stdio(index: u32) -> u64 = "__acrt_iob_func";
+    fn setvbuf(file: u64, buffer: u64, mode: i32, bytes: u64) -> i32 = "setvbuf";
 }
 
-pub bundle Os = { bridge.Win, bridge.Spawn, guest.Os, runtime.Own, Ref, Crew }
+pub bundle Os = { bridge.Win, bridge.Spawn, guest.Os, runtime.Own, Ref, Crew, Hooks }
 
 /// One side of the comparison.
 pub struct Side {
     pub blood: bool
     pub lines: Vec<str>
+    /// This program is one side: print the lines at once, between what the calls print.
+    priv aloud: bool
     priv table: guest.Table
     priv reference: u64
     priv enter: u64
 }
 
 /// Notes something that must be the same on both sides.
-pub fn Side.note(mut s: Side, line: str) { s.lines.push(line.clone()) }
+pub fn Side.note(mut s: Side, line: str) needs { Os, std.Unsafe } { if s.aloud { guest.say(line) } else { s.lines.push(line.clone()) } }
 
 /// The game's function of this import name or symbol, as the game would call it. 0 if there is none.
 pub fn Side.find(s: Side, name: str) -> u64 needs { Os, std.Unsafe } {
@@ -45,6 +54,12 @@ pub fn Side.call_at(s: Side, at: u64, args: [u64]) -> u64 needs { Os, std.Unsafe
 
 /// A `runtime_...` function that C calls, by its C name, called as Windows code does.
 pub fn Side.host(s: Side, name: str, args: [u64]) -> u64 needs { Os, std.Unsafe } {
+    let a: [u64; 4] = [0u64; 4]
+    for i in 0..args.len() { a[i] = args[i] }
+    Ref.call(s.host_at(name), a[0], a[1], a[2], a[3])
+}
+
+pub fn Side.host_at(s: Side, name: str) -> u64 needs { Os, std.Unsafe } {
     let at: u64 = 0
     if s.blood { for p in runtime.ports() { if p.name == name { at = p.at } } }
     else {
@@ -53,9 +68,7 @@ pub fn Side.host(s: Side, name: str, args: [u64]) -> u64 needs { Os, std.Unsafe 
         at = Ref.proc(s.reference, n)
     }
     if at == 0 { guest.halt("no $name in ${if s.blood { "Blood" } else { "the original" }}") }
-    let a: [u64; 4] = [0u64; 4]
-    for i in 0..args.len() { a[i] = args[i] }
-    Ref.call(at, a[0], a[1], a[2], a[3])
+    at
 }
 
 pub fn hex(v: u64) -> str { std.text.fmt_hex_u64(v, 1) }
@@ -71,7 +84,56 @@ priv fn run(module: str, mut s: Side) needs { Os, std.Unsafe } {
     }
 }
 
-const ALL: [str; 4] = ["sema", "mutex", "rwlock", "time"]
+const ALL: [str; 5] = ["sema", "mutex", "rwlock", "time", "memory"]
+
+/// Compares two transcripts. Returns whether they are equal.
+priv fn compare(name: str, ours: Vec<str>, theirs: Vec<str>) -> bool needs { Os, std.Unsafe } {
+    let bad: u64 = 0
+    for i in 0..std.num.max(ours.len(), theirs.len()) {
+        let a = if i < ours.len() { ours[i].clone() } else { "(nothing)" }
+        let b = if i < theirs.len() { theirs[i].clone() } else { "(nothing)" }
+        if a != b { bad += 1; if bad <= 20 { guest.say("  line $i\n    Blood: $a\n    C:     $b") } }
+    }
+    guest.say("${if bad == 0 { "ok  " } else { "FAIL" }} $name: ${ours.len()} lines, $bad differ")
+    bad == 0
+}
+
+/// Runs one side of a scenario in a program of its own. Returns all it printed, and its exit code.
+priv fn alone(side: str, scenario: str) -> Vec<str> needs { Os, std.sys.Host, std.Unsafe } {
+    let path = "bb-tests-$side-$scenario.txt"
+    // GENERIC_WRITE, others may read and write, CREATE_ALWAYS
+    let file = Ref.create(bridge.wide(path), 0x4000_0000, 3, 0, 2, 0x80, 0)
+    let _ = bridge.Spawn.inheritable(file, 1, 1)
+    let out = guest.Kernel.std_handle(0xffff_fff5)
+    let err = guest.Kernel.std_handle(0xffff_fff4)
+    let _ = Ref.set_std_handle(0xffff_fff5, file)
+    let _ = Ref.set_std_handle(0xffff_fff4, file)
+    // It claims the PS4's range for itself.
+    let _ = bridge.Spawn.set_env(bridge.wide("BB_RANGE_RESERVED"), 0)
+    let units = bridge.wide("bb-tests.exe ${std.os.args()[0]} --side $side $scenario")
+    let line = guest.Kernel.calloc(units.len(), 2)
+    for i in 0..units.len() { guest.w16(line + i * 2, units[i]) }
+    let info: [u64; 3] = [0u64; 3]
+    // PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY: no high-entropy addresses.
+    let started = bridge.start(line, true, 0x20007, [0x20_0000], 0, mut info[0..3])
+    let _ = Ref.set_std_handle(0xffff_fff5, out)
+    let _ = Ref.set_std_handle(0xffff_fff4, err)
+    let _ = guest.Kernel.close(file)
+    if !started { guest.halt("cannot start the tests again") }
+    let _ = guest.Kernel.wait(info[0], 0xffff_ffff)
+    let code: u32 = 0
+    let _ = bridge.Spawn.process_code(info[0], mut code)
+    let text = std.sys.Fs.read_text(path) catch { _ => "" }
+    let lines: Vec<str> = []
+    for l in text.split("\n") {
+        // Threads print in any order.
+        if scenario == "threads" && l.starts_with("Runtime: mapped") { continue }
+        // The error is an older call's when no call failed. A size that wraps stops both, not at the same step.
+        if l.starts_with("STOP: ") { lines.push(if scenario == "wrapped" { "STOP" } else { l.split(", error")[0].clone() }) } else { lines.push(l.clone()) }
+    }
+    lines.push("ended with $code")
+    lines
+}
 
 pub fn main() -> u8 {
     provide { std.Unsafe } { provide { Os, std.sys.Host } {
@@ -86,26 +148,35 @@ pub fn main() -> u8 {
         let at = code
         let enter = bridge.put(mut at, bridge.host_to_guest())
         let failed: u8 = 0
+        let _ = Ref.setvbuf(Ref.stdio(1), 0, 4, 0)
         let wanted: Vec<str> = [a.clone() for a in std.os.args()[1..std.os.args().len()]]
         if wanted.len() == 0 { for m in ALL { wanted.push(m.clone()) } }
         let table = guest.Table.new()
         table.add(runtime.imports())
         table.close()
-        let ours = Side { blood: true, lines: [], table: move table, reference: reference, enter: enter }
-        let theirs = Side { blood: false, lines: [], table: guest.Table.new(), reference: reference, enter: enter }
+        if wanted.len() == 3 && wanted[0] == "--side" {
+            let one = Side { blood: wanted[1] == "blood", aloud: true, lines: [], table: move table, reference: reference, enter: enter }
+            memory(mut one, wanted[2])
+            guest.Kernel.exit_now(0)
+            return 0
+        }
+        let ours = Side { blood: true, aloud: false, lines: [], table: move table, reference: reference, enter: enter }
+        let theirs = Side { blood: false, aloud: false, lines: [], table: guest.Table.new(), reference: reference, enter: enter }
         for m in wanted {
+            if m == "memory" {
+                for scenario in MEMORY {
+                    let setting = memory_setting(scenario)
+                    if setting.0 != "" { let _ = bridge.Spawn.set_env_text(bridge.wide(setting.0), bridge.wide(setting.1)) }
+                    if !compare("$m $scenario", alone("blood", scenario), alone("c", scenario)) { failed += 1 }
+                    if setting.0 != "" { let _ = bridge.Spawn.set_env(bridge.wide(setting.0), 0) }
+                }
+                continue
+            }
             ours.lines.clear()
             theirs.lines.clear()
             run(m, mut ours)
             run(m, mut theirs)
-            let bad: u64 = 0
-            for i in 0..std.num.max(ours.lines.len(), theirs.lines.len()) {
-                let a = if i < ours.lines.len() { ours.lines[i].clone() } else { "(nothing)" }
-                let b = if i < theirs.lines.len() { theirs.lines[i].clone() } else { "(nothing)" }
-                if a != b { bad += 1; if bad <= 20 { guest.say("  line $i\n    Blood: $a\n    C:     $b") } }
-            }
-            guest.say("${if bad == 0 { "ok  " } else { "FAIL" }} $m: ${ours.lines.len()} lines, $bad differ")
-            if bad != 0 { failed += 1 }
+            if !compare(m, ours.lines, theirs.lines) { failed += 1 }
         }
         guest.Kernel.exit_now(failed.to_i32())
         failed
