@@ -39,6 +39,9 @@ python tools/finish.py "$work/app/BloodborneBlood.exe" "blood-borne" "$version" 
 blood build loader.main -o "$work/app/game/bb-blood.exe" --release
 python tools/finish.py "$work/app/game/bb-blood.exe" "blood-borne: the game" "$version"
 cp -- out/bin/*.dll "$work/app/game/"
+rm -f "$work/app/game/bbref.dll"
+mkdir -p "$work/app/game/LocalChalice"
+cp -- ../data/local_chalice/* "$work/app/game/LocalChalice/"
 
 # Blood programs need Microsoft's C runtime, which a fresh Windows does not have.
 runtime=("/c/Program Files (x86)/Microsoft Visual Studio/"*/*/VC/Redist/MSVC/*/x64/*CRT/vcruntime140.dll)
