@@ -287,9 +287,14 @@ static DescriptorHeap *heap;
 static u64 checks, bad;
 
 static LONG CALLBACK Fault(EXCEPTION_POINTERS *info) { // src/probe.c's vectored_fault
-    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !runtime_fault_recover) return EXCEPTION_CONTINUE_SEARCH;
-    void *buffer = *runtime_fault_recover;
-    runtime_fault_recover = nullptr;
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    // Blood's guarded reads are in bbhost.dll, which has a recovery point of its own.
+    using Recover = sigjmp_buf **(*)();
+    static const auto host = reinterpret_cast<Recover>(GetProcAddress(GetModuleHandleW(L"bbhost.dll"), "host_fault_recover"));
+    sigjmp_buf **slot = runtime_fault_recover || !host ? &runtime_fault_recover : host();
+    if (!*slot) return EXCEPTION_CONTINUE_SEARCH;
+    void *buffer = **slot;
+    *slot = nullptr;
     CONTEXT *c = info->ContextRecord;
     c->Rsp = ((c->Rsp - 128) & ~u64(15)) - 40;
     c->Rcx = u64(buffer);

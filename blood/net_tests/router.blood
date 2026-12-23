@@ -1,0 +1,113 @@
+/// The router (UPnP), which is C++ still, and how a process ends that has asked one. The router is a web server of this
+/// program's on 127.0.0.1, and BB_UPNP_URL names it, so nobody is looked for: a search would go to the whole network.
+///
+/// `net-tests router stops|exits|drops` is a game of its own that opens its port for others, then closes it, or calls
+/// `exit`, or ends at once.
+namespace net_tests
+
+const ROUTER_PORT: u16 = 3700
+const ROUTER_CODE: i32 = 7
+
+pub fn router_game(args: [str]) needs { Os, std.Unsafe } {
+    if !(guest.env("BB_UPNP_URL") ?? "").starts_with("http://127.0.0.1:") { guest.halt("this needs the router of the tests") }
+    net.sock_start()
+    net.pc_p2p_started(ROUTER_PORT)
+    if args[1] == "drops" { guest.Kernel.exit_now(ROUTER_CODE) }
+    if args[1] == "stops" {
+        net.pc_p2p_stopped(ROUTER_PORT)
+        guest.complain("our address: 0x${std.text.fmt_hex_u64(net.pc_public().to_u64(), 1)}")
+        guest.Kernel.exit_now(ROUTER_CODE)
+    }
+    guest.Kernel.exit(ROUTER_CODE)
+}
+
+priv fn router_answer(body: str) -> Reply {
+    let b = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+    Reply { bytes: move b, end: true }
+}
+priv fn router_said(action: str, body: str) -> Reply {
+    router_answer("<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:${action}Response xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">$body</u:${action}Response></s:Body></s:Envelope>")
+}
+
+priv fn router_status() -> Reply { router_said("GetStatusInfo", "<NewConnectionStatus>Connected</NewConnectionStatus><NewLastConnectionError>ERROR_NONE</NewLastConnectionError><NewUptime>1</NewUptime>") }
+
+/// A router with this address outside. An address that is not for the internet makes miniupnpc look a second time.
+priv fn router(address: str, twice: bool) -> Web needs { Os, std.Unsafe } {
+    let service = "<serviceType>urn:schemas-upnp-org:service:"
+    let outside = "<NewExternalIPAddress>$address</NewExternalIPAddress>"
+    web([
+        router_answer("<?xml version=\"1.0\"?><root xmlns=\"urn:schemas-upnp-org:device-1-0\"><device><deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType><deviceList><device><deviceType>urn:schemas-upnp-org:device:WANDevice:1</deviceType><serviceList><service>${service}WANCommonInterfaceConfig:1</serviceType><controlURL>/common</controlURL><eventSubURL>/e</eventSubURL><SCPDURL>/c.xml</SCPDURL></service></serviceList><deviceList><device><deviceType>urn:schemas-upnp-org:device:WANConnectionDevice:1</deviceType><serviceList><service>${service}WANIPConnection:1</serviceType><controlURL>/control</controlURL><eventSubURL>/e</eventSubURL><SCPDURL>/i.xml</SCPDURL></service></serviceList></device></deviceList></device></deviceList></device></root>"),
+        router_status(),
+        router_said("GetExternalIPAddress", outside),
+        if twice { router_status() } else { router_said("GetExternalIPAddress", outside) },
+        router_said("AddPortMapping", ""),
+        router_said("DeletePortMapping", ""),
+    ])
+}
+
+/// Runs the game: how it ended, its log without what is before the message, and how long it took in ms.
+priv fn router_run(t: Test, port: u16, how: str) -> (u64, str, u64) needs { Os, std.Unsafe } {
+    for v in [("BB_ONLINE", "1"), ("BB_UPNP", "1"), ("BB_UPNP_URL", "http://127.0.0.1:$port/router.xml")] { pc_setting(t, v.0, v.1) }
+    let began: u64 = 0
+    let ended: u64 = 0
+    let l = log_catch()
+    guest.Kernel.system_time(mut began)
+    let process = together_process("router $how")
+    for v in SAFE { pc_setting(t, v[0], v[1]) }
+    let code = together_code(process)
+    guest.Kernel.system_time(mut ended)
+    let text = ""
+    for line in log_caught(l).replace("\r", "").split("\n") { if line != "" { text.push("${line.split("> ")[line.split("> ").len() - 1]}\n") } }
+    (code, text, (ended - began) / 10_000)
+}
+/// What the router was asked for: the actions, and the port in each.
+priv fn router_heard(w: Web) -> str needs { Os, std.Unsafe } {
+    let all = ""
+    for a in w.end() {
+        let text = std.text.from_utf8_lossy(a)
+        let action = ""
+        for line in text.split("\r\n") { if line.starts_with("SOAPAction:") { let parts = line.replace("\"", "").split("#"); action = parts[parts.len() - 1].clone() } }
+        if action == "" { action = text.split(" HTTP")[0].clone() }
+        let ports = text.split("<NewExternalPort>")
+        if ports.len() == 2 { action.push(" ${ports[1].split("<")[0]}") }
+        let inside = text.split("<NewInternalPort>")
+        if inside.len() == 2 { action.push(" to ${text.split("<NewInternalClient>")[1].split("<")[0]}:${inside[1].split("<")[0]}") }
+        all.push("$action, ")
+    }
+    all
+}
+
+pub fn router_piece(mut t: Test) needs { Os, std.Unsafe } {
+    let found = "GET /router.xml, GetStatusInfo, GetExternalIPAddress, GetExternalIPAddress, "
+    let opened = "AddPortMapping $ROUTER_PORT to 127.0.0.1:$ROUTER_PORT, "
+    let closed = "DeletePortMapping $ROUTER_PORT, "
+    let asked = "P2P on UDP port $ROUTER_PORT: asking the router to forward it (UPnP)"
+    for how in ["stops", "exits"] {
+        let w = router("4.3.2.1", false)
+        let (code, log, _) = router_run(t, w.port, how)
+        t.same("$how: the end", code, ROUTER_CODE.to_u64())
+        t.same_text("$how: the router heard", router_heard(w), "$found$opened$closed")
+        for line in ["UPNP: IGD found - external IP=4.3.2.1 lan=127.0.0.1 (port mapping available)", "UPNP: mapped UDP port $ROUTER_PORT", "UPNP: removed UDP port mapping $ROUTER_PORT"] { t.same("$how: `$line` in the log", if log.contains(line) { 1 } else { 0 }, 1) }
+        if how == "stops" { t.same("our address is the router's", if log.contains("our address: 0x1020304\n") { 1 } else { 0 }, 1) }
+    }
+    // Another router stands between this one and the internet: a port here is no use.
+    let w = router("10.0.0.7", true)
+    let (code, log, _) = router_run(t, w.port, "stops")
+    t.same("behind another: the end", code, ROUTER_CODE.to_u64())
+    t.same_text("behind another: the router heard", router_heard(w), "GET /router.xml, GetStatusInfo, GetExternalIPAddress, GetStatusInfo, ")
+    t.same("behind another: the log", if log.contains("UPNP: no valid IGD (ret=2)\n") && log.contains("UPNP: no IGD, UDP port $ROUTER_PORT is not forwarded\n") && log.contains("our address: 0x0\n") { 1 } else { 0 }, 1)
+    // Nobody at that address.
+    let (code, log, _) = router_run(t, 1, "exits")
+    t.same("no router: the end", code, ROUTER_CODE.to_u64())
+    t.same("no router: the log", if log.contains("UPNP: no IGD, UDP port $ROUTER_PORT is not forwarded\n") { 1 } else { 0 }, 1)
+    // A router that takes the question and says nothing: the C++ threads still wait when the game ends.
+    let (s, port) = loopback(net.SOCK_STREAM)
+    if net.Sock.listen(s, 8) != 0 { guest.halt("cannot listen on 127.0.0.1") }
+    for _ in 0..10 {
+        let (code, log, ms) = router_run(t, port, "drops")
+        t.same("a silent router: the end", code, ROUTER_CODE.to_u64())
+        t.same("a silent router: at once", if ms < 3000 { 1 } else { 0 }, 1)
+        t.same("a silent router: the log", if log.contains(asked) && !log.contains("terminating") { 1 } else { 0 }, 1)
+    }
+    let _ = net.Sock.close(s)
+}

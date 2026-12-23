@@ -1,0 +1,87 @@
+/// Made-up inputs for the game's shaders, through Blood's recompiler, one line for each as bb-shader-ref --cases writes
+/// them (shader/ref/replay.cpp); shader/ref/all/run.py makes the inputs, runs both and compares:
+///   shader-test --cases FILE [--from N [FOLDER for the SPIR-V and what the pipeline gets to know]]
+/// The tables a shader's user data points to are put where they say, and read there as in the game.
+namespace shader_tests
+
+shareable extern service Place {
+    fn alloc(at: u64, bytes: u64, kind: u32, protect: u32) -> u64 = "VirtualAlloc";
+    fn put(to: u64, @ptr words: [u32], bytes: u64) -> u64 = "memcpy";
+}
+
+priv fn hash_of(w: [u32]) -> str {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for x in w { h = (h ^ x.to_u64()).wrapping_mul(0x100_0000_01b3) }
+    std.text.fmt_hex_u64(h, 1)
+}
+priv fn hash_of_bytes(w: [u8]) -> str {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for x in w { h = (h ^ x.to_u64()).wrapping_mul(0x100_0000_01b3) }
+    std.text.fmt_hex_u64(h, 1)
+}
+/// Puts a case's memory where it was, or zeros there: the next one has other tables.
+priv fn place(memory: [u32], clear: bool) needs { Place } {
+    let at: u64 = 0
+    for _ in 0..shader.next_word(memory, mut at) {
+        let address = shader.next_long(memory, mut at)
+        let n = shader.next_word(memory, mut at).to_u64()
+        let page = address & ~0xffffu64
+        while page < address + n * 4 {
+            // Only what is not there yet: MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE.
+            let _ = Place.alloc(page, 0x10000, 0x3000, 4)
+            page += 0x10000
+        }
+        if clear {
+            let zeros: Vec<u32> = []
+            shader.fill(mut zeros, n, 0)
+            let _ = Place.put(address, zeros, n * 4)
+        } else { let _ = Place.put(address, memory[at..at + n], n * 4) }
+        at += n
+    }
+}
+
+priv fn keep_words(name: str, w: [u32]) needs { std.sys.Fs } {
+    let bytes: Vec<u8> = []
+    for x in w { for k in 0..4u32 { bytes.push((x >> k * 8 & 0xff).to_u8()) } }
+    try { std.sys.Fs.write(name, bytes)? } catch { _ => {} }
+}
+pub fn cases(path: str, from: u32, keep: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, shader.GuestMemory, Place } {
+    let all = try { shader.words_of(std.sys.Fs.read(path)?) } catch { _ => { return 2 } }
+    // What the buffers' addresses point to: a damaged shader may take one for a table. Zeros, as in the C++.
+    let _ = Place.alloc(0x31_0000_0000, 0x200_0000, 0x3000, 4)
+    let u = shader.Unit {}
+    let info: Vec<u32> = []
+    let runtime: Vec<u32> = []
+    let at: u64 = 0
+    let n: u32 = 0
+    while at < all.len() {
+        let size = all[at].to_u64()
+        let words: Vec<u32> = []
+        if n >= from { for x in all[at + 1..at + 1 + size] { words.push(x) } }
+        at += 1 + size
+        n += 1
+        if n <= from { continue }
+        let s = shader.Sections.from_words(move words)
+        place(s.get("memory"), false)
+        u.load(s)
+        u.memory.live = true
+        let allocs = std.perf.heap_allocs()
+        let start = std.perf.now_ns()
+        let missing = try { u.translate_all()?; "" } catch { shader.Missing { what } => if what.is_empty() { "?" } else { what } }
+        let us = (std.perf.now_ns() - start) / 1000
+        allocs = std.perf.heap_allocs() - allocs
+        let line = "${n - 1} no $missing\n"
+        if missing.is_empty() {
+            info.clear()
+            shader.Info.write(u.info, mut info)
+            if !keep.is_empty() { keep_words("$keep/${n - 1}.spv", u.spirv); keep_words("$keep/${n - 1}.info", info) }
+            runtime.clear()
+            shader.Runtime.write(u.runtime, mut runtime)
+            let binding: [u32; 3] = [u.binding.unified, u.binding.buffer, u.binding.user_data]
+            line = "${n - 1} ok ${u.spirv.len()} ${hash_of(u.spirv)} ${hash_of(info)} ${hash_of(runtime)} ${hash_of(binding)} ${hash_of_bytes(u.walker)} ${hash_of(u.flat)} $us $allocs\n"
+        }
+        try { std.sys.Stdio.write_out(line)? } catch { _ => {} }
+        place(s.get("memory"), true)
+    }
+    0
+}

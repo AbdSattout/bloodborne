@@ -22,7 +22,8 @@ until then:
 | spirv | 402 | |
 | aux, the pipelines' own shaders | all 6 | |
 
-Nothing differs anywhere: what is not there says so.
+Nothing differs anywhere: what is not there says so. The same holds for all shaders of the game with inputs made up ("All
+shaders of the game" below).
 
 ## Golden data
 
@@ -60,6 +61,40 @@ is wrong. `--chain` uses nothing from the C++ except the flattened tables. `--ti
 `shader/ref/coverage.py <golden> gcn|ir|small` (Python in the MSYS2 shell) lists the opcodes the shaders use, with
 the number of shaders.
 
+### All shaders of the game
+
+    python shader/ref/all/run.py S:/games/CUSA03173 S:/dev/blood-borne/.local/shaders-all [--mixed N] [--broken N] [--alone] [--validate] [--only TEXT] [--seed N]
+
+`game.py` reads every shader binary from the game's folder (`dvdroot_ps4/shader/*.dcx`, `eboot.bin`, `libSceS3DConversion.prx`),
+`cases.py` makes what the recompiler reads besides the code: registers and descriptors' places from the shader's header, a
+fetch shader, tables, and with `--mixed` random formats, types, strides, targets and capabilities of the card. `run.py` puts
+each through `shader-test --cases` and `bb-shader-ref --cases` and compares words, Info, runtime info, bindings, walker and flat
+table. What is not equal stays in the output folder, which must be outside the repository, as files like the golden ones: put
+one in `<folder>/shaders`, run `bb-shader-ref <folder>/shaders --stages <folder>/stages` and `shader-test <folder> --chain --diff`
+to see the first stage that differs. `--broken` damages code, tables, user data or the copy shader; with `--alone` only Blood runs:
+it must end each in words or a refusal, since a trap ends the game.
+
+There are 24,012 shaders with 9,847 hashes, 9,236 of them distinct: 6,628 pixel, 1,998 vertex, 186 domain, 170 export, 130 local,
+57 compute, 36 geometry, 31 hull. With plain inputs 9,232 are equal; `spirv-val` finds fault with 12 of them, for
+which the C++ has the same words. Both refuse 4: the hull shader `ffd53a4d` (equal with other tessellation constants), the
+geometry shaders `8a38ef64` and `afa71df6` with stream-out (always: their copy shader takes a constant from a register), and the
+debug pixel shader `f9c8eb4a`, which samples without a sampler.
+
+With ten random inputs each besides (101,596 cases) no two translations differ; about 8,500 are refused by both, 97 by Blood only:
+
+- A geometry shader that reads a vertex which its kind of primitive has not. The C++ takes an address in its own memory for
+  the vertex's number.
+- Modules that would name nothing (id 0), and images sampled without a sampler: the C++ aborts, or hands the driver a broken
+  module.
+
+With damaged code (65,000 cases against the C++, over two million with Blood alone, none a trap at the end) what both translate is
+equal. Only Blood refuses: opcodes the game has not (float and some 64-bit buffer atomics, DPP, wave64, fp64), interpolation outside
+of pixel shaders, a patch of impossible size. Only the C++ fails where its walker follows wild pointers. Code without an end hangs it.
+Small tests of the same without the game's data: `blood test shader/refusal_tests.blood`.
+
+The slowest are `CS_VFX_SparkParticle` (5,811 words of code, 78,000 of SPIR-V) with 52 to 103 ms and `CS_VFX_StandardParticle` with 47 to
+76, where the C++ takes 75 to 188 and 58 to 131 (several processes at once and a busy PC, so all times are too long). The average is 0.6 ms, C++ 1.4.
+
 ## Design
 
 - **`Unit`** is one translation: inputs, what stages leave for each other, each stage's own state, outputs. It is kept
@@ -94,7 +129,7 @@ Speed: on 402 shaders the stages take about 350 to 380 ms the first time and 143
   with another sign, say); the rest stays `unknown`.
 - 134 IR opcodes after translation, 130 at the end, of 416.
 - Stages that never change anything here: clip_distance, fp64, shared_simplify, shared_storage, ssa_repair,
-  shared_barrier, wave64, interp_integer. They are ported where short, else fail when they would have work.
+  shared_barrier, wave64, interp_integer. They are ported where short, else fail when they would have work (fp64, wave64).
 - Never used: direct memory access (`uses_dma`), 64-bit atomics, image atomics, float buffer atomics, doubles.
 
 The capture is what was played so far. A shader with something else must fail with `Missing`, not come out wrong.
@@ -174,7 +209,9 @@ that `flatten.blood` writes are x86 code, called with C++'s convention for them.
 
 The C++ recompiler is not in `bbhost.dll` any more, nor are the modes that ran it (`BB_SHADER_BLOOD=0` and `2`) and
 `BB_SHADER_CAPTURE`. Commit `d1919ad` has them all: new golden files are made with that. What Blood has no translation for is
-named once in the log ("Shaders: ... is left out"), and its draws are skipped. The tests still have the C++:
+named once in the log ("Shaders: ... is left out"), and its draws are skipped; so are those whose fetch shader cannot be
+read. If that, or a table, is not there when a shader is new, the shader stays left out until the game is started again (the C++
+ends the game there). The tests still have the C++:
 `bb-shader-ref.exe`, and `bbgpuref.dll`, where `pipeline_cache` compares both sides' SPIR-V, Info and flat tables.
 
 In the game, from an empty cache (title, loading, the clinic; 340 to 396 shaders, the PC busy with other work): Blood 329
