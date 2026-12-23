@@ -600,22 +600,30 @@ pub fn tex_free(c: u64, id: u32) needs { TexSys } {
         tex_unlock(c)
         return id
     }
+    let id = tex_find_anew(c, desc, exact, found)
+    tex_unlock(c)
+    id
+}
+
+/// As `textures_find`, when nothing is remembered. A function of its own, not to weigh on the other way: in a large
+/// one the compiler calls the check behind every `guest.r64`.
+@cold priv fn tex_find_anew(c: u64, desc: u64, exact: bool, found: u64) -> u32 needs { TexSys } {
+    let info = desc + DESC_INFO
     let part = tex_resolve(c, desc, exact)
     tex_found_use(c, desc, part)
-    guest.w64(found + FOUND_ADDRESS, address)
-    guest.w64(found + FOUND_SIZE, bytes.to_u64())
+    guest.w64(found + FOUND_ADDRESS, tex_guest(info))
+    guest.w64(found + FOUND_SIZE, tex_bytes(info).to_u64())
     guest.w64(found + FOUND_EXTENT, guest.r64(info + INFO_SIZE))
     guest.w32(found + FOUND_EXTENT_DEPTH, guest.r32(info + INFO_SIZE_DEPTH))
-    guest.w32(found + FOUND_FORMAT, format)
+    guest.w32(found + FOUND_FORMAT, tex_format(info))
     guest.w64(found + FOUND_TYPE, guest.r64(info + INFO_TYPE))
     guest.w8(found + FOUND_EXACT_FMT, if exact { 1 } else { 0 })
-    guest.w32(found + FOUND_BINDING, binding)
+    guest.w32(found + FOUND_BINDING, guest.r32(desc + DESC_TYPE))
     guest.w64(found + FOUND_LEVELS, guest.r64(info + INFO_RESOURCES))
     guest.w64(found + FOUND_GENERATION, guest.r64(c + TEXTURES_REGISTRY_GENERATION))
     guest.w32(found + FOUND_IMAGE_ID, part.id)
     guest.wi32(found + FOUND_VIEW_MIP, part.mip)
     guest.wi32(found + FOUND_VIEW_SLICE, part.slice)
-    tex_unlock(c)
     part.id
 }
 
@@ -948,20 +956,25 @@ pub fn textures_find_range(c: u64, address: u64, size: u64, valid: bool) -> u32 
 
 /// The view `want` (an ImageViewInfo) of an image. With `samples`, the image is first brought to the number of
 /// samples the game gave it.
-priv fn tex_find_view(c: u64, image: u64, want: u64, samples: bool) -> u64 needs { TexSys } {
+@inline priv fn tex_find_view(c: u64, image: u64, want: u64, samples: bool) -> u64 needs { TexSys } {
     let backing = guest.r64(image + IMAGE_BACKING)
+    // Mostly the one used last.
     if !samples || (guest.r32(backing + BACKING_NUM_SAMPLES) > 1) == (guest.r32(image + IMAGE_INFO + INFO_NUM_SAMPLES) > 1) {
-        let views = guest.r64(backing + BACKING_IMAGE_VIEW_INFOS)
-        let n = guest.r64(backing + BACKING_IMAGE_VIEW_INFOS + 8)
         let last = guest.r32(backing + BACKING_LAST_VIEW).to_u64()
-        if last < n && tex_same_view(views + last * VIEW_BYTES, want) { return tex_view_at(c, backing, last) }
-        let i: u64 = 0
-        while i < n {
-            if tex_same_view(views + i * VIEW_BYTES, want) {
-                guest.w32(backing + BACKING_LAST_VIEW, i.to_u32())
-                return tex_view_at(c, backing, i)
-            }
-            i += 1
+        if last < guest.r64(backing + BACKING_IMAGE_VIEW_INFOS + 8) && tex_same_view(guest.r64(backing + BACKING_IMAGE_VIEW_INFOS) + last * VIEW_BYTES, want) {
+            return tex_view_at(c, backing, last)
+        }
+        return tex_other_view(c, image, want, samples)
+    }
+    tex_out3(TEXO_FIND_VIEW, image, want, 1)
+}
+priv fn tex_other_view(c: u64, image: u64, want: u64, samples: bool) -> u64 needs { TexSys } {
+    let backing = guest.r64(image + IMAGE_BACKING)
+    let views = guest.r64(backing + BACKING_IMAGE_VIEW_INFOS)
+    for i in 0..guest.r64(backing + BACKING_IMAGE_VIEW_INFOS + 8) {
+        if tex_same_view(views + i * VIEW_BYTES, want) {
+            guest.w32(backing + BACKING_LAST_VIEW, i.to_u32())
+            return tex_view_at(c, backing, i)
         }
     }
     tex_out3(TEXO_FIND_VIEW, image, want, if samples { 1 } else { 0 })
@@ -1004,7 +1017,7 @@ pub fn textures_view(c: u64, id: u32, desc: u64, memo: u64, refresh: bool) -> u6
     if flags & TEX_GPU_MODIFIED == 0 { guest.w32(image + IMAGE_FLAGS, flags | TEX_GPU_MODIFIED) }
     if guest.r8(c + TEXTURES_READBACK_LINEAR_IMAGES) != 0 { tex_read_back(c, id, image + IMAGE_INFO) }
 }
-priv fn tex_read_back(c: u64, id: u32, info: u64) needs { guest.Sys } {
+@cold priv fn tex_read_back(c: u64, id: u32, info: u64) needs { guest.Sys } {
     if (tex_is(info, INFO_PROPS_IS_TILED_BIT) && guest.r32(info + INFO_SIZE_WIDTH) > 8) || tex_guest(info) == 0 { return }
     guest.Kernel.lock(c + TEXTURES_DOWNLOAD_IMAGES_MUTEX)
     let known = false
@@ -1021,6 +1034,9 @@ pub fn tex_update(c: u64, id: u32) needs { TexSys } {
         guest.r64(image + IMAGE_TRACK_ADDR) == guest.r64(image + IMAGE_GUEST_BEGIN) &&
         guest.r64(image + IMAGE_TRACK_ADDR_END) == guest.r64(image + IMAGE_GUEST_END) &&
         guest.r64(image + IMAGE_LRU_TOUCHED_TICK) == guest.r64(c + TEXTURES_GC_TICK) { return }
+    tex_update_now(c, id, image)
+}
+@cold priv fn tex_update_now(c: u64, id: u32, image: u64) needs { TexSys } {
     tex_lock(c)
     tex_track(c, id)
     tex_touch(c, image)

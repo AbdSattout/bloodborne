@@ -1,0 +1,719 @@
+/// Keyboard and mouse, Xbox, Switch and PlayStation button prompts drawn in the style of the game's own key-guide
+/// icons (menu/common.tpf.dcx, KG_*: 32x32 BC7, stored in the PS4's tiled layout). No state but the font's: the
+/// whole of shim/bbport_prompt_icons.cpp; gpu/prompts.blood puts them in the game. stb_truetype stays C, behind the
+/// glue (host/ported_gpu/prompts.cpp). Inputs and labels are bytes, as the C++ strings are.
+namespace gpu
+
+/// Pixels per side, as the game's icons.
+pub const PROMPT_SIZE: u32 = 32
+/// 32x32 RGBA, straight alpha.
+pub const PROMPT_PIXELS: u64 = 4096
+/// 8x8 BC7 blocks of 16 bytes.
+pub const PROMPT_BYTES: u64 = 1024
+pub const PROMPT_ICONS: u32 = 20
+
+/// The game's key-guide icons. A texture's name is its role in the menus; the picture is a button.
+pub const ICON_CANCEL: u32 = 0
+pub const ICON_L1: u32 = 1
+pub const ICON_L2: u32 = 2
+pub const ICON_L3: u32 = 3
+pub const ICON_L_D: u32 = 5
+pub const ICON_L_U: u32 = 7
+pub const ICON_OK: u32 = 10
+pub const ICON_R1: u32 = 11
+pub const ICON_R2: u32 = 12
+pub const ICON_R3: u32 = 13
+pub const ICON_R_L: u32 = 15
+pub const ICON_R_U: u32 = 16
+pub const ICON_START: u32 = 17
+pub const ICON_TP_L: u32 = 18
+/// XXH3-64 of each icon as game 1.09 stores it: how the textures are recognised in the game's memory. Cancel, L1,
+/// L2, L3, LS, L_D, L_LR, L_U, L_UD, L_UDLR, OK, R1, R2, R3, RS, R_L, R_U, Start, TP_L, TP_R; then the HUD atlas's.
+pub const PROMPT_HASH: [u64; 23] = [
+    0x681cd54bf1ebfaea, 0xc2e52c29caf88e58, 0xa865b38e932d16bb, 0x22fb8049bd638e46,
+    0x67620ed3bf36878a, 0x29ad9450b1d02186, 0x8e97d270d7b066cf, 0xe11b417f55904354,
+    0xde3b2100c5c414b1, 0x3dd2dbcbb8432b36, 0xc42aa25bf0baffed, 0xb3e95215d4a042ad,
+    0xc80ea56ca1f84870, 0x568eba23a284c2a8, 0x0c1d8189222d57a6, 0xd8b19c9041c32644,
+    0x18ba522de454258d, 0xbbf2bc267e780389, 0xe6e94727c7bcf1bb, 0xdae39773f2aadd03,
+    0xf5681001af8a6d1f, 0xd5d7e8ebf85a63f6, 0x75f17fcc6aff2036,
+]
+
+/// Other controllers' buttons in the place of the PlayStation ones, by position.
+pub const PAD_XBOX: u32 = 0
+pub const PAD_SWITCH: u32 = 1
+pub const PAD_PLAYSTATION: u32 = 2
+
+/// The HUD atlas (MENU_Common_00091, 1024x512 BC7): its own Circle, Cross and L3, which the prompts in the world
+/// use, each a 26x26 sprite in an area of 28x32 that holds nothing else.
+pub const HUD_WIDTH: u32 = 1024
+pub const HUD_HEIGHT: u32 = 512
+pub const HUD_SPRITES: u32 = 3
+pub const HUD_X: [u32; 3] = [660, 692, 724]
+pub const HUD_Y: u32 = 120
+pub const HUD_AREA_W: u32 = 28
+pub const HUD_AREA_H: u32 = 32
+pub const HUD_BLOCKS: u32 = 56
+/// The key-guide icon whose button each sprite shows.
+pub const HUD_ICON: [u32; 3] = [ICON_OK, ICON_CANCEL, ICON_L3]
+
+/// stb_truetype with the overlay's DejaVu Sans.
+@target(os: "windows")
+pub shareable extern service PromptFont {
+    fn open() -> i32 = "bb_gpu_prompts_font_open";
+    fn scale(pixels: f32) -> f32 = "bb_gpu_prompts_font_scale";
+    fn ascent() -> i32 = "bb_gpu_prompts_font_ascent";
+    fn advance(point: u32) -> i32 = "bb_gpu_prompts_font_advance";
+    fn kern(point: u32, next: u32) -> i32 = "bb_gpu_prompts_font_kern";
+    /// Width, height and offsets go to `box`; 0 for an empty picture.
+    fn bitmap(scale: f32, shift: f32, point: u32, @ptr mut box: [i32]) -> u64 = "bb_gpu_prompts_font_bitmap";
+    fn free(bitmap: u64) = "bb_gpu_prompts_font_free";
+}
+
+/// 0 not opened yet, 1 ready, 2 failed.
+const PROMPTS_FONT: u64 = V_PROMPTS + 32
+
+/// Opens the font the labels are drawn with. Call it once before drawing; without it they stay empty.
+pub fn prompts_font() -> bool needs { PromptFont, std.Unsafe } {
+    if guest.r32(PROMPTS_FONT) == 0 { guest.w32(PROMPTS_FONT, if PromptFont.open() != 0 { 1 } else { 2 }) }
+    guest.r32(PROMPTS_FONT) == 1
+}
+
+@derive(Copy) struct PromptColor { r: f32, g: f32, b: f32 }
+const PLATE: PromptColor = PromptColor { r: 46.0, g: 46.0, b: 46.0 }
+const RIM: PromptColor = PromptColor { r: 30.0, g: 30.0, b: 30.0 }
+const GLYPH: PromptColor = PromptColor { r: 195.0, g: 161.0, b: 113.0 }
+const PLATE_GREY: u8 = 46
+// The face buttons' letters: Xbox's own colours, a little darker as the game's PlayStation symbols are.
+const XBOX_A: PromptColor = PromptColor { r: 96.0, g: 168.0, b: 58.0 }
+const XBOX_B: PromptColor = PromptColor { r: 206.0, g: 54.0, b: 48.0 }
+const XBOX_X: PromptColor = PromptColor { r: 48.0, g: 112.0, b: 208.0 }
+const XBOX_Y: PromptColor = PromptColor { r: 222.0, g: 176.0, b: 38.0 }
+const PS_CROSS: PromptColor = PromptColor { r: 58.0, g: 104.0, b: 232.0 }
+const PS_CIRCLE: PromptColor = PromptColor { r: 222.0, g: 50.0, b: 50.0 }
+const PS_TRIANGLE: PromptColor = PromptColor { r: 52.0, g: 186.0, b: 150.0 }
+const PS_SQUARE: PromptColor = PromptColor { r: 218.0, g: 112.0, b: 180.0 }
+
+/// Lets a value through that is between them; `hi` wins where they cross.
+@inline priv fn prompt_clamp(v: f32, lo: f32, hi: f32) -> f32 { if v < lo { lo } else if hi < v { hi } else { v } }
+
+/// Premultiplied, four numbers for a pixel.
+priv fn prompt_canvas() -> Vec<f32> { [0.0f32 for _ in 0u64..PROMPT_PIXELS] }
+
+@inline priv fn prompt_blend(mut c: [f32], x: i32, y: i32, color: PromptColor, coverage: f32) {
+    if x < 0 || y < 0 || x >= 32 || y >= 32 || coverage <= 0.0 { return }
+    let a = if coverage < 1.0 { coverage } else { 1.0 }
+    let at = (y * 32 + x).to_u64() * 4
+    c[at] = color.r * a + c[at] * (1.0 - a)
+    c[at + 1] = color.g * a + c[at + 1] * (1.0 - a)
+    c[at + 2] = color.b * a + c[at + 2] * (1.0 - a)
+    c[at + 3] = 255.0 * a + c[at + 3] * (1.0 - a)
+}
+
+/// Anti-aliased rounded rectangle, 4x4 samples per pixel, inside the last four.
+priv fn prompt_rect_in(mut c: [f32], x0: f32, y0: f32, x1: f32, y1: f32, r: f32, color: PromptColor, cx0: f32, cy0: f32, cx1: f32, cy1: f32) {
+    for y in y0.to_i32()..std.f32.ceil(y1).to_i32() {
+        for x in x0.to_i32()..std.f32.ceil(x1).to_i32() {
+            let inside: i32 = 0
+            for sy in 0i32..4 {
+                for sx in 0i32..4 {
+                    let px = x.to_f32() + (sx.to_f32() + 0.5) / 4.0
+                    let py = y.to_f32() + (sy.to_f32() + 0.5) / 4.0
+                    if px < x0 || px >= x1 || py < y0 || py >= y1 { continue }
+                    if px < cx0 || px >= cx1 || py < cy0 || py >= cy1 { continue }
+                    let cx = prompt_clamp(px, x0 + r, x1 - r)
+                    let cy = prompt_clamp(py, y0 + r, y1 - r)
+                    if (px - cx) * (px - cx) + (py - cy) * (py - cy) <= r * r { inside += 1 }
+                }
+            }
+            prompt_blend(mut c, x, y, color, inside.to_f32() / 16.0)
+        }
+    }
+}
+priv fn prompt_rect(mut c: [f32], x0: f32, y0: f32, x1: f32, y1: f32, r: f32, color: PromptColor) {
+    prompt_rect_in(mut c, x0, y0, x1, y1, r, color, 0.0, 0.0, 32.0, 32.0)
+}
+
+priv fn prompt_line(mut c: [f32], x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: PromptColor) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len2 = dx * dx + dy * dy
+    for y in 0i32..32 {
+        for x in 0i32..32 {
+            let inside: i32 = 0
+            for sy in 0i32..4 {
+                for sx in 0i32..4 {
+                    let px = x.to_f32() + (sx.to_f32() + 0.5) / 4.0
+                    let py = y.to_f32() + (sy.to_f32() + 0.5) / 4.0
+                    let t = if len2 > 0.0 { prompt_clamp(((px - x0) * dx + (py - y0) * dy) / len2, 0.0, 1.0) } else { 0.0 }
+                    let qx = x0 + t * dx - px
+                    let qy = y0 + t * dy - py
+                    if qx * qx + qy * qy <= width * width / 4.0 { inside += 1 }
+                }
+            }
+            prompt_blend(mut c, x, y, color, inside.to_f32() / 16.0)
+        }
+    }
+}
+
+/// The characters of UTF-8 text, however broken.
+priv fn prompt_points(text: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text[i].to_u32()
+        let cp = b
+        let n: u64 = 1
+        if b < 0x80 {} else if b >> 5 == 6 { cp = b & 0x1f; n = 2 } else if b >> 4 == 14 { cp = b & 0x0f; n = 3 } else { cp = b & 0x07; n = 4 }
+        for k in 1..n { if i + k < text.len() { cp = (cp << 6) | (text[i + k].to_u32() & 0x3f) } }
+        out.push(cp)
+        i += n
+    }
+    out
+}
+
+priv fn prompt_width(points: [u32], scale: f32) -> f32 needs { PromptFont } {
+    let w: f32 = 0.0
+    for i in 0..points.len() {
+        w += PromptFont.advance(points[i]).to_f32() * scale
+        if i + 1 < points.len() { w += PromptFont.kern(points[i], points[i + 1]).to_f32() * scale }
+    }
+    w
+}
+
+/// The text centred on (cx, cy), at the largest pixel height in [least, most] that fits `room` (the smallest one
+/// otherwise).
+priv fn prompt_text(mut c: [f32], text: [u8], cx: f32, cy: f32, room: f32, most: f32, least: f32, color: PromptColor) needs { PromptFont, std.Unsafe } {
+    if guest.r32(PROMPTS_FONT) != 1 || text.len() == 0 { return }
+    let points = prompt_points(text)
+    let px = most
+    while px > least && prompt_width(points, PromptFont.scale(px)) > room { px -= 0.5 }
+    let scale = PromptFont.scale(px)
+    // Centre the capital letters: their height is about 0.73 of the ascent in DejaVu Sans.
+    let baseline = std.f32.round(cy + PromptFont.ascent().to_f32() * scale * 0.73 / 2.0).to_i32()
+    // Twice, half a pixel apart: as heavy as the game's bold glyphs.
+    for bold in [-0.25f32, 0.25] {
+        let x = cx - prompt_width(points, scale) / 2.0 + bold
+        for i in 0..points.len() {
+            let whole = std.f32.floor(x)
+            let box: Vec<i32> = [0, 0, 0, 0]
+            let bitmap = PromptFont.bitmap(scale, x - whole, points[i], mut box)
+            if bitmap != 0 {
+                for by in 0..box[1] {
+                    for bx in 0..box[0] {
+                        let v = guest.r8(bitmap + (by * box[0] + bx).to_u64())
+                        prompt_blend(mut c, whole.to_i32() + box[2] + bx, baseline + box[3] + by, color, v.to_f32() / 255.0)
+                    }
+                }
+                PromptFont.free(bitmap)
+            }
+            x += PromptFont.advance(points[i]).to_f32() * scale
+            if i + 1 < points.len() { x += PromptFont.kern(points[i], points[i + 1]).to_f32() * scale }
+        }
+    }
+}
+priv fn prompt_name(mut c: [f32], text: str, cx: f32, cy: f32, room: f32, most: f32, least: f32, color: PromptColor) needs { PromptFont, std.Unsafe } {
+    prompt_text(mut c, std.bytes.of_str(text), cx, cy, room, most, least, color)
+}
+
+/// Where `s` begins in `b`, or its length.
+priv fn prompt_find(b: [u8], s: str) -> u64 {
+    let want = std.bytes.of_str(s)
+    let at: u64 = 0
+    while at + want.len() <= b.len() {
+        let k: u64 = 0
+        while k < want.len() && b[at + k] == want[k] { k += 1 }
+        if k == want.len() { return at }
+        at += 1
+    }
+    b.len()
+}
+pub fn prompt_is(b: [u8], s: str) -> bool { b.len() == s.len() && prompt_starts(b, s) }
+priv fn prompt_starts(b: [u8], s: str) -> bool {
+    let want = std.bytes.of_str(s)
+    if b.len() < want.len() { return false }
+    for k in 0..want.len() { if b[k] != want[k] { return false } }
+    true
+}
+/// What follows the last '+'.
+priv fn prompt_main(b: [u8]) -> u64 {
+    let at = b.len()
+    while at > 0 && b[at - 1] != 0x2b { at -= 1 }
+    at
+}
+
+priv fn prompt_is_mouse(input: [u8]) -> bool {
+    prompt_is(input, "mouse") || prompt_find(input, "button") < input.len() || prompt_starts(input, "mousewheel")
+}
+
+/// A mouse on the plate, with the bound button lit (or the wheel and its direction).
+priv fn prompt_mouse(mut c: [f32], input: [u8], top: f32) needs { PromptFont, std.Unsafe } {
+    let x0: f32 = 10.0
+    let x1: f32 = 22.0
+    let y0 = top
+    let y1: f32 = 28.0
+    let split = y0 + (y1 - y0) * 0.42
+    prompt_rect(mut c, x0 - 1.4, y0 - 1.4, x1 + 1.4, y1 + 1.4, 7.4, GLYPH)
+    prompt_rect(mut c, x0, y0, x1, y1, 6.0, PLATE)
+    let mid = (x0 + x1) / 2.0
+    // The bound button: the body's own outline, cut to that button's half of the top.
+    if prompt_is(input, "leftbutton") { prompt_rect_in(mut c, x0, y0, x1, y1, 6.0, GLYPH, x0, y0, mid, split) }
+    if prompt_is(input, "rightbutton") { prompt_rect_in(mut c, x0, y0, x1, y1, 6.0, GLYPH, mid, y0, x1, split) }
+    prompt_line(mut c, mid, y0, mid, split, 1.3, GLYPH)
+    prompt_line(mut c, x0, split, x1, split, 1.3, GLYPH)
+    let wheel = prompt_is(input, "middlebutton") || prompt_starts(input, "mousewheel")
+    prompt_rect(mut c, mid - 1.6, y0 + 2.5, mid + 1.6, split - 1.5, 1.5, if wheel { GLYPH } else { RIM })
+    let up = prompt_is(input, "mousewheelup")
+    if up || prompt_is(input, "mousewheeldown") { prompt_name(mut c, if up { "▲" } else { "▼" }, 27.0, (y0 + split) / 2.0, 8.0, 7.0, 5.0, GLYPH) }
+    let back = prompt_is(input, "sidebuttonback")
+    if back || prompt_is(input, "sidebuttonforward") { prompt_name(mut c, if back { "4" } else { "5" }, mid, (split + y1) / 2.0 + 1.0, 8.0, 9.0, 6.0, GLYPH) }
+}
+
+/// Input names and their labels in turn.
+const PROMPT_KEYS: [str; 96] = [
+    "space", "Space", "lshift", "Shift", "rshift", "Shift", "lctrl", "Ctrl", "rctrl", "Ctrl",
+    "lalt", "Alt", "ralt", "Alt", "tab", "Tab", "escape", "Esc", "enter", "Enter",
+    "backspace", "Bksp", "delete", "Del", "insert", "Ins", "home", "Home", "end", "End",
+    "pgup", "PgUp", "pgdown", "PgDn", "capslock", "Caps", "lmeta", "Win", "rmeta", "Win",
+    "lwin", "Win", "rwin", "Win", "up", "↑", "down", "↓",
+    "left", "←", "right", "→", "grave", "`", "minus", "-", "equals", "=",
+    "lbracket", "[", "rbracket", "]", "backslash", "\\", "semicolon", ";", "apostrophe", "'",
+    "comma", ",", "period", ".", "slash", "/", "printscreen", "PrtSc", "scrolllock", "ScrLk",
+    "pausebreak", "Pause", "kpperiod", "Num.", "kpcomma", "Num,", "kpslash", "Num/",
+    "kpasterisk", "Num*", "kpminus", "Num-", "kpplus", "Num+", "kpequals", "Num=",
+    "kpenter", "Enter",
+]
+
+/// The short label a key gets on its cap ("Space", "Shift", "E"); empty for a mouse input.
+pub fn prompt_label(input: [u8]) -> Vec<u8> {
+    if prompt_is_mouse(input) { return [] }
+    let k: u64 = 0
+    while k < PROMPT_KEYS.len() {
+        if prompt_is(input, PROMPT_KEYS[k]) { return std.bytes.of_str(PROMPT_KEYS[k + 1]) }
+        k += 2
+    }
+    let n = input.len()
+    let out: Vec<u8> = []
+    if n == 1 {
+        out.push(if input[0] >= 0x61 && input[0] <= 0x7a { input[0] - 0x20 } else { input[0] })
+    } else if n >= 2 && input[0] == 0x66 && input[1] >= 0x30 && input[1] <= 0x39 {
+        out.push(0x46)
+        for b in input[1..n] { out.push(b) }
+    } else if prompt_starts(input, "kp") {
+        out = std.bytes.of_str("Num")
+        for b in input[2..n] { out.push(b) }
+    } else {
+        for b in input { out.push(b) }
+    }
+    out
+}
+
+/// What an icon shows, as 32x32 RGBA. `inputs` has an input.ini name ("e", "leftbutton", "mousewheelup"), a
+/// combination joined with '+', or "mouse" for its motion, with a space between two; a dash is drawn for none.
+pub fn prompt_draw(inputs: [u8]) -> Vec<u8> needs { PromptFont, std.Unsafe } {
+    let list: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    while start < inputs.len() {
+        let end = start
+        while end < inputs.len() && inputs[end] != 0x20 { end += 1 }
+        if end > start { list.push((start, end)) }
+        start = end + 1
+    }
+    let c = prompt_canvas()
+    prompt_rect(mut c, 1.0, 1.0, 31.0, 31.0, 7.0, RIM)
+    prompt_rect(mut c, 2.0, 2.0, 30.0, 30.0, 6.0, PLATE)
+    if list.len() == 0 {
+        prompt_name(mut c, "–", 16.0, 16.0, 24.0, 18.0, 10.0, GLYPH)
+    } else if list.len() == 1 {
+        prompt_draw_one(mut c, inputs[list[0].0..list[0].1])
+    } else {
+        let arrows = true
+        for p in list {
+            let i = inputs[p.0..p.1]
+            if !(prompt_is(i, "up") || prompt_is(i, "down") || prompt_is(i, "left") || prompt_is(i, "right")) { arrows = false }
+        }
+        if arrows {
+            // Arrow keys for d-pad directions: each where it points, as on the game's d-pad icons.
+            for p in list {
+                let i = inputs[p.0..p.1]
+                let x: f32 = if prompt_is(i, "left") { 9.5 } else if prompt_is(i, "right") { 22.5 } else { 16.0 }
+                let y: f32 = if prompt_is(i, "up") { 9.5 } else if prompt_is(i, "down") { 22.5 } else { 16.0 }
+                prompt_text(mut c, prompt_label(i), x, y, 12.0, 12.0, 8.0, GLYPH)
+            }
+        } else {
+            // A stick or a set of d-pad directions on other keys: side by side ("WASD", "IK").
+            let label: Vec<u8> = []
+            let mouse = false
+            for p in list {
+                let i = inputs[p.0..p.1]
+                if prompt_is_mouse(i) { mouse = true; continue }
+                label.append_move(move prompt_label(i[prompt_main(i)..i.len()]))
+            }
+            if mouse && label.len() == 0 { prompt_mouse(mut c, std.bytes.of_str("mouse"), 4.5) } else { prompt_text(mut c, label, 16.0, 16.0, 26.0, 14.0, 6.0, GLYPH) }
+        }
+    }
+    prompt_finish(c)
+}
+
+/// One input. Of a combination the last is big, the modifiers small above it.
+priv fn prompt_draw_one(mut c: [f32], input: [u8]) needs { PromptFont, std.Unsafe } {
+    let from = prompt_main(input)
+    let mods: Vec<u8> = []
+    let start: u64 = 0
+    while start + 1 < from {
+        let end = start
+        while end < from - 1 && input[end] != 0x2b { end += 1 }
+        if mods.len() != 0 { mods.push(0x2b) }
+        mods.append_move(move prompt_label(input[start..end]))
+        start = end + 1
+    }
+    let key = input[from..input.len()]
+    let alone = mods.len() == 0
+    if !alone { prompt_text(mut c, mods, 16.0, 7.5, 25.0, 8.0, 5.5, GLYPH) }
+    if prompt_is_mouse(key) {
+        prompt_mouse(mut c, key, if alone { 4.5 } else { 11.0 })
+    } else {
+        prompt_text(mut c, prompt_label(key), 16.0, if alone { 16.0 } else { 20.0 }, 25.0, if alone { 17.0 } else { 13.0 }, 7.0, GLYPH)
+    }
+}
+
+priv fn prompt_round(mut c: [f32]) {
+    prompt_rect(mut c, 1.0, 1.0, 31.0, 31.0, 15.0, RIM)
+    prompt_rect(mut c, 2.0, 2.0, 30.0, 30.0, 14.0, PLATE)
+}
+/// A face button: the letter on the round plate, as the game's Cross and Circle are drawn.
+priv fn prompt_face(mut c: [f32], letter: str, color: PromptColor) needs { PromptFont, std.Unsafe } {
+    prompt_round(mut c)
+    prompt_name(mut c, letter, 16.0, 16.0, 20.0, 19.0, 12.0, color)
+}
+/// A shoulder button or trigger: its name on the plate, as the game's L1 and R2.
+priv fn prompt_shoulder(mut c: [f32], name: str) needs { PromptFont, std.Unsafe } {
+    prompt_rect(mut c, 1.0, 5.0, 31.0, 28.0, 5.0, RIM)
+    prompt_rect(mut c, 2.0, 6.0, 30.0, 27.0, 4.0, PLATE)
+    prompt_name(mut c, name, 16.0, 16.5, 26.0, 19.0, 9.0, GLYPH)
+}
+/// A stick pressed: the game's own stick icon is the letter alone.
+priv fn prompt_stick(mut c: [f32], name: str) needs { PromptFont, std.Unsafe } {
+    prompt_round(mut c)
+    prompt_name(mut c, name, 16.0, 16.0, 22.0, 15.0, 9.0, GLYPH)
+}
+
+/// `icon` as `pad`'s button, in the game's style; nothing for an icon that stays the game's own (the d-pad and the
+/// sticks, which every controller has alike).
+pub fn prompt_draw_pad(icon: u32, pad: u32) -> Option<Vec<u8>> needs { PromptFont, std.Unsafe } {
+    let c = prompt_canvas()
+    let drawn = if pad == PAD_PLAYSTATION { prompt_playstation(mut c, icon) } else { prompt_other(mut c, icon, pad == PAD_XBOX) }
+    if drawn { .Some(prompt_finish(c)) } else { .None }
+}
+
+/// The face symbols in their colours on the round plate, the others by name.
+priv fn prompt_playstation(mut c: [f32], icon: u32) -> bool needs { PromptFont, std.Unsafe } {
+    match icon {
+        ICON_CANCEL => {
+            prompt_round(mut c)
+            prompt_line(mut c, 10.5, 10.5, 21.5, 21.5, 2.6, PS_CROSS)
+            prompt_line(mut c, 21.5, 10.5, 10.5, 21.5, 2.6, PS_CROSS)
+        }
+        ICON_OK => {
+            prompt_round(mut c)
+            prompt_rect(mut c, 8.5, 8.5, 23.5, 23.5, 7.5, PS_CIRCLE)
+            prompt_rect(mut c, 11.1, 11.1, 20.9, 20.9, 4.9, PLATE)
+        }
+        ICON_R_U => {
+            prompt_round(mut c)
+            prompt_line(mut c, 16.0, 9.0, 23.2, 21.5, 2.4, PS_TRIANGLE)
+            prompt_line(mut c, 23.2, 21.5, 8.8, 21.5, 2.4, PS_TRIANGLE)
+            prompt_line(mut c, 8.8, 21.5, 16.0, 9.0, 2.4, PS_TRIANGLE)
+        }
+        ICON_R_L => {
+            prompt_round(mut c)
+            prompt_rect(mut c, 9.5, 9.5, 22.5, 22.5, 0.8, PS_SQUARE)
+            prompt_rect(mut c, 12.0, 12.0, 20.0, 20.0, 0.2, PLATE)
+        }
+        ICON_L1 => prompt_shoulder(mut c, "L1"),
+        ICON_R1 => prompt_shoulder(mut c, "R1"),
+        ICON_L2 => prompt_shoulder(mut c, "L2"),
+        ICON_R2 => prompt_shoulder(mut c, "R2"),
+        ICON_L3 => prompt_stick(mut c, "L3"),
+        ICON_R3 => prompt_stick(mut c, "R3"),
+        ICON_START => {
+            // Options: three short lines.
+            prompt_round(mut c)
+            for y in [11.5f32, 16.0, 20.5] { prompt_line(mut c, 11.0, y, 21.0, y, 2.0, GLYPH) }
+        }
+        ICON_TP_L => {
+            // The touchpad's left half.
+            prompt_round(mut c)
+            prompt_rect(mut c, 7.0, 10.0, 25.0, 22.0, 2.5, GLYPH)
+            prompt_rect(mut c, 8.6, 11.6, 23.4, 20.4, 1.2, PLATE)
+            prompt_rect(mut c, 8.6, 11.6, 16.0, 20.4, 1.2, GLYPH)
+        }
+        _ => { return false }
+    }
+    true
+}
+
+/// Xbox and Switch. Cross is the bottom face button (Xbox A, Switch B), Circle the right one (Xbox B, Switch A).
+priv fn prompt_other(mut c: [f32], icon: u32, xbox: bool) -> bool needs { PromptFont, std.Unsafe } {
+    match icon {
+        ICON_CANCEL => if xbox { prompt_face(mut c, "A", XBOX_A) } else { prompt_face(mut c, "B", GLYPH) },
+        ICON_OK => if xbox { prompt_face(mut c, "B", XBOX_B) } else { prompt_face(mut c, "A", GLYPH) },
+        ICON_R_L => if xbox { prompt_face(mut c, "X", XBOX_X) } else { prompt_face(mut c, "Y", GLYPH) },
+        ICON_R_U => if xbox { prompt_face(mut c, "Y", XBOX_Y) } else { prompt_face(mut c, "X", GLYPH) },
+        ICON_L1 => prompt_shoulder(mut c, if xbox { "LB" } else { "L" }),
+        ICON_R1 => prompt_shoulder(mut c, if xbox { "RB" } else { "R" }),
+        ICON_L2 => prompt_shoulder(mut c, if xbox { "LT" } else { "ZL" }),
+        ICON_R2 => prompt_shoulder(mut c, if xbox { "RT" } else { "ZR" }),
+        ICON_L3 => prompt_stick(mut c, "LS"),
+        ICON_R3 => prompt_stick(mut c, "RS"),
+        ICON_START => {
+            prompt_round(mut c)
+            if xbox {
+                // Menu: three lines.
+                for y in [11.0f32, 16.0, 21.0] { prompt_line(mut c, 10.5, y, 21.5, y, 2.2, GLYPH) }
+            } else {
+                prompt_line(mut c, 9.5, 16.0, 22.5, 16.0, 3.0, GLYPH)
+                prompt_line(mut c, 16.0, 9.5, 16.0, 22.5, 3.0, GLYPH)
+            }
+        }
+        ICON_TP_L => {
+            // The touchpad's controller binding is Back: Xbox's View, the Switch's minus.
+            prompt_round(mut c)
+            if xbox {
+                prompt_rect(mut c, 12.0, 9.0, 23.0, 18.0, 1.5, GLYPH)
+                prompt_rect(mut c, 13.6, 10.6, 21.4, 16.4, 0.5, PLATE)
+                prompt_rect(mut c, 9.0, 14.0, 20.0, 23.0, 1.5, GLYPH)
+                prompt_rect(mut c, 10.6, 15.6, 18.4, 21.4, 0.5, PLATE)
+            } else {
+                prompt_line(mut c, 9.5, 16.0, 22.5, 16.0, 3.0, GLYPH)
+            }
+        }
+        _ => { return false }
+    }
+    true
+}
+
+/// C's lround to a byte.
+@inline priv fn prompt_byte(v: f32) -> u8 { prompt_clamp(std.f32.round(v), 0.0, 255.0).to_u8() }
+
+priv fn prompt_finish(c: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(PROMPT_PIXELS)
+    let at: u64 = 0
+    while at < PROMPT_PIXELS {
+        let a = c[at + 3]
+        // Straight colour; a transparent pixel takes the plate's, so filtering at the rounded edge does not darken
+        // toward black.
+        for k in 0u64..3 { out[at + k] = if a > 0.5 { prompt_byte(c[at + k] * 255.0 / a) } else { PLATE_GREY } }
+        out[at + 3] = prompt_byte(a)
+        at += 4
+    }
+    out
+}
+
+// BC7.
+
+struct PromptBits { out: [u8; 16], at: u32 }
+@inline priv fn PromptBits.put(mut b: PromptBits, value: i32, count: u32) {
+    let v = value.to_u32()
+    for i in 0..count {
+        if (v >> i) & 1 != 0 { b.out[(b.at >> 3).to_u64()] |= (1u32 << (b.at & 7)).to_u8() }
+        b.at += 1
+    }
+}
+
+const WEIGHTS_2: [i32; 4] = [0, 21, 43, 64]
+const WEIGHTS_4: [i32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64]
+@inline priv fn prompt_mix(a: i32, b: i32, w: i32) -> i32 { ((64 - w) * a + w * b + 32) / 64 }
+@inline priv fn prompt_to_7(v: i32) -> i32 { if v / 2 > 127 { 127 } else { v / 2 } }
+
+/// The two pixels farthest apart in the first `count` channels, of those in `among`: the ends of the block's line.
+priv fn prompt_farthest(px: [i32], count: u64, among: u32) -> (u64, u64) {
+    let best: i32 = -1
+    let a: u64 = 0
+    let b: u64 = 0
+    for i in 0u64..16 {
+        if (among >> i.to_u32()) & 1 == 0 { continue }
+        for j in i..16 {
+            if (among >> j.to_u32()) & 1 == 0 { continue }
+            let d: i32 = 0
+            for k in 0..count { let e = px[i * 4 + k] - px[j * 4 + k]; d += e * e }
+            if d > best { best = d; a = i; b = j }
+        }
+    }
+    (a * 4, b * 4)
+}
+
+/// Mode 6: RGBA ends of 7 bits plus a bit each, 16 shades. Returns the squared error.
+priv fn prompt_mode_6(px: [i32], mut out: [u8; 16]) -> i32 {
+    let ends = prompt_farthest(px, 4, 0xffff)
+    let best_err: i32 = -1
+    for pa in 0i32..2 {
+        for pb in 0i32..2 {
+            let qa: [i32; 4] = [0i32; 4]
+            let qb: [i32; 4] = [0i32; 4]
+            // The 16 shades between them.
+            let shades: [i32; 64] = [0i32; 64]
+            for k in 0u64..4 {
+                qa[k] = prompt_to_7(px[ends.0 + k] - pa + 1)
+                qb[k] = prompt_to_7(px[ends.1 + k] - pb + 1)
+                for s in 0u64..16 { shades[s * 4 + k] = prompt_mix(qa[k] * 2 + pa, qb[k] * 2 + pb, WEIGHTS_4[s]) }
+            }
+            let idx: [i32; 16] = [0i32; 16]
+            let err: i32 = 0
+            for i in 0u64..16 {
+                let least: i32 = -1
+                for s in 0u64..16 {
+                    let e: i32 = 0
+                    for k in 0u64..4 { let d = shades[s * 4 + k] - px[i * 4 + k]; e += d * d }
+                    if least < 0 || e < least { least = e; idx[i] = s.to_i32() }
+                }
+                err += least
+            }
+            if best_err >= 0 && err >= best_err { continue }
+            best_err = err
+            // Anchor: pixel 0's index has no top bit; swap the ends if it would need one.
+            let swap = idx[0] >= 8
+            if swap { for i in 0u64..16 { idx[i] = 15 - idx[i] } }
+            let bits = PromptBits { out: [0u8; 16], at: 0 }
+            bits.put(64, 7)
+            for k in 0u64..4 { bits.put(if swap { qb[k] } else { qa[k] }, 7); bits.put(if swap { qa[k] } else { qb[k] }, 7) }
+            bits.put(if swap { pb } else { pa }, 1)
+            bits.put(if swap { pa } else { pb }, 1)
+            bits.put(idx[0], 3)
+            for i in 1u64..16 { bits.put(idx[i], 4) }
+            out = bits.out
+        }
+    }
+    best_err
+}
+
+/// Mode 5: RGB ends of 7 bits and alpha ends of 8 bits, each with its own 4 shades. Transparent pixels do not pull
+/// the colour line. Returns the squared error.
+priv fn prompt_mode_5(px: [i32], mut out: [u8; 16]) -> i32 {
+    let opaque: u32 = 0
+    let alo: i32 = 255
+    let ahi: i32 = 0
+    for i in 0u32..16 {
+        let a = px[i.to_u64() * 4 + 3]
+        if a > 8 { opaque |= 1 << i }
+        alo = std.num.min(alo, a)
+        ahi = std.num.max(ahi, a)
+    }
+    let ends = prompt_farthest(px, 3, if opaque != 0 { opaque } else { 0xffff })
+    let qa: [i32; 3] = [0i32; 3]
+    let qb: [i32; 3] = [0i32; 3]
+    let shades: [i32; 12] = [0i32; 12]
+    for k in 0u64..3 {
+        qa[k] = prompt_to_7(px[ends.0 + k] + 1)
+        qb[k] = prompt_to_7(px[ends.1 + k] + 1)
+        for s in 0u64..4 { shades[s * 3 + k] = prompt_mix(qa[k] * 2 + qa[k] / 64, qb[k] * 2 + qb[k] / 64, WEIGHTS_2[s]) }
+    }
+    let colors: [i32; 16] = [0i32; 16]
+    let alphas: [i32; 16] = [0i32; 16]
+    let err: i32 = 0
+    for i in 0u64..16 {
+        let least: i32 = -1
+        for s in 0u64..4 {
+            let e: i32 = 0
+            for k in 0u64..3 { let d = shades[s * 3 + k] - px[i * 4 + k]; e += d * d }
+            if least < 0 || e < least { least = e; colors[i] = s.to_i32() }
+        }
+        // Colour under a transparent pixel is invisible: it only counts as much as it shows.
+        err += least * px[i * 4 + 3] / 255
+        least = -1
+        for s in 0u64..4 {
+            let d = prompt_mix(alo, ahi, WEIGHTS_2[s]) - px[i * 4 + 3]
+            if least < 0 || d * d < least { least = d * d; alphas[i] = s.to_i32() }
+        }
+        err += least
+    }
+    let swap = colors[0] >= 2
+    if swap { for i in 0u64..16 { colors[i] = 3 - colors[i] } }
+    let turn = alphas[0] >= 2
+    if turn { for i in 0u64..16 { alphas[i] = 3 - alphas[i] } }
+    let bits = PromptBits { out: [0u8; 16], at: 0 }
+    bits.put(32, 6)
+    bits.put(0, 2)
+    for k in 0u64..3 { bits.put(if swap { qb[k] } else { qa[k] }, 7); bits.put(if swap { qa[k] } else { qb[k] }, 7) }
+    bits.put(if turn { ahi } else { alo }, 8)
+    bits.put(if turn { alo } else { ahi }, 8)
+    bits.put(colors[0], 1)
+    for i in 1u64..16 { bits.put(colors[i], 2) }
+    bits.put(alphas[0], 1)
+    for i in 1u64..16 { bits.put(alphas[i], 2) }
+    out = bits.out
+    err
+}
+
+/// The better of modes 5 and 6 for the 4x4 block at (bx, by) of an RGBA image `width` wide.
+priv fn prompt_block(rgba: [u8], width: u64, bx: u64, by: u64, mut out: [u8], at: u64) {
+    let px: [i32; 64] = [0i32; 64]
+    for y in 0u64..4 {
+        let row = ((by * 4 + y) * width + bx * 4) * 4
+        for x in 0u64..16 { px[y * 16 + x] = rgba[row + x].to_i32() }
+    }
+    let six: [u8; 16] = [0u8; 16]
+    let five: [u8; 16] = [0u8; 16]
+    let e6 = prompt_mode_6(px[0..64], mut six)
+    let e5 = prompt_mode_5(px[0..64], mut five)
+    for i in 0u64..16 { out[at + i] = if e6 <= e5 { six[i] } else { five[i] } }
+}
+
+/// The game's layout of a 32x32 BC7 texture: one 8x8 micro tile of blocks, Morton order (x in the even bits).
+@inline priv fn prompt_morton(bx: u32, by: u32) -> u32 {
+    let out: u32 = 0
+    for bit in 0u32..3 { out |= (((bx >> bit) & 1) << (2 * bit)) | (((by >> bit) & 1) << (2 * bit + 1)) }
+    out
+}
+
+/// Offset of BC7 block (bx, by) in a texture `width` pixels wide in the game's tiled layout: 8x8-block micro tiles
+/// in rows, Morton order inside.
+pub fn prompt_block_at(bx: u32, by: u32, width: u32) -> u64 {
+    ((by / 8 * (width / 32) + bx / 8).to_u64() * 64 + prompt_morton(bx % 8, by % 8).to_u64()) * 16
+}
+
+/// BC7 in the game's tiled block order: the bytes a KG_* texture holds.
+pub fn prompt_encode(pixels: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(PROMPT_BYTES)
+    for by in 0u32..8 { for bx in 0u32..8 { prompt_block(pixels, 32, bx.to_u64(), by.to_u64(), mut out, prompt_morton(bx, by).to_u64() * 16) } }
+    out
+}
+
+/// A drawn icon as a sprite of the HUD atlas: BC7 blocks row by row. The picture is scaled to the game's 26x26 (each
+/// pixel the alpha-weighted average of what it covers), centred in an otherwise transparent area.
+pub fn prompt_encode_area(icon: [u8], w: u32, h: u32) -> Vec<u8> {
+    let width = w.to_u64()
+    let rgba: Vec<u8> = Vec.zeroed_u8(width * h.to_u64() * 4)
+    let ox = ((w - 26) / 2).to_u64()
+    let oy = ((h - 26) / 2).to_u64()
+    let step: f32 = 32.0 / 26.0
+    for y in 0u64..26 {
+        for x in 0u64..26 {
+            let sum: [f32; 4] = [0.0f32; 4]
+            let weight: f32 = 0.0
+            for sy in 0u64..4 {
+                for sx in 0u64..4 {
+                    let px = std.num.min(31u64, ((x.to_f32() + (sx.to_f32() + 0.5) / 4.0) * step).to_u64())
+                    let py = std.num.min(31u64, ((y.to_f32() + (sy.to_f32() + 0.5) / 4.0) * step).to_u64())
+                    let p = (py * 32 + px) * 4
+                    let a = icon[p + 3].to_f32() / 255.0
+                    for k in 0u64..3 { sum[k] += icon[p + k].to_f32() * a }
+                    sum[3] += icon[p + 3].to_f32()
+                    weight += a
+                }
+            }
+            let at = ((oy + y) * width + ox + x) * 4
+            for k in 0u64..3 { rgba[at + k] = if weight > 0.0 { prompt_byte(sum[k] / weight) } else { PLATE_GREY } }
+            rgba[at + 3] = prompt_byte(sum[3] / 16.0)
+        }
+    }
+    let i: u64 = 0
+    while i < rgba.len() {
+        if rgba[i + 3] == 0 { for k in 0u64..3 { rgba[i + k] = PLATE_GREY } }
+        i += 4
+    }
+    let across = (w / 4).to_u64()
+    let down = (h / 4).to_u64()
+    let blocks: Vec<u8> = Vec.zeroed_u8(across * down * 16)
+    for by in 0..down { for bx in 0..across { prompt_block(rgba, width, bx, by, mut blocks, (by * across + bx) * 16) } }
+    blocks
+}

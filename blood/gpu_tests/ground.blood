@@ -1,0 +1,561 @@
+/// The ground (gpu/ground.blood) against the original on one device with the validation layer: every series of random
+/// calls goes to both sides, each with a scheduler or a semaphore of its own, and answers and insides must be equal.
+/// The layer is found through VK_ADD_LAYER_PATH.
+namespace gpu_tests
+
+priv struct GroundTest {
+    r: Random
+    instance: u64
+    /// Blood's and C++'s.
+    schedulers: [u64; 2]
+    doors: u64
+    family: u32
+    s: vk.Scratch
+}
+
+pub fn ground(mut t: Test) needs { Os, std.Unsafe } {
+    ground_tracker(mut t)
+    let out = room(4096)
+    let _ = Ref.call(t.original("ref_ground_open"), out, 1, 0, 0, 0)
+    gpu.device_ready(guest.r64(out), guest.r64(out + 8), guest.r64(out + 16), guest.r64(out + 24), guest.r64(out + 32))
+    let g = GroundTest {
+        r: Random.new(0x6eed), instance: guest.r64(out + 40), schedulers: [guest.r64(out + 48), guest.r64(out + 56)], doors: guest.r64(out + 64),
+        family: guest.r32(out + 72), s: vk.Scratch.new(0x1_0000),
+    }
+    gpu.ground_open(g.doors)
+    ground_semaphores(mut t, mut g)
+    ground_commands(mut t, mut g)
+    ground_descriptors(mut t, mut g)
+    ground_buffers(mut t, mut g)
+    for kind in [gpu.HOST_UNCACHED, gpu.STREAM, gpu.HOST_CACHED, gpu.DEVICE_LOCAL] { ground_streams(mut t, mut g, kind) }
+    ground_env(t, "BB_STAGING_KEEP_MB", "32")
+    ground_env(t, "BB_STAGING_KEEP_VRAM_MB", "48")
+    for idle in ["3600", "0", "1"] {
+        ground_env(t, "BB_STAGING_VRAM_IDLE_S", idle)
+        ground_staging(mut t, mut g, 8000)
+    }
+    t.same("complaints of the validation layer", Ref.call(t.original("ref_ground_complaints"), 0, 0, 0, 0, 0), 0)
+}
+
+priv fn ground_env(t: Test, name: str, value: str) needs { Os, std.Unsafe } { let _ = Ref.call(t.original("ref_env"), guest.cstr(name), guest.cstr(value), 0, 0, 0) }
+
+/// Whether the vectors at `a` and `b` have equal contents.
+priv fn ground_same_vectors(mut t: Test, what: str, a: u64, b: u64) needs { Os, std.Unsafe } {
+    t.same("$what, bytes", gpu.vector_bytes(a), gpu.vector_bytes(b))
+    if gpu.vector_bytes(a) == gpu.vector_bytes(b) && gpu.vector_bytes(a) != 0 {
+        t.same(what, if guest.Kernel.compare(gpu.vector_begin(a), gpu.vector_begin(b), gpu.vector_bytes(a)) == 0 { 0 } else { 1 }, 0)
+    }
+}
+priv fn ground_flag(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+priv fn ground_same_trackers(mut t: Test, what: str, a: u64, b: u64) needs { Os, std.Unsafe } {
+    t.same("$what: trees in use", guest.r64(a), guest.r64(b))
+    t.same("$what: trees with more than a root", guest.r64(a + 8), guest.r64(b + 8))
+    ground_same_vectors(mut t, "$what: nodes", a + gpu.TRACKER_NODES, b + gpu.TRACKER_NODES)
+    ground_same_vectors(mut t, "$what: free nodes", a + gpu.TRACKER_FREE, b + gpu.TRACKER_FREE)
+}
+
+@overflow(wrap) priv fn ground_tracker(mut t: Test) needs { Os, std.Unsafe } {
+    let find = t.original("ref_tracker_find")
+    let insert = t.original("ref_tracker_insert")
+    let clear = t.original("ref_tracker_clear")
+    let r = Random.new(0x7eed)
+    let a = room(gpu.TRACKER_BYTES)
+    for round in 0u32..60 {
+        gpu.tracker_new(a)
+        let b = Ref.call(t.original("ref_tracker_new"), 0, 0, 0, 0, 0)
+        // From a few crowded resources with small ranges, where nodes are merged and removed, to many with large ones.
+        let resources = 1 + r.below(1 + round * 4)
+        let space = 64u32 << (round % 20)
+        let length = 1 + r.below(space / (1 + r.below(40)) + 1)
+        for step in 0u32..4000 {
+            let resource = 0x7f00_0000_1000 + r.below(resources).to_u64() * 0x140
+            let start = r.below(space).to_u64()
+            let end = start + r.below(length).to_u64()
+            let access = 1 + r.below(2)
+            let what = r.below(400)
+            if what == 0 {
+                gpu.tracker_clear(a)
+                let _ = Ref.call(clear, b, 0, 0, 0, 0)
+            } else if what <= 150 {
+                t.same("round $round, step $step: found", ground_flag(gpu.tracker_find(a, resource, start, end, access)), Ref.call(find, b, resource, start, end, access.to_u64()) & 0xff)
+            } else {
+                gpu.tracker_insert(a, resource, start, end, access)
+                let _ = Ref.call(insert, b, resource, start, end, access.to_u64())
+            }
+            if step % 16 == 0 { ground_same_trackers(mut t, "round $round, step $step", a, b) }
+        }
+        ground_same_trackers(mut t, "round $round", a, b)
+        // Some are ended by the side that did not make them grow.
+        if round % 2 == 0 { let _ = Ref.call(t.original("ref_tracker_end"), a, 0, 0, 0, 0) } else { gpu.tracker_free(a) }
+    }
+    // The runtime's loop: a write needs a barrier after anything, a read after a write.
+    let n: u64 = 4000
+    let ops = room(n * 32)
+    for i in 0..n {
+        let image = r.below(3) == 0
+        let start = if image { 0 } else { r.below(4000).to_u64() * 256 }
+        guest.w64(ops + i * 32, if r.below(8) == 0 { 2 } else { 1 })
+        guest.w64(ops + i * 32 + 8, 0x7f00_0000_1000 + r.below(if image { 200 } else { 12 }).to_u64() * 0x140)
+        guest.w64(ops + i * 32 + 16, start)
+        guest.w64(ops + i * 32 + 24, if image { 0xffff_ffff } else { start + 255 })
+    }
+    gpu.tracker_new(a)
+    let b = Ref.call(t.original("ref_tracker_new"), 0, 0, 0, 0, 0)
+    let run = t.original("ref_tracker_run")
+    let ours: u64 = 0
+    let theirs: u64 = 0
+    for _ in 0u64..300 {
+        let t0 = std.perf.now_ns()
+        let mine = ground_tracker_run(a, ops, n)
+        let t1 = std.perf.now_ns()
+        let other = Ref.call(run, b, ops, n, 0, 0)
+        theirs += std.perf.now_ns() - t1
+        ours += t1 - t0
+        t.same("barriers", mine, other)
+    }
+    ground_same_trackers(mut t, "after the timing", a, b)
+    guest.say("  barrier tracker, an access (find and insert): Blood ${tenths(ours, n * 300)} ns, C++ ${tenths(theirs, n * 300)} ns")
+}
+
+@overflow(wrap) priv fn ground_tracker_run(a: u64, ops: u64, n: u64) -> u64 needs { guest.Sys } {
+    let barriers: u64 = 0
+    for i in 0..n {
+        let op = ops + i * 32
+        let resource = guest.r64(op + 8)
+        let start = guest.r64(op + 16)
+        let end = guest.r64(op + 24)
+        let access = guest.r32(op)
+        let hit = gpu.tracker_find(a, resource, start, end, gpu.TRACK_WRITE)
+        if access == gpu.TRACK_WRITE { hit = gpu.tracker_find(a, resource, start, end, gpu.TRACK_READ) || hit }
+        if hit {
+            gpu.tracker_clear(a)
+            barriers += 1
+        }
+        gpu.tracker_insert(a, resource, start, end, access)
+    }
+    barriers
+}
+
+/// Lets the "GPU" reach a tick.
+priv fn ground_signal(mut g: GroundTest, semaphore: u64, tick: u64) needs { Os, std.Unsafe } {
+    g.s.reset()
+    vk.check(vk.signal_semaphore(gpu.device(), g.s.put(vk.SemaphoreSignalInfo { semaphore: gpu.semaphore_handle(semaphore), value: tick })), "signal")
+}
+
+priv fn ground_pair(t: Test, g: GroundTest) -> [u64; 2] needs { Os, std.Unsafe } {
+    let a = room(gpu.SEMAPHORE_BYTES)
+    gpu.semaphore_new(a, g.instance)
+    [a, Ref.call(t.original("ref_semaphore_new"), 0, 0, 0, 0, 0)]
+}
+
+priv fn ground_semaphores(mut t: Test, mut g: GroundTest) needs { Os, std.Unsafe } {
+    let refresh = t.original("ref_semaphore_refresh")
+    let wait = t.original("ref_semaphore_wait")
+    let p = ground_pair(t, g)
+    let reached: u64 = 0
+    for step in 0u64..3000 {
+        match g.r.below(4) {
+            0 => {
+                reached += 1 + g.r.below(3).to_u64()
+                for s in p { ground_signal(mut g, s, reached) }
+            }
+            1 => {
+                gpu.semaphore_refresh(p[0])
+                let _ = Ref.call(refresh, p[1], 0, 0, 0, 0)
+            }
+            2 => t.same("next tick", gpu.semaphore_next_tick(p[0]), guest.add64(p[1] + gpu.SEMAPHORE_CURRENT_TICK, 1)),
+            _ => {
+                let tick = reached - std.num.min(reached, g.r.below(4).to_u64())
+                gpu.semaphore_wait(p[0], tick)
+                let _ = Ref.call(wait, p[1], tick, 0, 0, 0)
+            }
+        }
+        t.same("step $step: GPU tick", guest.r64(p[0] + gpu.SEMAPHORE_GPU_TICK), guest.r64(p[1] + gpu.SEMAPHORE_GPU_TICK))
+        t.same("step $step: tick", gpu.semaphore_tick(p[0]), gpu.semaphore_tick(p[1]))
+        t.same("step $step: free", ground_flag(gpu.semaphore_is_free(p[0], reached)), ground_flag(gpu.semaphore_is_free(p[1], reached)))
+    }
+    // A real wait: for the GPU, on the schedulers' own semaphores, for work submitted just before.
+    let own = [Ref.call(t.original("ref_scheduler_semaphore"), g.schedulers[0], 0, 0, 0, 0), Ref.call(t.original("ref_scheduler_semaphore"), g.schedulers[1], 0, 0, 0, 0)]
+    for _ in 0u32..50 {
+        let tick = gpu.semaphore_tick(own[0])
+        for x in g.schedulers { let _ = Ref.call(t.original("ref_scheduler_flush"), x, 0, 0, 0, 0) }
+        gpu.semaphore_wait(own[0], tick)
+        let _ = Ref.call(wait, own[1], tick, 0, 0, 0)
+        for x in own { t.same("the GPU reached the tick", guest.r64(x + gpu.SEMAPHORE_GPU_TICK), tick) }
+    }
+    let rounds: u64 = 20_000
+    let t0 = std.perf.now_ns()
+    for _ in 0..rounds { gpu.semaphore_refresh(p[0]) }
+    let t1 = std.perf.now_ns()
+    for _ in 0..rounds { let _ = Ref.call(refresh, p[1], 0, 0, 0, 0) }
+    guest.say("  semaphore, asking the driver: Blood ${tenths(t1 - t0, rounds)} ns, C++ ${tenths(std.perf.now_ns() - t1, rounds)} ns, with the validation layer")
+    gpu.semaphore_free(p[0])
+    let _ = Ref.call(t.original("ref_semaphore_free"), p[1], 0, 0, 0, 0)
+}
+
+/// Moves both sides' clocks on: sometimes a submission, sometimes the GPU gets somewhere.
+priv fn ground_time(mut g: GroundTest, p: [u64; 2], mut reached: u64) needs { Os, std.Unsafe } {
+    if g.r.below(3) != 0 { for s in p { let _ = gpu.semaphore_next_tick(s) } }
+    if g.r.below(4) == 0 {
+        let done = gpu.semaphore_tick(p[0]) - 1
+        if done > reached {
+            reached += 1 + g.r.next().to_u64() % (done - reached)
+            for s in p { ground_signal(mut g, s, reached) }
+        }
+    }
+}
+
+priv fn ground_commands(mut t: Test, mut g: GroundTest) needs { Os, std.Unsafe } {
+    let p = ground_pair(t, g)
+    let a = room(gpu.COMMAND_POOL_BYTES)
+    gpu.command_pool_new(a, g.instance, p[0], g.family)
+    let b = Ref.call(t.original("ref_command_pool_new"), p[1], 0, 0, 0, 0)
+    let commit = t.original("ref_command_pool_commit")
+    let reached: u64 = 0
+    for step in 0u64..4000 {
+        let ours = gpu.command_pool_commit(a)
+        let theirs = Ref.call(commit, b, 0, 0, 0, 0)
+        let at = guest.r64(a + gpu.COMMAND_POOL_HINT_ITERATOR)
+        t.same("command pool, step $step: next", at, guest.r64(b + gpu.COMMAND_POOL_HINT_ITERATOR))
+        ground_same_vectors(mut t, "command pool, step $step: ticks", a + gpu.COMMAND_POOL_TICKS, b + gpu.COMMAND_POOL_TICKS)
+        let n = gpu.vector_bytes(a + gpu.COMMAND_POOL_CMD_BUFFERS) / 8
+        t.same("command pool, step $step: buffers", n, gpu.vector_bytes(b + gpu.COMMAND_POOL_CMD_BUFFERS) / 8)
+        let i = (at + n - 1) % n
+        t.same("command pool, step $step: which", ours, guest.r64(gpu.vector_begin(a + gpu.COMMAND_POOL_CMD_BUFFERS) + i * 8))
+        t.same("command pool, step $step: which, C++", theirs, guest.r64(gpu.vector_begin(b + gpu.COMMAND_POOL_CMD_BUFFERS) + i * 8))
+        if step % 8 == 0 {
+            g.s.reset()
+            vk.check(vk.begin_command_buffer(ours, g.s.put(vk.CommandBufferBeginInfo { flags: 1 })), "begin")
+            vk.check(vk.end_command_buffer(ours), "end")
+        }
+        ground_time(mut g, p, mut reached)
+    }
+    gpu.command_pool_free(a)
+    let _ = Ref.call(t.original("ref_command_pool_free"), b, 0, 0, 0, 0)
+}
+
+priv fn ground_descriptors(mut t: Test, mut g: GroundTest) needs { Os, std.Unsafe } {
+    let p = ground_pair(t, g)
+    let layouts: Vec<u64> = []
+    for i in 0u32..600 {
+        g.s.reset()
+        let binding = g.s.put(vk.DescriptorSetLayoutBinding { binding: i % 7, descriptor_type: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptor_count: 1, stage_flags: vk.SHADER_STAGE_COMPUTE_BIT })
+        let at = g.s.room(8)
+        vk.check(vk.create_descriptor_set_layout(gpu.device(), g.s.put(vk.DescriptorSetLayoutCreateInfo { binding_count: 1, p_bindings: binding }), 0, at), "layout")
+        layouts.push(guest.r64(at))
+    }
+    let buffer = room(gpu.BUFFER_BYTES)
+    gpu.buffer_new(buffer, 0, 4096, gpu.DEVICE_LOCAL, "ground test")
+    let sizes = room(64)
+    std.ffi.MutPtr.from_raw<vk.DescriptorPoolSize>(sizes).write(vk.DescriptorPoolSize { r#type: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptor_count: 0x1_0000 })
+    let commit = t.original("ref_heap_commit")
+    let state = t.original("ref_heap_state")
+    let out = room(64)
+    let info = vk.Scratch.new(256)
+    let reached: u64 = 0
+    for sets in [32u32, 96, 1024, 0x8000] {
+        let a = room(gpu.DESCRIPTOR_HEAP_BYTES)
+        gpu.descriptor_heap_new(a, p[0], sizes, 1, sets)
+        let b = Ref.call(t.original("ref_heap_new"), p[1], sizes, 1, sets.to_u64(), 0)
+        let own = guest.r64(a + gpu.HEAP_OWN)
+        let used = 1 + g.r.below(if sets < 0x8000 { 6 } else { 600 })
+        for step in 0u64..3000 {
+            let which = g.r.below(used)
+            let layout = layouts[which.to_u64()]
+            let set = gpu.descriptor_heap_commit(a, layout)
+            let _ = Ref.call(commit, b, layout, 0, 0, 0)
+            let _ = Ref.call(state, b, layout, out, 0, 0)
+            t.same("$sets descriptor sets, step $step: full pools", gpu.vector_bytes(own + gpu.HEAP_PENDING) / 16, guest.r64(out))
+            let batches = gpu.vector_bytes(own + gpu.HEAP_BATCHES) / gpu.BATCH_BYTES
+            t.same("$sets descriptor sets, step $step: layouts", batches, guest.r64(out + 8))
+            let left: u64 = 99
+            for i in 0..batches {
+                let batch = gpu.vector_begin(own + gpu.HEAP_BATCHES) + i * gpu.BATCH_BYTES
+                if guest.r64(batch + gpu.BATCH_LAYOUT) == layout { left = guest.r64(batch + gpu.BATCH_LEFT) }
+            }
+            t.same("$sets descriptor sets, step $step: sets left", left, guest.r64(out + 16))
+            // The layer checks that it is a set of this layout.
+            info.reset()
+            let from = info.put(vk.DescriptorBufferInfo { buffer: gpu.buffer_handle(buffer), offset: 0, range: 256 })
+            vk.update_descriptor_sets(gpu.device(), 1, info.put(vk.WriteDescriptorSet { dst_set: set, dst_binding: which % 7, descriptor_count: 1, descriptor_type: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, p_buffer_info: from }), 0, 0)
+            ground_time(mut g, p, mut reached)
+        }
+        // The end waits for every tick that has a full pool.
+        reached = gpu.semaphore_tick(p[0])
+        for s in p {
+            let _ = gpu.semaphore_next_tick(s)
+            ground_signal(mut g, s, reached)
+        }
+        gpu.descriptor_heap_free(a)
+        let _ = Ref.call(t.original("ref_heap_free"), b, 0, 0, 0, 0)
+    }
+    gpu.buffer_free(buffer)
+}
+
+/// The fields of a Buffer that do not depend on where it is.
+priv fn ground_same_buffers(mut t: Test, what: str, a: u64, b: u64) needs { Os, std.Unsafe } {
+    t.same("$what: address", gpu.buffer_guest(a), gpu.buffer_guest(b))
+    t.same("$what: size", gpu.buffer_size(a), gpu.buffer_size(b))
+    t.same("$what: mapped bytes", guest.r64(a + gpu.BUFFER_MAPPED_DATA + 8), guest.r64(b + gpu.BUFFER_MAPPED_DATA + 8))
+    t.same("$what: mapped", ground_flag(gpu.buffer_mapped(a) != 0), ground_flag(gpu.buffer_mapped(b) != 0))
+    t.same("$what: coherent and type", guest.r16(a + gpu.BUFFER_IS_COHERENT).to_u64(), guest.r16(b + gpu.BUFFER_IS_COHERENT).to_u64())
+    t.same("$what: with an address for shaders", ground_flag(gpu.buffer_address(a) != 0), 1)
+    let ours: u32 = 0
+    let theirs: u32 = 0
+    vk.Vma.memory_properties(gpu.allocator(), guest.r64(a + gpu.BUFFER_BUFFER_ALLOCATION), mut ours)
+    vk.Vma.memory_properties(gpu.allocator(), guest.r64(b + gpu.BUFFER_BUFFER_ALLOCATION), mut theirs)
+    t.same("$what: memory", ours.to_u64(), theirs.to_u64())
+}
+
+priv fn ground_copy(mut g: GroundTest, commands: u64, from: u64, from_offset: u64, to: u64, to_offset: u64, bytes: u64) needs { Os, std.Unsafe } {
+    g.s.reset()
+    let barrier = g.s.put(vk.MemoryBarrier2 { src_stage_mask: vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT, src_access_mask: vk.ACCESS_2_MEMORY_WRITE_BIT,
+        dst_stage_mask: vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT | vk.PIPELINE_STAGE_2_HOST_BIT, dst_access_mask: vk.ACCESS_2_MEMORY_READ_BIT | vk.ACCESS_2_MEMORY_WRITE_BIT })
+    vk.cmd_copy_buffer(commands, from, to, 1, g.s.put(vk.BufferCopy { src_offset: from_offset, dst_offset: to_offset, size: bytes }))
+    vk.cmd_pipeline_barrier2(commands, g.s.put(vk.DependencyInfo { memory_barrier_count: 1, p_memory_barriers: barrier }))
+}
+
+priv fn ground_buffers(mut t: Test, mut g: GroundTest) needs { Os, std.Unsafe } {
+    let made = t.original("ref_buffer_new")
+    for kind in [gpu.DEVICE_LOCAL, gpu.HOST_UNCACHED, gpu.HOST_CACHED, gpu.STREAM] {
+        for bytes in [4u64, 0x1234, 0x10_0000, 0x40_0000] {
+            let a = room(gpu.BUFFER_BYTES)
+            let address = g.r.next().to_u64() << 12
+            gpu.buffer_new(a, address, bytes, kind, "")
+            let b = Ref.call(made, address, bytes, kind.to_u64(), 0, 0)
+            ground_same_buffers(mut t, "buffer of kind $kind, $bytes bytes", a, b)
+            t.same("in it", ground_flag(gpu.buffer_has(a, address + bytes - 1, 1)), 1)
+            t.same("past it", ground_flag(gpu.buffer_has(a, address + bytes - 1, 2)), 0)
+            gpu.buffer_free(a)
+            t.same("nothing left", gpu.buffer_handle(a), 0)
+            let _ = Ref.call(t.original("ref_buffer_free"), b, 0, 0, 0, 0)
+        }
+    }
+    let a = room(gpu.BUFFER_BYTES)
+    gpu.buffer_new(a, 0, 0x1000, gpu.HOST_CACHED, "a name of its own")
+    let text: u64 = 0
+    vk.Vma.build_stats(gpu.allocator(), mut text, 1)
+    t.same("the allocator knows the name", ground_flag(guest.text(text).contains("a name of its own")), 1)
+    vk.Vma.free_stats(gpu.allocator(), text)
+    gpu.buffer_free(a)
+    // Without memory, as the guest's address space is.
+    gpu.buffer_new(a, 0, 0x100_0000, gpu.SPARSE, "")
+    let b = Ref.call(made, 0, 0x100_0000, gpu.SPARSE.to_u64(), 0, 0)
+    t.same("sparse: mapped", gpu.buffer_mapped(a), gpu.buffer_mapped(b))
+    t.same("sparse: allocation", guest.r64(a + gpu.BUFFER_BUFFER_ALLOCATION), guest.r64(b + gpu.BUFFER_BUFFER_ALLOCATION))
+    t.same("sparse: with an address", ground_flag(gpu.buffer_address(a) != 0), 1)
+    gpu.buffer_free(a)
+    let _ = Ref.call(t.original("ref_buffer_free"), b, 0, 0, 0, 0)
+}
+
+priv fn ground_same_streams(mut t: Test, what: str, a: u64, b: u64) needs { Os, std.Unsafe } {
+    for at in [gpu.STREAM_NON_COHERENT_ATOM_SIZE, gpu.STREAM_OFFSET, gpu.STREAM_MAPPED_SIZE, gpu.STREAM_LAST_TICK, gpu.STREAM_CURRENT_WATCH_CURSOR, gpu.STREAM_WAIT_CURSOR, gpu.STREAM_WAIT_BOUND] {
+        t.same("$what: field at $at", guest.r64(a + at), guest.r64(b + at))
+    }
+    let marked = guest.r8(a + gpu.STREAM_INVALIDATION_MARK + 8)
+    t.same("$what: a second round", marked.to_u64(), guest.r8(b + gpu.STREAM_INVALIDATION_MARK + 8).to_u64())
+    if marked != 0 { t.same("$what: watches of the last round", guest.r64(a + gpu.STREAM_INVALIDATION_MARK), guest.r64(b + gpu.STREAM_INVALIDATION_MARK)) }
+    ground_same_vectors(mut t, "$what: this round", a + gpu.STREAM_CURRENT_WATCHES, b + gpu.STREAM_CURRENT_WATCHES)
+    ground_same_vectors(mut t, "$what: the last round", a + gpu.STREAM_PREVIOUS_WATCHES, b + gpu.STREAM_PREVIOUS_WATCHES)
+}
+
+/// Each kind as it is, then as if its memory were not coherent: both sides must align and flush then.
+@overflow(wrap) priv fn ground_streams(mut t: Test, mut g: GroundTest, kind: u32) needs { Os, std.Unsafe } {
+    let finish = t.original("ref_scheduler_finish")
+    let map = t.original("ref_stream_map")
+    let reserve = t.original("ref_stream_reserve")
+    let commit = t.original("ref_stream_commit")
+    let commands = t.original("ref_scheduler_commands")
+    for coherent in [true, false] {
+        if !coherent && kind == gpu.DEVICE_LOCAL { continue }
+        let size: u64 = 0x4_0000
+        let a = room(gpu.STREAM_BYTES)
+        gpu.stream_new(a, g.schedulers[0], kind, size)
+        let b = Ref.call(t.original("ref_stream_new"), g.schedulers[1], kind.to_u64(), size, 0, 0)
+        ground_same_buffers(mut t, "stream of kind $kind", a, b)
+        if !coherent {
+            guest.w8(a + gpu.BUFFER_IS_COHERENT, 0)
+            guest.w8(b + gpu.BUFFER_IS_COHERENT, 0)
+        }
+        // What the GPU finds in it goes here, on both sides.
+        let copies: [u64; 2] = [room(gpu.BUFFER_BYTES), room(gpu.BUFFER_BYTES)]
+        for c in copies { gpu.buffer_new(c, 0, size, gpu.HOST_CACHED, "ground test, copies") }
+        let written = room(size)
+        let filled: u64 = 0
+        for step in 0u64..4000 {
+            let what = "stream of kind $kind, step $step"
+            let bytes = if g.r.below(300) == 0 { size + (g.r.below(2) * 4).to_u64() } else { 4 + (g.r.below(0x3000) & 0xffff_fffc).to_u64() }
+            let alignment = [0u64, 4, 16, 48, 64, 256, 4096][g.r.below(7).to_u64()]
+            let wait = g.r.below(3) != 0
+            let only = kind == gpu.DEVICE_LOCAL || g.r.below(3) == 0
+            let ours = if only { gpu.stream_reserve(a, bytes, alignment, wait) } else { gpu.stream_map(a, bytes, alignment, wait) }
+            let theirs = Ref.call(if only { reserve } else { map }, b, bytes, alignment, ground_flag(wait), 0)
+            t.same("$what: offset of $bytes bytes at $alignment", ours, theirs)
+            if ours != gpu.NO_ROOM && !only && ours == theirs {
+                for i in 0..bytes / 4 {
+                    let v = g.r.next()
+                    guest.w32(gpu.buffer_mapped(a) + ours + i * 4, v)
+                    guest.w32(gpu.buffer_mapped(b) + ours + i * 4, v)
+                }
+                let fits = filled + bytes <= size && kind != gpu.HOST_CACHED
+                if fits { let _ = guest.Kernel.copy(written + filled, gpu.buffer_mapped(a) + ours, bytes) }
+                gpu.stream_commit(a)
+                let _ = Ref.call(commit, b, 0, 0, 0, 0)
+                if fits {
+                    ground_copy(mut g, Ref.call(commands, g.schedulers[0], 0, 0, 0, 0), gpu.buffer_handle(a), ours, gpu.buffer_handle(copies[0]), filled, bytes)
+                    ground_copy(mut g, Ref.call(commands, g.schedulers[1], 0, 0, 0, 0), gpu.buffer_handle(b), ours, gpu.buffer_handle(copies[1]), filled, bytes)
+                    filled += bytes
+                }
+            }
+            ground_same_streams(mut t, what, a, b)
+            if g.r.below(20) == 0 {
+                for s in g.schedulers { let _ = Ref.call(finish, s, 0, 0, 0, 0) }
+                for c in copies {
+                    gpu.buffer_invalidate(c, 0, size)
+                    if filled != 0 { t.same("$what: what the GPU read", if guest.Kernel.compare(gpu.buffer_mapped(c), written, filled) == 0 { 0 } else { 1 }, 0) }
+                }
+                filled = 0
+            }
+        }
+        for s in g.schedulers { let _ = Ref.call(finish, s, 0, 0, 0, 0) }
+        if kind == gpu.STREAM && coherent {
+            let n: u64 = 1000
+            let ours: u64 = 0
+            let theirs: u64 = 0
+            for _ in 0u32..1000 {
+                let t0 = std.perf.now_ns()
+                let sum: u64 = 0
+                for i in 0..n {
+                    sum += gpu.stream_map(a, 64 + (i & 255), 64, true)
+                    gpu.stream_commit(a)
+                }
+                let t1 = std.perf.now_ns()
+                let other = Ref.call(t.original("ref_stream_run"), b, n, 0, 0, 0)
+                theirs += std.perf.now_ns() - t1
+                ours += t1 - t0
+                t.same("sum of the offsets", sum, other)
+                for s in g.schedulers { let _ = Ref.call(finish, s, 0, 0, 0, 0) }
+            }
+            ground_same_streams(mut t, "stream after the timing", a, b)
+            guest.say("  stream, map and commit: Blood ${tenths(ours, n * 1000)} ns, C++ ${tenths(theirs, n * 1000)} ns")
+        }
+        for c in copies { gpu.buffer_free(c) }
+        gpu.stream_free(a)
+        let _ = Ref.call(t.original("ref_stream_free"), b, 0, 0, 0, 0)
+    }
+}
+
+priv fn ground_same_pools(mut t: Test, what: str, a: u64, b: u64) needs { Os, std.Unsafe } {
+    for kind in 0u64..3 {
+        let x = a + gpu.STAGING_RINGS + kind * gpu.STAGING_RING_BYTES
+        let y = b + gpu.STAGING_RINGS + kind * gpu.STAGING_RING_BYTES
+        t.same("$what: current block of ring $kind", guest.r64(x + gpu.STAGING_RING_CURRENT), guest.r64(y + gpu.STAGING_RING_CURRENT))
+        let n = gpu.vector_bytes(x) / gpu.STAGING_BLOCK_BYTES
+        t.same("$what: blocks of ring $kind", n, gpu.vector_bytes(y) / gpu.STAGING_BLOCK_BYTES)
+        if n == gpu.vector_bytes(y) / gpu.STAGING_BLOCK_BYTES {
+            for i in 0..n {
+                let p = gpu.vector_begin(x) + i * gpu.STAGING_BLOCK_BYTES
+                let q = gpu.vector_begin(y) + i * gpu.STAGING_BLOCK_BYTES
+                t.same("$what: last use of block $i", guest.r64(p + 8), guest.r64(q + 8))
+                for f in [gpu.STREAM_OFFSET, gpu.STREAM_LAST_TICK] { t.same("$what: field $f of block $i", guest.r64(guest.r64(p) + f), guest.r64(guest.r64(q) + f)) }
+            }
+        }
+        let u = a + gpu.STAGING_LARGE_CACHES + kind * gpu.VECTOR_BYTES
+        let v = b + gpu.STAGING_LARGE_CACHES + kind * gpu.VECTOR_BYTES
+        t.same("$what: large buffers $kind", gpu.vector_bytes(u), gpu.vector_bytes(v))
+        if gpu.vector_bytes(u) == gpu.vector_bytes(v) {
+            for i in 0..gpu.vector_bytes(u) / gpu.STAGING_LARGE_BYTES {
+                let p = gpu.vector_begin(u) + i * gpu.STAGING_LARGE_BYTES
+                let q = gpu.vector_begin(v) + i * gpu.STAGING_LARGE_BYTES
+                t.same("$what: size of large buffer $i", gpu.buffer_size(guest.r64(p)), gpu.buffer_size(guest.r64(q)))
+                t.same("$what: tick of large buffer $i", guest.r64(p + 8), guest.r64(q + 8))
+                t.same("$what: last use of large buffer $i", guest.r64(p + 16), guest.r64(q + 16))
+                t.same("$what: large buffer $i held", guest.r8(p + 24).to_u64(), guest.r8(q + 24).to_u64())
+            }
+        }
+    }
+    t.same("$what: frame", guest.r64(a + gpu.STAGING_FRAME), guest.r64(b + gpu.STAGING_FRAME))
+}
+
+@overflow(wrap) priv fn ground_staging(mut t: Test, mut g: GroundTest, frames: u64) needs { Os, std.Unsafe } {
+    let finish = t.original("ref_scheduler_finish")
+    let request = t.original("ref_staging_request")
+    let give_back = t.original("ref_staging_give_back")
+    let tick = t.original("ref_staging_tick")
+    let a = room(gpu.STAGING_BYTES)
+    gpu.staging_new(a, g.instance, g.schedulers[0])
+    let b = Ref.call(t.original("ref_staging_new"), g.schedulers[1], 0, 0, 0, 0)
+    t.same("staging: blocks kept", guest.r64(a + gpu.STAGING_KEEP_BLOCKS), guest.r64(b + gpu.STAGING_KEEP_BLOCKS))
+    t.same("staging: VRAM blocks kept", guest.r64(a + gpu.STAGING_KEEP_VRAM_BLOCKS), guest.r64(b + gpu.STAGING_KEEP_VRAM_BLOCKS))
+    let out = room(64)
+    let held: Vec<gpu.Staging> = []
+    let others: Vec<u64> = []
+    let most: u64 = 0
+    for frame in 0..frames {
+        let what = "staging, frame $frame"
+        // Bursts far apart, so that the rings grow and shrink again.
+        let burst = frame % 3400 < 120
+        if burst {
+            for _ in 0u32..6 {
+                let kind = g.r.below(3)
+                let kept = g.r.below(12) == 0
+                let bytes = if g.r.below(10) == 0 { 0x100_0000 + g.r.below(0x100_0000).to_u64() } else { 1 + g.r.below(0x40_0000).to_u64() }
+                let alignment = [0u64, 16, 256, 0x1000][g.r.below(4).to_u64()]
+                let r = gpu.staging_request(a, bytes, kind, alignment, kept)
+                let _ = Ref.call(request, b, out, bytes, kind.to_u64(), alignment | ground_flag(kept) << 16)
+                t.same("$what: offset", r.offset, guest.r64(out + gpu.STAGING_REF_OFFSET))
+                t.same("$what: size", r.size, guest.r64(out + gpu.STAGING_REF_SIZE))
+                t.same("$what: kind", r.kind.to_u64(), guest.r8(out + gpu.STAGING_REF_TYPE).to_u64())
+                let theirs = guest.r64(out + gpu.STAGING_REF_MAPPED)
+                t.same("$what: mapped", if r.mapped == 0 { 0 } else { 1 + r.mapped - gpu.buffer_mapped(r.buffer) }, if theirs == 0 { 0 } else { 1 + theirs - gpu.buffer_mapped(guest.r64(out)) })
+                if r.mapped != 0 {
+                    guest.w8(r.mapped + bytes - 1, 1)
+                    gpu.staging_flush(r)
+                    gpu.staging_invalidate(r)
+                }
+                if kept {
+                    held.push(r)
+                    let copy = room(64)
+                    let _ = guest.Kernel.copy(copy, out, gpu.STAGING_REF_BYTES)
+                    others.push(copy)
+                }
+            }
+        }
+        if held.len() != 0 && (g.r.below(20) == 0 || held.len() > 4) {
+            let i = held.len() - 1
+            gpu.staging_give_back(a, held[i].buffer, held[i].kind)
+            let _ = Ref.call(give_back, b, others[i], 0, 0, 0)
+            held.truncate(i)
+            others.truncate(i)
+        }
+        // The GPU is done with all or with nothing, so that both sides see the same.
+        // Seldom in a burst, so that the rings get full.
+        if g.r.below(if burst { 25 } else { 4 }) == 0 { for s in g.schedulers { let _ = Ref.call(finish, s, 0, 0, 0, 0) } }
+        // The two sides read the clock at different times, so for some frames one may have given up video memory that the
+        // other still has. After two long frames they agree again.
+        let racing = frame % 3400 >= 600 && frame % 3400 <= 1000
+        if frame % 3400 == 1000 || frame % 3400 == 1001 { guest.Kernel.sleep(1100) }
+        gpu.staging_tick(a)
+        let _ = Ref.call(tick, b, 0, 0, 0, 0)
+        if !racing && (frame % 7 == 0 || burst) { ground_same_pools(mut t, what, a, b) }
+        most = std.num.max(most, gpu.vector_bytes(a + gpu.STAGING_RINGS) / gpu.STAGING_BLOCK_BYTES)
+    }
+    let left = gpu.vector_bytes(a + gpu.STAGING_RINGS) / gpu.STAGING_BLOCK_BYTES
+    let n: u64 = 400_000
+    let ours: u64 = 0
+    let theirs: u64 = 0
+    for _ in 0u32..20 {
+        let t0 = std.perf.now_ns()
+        for i in 0..n / 20 { t.checks += gpu.staging_request(a, 256 + (i & 255), gpu.HOST_UNCACHED, 64, false).offset & 0 }
+        let t1 = std.perf.now_ns()
+        for i in 0..n / 20 { let _ = Ref.call(request, b, out, 256 + (i & 255), 1, 64) }
+        theirs += std.perf.now_ns() - t1
+        ours += t1 - t0
+        for s in g.schedulers { let _ = Ref.call(finish, s, 0, 0, 0, 0) }
+    }
+    ground_same_pools(mut t, "staging after the timing", a, b)
+    guest.say("  staging, a request: Blood ${tenths(ours, n)} ns, C++ ${tenths(theirs, n)} ns; the VRAM ring had up to $most blocks and ended with $left")
+    gpu.staging_free(a)
+    let _ = Ref.call(t.original("ref_staging_free"), b, 0, 0, 0, 0)
+}

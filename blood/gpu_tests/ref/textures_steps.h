@@ -351,7 +351,8 @@ REF void SIDE(state)() {
 REF u64 SIDE(object)() { return reinterpret_cast<u64>(cache); }
 
 // For the measurements: a cache with `n` textures, each looked up and bound `times` times. What: 0 FindTexture with
-// a memo, 1 without, 2 FindImage, 3 GetSampler, 4 InvalidateMemory where no image is, 5 UpdateImage, 6 GetImage.
+// a memo, 1 without, 2 FindImage, 3 GetSampler, 4 InvalidateMemory where no image is, 5 UpdateImage, 6 GetImage, 7 FindImage
+// remembered, 8 FindImage with the whole search.
 REF void SIDE(prepare)(u32 n) {
     for (u32 k = 0; k < n; ++k) {
         auto &d = tex_descs[k];
@@ -380,7 +381,13 @@ REF u64 SIDE(repeat)(u32 what, u32 n, u32 times) {
             case 4: cache->InvalidateMemory(tex_room + TEX_ROOM + (k << 20), 8); break;
             case 5: cache->UpdateImage(id); break;
             case 6: sum += u64(&cache->GetImage(id)); break;
+            case 7: sum += cache->FindImage(tex_descs[t & 1]).index; break;
+            case 8: // the whole search
+                runtime_disabled_optimizations = BbToggle::FindImageCache;
+                sum += cache->FindImage(tex_descs[k]).index;
+                break;
             }
         }
+    runtime_disabled_optimizations = 0;
     return sum;
 }
