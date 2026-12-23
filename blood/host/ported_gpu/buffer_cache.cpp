@@ -76,10 +76,6 @@ const BuffersOutside functions{
         return type ? 1 + u32(*type) : 0;
     },
     .images_at = [](void *textures) -> u64 { return Textures(textures).RegistryGeneration(); },
-    .find_image = [](void *textures, u64 address, u64 size) -> u32 {
-        const ImageId id = Textures(textures).FindImageFromRange(address, size);
-        return id ? id.index : ~0u;
-    },
     .image = [](void *textures, void *runtime, u32 image) -> void * {
         // What reads images on another thread finishes first.
         At<Vulkan::Runtime>(runtime).BeforeImageAccess();

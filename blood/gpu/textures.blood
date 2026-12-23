@@ -1,0 +1,1235 @@
+/// The texture cache: which image of the graphics card stands for which memory of the game. A binding asks for the
+/// image of a description (`textures_find`), then for its view (`textures_view` and the two for targets), which
+/// brings the image up to date first. The game's pages under an image are watched; a write to one makes the image
+/// dirty. From video_core/texture_cache/texture_cache.cpp; what frees images again is in textures_collect.blood.
+///
+/// The object, its images and their views stay in C++'s memory (gpu/layouts/textures.txt, image.txt), because
+/// inline functions of the headers read them. The lists of textures_lists.blood, the samplers and the images to be
+/// read back are here. An image is known by its number in the object's table; images never move.
+///
+/// Locks are the original's: `TEXTURES_MUTEX` is held by who changes images, their registration or their watching.
+/// The GPU's thread reads without it.
+namespace gpu
+
+// ---- variables ----
+
+// What C++ gives: `struct Outside` in host/ported_gpu/texture_cache.cpp, functions first. A function takes and
+// returns 8 bytes for everything.
+const TEXO: u64 = V_TEXTURES
+pub const TEXO_NOW: u64 = TEXO + 0
+const TEXO_TICK: u64 = TEXO + 8
+const TEXO_WATCH: u64 = TEXO + 16
+const TEXO_NEW_IMAGE: u64 = TEXO + 24
+const TEXO_RETRY: u64 = TEXO + 32
+const TEXO_ERASE: u64 = TEXO + 40
+const TEXO_FIND_VIEW: u64 = TEXO + 48
+const TEXO_COPY: u64 = TEXO + 56
+const TEXO_DOWNLOAD: u64 = TEXO + 64
+const TEXO_END_RENDERING: u64 = TEXO + 72
+const TEXO_FRONT_UPLOADS: u64 = TEXO + 80
+const TEXO_WAIT_SUBMITTED: u64 = TEXO + 88
+const TEXO_GPU_MODIFIED: u64 = TEXO + 96
+const TEXO_SOURCE: u64 = TEXO + 104
+const TEXO_UPLOAD: u64 = TEXO + 112
+const TEXO_MAPPED: u64 = TEXO + 120
+const TEXO_HASH: u64 = TEXO + 128
+pub const TEXO_NEW_SAMPLER: u64 = TEXO + 136
+pub const TEXO_DROP_SAMPLER: u64 = TEXO + 144
+const TEXO_META: u64 = TEXO + 152
+pub const TEXO_MEMORY_STATS: u64 = TEXO + 160
+pub const TEXO_CARD: u64 = TEXO + 168
+pub const TEXO_ARENA: u64 = TEXO + 176
+const TEXO_PROMPT: u64 = TEXO + 184
+pub const TEXO_VRAM_USAGE: u64 = TEXO + 192
+pub const TEXO_WARN: u64 = TEXO + 200
+pub const TEXO_PROCESS: u64 = TEXO + 208
+pub const TEXO_ALLOCATOR_DUMP: u64 = TEXO + 216
+const TEXO_FORMAT_NAME: u64 = TEXO + 224
+const TEXO_LOG: u64 = TEXO + 232
+const TEXO_PRINT: u64 = TEXO + 240
+const TEXO_STOP: u64 = TEXO + 248
+/// Whether anybody reads the times (BB_FRAME_STATS=1).
+const TEXO_TIMED: u64 = TEXO + 256
+/// Where BB_DISABLE's bits are.
+pub const TEXO_TOGGLES: u64 = TEXO + 264
+// The addresses of the counters.
+const TEXO_S_REGISTERED: u64 = TEXO + 272
+const TEXO_S_UPLOADED: u64 = TEXO + 280
+const TEXO_S_SKIPPED: u64 = TEXO + 288
+const TEXO_S_WAIT_TIME: u64 = TEXO + 296
+const TEXO_S_FAULT_TIME: u64 = TEXO + 304
+const TEXO_S_REFRESH_TIME: u64 = TEXO + 312
+pub const TEXO_BYTES: u64 = 320
+
+/// Whether a write to a page without images returns before the lock (BB_FAULT_TEX_SKIP).
+pub const TEXV_SKIP_EMPTY: u64 = V_TEXTURES + 0x200
+// How often a line has come.
+const TEXV_CLAMPS: u64 = V_TEXTURES + 0x210
+const TEXV_NO_MATCH: u64 = V_TEXTURES + 0x218
+const TEXV_RETRIES: u64 = V_TEXTURES + 0x220
+/// The variables of textures_collect.blood, up to 0x400.
+pub const TEXV_COLLECT: u64 = V_TEXTURES + 0x240
+// Lists of images: what a region holds, what goes at once, what is to be read back.
+const TEXV_FOUND: u64 = V_TEXTURES + 0x400
+const TEXV_VICTIMS: u64 = V_TEXTURES + 0x410
+pub const TEXV_DOWNLOADS: u64 = V_TEXTURES + 0x420
+pub const TEXV_IMAGE_LRU: u64 = V_TEXTURES + 0x440
+// Descriptions being made: one with the lock held, one by `textures_depth_target` without.
+const TEXV_INFO: u64 = V_TEXTURES + 0x800
+const TEXV_STENCIL_INFO: u64 = V_TEXTURES + 0xa00
+/// 16 VkBufferImageCopy, then one for a download.
+const TEXV_COPIES: u64 = V_TEXTURES + 0xc00
+const TEXV_DOWNLOAD: u64 = V_TEXTURES + 0xf80
+const TEXV_SOURCE_AT: u64 = V_TEXTURES + 0xfc0
+pub const TEXV_TABLE: u64 = V_TEXTURES + 0x2000
+
+pub const TEX_NONE: u32 = 0xffff_ffff
+
+// ImageFlagBits.
+pub const TEX_MAYBE_DIRTY: u32 = 1
+pub const TEX_CPU_DIRTY: u32 = 2
+pub const TEX_GPU_DIRTY: u32 = 4
+const TEX_DIRTY: u32 = 7
+const TEX_GPU_MODIFIED: u32 = 8
+const TEX_REGISTERED: u32 = 0x40
+
+// BindingType.
+const TEX_BIND_TEXTURE: u32 = 0
+const TEX_BIND_STORAGE: u32 = 1
+const TEX_BIND_COLOR: u32 = 2
+const TEX_BIND_DEPTH: u32 = 3
+
+// Bits of Image::binding and Image::usage.
+const TEX_BOUND: u32 = 1
+const TEX_TARGET: u32 = 2
+const TEX_NEEDS_REBIND: u32 = 4
+pub const TEX_USED_TEXTURE: u32 = 1
+pub const TEX_USED_STORAGE: u32 = 2
+pub const TEX_USED_COLOR: u32 = 4
+pub const TEX_USED_DEPTH: u32 = 8
+const TEX_USED_SCREEN: u32 = 16
+
+// bbport_toggles.h: a bit set is the feature off.
+const TEX_OFF_FIND_CACHE: u64 = 128
+const TEX_OFF_UPDATE_CHECK: u64 = 0x4000_0000
+const TEX_OFF_VIEW_MEMO: u64 = 0x2_0000_0000
+
+/// TileMode::DisplayLinearAligned, ArrayMode::ArrayLinearAligned and ImageType::Color3D.
+pub const TEX_LINEAR: u32 = 8
+const TEX_ARRAY_LINEAR: u32 = 1
+const TEX_3D: u64 = 10
+/// Two 32-bit fields of 1.
+const TEX_ONE_ONE: u64 = 0x1_0000_0001
+
+const TEX_PAGE: u64 = 0x1000
+/// An image is freed by an overlap only if nothing used it for so many submissions.
+const TEX_KEEP_TICKS: u64 = 32
+const TEX_COPY_BYTES: u64 = 56
+
+// Which copy, for TEXO_COPY.
+const TEX_COPY_COLOR_DEPTH: u64 = 0
+const TEX_COPY_IMAGE: u64 = 1
+const TEX_COPY_MIP: u64 = 2
+
+// MetaType, and this for its end.
+const TEX_META_CMASK: u64 = 0
+const TEX_META_FMASK: u64 = 1
+const TEX_META_HTILE: u64 = 2
+const TEX_META_GONE: u64 = 3
+
+@target(os: "windows")
+pub shareable extern service TexOutside {
+    @indirect fn a0(fp: u64) -> u64;
+    @indirect fn a1(fp: u64, a: u64) -> u64;
+    @indirect fn a2(fp: u64, a: u64, b: u64) -> u64;
+    @indirect fn a3(fp: u64, a: u64, b: u64, c: u64) -> u64;
+    @indirect fn a4(fp: u64, a: u64, b: u64, c: u64, d: u64) -> u64;
+    @indirect fn a6(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64;
+    @indirect fn texts(fp: u64, a: u64, b: u64, @ptr s: [u8], @ptr t: [u8]) -> u64;
+}
+pub bundle TexSys = { guest.Sys, TexOutside, PagesOs }
+
+@inline pub fn tex_out0(f: u64) -> u64 needs { TexSys } { TexOutside.a0(guest.r64(f)) }
+@inline pub fn tex_out1(f: u64, a: u64) -> u64 needs { TexSys } { TexOutside.a1(guest.r64(f), a) }
+@inline pub fn tex_out2(f: u64, a: u64, b: u64) -> u64 needs { TexSys } { TexOutside.a2(guest.r64(f), a, b) }
+@inline pub fn tex_out3(f: u64, a: u64, b: u64, c: u64) -> u64 needs { TexSys } { TexOutside.a3(guest.r64(f), a, b, c) }
+@inline pub fn tex_out4(f: u64, a: u64, b: u64, c: u64, d: u64) -> u64 needs { TexSys } { TexOutside.a4(guest.r64(f), a, b, c, d) }
+@inline pub fn tex_out6(at: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 needs { TexSys } { TexOutside.a6(guest.r64(at), a, b, c, d, e, f) }
+/// Two numbers and two texts, which C++ reads as `const char *`.
+pub fn tex_out_texts(f: u64, a: u64, b: u64, s: str, t: str) -> u64 needs { TexSys } {
+    let x = std.bytes.of_str(s)
+    x.push(0)
+    let y = std.bytes.of_str(t)
+    y.push(0)
+    TexOutside.texts(guest.r64(f), a, b, x, y)
+}
+
+/// A line on C's stdout, in the order of C++'s own.
+pub fn tex_print(line: str) needs { TexSys } { let _ = tex_out_texts(TEXO_PRINT, 0, 0, line, "") }
+/// `level` is 3 for a warning and 4 for an error; line and function are the original's.
+priv fn tex_log(level: u64, line: u64, function: str, text: str) needs { TexSys } { let _ = tex_out_texts(TEXO_LOG, level, line, function, text) }
+/// The original's failed ASSERT; ends the game.
+@cold priv fn tex_assert(line: u64, function: str, why: str) needs { TexSys } { let _ = tex_out_texts(TEXO_STOP, 0, line, function, why) }
+/// The original's UNREACHABLE_MSG.
+@cold priv fn tex_unreachable(line: u64, function: str, why: str) needs { TexSys } { let _ = tex_out_texts(TEXO_STOP, 1, line, function, why) }
+
+// ---- small things ----
+
+@inline pub fn tex_image(c: u64, id: u32) -> u64 needs { std.Unsafe } { guest.r64(c + TEXTURES_SLOT_IMAGES_VALUES) + id.to_u64() * IMAGE_BYTES }
+@inline pub fn tex_lock(c: u64) needs { guest.Sys } { guest.Kernel.lock(c + TEXTURES_MUTEX) }
+@inline pub fn tex_unlock(c: u64) needs { guest.Sys } { guest.Kernel.unlock(c + TEXTURES_MUTEX) }
+@inline pub fn tex_off(bit: u64) -> bool needs { std.Unsafe } { guest.r64(guest.r64(TEXO_TOGGLES)) & bit != 0 }
+@inline priv fn tex_tick(c: u64) -> u64 needs { TexSys } { tex_out1(TEXO_TICK, guest.r64(c + TEXTURES_SCHEDULER)) }
+@inline priv fn tex_flag(at: u64, bits: u32) needs { std.Unsafe } { guest.w32(at, guest.r32(at) | bits) }
+@inline priv fn tex_unflag(at: u64, bits: u32) needs { std.Unsafe } { guest.w32(at, guest.r32(at) & (bits ^ 0xffff_ffff)) }
+@inline @overflow(wrap) pub fn tex_add(at: u64, n: u64) needs { std.Unsafe } { guest.w64(at, guest.r64(at) + n) }
+@inline @overflow(wrap) pub fn tex_sub(at: u64, n: u64) needs { std.Unsafe } { guest.w64(at, guest.r64(at) - n) }
+/// Up to a whole KiB, in 32 bits as the original.
+@inline @overflow(wrap) priv fn tex_kib(bytes: u32) -> u64 { ((bytes + 1023) & 0xffff_fc00).to_u64() }
+/// One of the bits of `props` in an ImageInfo.
+@inline priv fn tex_is(info: u64, bit: u32) -> bool needs { std.Unsafe } { (guest.r32(info + INFO_PROPS) >> bit) & 1 != 0 }
+@inline pub fn tex_format(info: u64) -> u32 needs { std.Unsafe } { guest.r32(info + INFO_PIXEL_FORMAT) }
+@inline pub fn tex_guest(info: u64) -> u64 needs { std.Unsafe } { guest.r64(info + INFO_GUEST_ADDRESS) }
+@inline pub fn tex_bytes(info: u64) -> u32 needs { std.Unsafe } { guest.r32(info + INFO_GUEST_SIZE) }
+@inline priv fn tex_same_size(a: u64, b: u64) -> bool needs { std.Unsafe } { guest.r64(a) == guest.r64(b) && guest.r32(a + 8) == guest.r32(b + 8) }
+/// Levels and layers as one number that compares as the original's pairs do.
+@inline priv fn tex_resources(info: u64) -> u64 needs { std.Unsafe } {
+    guest.r32(info + INFO_RESOURCES_LEVELS).to_u64() << 32 | guest.r32(info + INFO_RESOURCES_LAYERS).to_u64()
+}
+/// The GPU wrote it last, and nothing since.
+@inline pub fn tex_safe_to_download(image: u64) -> bool needs { std.Unsafe } { guest.r32(image + IMAGE_FLAGS) & (TEX_GPU_MODIFIED | TEX_DIRTY) == TEX_GPU_MODIFIED }
+@inline priv fn tex_is_tracked(image: u64) -> bool needs { std.Unsafe } { guest.r64(image + IMAGE_TRACK_ADDR) != 0 && guest.r64(image + IMAGE_TRACK_ADDR_END) != 0 }
+@inline @overflow(wrap) priv fn tex_overlaps(image: u64, address: u64, size: u64) -> bool needs { std.Unsafe } {
+    let begin = tex_guest(image + IMAGE_INFO)
+    begin < address + size && address < begin + tex_bytes(image + IMAGE_INFO).to_u64()
+}
+@inline priv fn tex_compatible(have: u32, want: u32) -> bool needs { TexSys } {
+    have == want || image_format_compatible(have, want)
+}
+pub fn tex_format_name(format: u32) -> str needs { TexSys } { guest.text(tex_out1(TEXO_FORMAT_NAME, format.to_u64())) }
+
+@inline priv fn tex_timer_start() -> u64 needs { TexSys } { if guest.r64(TEXO_TIMED) == 0 { 0 } else { tex_out0(TEXO_NOW) } }
+@inline @overflow(wrap) priv fn tex_timer_end(start: u64, total: u64) needs { TexSys } {
+    if guest.r64(TEXO_TIMED) != 0 { let _ = guest.add64(guest.r64(total), tex_out0(TEXO_NOW) - start) }
+}
+
+// A list of images: where it is, how many, the room.
+@inline priv fn tex_list_len(l: u64) -> u32 needs { std.Unsafe } { guest.r32(l + 8) }
+@inline priv fn tex_list_get(l: u64, i: u32) -> u32 needs { std.Unsafe } { guest.r32(guest.r64(l) + i.to_u64() * 4) }
+priv fn tex_list_push(l: u64, id: u32) needs { guest.Sys } {
+    let n = guest.r32(l + 8)
+    if n == guest.r32(l + 12) {
+        let room = std.num.max(n * 2, 64u32)
+        let new = guest.Kernel.malloc(room.to_u64() * 4)
+        if new == 0 { guest.halt("out of memory for a list of images") }
+        if n != 0 { let _ = guest.Kernel.copy(new, guest.r64(l), n.to_u64() * 4) }
+        guest.Kernel.free(guest.r64(l))
+        guest.w64(l, new)
+        guest.w32(l + 12, room)
+    }
+    guest.w32(guest.r64(l) + n.to_u64() * 4, id)
+    guest.w32(l + 8, n + 1)
+}
+priv fn tex_list_remove(l: u64, id: u32) needs { guest.Sys } {
+    let n = tex_list_len(l)
+    for i in 0..n {
+        if tex_list_get(l, i) != id { continue }
+        let at = guest.r64(l) + i.to_u64() * 4
+        let _ = guest.Kernel.copy(at, at + 4, (n - i - 1).to_u64() * 4)
+        guest.w32(l + 8, n - 1)
+        return
+    }
+}
+
+// ---- the images in a region ----
+
+/// Goes through the images that overlap a region, each once, by page and then in the order they were registered.
+/// No image may be registered or unregistered meanwhile.
+pub struct TexRegion { priv address: u64, priv size: u64, priv first: u64, priv last: u64, priv page: u64, priv ids: u64, priv i: u32, priv n: u32 }
+
+@overflow(wrap) pub fn TexRegion.new(address: u64, size: u64) -> TexRegion needs { std.Unsafe } {
+    let first = address >> TEX_PAGE_BITS
+    let last = std.num.min((address + size - 1) >> TEX_PAGE_BITS, TEX_PAGES - 1)
+    let r = TexRegion { address: address, size: size, first: first, last: last, page: first, ids: 0, i: 0, n: 0 }
+    if first <= last { r.open() }
+    r
+}
+
+@inline priv fn TexRegion.open(mut r: TexRegion) needs { std.Unsafe } {
+    let place = tex_page(TEXV_TABLE, r.page)
+    r.i = 0
+    r.n = if place == 0 { 0 } else { guest.r32(place) }
+    r.ids = if place == 0 { 0 } else { tex_page_ids(place) }
+}
+
+/// The next image's number, or TEX_NONE.
+pub fn TexRegion.next(mut r: TexRegion, c: u64) -> u32 needs { std.Unsafe } {
+    loop {
+        while r.i < r.n {
+            let id = guest.r32(r.ids + r.i.to_u64() * 4)
+            r.i += 1
+            let image = tex_image(c, id)
+            // On a later page of the region it came before, unless it begins there.
+            if r.page != r.first && tex_guest(image + IMAGE_INFO) >> TEX_PAGE_BITS != r.page { continue }
+            if tex_overlaps(image, r.address, r.size) { return id }
+        }
+        if r.page >= r.last { return TEX_NONE }
+        r.page += 1
+        r.open()
+    }
+}
+
+/// Notes them all in TEXV_FOUND.
+priv fn tex_collect_region(c: u64, address: u64, size: u64) needs { guest.Sys } {
+    guest.w32(TEXV_FOUND + 8, 0)
+    let area = TexRegion.new(address, size)
+    loop {
+        let id = area.next(c)
+        if id == TEX_NONE { break }
+        tex_list_push(TEXV_FOUND, id)
+    }
+}
+
+// ---- watching the game's memory ----
+
+/// Whether buffers wrote there. The test has a buffer cache of its own.
+@inline priv fn tex_written_by_buffers(c: u64, address: u64, size: u64) -> bool needs { TexSys } {
+    if guest.r64(TEXO_GPU_MODIFIED) == 0 { return dirty_by_gpu(address, size) }
+    tex_out3(TEXO_GPU_MODIFIED, guest.r64(c + TEXTURES_BUFFER_CACHE), address, size) != 0
+}
+
+/// The game's writes to these pages fault from now on, or no longer. The test has a watcher of its own.
+@inline priv fn tex_watch(c: u64, address: u64, size: u64, track: u64) needs { TexSys } {
+    if guest.r64(TEXO_WATCH) == 0 { return pages_watch(address, size, track != 0, false) }
+    let _ = tex_out4(TEXO_WATCH, guest.r64(c + TEXTURES_TRACKER), address, size, track)
+}
+@inline @overflow(wrap) priv fn tex_page_up(address: u64) -> u64 { (address + TEX_PAGE - 1) & (0 - TEX_PAGE) }
+@inline @overflow(wrap) priv fn tex_page_down(address: u64) -> u64 { address & (0 - TEX_PAGE) }
+
+/// Watches what is not watched yet of a registered image.
+@overflow(wrap) pub fn tex_track(c: u64, id: u32) needs { TexSys } {
+    let image = tex_image(c, id)
+    if guest.r32(image + IMAGE_FLAGS) & TEX_REGISTERED == 0 { return }
+    let begin = tex_guest(image + IMAGE_INFO)
+    let end = begin + tex_bytes(image + IMAGE_INFO).to_u64()
+    let from = guest.r64(image + IMAGE_TRACK_ADDR)
+    let to = guest.r64(image + IMAGE_TRACK_ADDR_END)
+    if begin == from && end == to { return }
+    if !tex_is_tracked(image) {
+        guest.w64(image + IMAGE_TRACK_ADDR, begin)
+        guest.w64(image + IMAGE_TRACK_ADDR_END, end)
+        tex_watch(c, begin, end - begin, 1)
+        return
+    }
+    if begin < from {
+        guest.w64(image + IMAGE_TRACK_ADDR, begin)
+        tex_watch(c, begin, from - begin, 1)
+    }
+    if to < end {
+        guest.w64(image + IMAGE_TRACK_ADDR_END, end)
+        tex_watch(c, to, end - to, 1)
+    }
+}
+
+@overflow(wrap) pub fn tex_untrack(c: u64, id: u32) needs { TexSys } {
+    let image = tex_image(c, id)
+    if !tex_is_tracked(image) { return }
+    let from = guest.r64(image + IMAGE_TRACK_ADDR)
+    let to = guest.r64(image + IMAGE_TRACK_ADDR_END)
+    guest.w64(image + IMAGE_TRACK_ADDR, 0)
+    guest.w64(image + IMAGE_TRACK_ADDR_END, 0)
+    if to != from { tex_watch(c, from, to - from, 0) }
+}
+
+/// Stops watching the page the image begins on.
+@overflow(wrap) priv fn tex_untrack_head(c: u64, id: u32) needs { TexSys } {
+    let image = tex_image(c, id)
+    let begin = tex_guest(image + IMAGE_INFO)
+    if !tex_is_tracked(image) || begin < guest.r64(image + IMAGE_TRACK_ADDR) { return }
+    let next = tex_page_up(begin + 1)
+    guest.w64(image + IMAGE_TRACK_ADDR, next)
+    // It has two pages and both were written to, but beside it: its contents are compared later.
+    if next == guest.r64(image + IMAGE_TRACK_ADDR_END) { tex_maybe_dirty(c, id) }
+    tex_watch(c, begin, next - begin, 0)
+}
+
+/// The same for the page it ends on.
+@overflow(wrap) priv fn tex_untrack_tail(c: u64, id: u32) needs { TexSys } {
+    let image = tex_image(c, id)
+    let end = tex_guest(image + IMAGE_INFO) + tex_bytes(image + IMAGE_INFO).to_u64()
+    if !tex_is_tracked(image) || guest.r64(image + IMAGE_TRACK_ADDR_END) < end { return }
+    let page = tex_page_down(end)
+    guest.w64(image + IMAGE_TRACK_ADDR_END, page)
+    if guest.r64(image + IMAGE_TRACK_ADDR) == page { tex_maybe_dirty(c, id) }
+    tex_watch(c, page, end - page, 0)
+}
+
+/// Somebody wrote to the page the whole image is on. Whether it changed is asked when it is next used, by its hash.
+priv fn tex_maybe_dirty(c: u64, id: u32) needs { TexSys } {
+    let image = tex_image(c, id)
+    if guest.r64(image + IMAGE_HASH) == 0 { guest.w64(image + IMAGE_HASH, tex_hash_image(image)) }
+    tex_flag(image + IMAGE_FLAGS, TEX_MAYBE_DIRTY)
+    tex_untrack(c, id)
+}
+priv fn tex_hash_image(image: u64) -> u64 needs { TexSys } { tex_out2(TEXO_HASH, tex_guest(image + IMAGE_INFO), tex_bytes(image + IMAGE_INFO).to_u64()) }
+
+/// The game writes to `address`: from its fault, on its thread. Most pages have no image on them, and those need no
+/// lock: the GPU's thread holds it for milliseconds at times. An image registered meanwhile is counted before it is
+/// watched, so its own protection makes the write fault again.
+@overflow(wrap) pub fn textures_invalidate(c: u64, address: u64, size: u64) needs { TexSys } {
+    let from = tex_page_down(address)
+    let to = tex_page_up(address + size)
+    if guest.r64(TEXV_SKIP_EMPTY) != 0 && !tex_pages_used(TEXV_TABLE, from, to - from) {
+        let _ = guest.add64(guest.r64(TEXO_S_SKIPPED), 1)
+        return
+    }
+    let wait = tex_timer_start()
+    tex_lock(c)
+    tex_timer_end(wait, TEXO_S_WAIT_TIME)
+    let held = tex_timer_start()
+    let area = TexRegion.new(from, to - from)
+    loop {
+        let id = area.next(c)
+        if id == TEX_NONE { break }
+        let image = tex_image(c, id)
+        let begin = tex_guest(image + IMAGE_INFO)
+        if tex_overlaps(image, address, size) {
+            tex_flag(image + IMAGE_FLAGS, TEX_CPU_DIRTY)
+            tex_untrack(c, id)
+        } else if to < begin + tex_bytes(image + IMAGE_INFO).to_u64() {
+            // Beside the image, on its first page: only that page is not watched any more. If the image is written
+            // to as well, its other pages fault.
+            tex_untrack_head(c, id)
+        } else if begin < from {
+            tex_untrack_tail(c, id)
+        } else {
+            tex_maybe_dirty(c, id)
+        }
+    }
+    tex_timer_end(held, TEXO_S_FAULT_TIME)
+    tex_unlock(c)
+}
+
+/// The GPU wrote to `address` through a buffer: images that begin there are uploaded again.
+pub fn textures_invalidate_gpu(c: u64, address: u64, size: u64) needs { guest.Sys } {
+    tex_lock(c)
+    let area = TexRegion.new(address, size)
+    loop {
+        let id = area.next(c)
+        if id == TEX_NONE { break }
+        let image = tex_image(c, id)
+        if tex_guest(image + IMAGE_INFO) == address { tex_flag(image + IMAGE_FLAGS, TEX_GPU_DIRTY) }
+    }
+    tex_unlock(c)
+}
+
+/// The game gave the memory back: its images go.
+pub fn textures_unmap(c: u64, address: u64, size: u64) needs { TexSys } {
+    tex_lock(c)
+    tex_collect_region(c, address, size)
+    for i in 0..tex_list_len(TEXV_FOUND) { tex_free(c, tex_list_get(TEXV_FOUND, i)) }
+    tex_unlock(c)
+}
+
+// ---- making images and letting them go ----
+
+/// A new image, not registered yet. When the card has no memory left for it, textures not used for a while go at
+/// once, more each round: a moment's stutter instead of the game's end.
+priv fn tex_insert(c: u64, info: u64) -> u32 needs { TexSys } {
+    let id = tex_out2(TEXO_NEW_IMAGE, c, info).to_u32()
+    if guest.r8(tex_image(c, id) + IMAGE_ALLOCATION_FAILED) != 0 { tex_make_room(c, info, id) }
+    id
+}
+
+@cold @overflow(wrap) priv fn tex_make_room(c: u64, info: u64, id: u32) needs { TexSys } {
+    let size = "${guest.r32(info + INFO_SIZE_WIDTH)}x${guest.r32(info + INFO_SIZE_HEIGHT)}"
+    let freed: u64 = 0
+    for mib in [64u64, 256, 1024] {
+        let want = std.num.max(mib << 20, tex_bytes(info).to_u64() * 2)
+        freed += textures_reclaim(c, tex_guest(info), tex_bytes(info).to_u64(), want)
+        if tex_out1(TEXO_RETRY, tex_image(c, id)) == 0 { continue }
+        let told = guest.r64(TEXV_RETRIES)
+        if told < 8 {
+            guest.w64(TEXV_RETRIES, told + 1)
+            tex_print("GPU: video memory full: ${freed >> 20} MiB of unused textures freed for a new $size image\n")
+        }
+        return
+    }
+    tex_print("GPU: video memory full: no memory for a $size image after freeing ${freed >> 20} MiB of unused textures\n")
+    tex_unreachable(1652, "InsertImage", "Failed allocating image with error ErrorOutOfDeviceMemory")
+}
+
+/// Destroys at once up to `bytes` of images unused for 2 seconds that the game's memory can fill again, none of
+/// them in `address` to `address + size`. Returns the bytes freed. Unused for so long, they are in no command
+/// buffer being recorded; `wait_submitted` sees to those the GPU still runs. What the GPU drew into stays: to read
+/// it back here would stop in the middle of a draw.
+@overflow(wrap) pub fn textures_reclaim(c: u64, address: u64, size: u64, bytes: u64) -> u64 needs { TexSys } {
+    let second = tex_out0(TEXO_NOW) / 1_000_000_000
+    let unused = std.num.min(guest.r64(c + TEXTURES_GC_TICK), guest.r64(c + TEXTURES_GC_TICK_AT_SECOND + (second - 2) % 64 * 8))
+    guest.w32(TEXV_VICTIMS + 8, 0)
+    let freed: u64 = 0
+    let item = lru_first(TEXV_IMAGE_LRU)
+    while freed < bytes && lru_old(TEXV_IMAGE_LRU, item, unused) {
+        let id = lru_object(TEXV_IMAGE_LRU, item).to_u32()
+        item = lru_next(TEXV_IMAGE_LRU, item)
+        let image = tex_image(c, id)
+        let backing = guest.r64(image + IMAGE_BACKING)
+        // Without a backing (a format that is not defined) it holds no memory.
+        if backing == 0 || guest.r64(image + IMAGE_LRU_TOUCHED_TICK) >= unused { continue }
+        if guest.r32(image + IMAGE_FLAGS) & TEX_GPU_MODIFIED != 0 || guest.r8(image + IMAGE_SCENE_PROXY) != 0 { continue }
+        if guest.r32(image + IMAGE_USAGE) & TEX_USED_SCREEN != 0 || guest.r32(image + IMAGE_BINDING) & (TEX_BOUND | TEX_TARGET) != 0 { continue }
+        if guest.r8(image + IMAGE_ALLOCATION_FAILED) != 0 || tex_overlaps(image, address, size) { continue }
+        tex_list_push(TEXV_VICTIMS, id)
+        freed += (guest.r64(backing + BACKING_IMAGE + UNIQUE_IMAGE_SIZE_BYTES) + 1023) / 1024 * 1024
+    }
+    let n = tex_list_len(TEXV_VICTIMS)
+    if n == 0 { return 0 }
+    let _ = tex_out1(TEXO_WAIT_SUBMITTED, guest.r64(c + TEXTURES_SCHEDULER))
+    for i in 0..n {
+        let id = tex_list_get(TEXV_VICTIMS, i)
+        tex_untrack(c, id)
+        tex_unregister(c, id)
+        tex_delete(c, id, true)
+        tex_add(c + TEXTURES_GC_EVICTIONS, 1)
+    }
+    freed
+}
+
+/// Puts the image on its pages, where descriptions and faults find it.
+@overflow(wrap) priv fn tex_register(c: u64, id: u32) needs { TexSys } {
+    let _ = guest.add64(guest.r64(TEXO_S_REGISTERED), 1)
+    let image = tex_image(c, id)
+    if guest.r32(image + IMAGE_FLAGS) & TEX_REGISTERED != 0 {
+        tex_assert(1099, "RegisterImage", "Trying to register an already registered image")
+    }
+    tex_flag(image + IMAGE_FLAGS, TEX_REGISTERED)
+    let _ = guest.add64(c + TEXTURES_REGISTRY_GENERATION, 1)
+    let bytes = tex_bytes(image + IMAGE_INFO)
+    tex_add(c + TEXTURES_TOTAL_USED_MEMORY, tex_kib(bytes))
+    tex_add(c + TEXTURES_IMAGE_COUNT, 1)
+    tex_add(c + TEXTURES_IMAGE_BYTES, bytes.to_u64())
+    let tick = guest.r64(c + TEXTURES_GC_TICK)
+    guest.w64(image + IMAGE_LRU_ID, lru_insert(TEXV_IMAGE_LRU, id.to_u64(), tick).to_u64())
+    guest.w64(image + IMAGE_LRU_TOUCHED_TICK, tick)
+    let begin = tex_guest(image + IMAGE_INFO)
+    let last = std.num.min((begin + bytes.to_u64() - 1) >> TEX_PAGE_BITS, TEX_PAGES - 1)
+    let page = begin >> TEX_PAGE_BITS
+    while page <= last {
+        tex_page_add(TEXV_TABLE, page, id)
+        page += 1
+    }
+}
+
+@overflow(wrap) priv fn tex_unregister(c: u64, id: u32) needs { TexSys } {
+    let image = tex_image(c, id)
+    if guest.r32(image + IMAGE_FLAGS) & TEX_REGISTERED == 0 {
+        tex_assert(1119, "UnregisterImage", "Trying to unregister an already unregistered image")
+    }
+    tex_unflag(image + IMAGE_FLAGS, TEX_REGISTERED)
+    let _ = guest.add64(c + TEXTURES_REGISTRY_GENERATION, 1)
+    lru_free(TEXV_IMAGE_LRU, guest.r64(image + IMAGE_LRU_ID).to_u32())
+    let bytes = tex_bytes(image + IMAGE_INFO)
+    tex_sub(c + TEXTURES_TOTAL_USED_MEMORY, tex_kib(bytes))
+    tex_sub(c + TEXTURES_IMAGE_COUNT, 1)
+    tex_sub(c + TEXTURES_IMAGE_BYTES, bytes.to_u64())
+    let begin = tex_guest(image + IMAGE_INFO)
+    let last = std.num.min((begin + bytes.to_u64() - 1) >> TEX_PAGE_BITS, TEX_PAGES - 1)
+    let page = begin >> TEX_PAGE_BITS
+    while page <= last {
+        let place = tex_page(TEXV_TABLE, page)
+        if place == 0 {
+            tex_unreachable(1129, "operator()", "Unregistering unregistered page=0x${std.text.fmt_hex_u64(page << 12, 1)}")
+        } else if !tex_page_remove(place, id) {
+            tex_assert(1135, "operator()", "Unregistering unregistered image in page=0x${std.text.fmt_hex_u64(page << 12, 1)}")
+        }
+        page += 1
+    }
+}
+
+/// Removes an image that is not registered, with its views and what is known of its metadata: once the GPU is done
+/// with the commands recorded so far, or `now` if it is known to be.
+priv fn tex_delete(c: u64, id: u32, now: bool) needs { TexSys } {
+    let image = tex_image(c, id)
+    if tex_is_tracked(image) { tex_assert(1699, "DeleteImage", "Image was not untracked") }
+    if guest.r32(image + IMAGE_FLAGS) & TEX_REGISTERED != 0 { tex_assert(1700, "DeleteImage", "Image was not unregistered") }
+    for field in [INFO_META_INFO_CMASK_ADDR, INFO_META_INFO_FMASK_ADDR, INFO_META_INFO_HTILE_ADDR] {
+        let meta = guest.r64(image + IMAGE_INFO + field)
+        if meta != 0 { let _ = tex_out4(TEXO_META, c, meta, TEX_META_GONE, 0) }
+    }
+    guest.Kernel.lock(c + TEXTURES_DOWNLOAD_IMAGES_MUTEX)
+    tex_list_remove(TEXV_DOWNLOADS, id)
+    guest.Kernel.unlock(c + TEXTURES_DOWNLOAD_IMAGES_MUTEX)
+    let _ = tex_out3(TEXO_ERASE, c, id.to_u64(), if now { 1 } else { 0 })
+}
+
+pub fn tex_free(c: u64, id: u32) needs { TexSys } {
+    tex_untrack(c, id)
+    tex_unregister(c, id)
+    tex_delete(c, id, false)
+}
+
+/// The image was used in this round of the collector.
+@inline pub fn tex_touch(c: u64, image: u64) needs { std.Unsafe } {
+    let tick = guest.r64(c + TEXTURES_GC_TICK)
+    if guest.r64(image + IMAGE_LRU_TOUCHED_TICK) == tick { return }
+    guest.w64(image + IMAGE_LRU_TOUCHED_TICK, tick)
+    lru_touch(TEXV_IMAGE_LRU, guest.r64(image + IMAGE_LRU_ID).to_u32(), tick)
+}
+
+// ---- the image of a description ----
+
+/// An image, and the level and layer of it that was asked for (-1: the image itself).
+@derive(Copy) struct TexPart { id: u32, mip: i32, slice: i32 }
+@inline priv fn tex_whole(id: u32) -> TexPart { TexPart { id: id, mip: -1, slice: -1 } }
+
+/// The image for `desc` (an ImageDesc), made if there is none. With `exact`, only in the very format. The view
+/// asked for in `desc` is moved to the level and layer where the image has it.
+@overflow(wrap) pub fn textures_find(c: u64, desc: u64, exact: bool) -> u32 needs { TexSys } {
+    let info = desc + DESC_INFO
+    let address = tex_guest(info)
+    if address == 0 { tex_assert(658, "FindImage", "") }
+    let bytes = tex_bytes(info)
+    let format = tex_format(info)
+    let binding = guest.r32(desc + DESC_TYPE)
+    tex_lock(c)
+    let key = address ^ (bytes << 17).to_u64() ^ format.to_u64() << 40 ^ guest.r32(info + INFO_SIZE_WIDTH).to_u64() << 24
+    key ^= guest.r32(info + INFO_SIZE_HEIGHT).to_u64() ^ binding.to_u64() << 58 ^ (if exact { 1u64 << 63 } else { 0 })
+    key = (key ^ key >> 33) * 0xff51_afd7_ed55_8ccd
+    key = (key ^ key >> 33) * 0xc4ce_b9fe_1a85_ec53
+    key ^= key >> 33
+    let found = c + TEXTURES_FIND_IMAGE_CACHE + key % 1024 * FOUND_BYTES
+    if tex_found_same(found, desc, exact) && tex_found_valid(c, found, info) && !tex_off(TEX_OFF_FIND_CACHE) {
+        let id = guest.r32(found + FOUND_IMAGE_ID)
+        tex_found_use(c, desc, TexPart { id: id, mip: guest.ri32(found + FOUND_VIEW_MIP), slice: guest.ri32(found + FOUND_VIEW_SLICE) })
+        tex_unlock(c)
+        return id
+    }
+    let id = tex_find_anew(c, desc, exact, found)
+    tex_unlock(c)
+    id
+}
+
+/// As `textures_find`, when nothing is remembered. A function of its own, not to weigh on the other way: in a large
+/// one the compiler calls the check behind every `guest.r64`.
+@cold priv fn tex_find_anew(c: u64, desc: u64, exact: bool, found: u64) -> u32 needs { TexSys } {
+    let info = desc + DESC_INFO
+    let part = tex_resolve(c, desc, exact)
+    tex_found_use(c, desc, part)
+    guest.w64(found + FOUND_ADDRESS, tex_guest(info))
+    guest.w64(found + FOUND_SIZE, tex_bytes(info).to_u64())
+    guest.w64(found + FOUND_EXTENT, guest.r64(info + INFO_SIZE))
+    guest.w32(found + FOUND_EXTENT_DEPTH, guest.r32(info + INFO_SIZE_DEPTH))
+    guest.w32(found + FOUND_FORMAT, tex_format(info))
+    guest.w64(found + FOUND_TYPE, guest.r64(info + INFO_TYPE))
+    guest.w8(found + FOUND_EXACT_FMT, if exact { 1 } else { 0 })
+    guest.w32(found + FOUND_BINDING, guest.r32(desc + DESC_TYPE))
+    guest.w64(found + FOUND_LEVELS, guest.r64(info + INFO_RESOURCES))
+    guest.w64(found + FOUND_GENERATION, guest.r64(c + TEXTURES_REGISTRY_GENERATION))
+    guest.w32(found + FOUND_IMAGE_ID, part.id)
+    guest.wi32(found + FOUND_VIEW_MIP, part.mip)
+    guest.wi32(found + FOUND_VIEW_SLICE, part.slice)
+    part.id
+}
+
+/// Whether the remembered search was for this description.
+@inline priv fn tex_found_same(found: u64, desc: u64, exact: bool) -> bool needs { std.Unsafe } {
+    let info = desc + DESC_INFO
+    guest.r64(found + FOUND_ADDRESS) == tex_guest(info) && guest.r64(found + FOUND_SIZE) == tex_bytes(info).to_u64() &&
+        tex_same_size(found + FOUND_EXTENT, info + INFO_SIZE) && guest.r32(found + FOUND_FORMAT) == tex_format(info) &&
+        guest.r64(found + FOUND_TYPE) == guest.r64(info + INFO_TYPE) && (guest.r8(found + FOUND_EXACT_FMT) != 0) == exact &&
+        guest.r32(found + FOUND_BINDING) == guest.r32(desc + DESC_TYPE) && guest.r64(found + FOUND_LEVELS) == guest.r64(info + INFO_RESOURCES)
+}
+
+/// Whether its result still holds. An image just like the description is right as long as it is registered; a part
+/// of another image, only until any image comes or goes.
+@inline priv fn tex_found_valid(c: u64, found: u64, info: u64) -> bool needs { std.Unsafe } {
+    if guest.r64(found + FOUND_GENERATION) == guest.r64(c + TEXTURES_REGISTRY_GENERATION) { return true }
+    let id = guest.r32(found + FOUND_IMAGE_ID)
+    if guest.ri32(found + FOUND_VIEW_MIP) >= 0 || guest.ri32(found + FOUND_VIEW_SLICE) >= 0 || id == TEX_NONE { return false }
+    let have = tex_image(c, id) + IMAGE_INFO
+    guest.r32(tex_image(c, id) + IMAGE_FLAGS) & TEX_REGISTERED != 0 && tex_guest(have) == tex_guest(info) &&
+        tex_bytes(have) == tex_bytes(info) && tex_same_size(have + INFO_SIZE, info + INFO_SIZE) && tex_format(have) == tex_format(info)
+}
+
+@inline priv fn tex_found_use(c: u64, desc: u64, part: TexPart) needs { TexSys } {
+    let image = tex_image(c, part.id)
+    guest.w64(image + IMAGE_TICK_ACCESSED_LAST, tex_tick(c))
+    tex_touch(c, image)
+    if part.mip > 0 { guest.wi32(desc + DESC_VIEW_INFO_RANGE_BASE_LEVEL, part.mip) }
+    if part.slice > 0 { guest.wi32(desc + DESC_VIEW_INFO_RANGE_BASE_LAYER, part.slice) }
+    // A view never reaches past the image it resolved to: that has fewer levels or layers than asked for when the
+    // same address holds another format or a smaller size.
+    let range = desc + DESC_VIEW_INFO_RANGE
+    let levels = std.num.max(guest.r32(image + IMAGE_INFO + INFO_RESOURCES_LEVELS), 1u32)
+    let layers = std.num.max(guest.r32(image + IMAGE_INFO + INFO_RESOURCES_LAYERS), 1u32)
+    if !tex_fits(guest.r32(range), guest.r32(range + 8), levels) || !tex_fits(guest.r32(range + 4), guest.r32(range + 12), layers) {
+        tex_clamp_view(desc, image, levels, layers)
+    }
+}
+@inline @overflow(wrap) priv fn tex_fits(base: u32, n: u32, all: u32) -> bool { base + n <= all }
+
+@cold priv fn tex_clamp_view(desc: u64, image: u64, levels: u32, layers: u32) needs { TexSys } {
+    let range = desc + DESC_VIEW_INFO_RANGE
+    let info = image + IMAGE_INFO
+    if guest.add64(TEXV_CLAMPS, 1) < 8 {
+        let asked = "view mips ${guest.r32(range)}+${guest.r32(range + 8)} layers ${guest.r32(range + 4)}+${guest.r32(range + 12)}"
+        let names = "${tex_format_name(tex_format(info))}; requested ${tex_format_name(tex_format(desc + DESC_INFO))}"
+        tex_print("Texture cache: $asked clamped to image 0x${std.text.fmt_hex_u64(tex_guest(info), 1)} ($levels mips, $layers layers, $names)\n")
+    }
+    let level = std.num.min(guest.r32(range), levels - 1)
+    let layer = std.num.min(guest.r32(range + 4), layers - 1)
+    guest.w32(range, level)
+    guest.w32(range + 4, layer)
+    guest.w32(range + 8, std.num.clamp(guest.r32(range + 8), 1u32, levels - level))
+    guest.w32(range + 12, std.num.clamp(guest.r32(range + 12), 1u32, layers - layer))
+}
+
+/// Looks through the images where the description lies: one just like it, else one it is a part of or that can
+/// become it, else a new one.
+priv fn tex_resolve(c: u64, desc: u64, exact: bool) -> TexPart needs { TexSys } {
+    let info = desc + DESC_INFO
+    let format = tex_format(info)
+    tex_collect_region(c, tex_guest(info), tex_bytes(info).to_u64())
+    let n = tex_list_len(TEXV_FOUND)
+    let one_texel = guest.r64(info + INFO_SIZE) == TEX_ONE_ONE && guest.r32(info + INFO_SIZE_DEPTH) == 1
+    let part = tex_whole(TEX_NONE)
+    for i in 0..n {
+        let id = tex_list_get(TEXV_FOUND, i)
+        let have = tex_image(c, id) + IMAGE_INFO
+        if tex_guest(have) != tex_guest(info) || tex_bytes(have) != tex_bytes(info) || !tex_same_size(have + INFO_SIZE, info + INFO_SIZE) { continue }
+        if !tex_compatible(tex_format(have), format) { continue }
+        if guest.r64(have + INFO_TYPE) != guest.r64(info + INFO_TYPE) && !one_texel { continue }
+        if exact && format != tex_format(have) { continue }
+        part.id = id
+    }
+    if part.id == TEX_NONE {
+        for i in 0..n {
+            let merged = if part.id == TEX_NONE { info } else { tex_image(c, part.id) + IMAGE_INFO }
+            let p = tex_resolve_overlap(c, merged, guest.r32(desc + DESC_TYPE), tex_list_get(TEXV_FOUND, i), part.id)
+            part = if p.id != TEX_NONE { p } else { tex_whole(part.id) }
+        }
+    }
+    if part.id != TEX_NONE {
+        let have = tex_image(c, part.id) + IMAGE_INFO
+        if exact && format != tex_format(have) {
+            part.id = TEX_NONE
+        } else if tex_resources(have) < tex_resources(info) {
+            part = tex_replace_smaller(c, info, part)
+        }
+    }
+    if part.id == TEX_NONE {
+        part.id = tex_insert(c, info)
+        tex_register(c, part.id)
+    }
+    part
+}
+
+/// The image found has fewer levels or layers than `info`. What the GPU drew into it is copied to a new image if
+/// it is the current contents, of the same size, type and samples and in a format that allows it. Otherwise the
+/// new image takes what is in the game's memory.
+priv fn tex_replace_smaller(c: u64, info: u64, part: TexPart) -> TexPart needs { TexSys } {
+    let image = tex_image(c, part.id)
+    let old = image + IMAGE_INFO
+    let keep = tex_safe_to_download(image) && tex_same_size(old + INFO_SIZE, info + INFO_SIZE) &&
+        guest.r64(old + INFO_TYPE) == guest.r64(info + INFO_TYPE) && guest.r32(old + INFO_NUM_SAMPLES) == guest.r32(info + INFO_NUM_SAMPLES) &&
+        tex_compatible(tex_format(old), tex_format(info)) && part.mip <= 0 && part.slice <= 0
+    let how = if keep { "copied into the new image" } else { "new image made empty" }
+    tex_log(3, 775, "FindImage", "Image overlap resolve failed: ${tex_shape(old)} (view at level ${part.mip}, layer ${part.slice}) -> ${tex_shape(info)}: $how")
+    if keep { return tex_whole(tex_expand(c, info, part.id)) }
+    tex_free(c, part.id)
+    tex_whole(TEX_NONE)
+}
+
+priv fn tex_shape(info: u64) -> str needs { TexSys } {
+    let size = "${guest.r32(info + INFO_SIZE_WIDTH)}x${guest.r32(info + INFO_SIZE_HEIGHT)}x${guest.r32(info + INFO_SIZE_DEPTH)}"
+    "${tex_format_name(tex_format(info))} $size, ${guest.r32(info + INFO_RESOURCES_LEVELS)} levels, ${guest.r32(info + INFO_RESOURCES_LAYERS)} layers"
+}
+
+/// Width and height in blocks as one number.
+@inline priv fn tex_block_dim(info: u64) -> u64 needs { std.Unsafe } {
+    let by: u32 = if tex_is(info, INFO_PROPS_IS_BLOCK_BIT) { 2 } else { 0 }
+    (guest.r32(info + INFO_PITCH) >> by).to_u64() << 32 | (guest.r32(info + INFO_SIZE_HEIGHT) >> by).to_u64()
+}
+@inline @overflow(wrap) priv fn tex_sample_bits(info: u64) -> u32 needs { std.Unsafe } { guest.r32(info + INFO_NUM_BITS) * guest.r32(info + INFO_NUM_SAMPLES) }
+
+/// What image `id` of the cache means for the description `info` that it overlaps; `merged` is the best image so
+/// far. May free images and make new ones.
+@overflow(wrap) priv fn tex_resolve_overlap(c: u64, info: u64, binding: u32, id: u32, merged: u32) -> TexPart needs { TexSys } {
+    let image = tex_image(c, id)
+    let have = image + IMAGE_INFO
+    let unused = tex_tick(c) - guest.r64(image + IMAGE_TICK_ACCESSED_LAST) > TEX_KEEP_TICKS
+    if tex_guest(info) == tex_guest(have) { return tex_resolve_equal(c, info, binding, id, merged, unused) }
+
+    if tex_guest(info) > tex_guest(have) {
+        // Perhaps a part of this image.
+        let mip = std.u32.cast_signed(image_mip_of(info, have))
+        if mip >= 0 {
+            let slice = std.u32.cast_signed(image_slice_of(info, have, mip.to_u32()))
+            if slice >= 0 { return TexPart { id: id, mip: mip, slice: slice } }
+        }
+        if unused { tex_free(c, id) }
+        return tex_whole(TEX_NONE)
+    }
+    // This image may be a part of the one asked for.
+    let mip = std.u32.cast_signed(image_mip_of(have, info))
+    if mip < 0 { return tex_whole(merged) }
+    let slice = std.u32.cast_signed(image_slice_of(have, info, mip.to_u32()))
+    if slice < 0 { return tex_whole(merged) }
+    if guest.r32(image + IMAGE_BINDING) & TEX_TARGET != 0 {
+        // It is a render target right now: the larger image takes its place.
+        tex_flag(image + IMAGE_BINDING, TEX_NEEDS_REBIND)
+        if merged != TEX_NONE {
+            tex_touch(c, tex_image(c, merged))
+            tex_flag(tex_image(c, merged) + IMAGE_BINDING, TEX_TARGET)
+        }
+        tex_free(c, id)
+    } else if merged != TEX_NONE {
+        let _ = tex_out6(TEXO_COPY, c, TEX_COPY_MIP, image, tex_image(c, merged), mip.to_u64(), slice.to_u64())
+        tex_free(c, id)
+    }
+    tex_whole(merged)
+}
+
+/// The same for an image at the very address.
+priv fn tex_resolve_equal(c: u64, info: u64, binding: u32, id: u32, merged: u32, unused: bool) -> TexPart needs { TexSys } {
+    let have = tex_image(c, id) + IMAGE_INFO
+    if tex_block_dim(info) != tex_block_dim(have) || tex_sample_bits(info) != tex_sample_bits(have) {
+        // Most likely the game's memory pool gave the place to something else.
+        if unused { tex_free(c, id) }
+        return tex_whole(merged)
+    }
+    let depth = tex_resolve_depth(c, info, binding, id)
+    if depth != TEX_NONE { return tex_whole(depth) }
+
+    // A compressed view of an image that is not, with blocks of the same size.
+    if tex_is(info, INFO_PROPS_IS_BLOCK_BIT) && !tex_is(have, INFO_PROPS_IS_BLOCK_BIT) { return tex_whole(tex_expand(c, info, id)) }
+    if tex_bytes(info) == tex_bytes(have) && (guest.r64(info + INFO_TYPE) == TEX_3D || guest.r64(have + INFO_TYPE) == TEX_3D) {
+        return tex_whole(tex_expand(c, info, id))
+    }
+    let same_tiles = guest.r32(info + INFO_TILE_MODE) == guest.r32(have + INFO_TILE_MODE)
+    let only_padding = tex_is(info, INFO_PROPS_IS_POW2_BIT) != tex_is(have, INFO_PROPS_IS_POW2_BIT) && same_tiles &&
+        tex_same_size(info + INFO_SIZE, have + INFO_SIZE) && guest.r32(info + INFO_PITCH) == guest.r32(have + INFO_PITCH) &&
+        tex_resources(info) == TEX_ONE_ONE && tex_resources(have) == TEX_ONE_ONE
+    // Not larger: a view of it does.
+    if tex_format(info) != tex_format(have) || tex_bytes(info) <= tex_bytes(have) || only_padding {
+        let result = if merged != TEX_NONE { merged } else { id }
+        return tex_whole(if tex_compatible(tex_format(tex_image(c, result) + IMAGE_INFO), tex_format(info)) { result } else { TEX_NONE })
+    }
+    if guest.r64(info + INFO_TYPE) == guest.r64(have + INFO_TYPE) && tex_resources(info) > tex_resources(have) {
+        return tex_whole(tex_expand(c, info, id))
+    }
+    // Larger only because it lies otherwise in memory: the address has a new use.
+    if !same_tiles {
+        if unused { tex_free(c, id) }
+        return tex_whole(merged)
+    }
+    tex_unresolvable(c, info, binding, id, merged, unused)
+    tex_whole(TEX_NONE)
+}
+
+/// Where either is a depth image: the image to use, made anew if this one cannot be bound as asked. TEX_NONE where
+/// neither is.
+priv fn tex_resolve_depth(c: u64, info: u64, binding: u32, id: u32) -> u32 needs { TexSys } {
+    let have = tex_image(c, id) + IMAGE_INFO
+    let has_depth = tex_is(have, INFO_PROPS_IS_DEPTH_BIT)
+    let wants_depth = tex_is(info, INFO_PROPS_IS_DEPTH_BIT)
+    if !has_depth && !wants_depth { return TEX_NONE }
+    let same_parts = tex_is(info, INFO_PROPS_HAS_STENCIL_BIT) == tex_is(have, INFO_PROPS_HAS_STENCIL_BIT) && guest.r32(info + INFO_NUM_BITS) == guest.r32(have + INFO_NUM_BITS)
+    // Only a depth format can be a depth target, and none can be drawn into or written to otherwise.
+    if binding == TEX_BIND_COLOR && wants_depth { tex_assert(330, "ResolveDepthOverlap", "") }
+    let unfit = if binding == TEX_BIND_TEXTURE { wants_depth && !has_depth }
+        else if binding == TEX_BIND_STORAGE || binding == TEX_BIND_COLOR { has_depth }
+        else if binding == TEX_BIND_DEPTH { !has_depth || !same_parts }
+        else { false }
+    if !unfit && tex_resources(have) >= tex_resources(info) { return id }
+
+    let _ = guest.Kernel.copy(TEXV_INFO, info, INFO_BYTES)
+    if tex_resources(info) < tex_resources(have) { guest.w64(TEXV_INFO + INFO_RESOURCES, guest.r64(have + INFO_RESOURCES)) }
+    image_update_size(TEXV_INFO)
+    let new = tex_insert(c, TEXV_INFO)
+    tex_register(c, new)
+    let old_image = tex_image(c, id)
+    let new_image = tex_image(c, new)
+    guest.w32(new_image + IMAGE_USAGE, guest.r32(old_image + IMAGE_USAGE))
+    tex_unflag(new_image + IMAGE_FLAGS, TEX_DIRTY)
+    // Its first use does not clear it.
+    guest.w32(new_image + IMAGE_INFO + INFO_META_INFO_HTILE_CLEAR_MASK, 0)
+    let _ = tex_out6(TEXO_COPY, c, TEX_COPY_COLOR_DEPTH, old_image, new_image, 0, 0)
+    tex_free(c, id)
+    new
+}
+
+/// A new image for `info` with the contents of image `id`, which goes.
+priv fn tex_expand(c: u64, info: u64, id: u32) -> u32 needs { TexSys } {
+    let new = tex_insert(c, info)
+    tex_register(c, new)
+    let from = tex_image(c, id)
+    textures_refresh(c, tex_image(c, new))
+    let _ = tex_out6(TEXO_COPY, c, TEX_COPY_IMAGE, from, tex_image(c, new), 0, 0)
+    if guest.r32(from + IMAGE_BINDING) & (TEX_BOUND | TEX_TARGET) != 0 { tex_flag(from + IMAGE_BINDING, TEX_NEEDS_REBIND) }
+    tex_free(c, id)
+    tex_track(c, new)
+    new
+}
+
+/// Nothing above says what to do: the game ends, with everything that is known of the two images.
+@cold @overflow(wrap) priv fn tex_unresolvable(c: u64, info: u64, binding: u32, id: u32, merged: u32, unused: bool) needs { TexSys } {
+    let image = tex_image(c, id)
+    let have = image + IMAGE_INFO
+    let expected = guest.r32(info + INFO_SIZE_WIDTH).to_u64() * guest.r32(info + INFO_SIZE_HEIGHT).to_u64() * guest.r32(info + INFO_SIZE_DEPTH).to_u64() * guest.r32(info + INFO_NUM_BITS).to_u64() / 8
+    let new = tex_bytes(info).to_u64()
+    let old = tex_bytes(have).to_u64()
+    let used = guest.r64(image + IMAGE_TICK_ACCESSED_LAST)
+    let text = "Unresolvable image overlap with equal memory address:\n=== OLD IMAGE (cached) ===\n${tex_details(have)}"
+    text.push("  Last accessed:  tick $used\n  Safe to delete: $unused\n${tex_details_end(have)}\n")
+    text.push("=== NEW IMAGE (requested) ===\n${tex_details(info)}${tex_details_end(info)}\n=== COMPARISON ===\n")
+    text.push("  Same format:           ${tex_format(info) == tex_format(have)}\n")
+    text.push("  Same type:             ${guest.r64(info + INFO_TYPE) == guest.r64(have + INFO_TYPE)}\n")
+    text.push("  Same tile mode:        ${guest.r32(info + INFO_TILE_MODE) == guest.r32(have + INFO_TILE_MODE)}\n")
+    text.push("  Same block size:       ${guest.r32(info + INFO_NUM_BITS) == guest.r32(have + INFO_NUM_BITS)}\n")
+    text.push("  Same BlockDim:         ${tex_block_dim(info) == tex_block_dim(have)}\n")
+    text.push("  Same pitch:            ${guest.r32(info + INFO_PITCH) == guest.r32(have + INFO_PITCH)}\n")
+    text.push("  Same pow2:             ${tex_is(info, INFO_PROPS_IS_POW2_BIT) == tex_is(have, INFO_PROPS_IS_POW2_BIT)}\n")
+    text.push("  Same alt tile:         ${guest.r8(info + INFO_ALT_TILE) == guest.r8(have + INFO_ALT_TILE)}\n")
+    text.push("  Old resources <= new:  ${tex_resources(have) <= tex_resources(info)} (old: ${guest.r32(have + INFO_RESOURCES_LEVELS)}, new: ${guest.r32(info + INFO_RESOURCES_LEVELS)})\n")
+    text.push("  Old size <= new size:  ${old <= new}\n  Expected size (calc):  $expected bytes\n")
+    text.push("  Size ratio (new/expected): ${tex_ratio(new, expected)}x\n  Size ratio (new/old):  ${tex_ratio(new, old)}x\n")
+    text.push("  Old vs expected diff:  ${tex_beyond(old, expected)}\n  New vs expected diff:  ${tex_beyond(new, expected)}\n")
+    let now = tex_tick(c)
+    text.push("  Merged image ID:       $merged\n  Binding type:          $binding\n  Current tick:          $now\n  Age (ticks since last access): ${now - used}")
+    tex_log(4, 556, "ResolveOverlap", text)
+    tex_unreachable(558, "ResolveOverlap", "Encountered unresolvable image overlap with equal memory address.")
+}
+
+priv fn tex_details(info: u64) -> str needs { TexSys } {
+    let hex_address = std.text.fmt_hex_u64(tex_guest(info), 1)
+    let hex_bytes = std.text.fmt_hex_u64(tex_bytes(info).to_u64(), 1)
+    let text = "  Address:        0x$hex_address\n  Size:           0x$hex_bytes bytes\n  Format:         ${tex_format_name(tex_format(info))}\n"
+    text.push("  Type:           ${guest.r64(info + INFO_TYPE)}\n  Width:          ${guest.r32(info + INFO_SIZE_WIDTH)}\n")
+    text.push("  Height:         ${guest.r32(info + INFO_SIZE_HEIGHT)}\n  Depth:          ${guest.r32(info + INFO_SIZE_DEPTH)}\n")
+    text.push("  Pitch:          ${guest.r32(info + INFO_PITCH)}\n  Mip levels:     ${guest.r32(info + INFO_RESOURCES_LEVELS)}\n")
+    text.push("  Array layers:   ${guest.r32(info + INFO_RESOURCES_LAYERS)}\n  Samples:        ${guest.r32(info + INFO_NUM_SAMPLES)}\n")
+    text.push("  Tile mode:      0x${std.text.fmt_hex_u64(guest.r32(info + INFO_TILE_MODE).to_u64(), 1)}\n  Block size:     ${guest.r32(info + INFO_NUM_BITS)} bits\n")
+    text.push("  Is block-comp:  ${if tex_is(info, INFO_PROPS_IS_BLOCK_BIT) { "1" } else { "0" }}\n  Guest size:     0x$hex_bytes\n")
+    text
+}
+priv fn tex_details_end(info: u64) -> str needs { std.Unsafe } {
+    "  isPow2:         ${tex_is(info, INFO_PROPS_IS_POW2_BIT)}\n  Alt tile:       ${guest.r8(info + INFO_ALT_TILE) != 0}\n"
+}
+priv fn tex_ratio(a: u64, b: u64) -> str { tex_fixed(a.to_f64() / b.to_f64()) }
+/// How much more `a` is than `b`, in bytes and percent.
+@overflow(wrap) priv fn tex_beyond(a: u64, b: u64) -> str {
+    let percent = (a.to_f64() / b.to_f64() - 1.0) * 100.0
+    "${std.u64.cast_signed(a - b)} bytes (${if percent >= 0.0 { "+" } else { "" }}${tex_fixed(percent)}%)"
+}
+/// Two decimals, and C++'s names for what is no number.
+priv fn tex_fixed(x: f64) -> str {
+    if x != x { return "nan" }
+    if x > 1.0e300 { return "inf" }
+    std.text.fmt_f64_fixed_ties_even(x, 2)
+}
+
+/// An image that begins at `address`, for a copy between buffers: the only one, else the one of exactly this size.
+/// With `valid`, only images whose contents the GPU wrote last. On the GPU's thread, without the lock.
+pub fn textures_find_range(c: u64, address: u64, size: u64, valid: bool) -> u32 needs { TexSys } {
+    let n: u32 = 0
+    let last = TEX_NONE
+    let same = TEX_NONE
+    let area = TexRegion.new(address, size)
+    loop {
+        let id = area.next(c)
+        if id == TEX_NONE { break }
+        let image = tex_image(c, id)
+        if tex_guest(image + IMAGE_INFO) != address || (valid && !tex_safe_to_download(image)) { continue }
+        n += 1
+        last = id
+        if same == TEX_NONE && tex_bytes(image + IMAGE_INFO).to_u64() == size { same = id }
+    }
+    if n <= 1 { return last }
+    if same != TEX_NONE { return same }
+    // The first ones and then every 1024th: some places of the game bring a hundred a second.
+    let told = guest.add64(TEXV_NO_MATCH, 1)
+    if told < 32 || told % 1024 == 0 {
+        let what = "addr=0x${std.text.fmt_hex_u64(address, 1)}, size=0x${std.text.fmt_hex_u64(size, 1)}"
+        tex_log(3, 853, "FindImageFromRange", "Failed to find exact image match for copy $what (${told + 1} so far)")
+    }
+    TEX_NONE
+}
+
+// ---- views ----
+
+/// The view `want` (an ImageViewInfo) of an image. With `samples`, the image is first brought to the number of
+/// samples the game gave it.
+@inline priv fn tex_find_view(c: u64, image: u64, want: u64, samples: bool) -> u64 needs { TexSys } {
+    let backing = guest.r64(image + IMAGE_BACKING)
+    // Mostly the one used last.
+    if !samples || (guest.r32(backing + BACKING_NUM_SAMPLES) > 1) == (guest.r32(image + IMAGE_INFO + INFO_NUM_SAMPLES) > 1) {
+        let last = guest.r32(backing + BACKING_LAST_VIEW).to_u64()
+        if last < guest.r64(backing + BACKING_IMAGE_VIEW_INFOS + 8) && tex_same_view(guest.r64(backing + BACKING_IMAGE_VIEW_INFOS) + last * VIEW_BYTES, want) {
+            return tex_view_at(c, backing, last)
+        }
+        return tex_other_view(c, image, want, samples)
+    }
+    tex_out3(TEXO_FIND_VIEW, image, want, 1)
+}
+priv fn tex_other_view(c: u64, image: u64, want: u64, samples: bool) -> u64 needs { TexSys } {
+    let backing = guest.r64(image + IMAGE_BACKING)
+    let views = guest.r64(backing + BACKING_IMAGE_VIEW_INFOS)
+    for i in 0..guest.r64(backing + BACKING_IMAGE_VIEW_INFOS + 8) {
+        if tex_same_view(views + i * VIEW_BYTES, want) {
+            guest.w32(backing + BACKING_LAST_VIEW, i.to_u32())
+            return tex_view_at(c, backing, i)
+        }
+    }
+    tex_out3(TEXO_FIND_VIEW, image, want, if samples { 1 } else { 0 })
+}
+@inline priv fn tex_view_at(c: u64, backing: u64, i: u64) -> u64 needs { std.Unsafe } {
+    tex_view(c, guest.r32(guest.r64(backing + BACKING_IMAGE_VIEW_IDS) + i * 4))
+}
+@inline priv fn tex_view(c: u64, id: u32) -> u64 needs { std.Unsafe } { guest.r64(c + TEXTURES_SLOT_IMAGE_VIEWS_VALUES) + id.to_u64() * IMAGE_VIEW_BYTES }
+/// Its fields fill 49 bytes without a gap.
+@inline priv fn tex_same_view(a: u64, b: u64) -> bool needs { std.Unsafe } {
+    guest.r64(a + 8) == guest.r64(b + 8) && guest.r64(a) == guest.r64(b) && guest.r64(a + 16) == guest.r64(b + 16) &&
+        guest.r64(a + 24) == guest.r64(b + 24) && guest.r64(a + 32) == guest.r64(b + 32) && guest.r64(a + 40) == guest.r64(b + 40) &&
+        guest.r8(a + VIEW_IS_STORAGE) == guest.r8(b + VIEW_IS_STORAGE)
+}
+
+/// The view of image `id` that `desc` asks for, to be read or written by a shader. `memo` (a ViewMemo, or 0) keeps
+/// it for the next call with the same image and description. Without `refresh`, the image is used as it is: who
+/// binds textures has looked before.
+pub fn textures_view(c: u64, id: u32, desc: u64, memo: u64, refresh: bool) -> u64 needs { TexSys } {
+    let image = tex_image(c, id)
+    if guest.r32(desc + DESC_TYPE) == TEX_BIND_STORAGE { tex_written(c, id, image) }
+    if refresh { tex_update(c, id) }
+    if memo == 0 || tex_off(TEX_OFF_VIEW_MEMO) { return tex_find_view(c, image, desc + DESC_VIEW_INFO, true) }
+    let kept = guest.r32(memo + VIEW_MEMO_VIEW_ID)
+    if guest.r32(memo + VIEW_MEMO_IMAGE_ID) == id && guest.r64(memo + VIEW_MEMO_BACKING) == guest.r64(image + IMAGE_BACKING) && kept != TEX_NONE {
+        return tex_view(c, kept)
+    }
+    let view = tex_find_view(c, image, desc + DESC_VIEW_INFO, true)
+    guest.w32(memo + VIEW_MEMO_IMAGE_ID, id)
+    guest.w64(memo + VIEW_MEMO_BACKING, guest.r64(image + IMAGE_BACKING))
+    // Views lie in one table: the place gives the number.
+    guest.w32(memo + VIEW_MEMO_VIEW_ID, ((view - guest.r64(c + TEXTURES_SLOT_IMAGE_VIEWS_VALUES)) / IMAGE_VIEW_BYTES).to_u32())
+    view
+}
+
+/// The GPU will write into the image. Linear and very small ones the game may read: if that is on, they are read
+/// back.
+@inline priv fn tex_written(c: u64, id: u32, image: u64) needs { guest.Sys } {
+    let flags = guest.r32(image + IMAGE_FLAGS)
+    if flags & TEX_GPU_MODIFIED == 0 { guest.w32(image + IMAGE_FLAGS, flags | TEX_GPU_MODIFIED) }
+    if guest.r8(c + TEXTURES_READBACK_LINEAR_IMAGES) != 0 { tex_read_back(c, id, image + IMAGE_INFO) }
+}
+@cold priv fn tex_read_back(c: u64, id: u32, info: u64) needs { guest.Sys } {
+    if (tex_is(info, INFO_PROPS_IS_TILED_BIT) && guest.r32(info + INFO_SIZE_WIDTH) > 8) || tex_guest(info) == 0 { return }
+    guest.Kernel.lock(c + TEXTURES_DOWNLOAD_IMAGES_MUTEX)
+    let known = false
+    for i in 0..tex_list_len(TEXV_DOWNLOADS) { if tex_list_get(TEXV_DOWNLOADS, i) == id { known = true } }
+    if !known { tex_list_push(TEXV_DOWNLOADS, id) }
+    guest.Kernel.unlock(c + TEXTURES_DOWNLOAD_IMAGES_MUTEX)
+}
+
+/// Sees that image `id` is watched, noted as used and not dirty. Nearly always it is, and that is seen without the
+/// lock; a write meanwhile races with this check as it does with the lock.
+pub fn tex_update(c: u64, id: u32) needs { TexSys } {
+    let image = tex_image(c, id)
+    if !tex_off(TEX_OFF_UPDATE_CHECK) && guest.r32(image + IMAGE_FLAGS) & (TEX_DIRTY | TEX_REGISTERED) == TEX_REGISTERED &&
+        guest.r64(image + IMAGE_TRACK_ADDR) == guest.r64(image + IMAGE_GUEST_BEGIN) &&
+        guest.r64(image + IMAGE_TRACK_ADDR_END) == guest.r64(image + IMAGE_GUEST_END) &&
+        guest.r64(image + IMAGE_LRU_TOUCHED_TICK) == guest.r64(c + TEXTURES_GC_TICK) { return }
+    tex_update_now(c, id, image)
+}
+@cold priv fn tex_update_now(c: u64, id: u32, image: u64) needs { TexSys } {
+    tex_lock(c)
+    tex_track(c, id)
+    tex_touch(c, image)
+    textures_refresh(c, image)
+    tex_unlock(c)
+}
+
+/// The view of image `id` to draw colours into.
+pub fn textures_color_target(c: u64, id: u32, desc: u64) -> u64 needs { TexSys } {
+    let image = tex_image(c, id)
+    tex_written(c, id, image)
+    tex_flag(image + IMAGE_USAGE, TEX_USED_COLOR)
+    tex_update(c, id)
+    let cmask = guest.r64(desc + DESC_INFO_META_INFO_CMASK_ADDR)
+    if cmask != 0 {
+        let _ = tex_out4(TEXO_META, c, cmask, TEX_META_CMASK, 0xffff_ffff)
+        guest.w64(image + IMAGE_INFO + INFO_META_INFO_CMASK_ADDR, cmask)
+    }
+    let fmask = guest.r64(desc + DESC_INFO_META_INFO_FMASK_ADDR)
+    if fmask != 0 {
+        let _ = tex_out4(TEXO_META, c, fmask, TEX_META_FMASK, 0xffff_ffff)
+        guest.w64(image + IMAGE_INFO + INFO_META_INFO_FMASK_ADDR, fmask)
+    }
+    tex_find_view(c, image, desc + DESC_VIEW_INFO, false)
+}
+
+/// The view of image `id` to test and write depth with. A stencil part at an address of its own gets an image
+/// that only says where its depth is.
+pub fn textures_depth_target(c: u64, id: u32, desc: u64) -> u64 needs { TexSys } {
+    let image = tex_image(c, id)
+    tex_flag(image + IMAGE_FLAGS, TEX_GPU_MODIFIED)
+    tex_flag(image + IMAGE_USAGE, TEX_USED_DEPTH)
+    tex_update(c, id)
+    let htile = guest.r64(desc + DESC_INFO_META_INFO_HTILE_ADDR)
+    if htile != 0 {
+        let _ = tex_out4(TEXO_META, c, htile, TEX_META_HTILE, guest.r32(image + IMAGE_INFO + INFO_META_INFO_HTILE_CLEAR_MASK).to_u64())
+        guest.w64(image + IMAGE_INFO + INFO_META_INFO_HTILE_ADDR, htile)
+    }
+    let address = guest.r64(desc + DESC_INFO_STENCIL_ADDR)
+    if address != 0 {
+        let stencil = tex_stencil(c, desc + DESC_INFO, address)
+        tex_touch(c, stencil)
+        guest.w32(stencil + IMAGE_DEPTH_ID, id)
+        guest.w64(stencil + IMAGE_DEPTH_UID, guest.r64(image + IMAGE_IMAGE_UID))
+    }
+    tex_find_view(c, image, desc + DESC_VIEW_INFO, false)
+}
+
+priv fn tex_stencil(c: u64, info: u64, address: u64) -> u64 needs { TexSys } {
+    let size = guest.r32(info + INFO_STENCIL_SIZE)
+    let found: u64 = 0
+    let area = TexRegion.new(address, size.to_u64())
+    loop {
+        let id = area.next(c)
+        if id == TEX_NONE { break }
+        if tex_guest(tex_image(c, id) + IMAGE_INFO) == address { found = tex_image(c, id) }
+    }
+    if found != 0 { return found }
+    // `ImageInfo{}` with its place and size.
+    let new = TEXV_STENCIL_INFO
+    let _ = guest.Kernel.fill(new, 0, INFO_BYTES)
+    guest.w32(new + INFO_META_INFO_HTILE_CLEAR_MASK, 0xffff_ffff)
+    guest.w64(new + INFO_RESOURCES, TEX_ONE_ONE)
+    guest.w32(new + INFO_NUM_SAMPLES, 1)
+    guest.w32(new + INFO_TILE_MODE, TEX_LINEAR)
+    guest.w32(new + INFO_ARRAY_MODE, TEX_ARRAY_LINEAR)
+    guest.w64(new + INFO_GUEST_ADDRESS, address)
+    guest.w32(new + INFO_GUEST_SIZE, size)
+    guest.w64(new + INFO_SIZE, guest.r64(info + INFO_SIZE))
+    guest.w32(new + INFO_SIZE_DEPTH, guest.r32(info + INFO_SIZE_DEPTH))
+    let id = tex_insert(c, new)
+    tex_register(c, id)
+    tex_image(c, id)
+}
+
+// ---- contents ----
+
+/// Uploads a dirty image again from the game's memory. With the lock held.
+pub fn textures_refresh(c: u64, image: u64) needs { TexSys } {
+    if guest.r32(image + IMAGE_FLAGS) & TEX_DIRTY == 0 || guest.r32(image + IMAGE_INFO + INFO_NUM_SAMPLES) > 1 { return }
+    let start = tex_timer_start()
+    tex_upload(c, image)
+    tex_timer_end(start, TEXO_S_REFRESH_TIME)
+}
+
+@overflow(wrap) priv fn tex_upload(c: u64, image: u64) needs { TexSys } {
+    let info = image + IMAGE_INFO
+    let address = tex_guest(info)
+    let bytes = tex_bytes(info)
+    let width = guest.r32(info + INFO_SIZE_WIDTH)
+    let height = guest.r32(info + INFO_SIZE_HEIGHT)
+    let levels = guest.r32(info + INFO_RESOURCES_LEVELS)
+    // The game's pictures of buttons are found among the uploads.
+    let _ = tex_out6(TEXO_PROMPT, address, guest.r32(info + INFO_MIPS_LAYOUT).to_u64(), width.to_u64(), height.to_u64(), levels.to_u64(), guest.r32(info + INFO_NUM_BITS).to_u64())
+    let flags = guest.r32(image + IMAGE_FLAGS)
+    if flags & (TEX_MAYBE_DIRTY | TEX_CPU_DIRTY) == TEX_MAYBE_DIRTY {
+        let hash = tex_hash_image(image)
+        if guest.r64(image + IMAGE_HASH) == hash { tex_unflag(image + IMAGE_FLAGS, TEX_MAYBE_DIRTY); return }
+        guest.w64(image + IMAGE_HASH, hash)
+    }
+    let gpu_owns = flags & (TEX_GPU_MODIFIED | TEX_GPU_DIRTY) == TEX_GPU_MODIFIED
+    let written = guest.r32(image + IMAGE_USAGE) & (TEX_USED_STORAGE | TEX_USED_COLOR | TEX_USED_DEPTH) != 0
+    let _ = guest.add64(guest.r64(TEXO_S_UPLOADED), bytes.to_u64())
+
+    let n: u64 = 0
+    for m in 0..std.num.min(levels, 16u32) {
+        let mip = info + INFO_MIPS_LAYOUT + m.to_u64() * 16
+        let size = guest.r32(mip).to_u64()
+        let pitch = guest.r32(mip + 4)
+        let rows = guest.r32(mip + 8)
+        let offset = guest.r32(mip + 12).to_u64()
+        // An image the GPU has written to must not be filled again because the game wrote somewhere near it, so an
+        // upload notes the memory it saw. Only for images the GPU writes to or that are small: to hash the large
+        // ones costs as much as the upload. Memory that is not mapped cannot be read here (the upload takes zeros).
+        if (gpu_owns || size <= 0x1_0000 || written) && tex_out2(TEXO_MAPPED, address + offset, size) == size {
+            let hash = tex_out2(TEXO_HASH, address + offset, size)
+            let seen = image + IMAGE_MIP_HASHES + m.to_u64() * 8
+            if gpu_owns && guest.r64(seen) == hash { continue }
+            guest.w64(seen, hash)
+        }
+        let copy = TEXV_COPIES + n * TEX_COPY_BYTES
+        // All of its aspects but stencil.
+        tex_copy(copy, offset, pitch, rows, guest.r32(image + IMAGE_ASPECT_MASK) & 0xffff_fffb, m, guest.r32(info + INFO_RESOURCES_LAYERS))
+        let w = std.num.max(width >> m, 1u32)
+        let h = std.num.max(height >> m, 1u32)
+        guest.w32(copy + 44, if pitch != 0 { std.num.min(pitch, w) } else { w })
+        guest.w32(copy + 48, if rows != 0 { std.num.min(rows, h) } else { h })
+        guest.w32(copy + 52, if tex_is(info, INFO_PROPS_IS_VOLUME_BIT) { std.num.max(guest.r32(info + INFO_SIZE_DEPTH) >> m, 1u32) } else { 1 })
+        n += 1
+    }
+    if n == 0 { tex_unflag(image + IMAGE_FLAGS, TEX_DIRTY); return }
+    if tex_refresh_logged() { tex_note_refresh(image, flags & TEX_DIRTY) }
+
+    // A new plain texture goes ahead of the commands recorded so far: none of them can use it.
+    let scheduler = guest.r64(c + TEXTURES_SCHEDULER)
+    let front = tex_out1(TEXO_FRONT_UPLOADS, scheduler) != 0 && tex_is_new(image) &&
+        !tex_written_by_buffers(c, address, bytes.to_u64())
+    if !front { let _ = tex_out1(TEXO_END_RENDERING, scheduler) }
+    let ahead: u64 = if front { 1 } else { 0 }
+    let buffer = tex_out4(TEXO_SOURCE, c, info, ahead, TEXV_SOURCE_AT)
+    for i in 0..n { tex_add(TEXV_COPIES + i * TEX_COPY_BYTES, guest.r64(TEXV_SOURCE_AT)) }
+    let _ = tex_out6(TEXO_UPLOAD, guest.r64(c + TEXTURES_RUNTIME), image, buffer, TEXV_COPIES, n, ahead)
+}
+
+/// Whether no command can have used it, nor will the GPU write to it.
+priv fn tex_is_new(image: u64) -> bool needs { std.Unsafe } {
+    let backing = guest.r64(image + IMAGE_BACKING)
+    backing != 0 && guest.r32(backing + BACKING_NUM_SAMPLES) == guest.r32(image + IMAGE_INFO + INFO_NUM_SAMPLES) &&
+        guest.r32(backing + BACKING_STATE + IMAGE_STATE_LAYOUT) == 0 &&
+        guest.r64(backing + BACKING_SUBRESOURCE_STATES) == guest.r64(backing + BACKING_SUBRESOURCE_STATES + 8) &&
+        guest.r32(image + IMAGE_FLAGS) & TEX_GPU_MODIFIED == 0 &&
+        guest.r32(image + IMAGE_USAGE) & (TEX_USED_STORAGE | TEX_USED_COLOR | TEX_USED_DEPTH | TEX_USED_SCREEN) == 0 &&
+        guest.r8(image + IMAGE_SCENE_PROXY) == 0
+}
+
+/// A VkBufferImageCopy but for its extent.
+priv fn tex_copy(copy: u64, offset: u64, pitch: u32, rows: u32, aspects: u32, level: u32, layers: u32) needs { std.Unsafe } {
+    guest.w64(copy, offset)
+    guest.w32(copy + 8, pitch)
+    guest.w32(copy + 12, rows)
+    guest.w32(copy + 16, aspects)
+    guest.w32(copy + 20, level)
+    guest.w32(copy + 24, 0)
+    guest.w32(copy + 28, layers)
+    guest.w64(copy + 32, 0)
+    guest.w32(copy + 40, 0)
+}
+
+/// Writes the images to be read back into the game's memory.
+pub fn textures_downloads(c: u64) needs { TexSys } {
+    guest.Kernel.lock(c + TEXTURES_DOWNLOAD_IMAGES_MUTEX)
+    for i in 0..tex_list_len(TEXV_DOWNLOADS) { tex_download(c, tex_list_get(TEXV_DOWNLOADS, i)) }
+    guest.w32(TEXV_DOWNLOADS + 8, 0)
+    guest.Kernel.unlock(c + TEXTURES_DOWNLOAD_IMAGES_MUTEX)
+}
+
+/// The first level of image `id` goes to the game's memory, if the GPU has written to it. Waits for the GPU.
+@overflow(wrap) pub fn tex_download(c: u64, id: u32) needs { TexSys } {
+    let image = tex_image(c, id)
+    if guest.r32(image + IMAGE_FLAGS) & TEX_GPU_MODIFIED == 0 { return }
+    let info = image + IMAGE_INFO
+    let pitch = guest.r32(info + INFO_PITCH)
+    let height = guest.r32(info + INFO_SIZE_HEIGHT)
+    let depth = guest.r32(info + INFO_SIZE_DEPTH)
+    let layers = guest.r32(info + INFO_RESOURCES_LAYERS)
+    let size = pitch * height * depth * layers * (guest.r32(info + INFO_NUM_BITS) / 8)
+    if size > tex_bytes(info) { tex_assert(175, "DownloadImageMemory", "") }
+    tex_copy(TEXV_DOWNLOAD, 0, pitch, height, if tex_is(info, INFO_PROPS_IS_DEPTH_BIT) { 2 } else { 1 }, 0, layers)
+    guest.w64(TEXV_DOWNLOAD + 44, guest.r64(info + INFO_SIZE))
+    guest.w32(TEXV_DOWNLOAD + 52, depth)
+    let _ = tex_out4(TEXO_DOWNLOAD, c, image, TEXV_DOWNLOAD, size.to_u64())
+}
