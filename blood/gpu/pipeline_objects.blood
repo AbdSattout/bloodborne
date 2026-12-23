@@ -1,0 +1,249 @@
+/// The pipelines as objects: `GraphicsPipeline` and `ComputePipeline` of the original, in memory of their size (GRAPHICS_…,
+/// COMPUTE_…), made for a key and its shaders and freed. pipelines.blood makes the Vulkan side of them; the pipeline cache
+/// owns them.
+namespace gpu
+
+/// `Shader::MotionVectors` of the original, what the vertex shaders with motion vectors read: 1 when it comes in storage
+/// buffers, and the addresses of the parameters and of the positions. Object motion sets it.
+const MOTION_SHARED: u64 = V_PIPELINES + 0x100
+const MOTION_SHARED_STORAGE: u64 = MOTION_SHARED + 0
+const MOTION_SHARED_PARAMS: u64 = MOTION_SHARED + 8
+const MOTION_SHARED_POSITIONS: u64 = MOTION_SHARED + 16
+pub fn motion_shared(storage: bool, params: u64, positions: u64) needs { std.Unsafe } {
+    guest.w64(MOTION_SHARED_STORAGE, if storage { 1 } else { 0 })
+    guest.w64(MOTION_SHARED_PARAMS, params)
+    guest.w64(MOTION_SHARED_POSITIONS, positions)
+}
+/// `shading_rate`'s answer, once it is known.
+const PIPE_RATE: u64 = V_PIPELINES + 0x118
+
+// What a pipeline that is built later keeps: the driver's cache, whether it needs the shader that discards by clip
+// distances, and a copy of the `SerializationSupport`.
+const LATER_CACHE: u64 = 0
+const LATER_CLIP_DISCARD: u64 = 8
+const LATER_SDATA: u64 = 16
+
+
+/// An empty job for this card.
+priv fn pipeline_job(instance: u64) -> u64 needs { PipelineSys } {
+    let job = plc_calloc(PIPE_JOB_BYTES)
+    let card = vk.get<vk.PhysicalDeviceProperties>(instance + INST_PROPERTIES).limits
+    let can = vk.get<vk.PhysicalDeviceFeatures>(instance + INST_FEATURES)
+    let dynamic3 = guest.r8(instance + INST_DYNAMIC_STATE_3) != 0
+    guest.w64(job + PIPE_JOB_DEVICE, device())
+    guest.w64(job + PIPE_JOB_INSTANCE, instance)
+    let caps: u32 = 0
+    if guest.r8(instance + INST_DEPTH_CLIP_ENABLE) != 0 { caps |= PIPE_CAP_DEPTH_CLIP_ENABLE }
+    if guest.r8(instance + INST_PROVOKING_VERTEX) != 0 { caps |= PIPE_CAP_PROVOKING_VERTEX }
+    if guest.r8(instance + INST_DEPTH_CLIP_CONTROL) != 0 { caps |= PIPE_CAP_DEPTH_CLIP_CONTROL }
+    if can.depth_bounds != 0 { caps |= PIPE_CAP_DEPTH_BOUNDS }
+    if dynamic3 && vk.get<vk.PhysicalDeviceExtendedDynamicState3FeaturesEXT>(instance + INST_DYNAMIC_STATE_3_FEATURES).extended_dynamic_state3_color_write_mask != 0 { caps |= PIPE_CAP_DYNAMIC_WRITE_MASK }
+    if guest.r8(instance + INST_VERTEX_INPUT_DYNAMIC_STATE) != 0 { caps |= PIPE_CAP_DYNAMIC_VERTEX_INPUT }
+    if vk.get<vk.PhysicalDeviceVulkan13Features>(instance + INST_VK13_FEATURES).subgroup_size_control != 0
+        && vk.get<vk.PhysicalDeviceVulkan13Properties>(instance + INST_VK13_PROPS).max_subgroup_size >= 64 { caps |= PIPE_CAP_SUBGROUP_64 }
+    if guest.r8(instance + INST_NV_FRAMEBUFFER_MIXED_SAMPLES) != 0 || guest.r8(instance + INST_AMD_MIXED_ATTACHMENT_SAMPLES) != 0 { caps |= PIPE_CAP_MIXED_SAMPLES }
+    if can.logic_op != 0 { caps |= PIPE_CAP_LOGIC_OP }
+    if dynamic3 { caps |= PIPE_CAP_DYNAMIC_STATE_3 }
+    if guest.r8(instance + INST_PIPELINE_SHADING_RATE) != 0 { caps |= PIPE_CAP_SHADING_RATE }
+    guest.w32(job + PIPE_JOB_CAPS, caps)
+    guest.w32(job + PIPE_JOB_COLOR_COUNTS, card.framebuffer_color_sample_counts)
+    guest.w32(job + PIPE_JOB_DEPTH_COUNTS, card.framebuffer_depth_sample_counts & card.framebuffer_stencil_sample_counts)
+    guest.w32(job + PIPE_JOB_MAX_PUSH, vk.get<vk.PhysicalDevicePushDescriptorProperties>(instance + INST_PUSH_DESCRIPTOR_PROPS).max_push_descriptors)
+    job
+}
+@inline priv fn pipeline_job_stage(job: u64, i: u64, info: u64) needs { std.Unsafe } {
+    guest.w64(job + PIPE_JOB_STAGES + i * 8, info)
+    guest.w64(job + PIPE_JOB_FLAT + i * 8, if info == 0 { 0 } else { guest.r64(info + SHADER_FLATTENED_UD_BUF) })
+}
+
+/// `make`: PLM_…. The pipeline, whose handle is 0 when the driver could not make it.
+pub fn graphics_new(c: u64, make: u64) -> u64 needs { PipelineSys } {
+    let instance = guest.r64(c + PIPELINE_CACHE_INSTANCE)
+    let p = plc_calloc(GRAPHICS_BYTES)
+    pipeline_members(p, c)
+    let _ = guest.Kernel.copy(p + GRAPHICS_KEY, guest.r64(make + PLM_KEY), KEY_BYTES)
+    pipeline_fetch(p + GRAPHICS_FETCH_SHADER, guest.r64(make + PLM_FETCH))
+    let flags = guest.r64(make + PLM_FLAGS)
+    let preloading = flags & 0xffff_ffff != 0
+    let sdata = guest.r64(make + PLM_SDATA)
+    let runtimes = guest.r64(make + PLM_RUNTIMES)
+
+    let job = pipeline_job(instance)
+    guest.w64(job + PIPE_JOB_KEY, p + GRAPHICS_KEY)
+    guest.w64(job + PIPE_JOB_SDATA, sdata)
+    guest.w64(job + PIPE_JOB_RUNTIMES, runtimes)
+    guest.w32(job + PIPE_JOB_FLAGS, (if preloading { PIPE_FLAG_PRELOADING } else { 0 }) | (if guest.r8(c + PIPELINE_CACHE_PROFILE + PROFILE_NEEDS_CLIP_DISTANCE_EMULATION) != 0 { PIPE_FLAG_CLIP_EMULATION } else { 0 }) | pipeline_motion_flag())
+    for i in 0u64..6 {
+        let info = guest.r64(guest.r64(make + PLM_INFOS) + i * 8)
+        guest.w64(p + GRAPHICS_STAGES + i * 8, info)
+        pipeline_job_stage(job, i, info)
+        guest.w64(p + GRAPHICS_STAGE_MODULES + i * 8, guest.r64(guest.r64(make + PLM_MODULES) + i * 8))
+    }
+    pipeline_open(job)
+    guest.w8(p + GRAPHICS_USES_PUSH_DESCRIPTORS, guest.r8(job + PIPE_JOB_USES_PUSH))
+    guest.w64(p + GRAPHICS_DESC_LAYOUT + GROUND_UNIQUE_HANDLE, guest.r64(job + PIPE_JOB_DESC_LAYOUT))
+    guest.w64(p + GRAPHICS_MOTION_PARAM_LAYOUT + GROUND_UNIQUE_HANDLE, guest.r64(job + PIPE_JOB_MOTION_LAYOUT))
+    guest.w64(p + GRAPHICS_PIPELINE_LAYOUT + GROUND_UNIQUE_HANDLE, guest.r64(job + PIPE_JOB_LAYOUT))
+
+    if !preloading && guest.r8(instance + INST_VERTEX_INPUT_DYNAMIC_STATE) == 0 { pipeline_inputs(p, runtimes, sdata) }
+
+    let want = pipeline_prepare(job)
+    guest.Kernel.free(job)
+    if want & (PIPE_WANT_RECT_TCS | PIPE_WANT_QUAD_TCS) != 0 { pipeline_auxiliary(if want & PIPE_WANT_QUAD_TCS != 0 { 1 } else { 0 }, runtimes, sdata + SDATA_TCS) }
+    if want & PIPE_WANT_TES != 0 { pipeline_auxiliary(2, runtimes, sdata + SDATA_TES) }
+    if want & PIPE_WANT_DISCARD != 0 { pipeline_auxiliary(3, runtimes, sdata + SDATA_FRAGMENT) }
+
+    let discard = want & PIPE_WANT_DISCARD != 0
+    if flags >> 32 == 0 {
+        graphics_build(p, guest.r64(make + PLM_CACHE), sdata, discard)
+        guest.store32(p + GRAPHICS_BUILT, 1)
+        return p
+    }
+    let later = plc_calloc(LATER_SDATA + SDATA_BYTES)
+    guest.w64(later + LATER_CACHE, guest.r64(make + PLM_CACHE))
+    guest.w64(later + LATER_CLIP_DISCARD, if discard { 1 } else { 0 })
+    let _ = guest.Kernel.copy(later + LATER_SDATA, sdata, SDATA_BYTES)
+    for v in [SDATA_TCS, SDATA_TES, SDATA_FRAGMENT] {
+        let bytes = vector_bytes(sdata + v)
+        let _ = guest.Kernel.fill(later + LATER_SDATA + v, 0, VECTOR_BYTES)
+        if bytes != 0 { let _ = guest.Kernel.copy(vector_push(later + LATER_SDATA + v, bytes), vector_begin(sdata + v), bytes) }
+    }
+    guest.w64(p + GRAPHICS_DEFERRED_BUILD, later)
+    p
+}
+/// What both kinds have of the cache's.
+priv fn pipeline_members(p: u64, c: u64) needs { std.Unsafe } {
+    guest.w64(p + GRAPHICS_INSTANCE, guest.r64(c + PIPELINE_CACHE_INSTANCE))
+    guest.w64(p + GRAPHICS_SCHEDULER, guest.r64(c + PIPELINE_CACHE_SCHEDULER))
+    guest.w64(p + GRAPHICS_DESC_HEAP, c + PIPELINE_CACHE_DESC_HEAP)
+    guest.w64(p + GRAPHICS_PROFILE, c + PIPELINE_CACHE_PROFILE)
+}
+@inline priv fn pipeline_motion_flag() -> u32 needs { std.Unsafe } { if guest.r64(MOTION_SHARED_STORAGE) != 0 { PIPE_FLAG_MOTION_STORAGE } else { 0 } }
+/// A `std::optional<FetchShaderData>` of what is in one piece at `from` (FETB_…), or empty.
+priv fn pipeline_fetch(to: u64, from: u64) needs { guest.Sys } {
+    if from == 0 { return }
+    guest.w32(to + FETCH_SHADER_SIZE, guest.r32(from))
+    guest.w8(to + FETCH_SHADER_VERTEX_OFFSET_SGPR, guest.r8(from + 4))
+    guest.w8(to + FETCH_SHADER_INSTANCE_OFFSET_SGPR, guest.r8(from + 5))
+    let bytes = guest.r64(from + FETB_COUNT) * FETCH_BYTES
+    if bytes != 0 { let _ = guest.Kernel.copy(vector_push(to + FETCH_SHADER_ATTRIBUTES, bytes), from + FETB_ATTRIBUTES, bytes) }
+    guest.w8(to + FETCH_SHADER_BYTES, 1) // it is there
+}
+/// The vertex inputs of a driver that has them in the pipeline.
+priv fn pipeline_inputs(p: u64, runtimes: u64, sdata: u64) needs { PipelineSys } {
+    let from = p + GRAPHICS_FETCH_SHADER + FETCH_SHADER_ATTRIBUTES
+    let n = vector_bytes(from) / FETCH_BYTES
+    if n == 0 { return }
+    if n > 32 { guest.halt("a vertex shader with $n attributes") }
+    // The job, then the buffers, which nobody needs.
+    let job = plc_calloc(PIPE_INPUTS_BYTES + 32 * 16)
+    let vertex = runtimes + PIPE_STAGE_VERTEX * RUNTIME_INFO_BYTES
+    guest.w64(job + PIPE_INPUTS_ATTRIBUTES, vector_begin(from))
+    guest.w64(job + PIPE_INPUTS_USER_DATA, guest.r64(guest.r64(p + GRAPHICS_STAGES + PIPE_STAGE_VERTEX * 8) + SHADER_USER_DATA))
+    guest.w64(job + PIPE_INPUTS_OUT_ATTRIBUTES, sdata + SDATA_VERTEX_ATTRIBUTES)
+    guest.w64(job + PIPE_INPUTS_OUT_BINDINGS, sdata + SDATA_VERTEX_BINDINGS)
+    guest.w64(job + PIPE_INPUTS_OUT_DIVISORS, sdata + SDATA_DIVISORS)
+    guest.w64(job + PIPE_INPUTS_OUT_BUFFERS, job + PIPE_INPUTS_BYTES)
+    guest.w32(job + PIPE_INPUTS_COUNT, n.to_u32())
+    guest.w32(job + PIPE_INPUTS_RATE_0, guest.r32(vertex + RUNTIME_INFO_SW_VS_STEP_RATE_0))
+    guest.w32(job + PIPE_INPUTS_RATE_1, guest.r32(vertex + RUNTIME_INFO_SW_VS_STEP_RATE_1))
+    guest.w64(sdata + PIPE_COUNT_ATTRIBUTES, n)
+    guest.w64(sdata + PIPE_COUNT_BINDINGS, n)
+    guest.w64(sdata + PIPE_COUNT_DIVISORS, vertex_inputs(job).to_u64())
+    guest.Kernel.free(job)
+}
+/// An auxiliary shader (`pcache_auxiliary` has the kinds) into the empty vector at `out`: 3 is made from the vertex
+/// shader's outputs, the others from the pixel shader's inputs.
+priv fn pipeline_auxiliary(kind: u32, runtimes: u64, out: u64) needs { PipelineSys } {
+    let info = plc_calloc(RUNTIME_INFO_BYTES)
+    if kind == 3 {
+        guest.w32(info + RUNTIME_INFO_SW_STAGE, PIPE_STAGE_VERTEX.to_u32())
+        guest.w32(info + RUNTIME_INFO_HW_STAGE, PIPE_HW_VERTEX)
+        let _ = guest.Kernel.copy(info + RUNTIME_INFO_HW_VS_OUTPUTS, runtimes + PIPE_STAGE_VERTEX * RUNTIME_INFO_BYTES + RUNTIME_INFO_HW_VS_OUTPUTS, 12)
+    } else {
+        // Both stages are number 0.
+        let _ = guest.Kernel.copy(info + RUNTIME_INFO_HW_FS, runtimes + PIPE_STAGE_FRAGMENT * RUNTIME_INFO_BYTES + RUNTIME_INFO_HW_FS, RUNTIME_INFO_BYTES - RUNTIME_INFO_HW_FS)
+    }
+    pcache_auxiliary(kind, info, out)
+    guest.Kernel.free(info)
+}
+
+/// Frees the shaders in one.
+priv fn sdata_empty(sdata: u64) needs { guest.Sys } { for v in [SDATA_TCS, SDATA_TES, SDATA_FRAGMENT] { guest.Kernel.free(guest.r64(sdata + v)) } }
+
+priv fn graphics_build(p: u64, cache: u64, sdata: u64, discard: bool) needs { PipelineSys } {
+    let job = pipeline_job(guest.r64(p + GRAPHICS_INSTANCE))
+    guest.w64(job + PIPE_JOB_CACHE, cache)
+    guest.w64(job + PIPE_JOB_KEY, p + GRAPHICS_KEY)
+    guest.w64(job + PIPE_JOB_SDATA, sdata)
+    guest.w64(job + PIPE_JOB_MOTION_ADDRESSES, guest.r64(MOTION_SHARED_PARAMS))
+    guest.w64(job + PIPE_JOB_MOTION_ADDRESSES + 8, guest.r64(MOTION_SHARED_POSITIONS))
+    guest.w32(job + PIPE_JOB_FLAGS, (if discard { PIPE_FLAG_CLIP_DISCARD } else { 0 }) | pipeline_motion_flag())
+    for i in 0u64..6 {
+        guest.w64(job + PIPE_JOB_STAGES + i * 8, guest.r64(p + GRAPHICS_STAGES + i * 8))
+        guest.w64(job + PIPE_JOB_MODULES + i * 8, guest.r64(p + GRAPHICS_STAGE_MODULES + i * 8))
+    }
+    guest.w64(job + PIPE_JOB_RATE, pipeline_rate())
+    guest.w64(job + PIPE_JOB_LAYOUT, guest.r64(p + GRAPHICS_PIPELINE_LAYOUT + GROUND_UNIQUE_HANDLE))
+    pipeline_build(job)
+    // Without one the driver could not make it: its draws are skipped.
+    guest.w64(p + GRAPHICS_PIPELINE + GROUND_UNIQUE_HANDLE, guest.r64(job + PIPE_JOB_PIPELINE))
+    guest.Kernel.free(job)
+}
+/// `ReflectionShadingRate`. Pipelines are built on several threads; the first one asks.
+priv fn pipeline_rate() -> u64 needs { PipelineSys } {
+    guest.Kernel.lock(PIPE_RATE + 8)
+    let rate = guest.r64(PIPE_RATE)
+    if rate == 0 {
+        rate = shading_rate()
+        guest.w64(PIPE_RATE, rate)
+    }
+    guest.Kernel.unlock(PIPE_RATE + 8)
+    rate
+}
+/// Builds one that was made to be built later, on another thread.
+pub fn graphics_build_later(p: u64) needs { PipelineSys } {
+    let later = guest.r64(p + GRAPHICS_DEFERRED_BUILD)
+    if later != 0 {
+        graphics_build(p, guest.r64(later + LATER_CACHE), later + LATER_SDATA, guest.r64(later + LATER_CLIP_DISCARD) != 0)
+        guest.w64(p + GRAPHICS_DEFERRED_BUILD, 0)
+        sdata_empty(later + LATER_SDATA)
+        guest.Kernel.free(later)
+    }
+    guest.store32(p + GRAPHICS_BUILT, 1)
+}
+
+pub fn compute_new(c: u64, make: u64) -> u64 needs { PipelineSys } {
+    let p = plc_calloc(COMPUTE_BYTES)
+    pipeline_members(p, c)
+    guest.w8(p + COMPUTE_IS_COMPUTE, 1)
+    guest.w64(p + COMPUTE_COMPUTE_KEY, guest.r64(guest.r64(make + PLM_KEY)))
+    let info = guest.r64(guest.r64(make + PLM_INFOS))
+    guest.w64(p + COMPUTE_STAGES + PIPE_STAGE_COMPUTE * 8, info)
+    let job = pipeline_job(guest.r64(c + PIPELINE_CACHE_INSTANCE))
+    pipeline_job_stage(job, PIPE_STAGE_COMPUTE, info)
+    guest.w64(job + PIPE_JOB_MODULES + PIPE_STAGE_COMPUTE * 8, guest.r64(guest.r64(make + PLM_MODULES)))
+    guest.w64(job + PIPE_JOB_CACHE, guest.r64(make + PLM_CACHE))
+    if guest.r64(make + PLM_FLAGS) & 0xffff_ffff != 0 { guest.w32(job + PIPE_JOB_FLAGS, PIPE_FLAG_PRELOADING) }
+    pipeline_compute(job)
+    guest.w8(p + COMPUTE_USES_PUSH_DESCRIPTORS, guest.r8(job + PIPE_JOB_USES_PUSH))
+    guest.w64(p + COMPUTE_DESC_LAYOUT + GROUND_UNIQUE_HANDLE, guest.r64(job + PIPE_JOB_DESC_LAYOUT))
+    guest.w64(p + COMPUTE_PIPELINE_LAYOUT + GROUND_UNIQUE_HANDLE, guest.r64(job + PIPE_JOB_LAYOUT))
+    guest.w64(p + COMPUTE_PIPELINE + GROUND_UNIQUE_HANDLE, guest.r64(job + PIPE_JOB_PIPELINE))
+    guest.Kernel.free(job)
+    p
+}
+
+pub fn pipeline_free(p: u64, compute: bool) needs { PipelineSys } {
+    // Both kinds have these at the same places.
+    vk.destroy_pipeline(device(), guest.r64(p + GRAPHICS_PIPELINE + GROUND_UNIQUE_HANDLE), 0)
+    vk.destroy_pipeline_layout(device(), guest.r64(p + GRAPHICS_PIPELINE_LAYOUT + GROUND_UNIQUE_HANDLE), 0)
+    vk.destroy_descriptor_set_layout(device(), guest.r64(p + GRAPHICS_DESC_LAYOUT + GROUND_UNIQUE_HANDLE), 0)
+    if !compute {
+        vk.destroy_descriptor_set_layout(device(), guest.r64(p + GRAPHICS_MOTION_PARAM_LAYOUT + GROUND_UNIQUE_HANDLE), 0)
+        guest.Kernel.free(guest.r64(p + GRAPHICS_FETCH_SHADER + FETCH_SHADER_ATTRIBUTES))
+        let later = guest.r64(p + GRAPHICS_DEFERRED_BUILD)
+        if later != 0 { sdata_empty(later + LATER_SDATA); guest.Kernel.free(later) }
+    }
+    guest.Kernel.free(p)
+}

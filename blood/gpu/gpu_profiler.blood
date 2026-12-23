@@ -1,10 +1,10 @@
 /// BB_GPU_PROFILE=1: GPU time by render pass, dispatch and upscaler run (the C++ original: vk_gpu_profiler.cpp).
 /// A timestamp stands where each starts; the time to the next one goes to its label. Read four frames later, printed
-/// every 5 s. The labels' names stay with C++, whose callers make them.
+/// every 5 s.
 namespace gpu
 
 const PROF_OBJECT: u64 = V_SCHEDULER + 0x300
-const PROF_OWN: u64 = V_SCHEDULER + 0x308 // the labels of each timestamp, then the totals
+pub const PROF_OWN: u64 = V_SCHEDULER + 0x308 // the labels of each timestamp, then the totals
 const PROF_LABELS: u64 = V_SCHEDULER + 0x310 // how many totals there are
 
 const PROF_SLICES: u64 = 4
@@ -13,26 +13,25 @@ const PROF_QUERIES: u64 = 4096
 const PROF_TOTAL_BYTES: u64 = 24
 const PROF_TOTALS_AT: u64 = PROF_SLICES * PROF_QUERIES * 8
 const PROF_STAMPS_AT: u64 = PROF_TOTALS_AT + PROF_QUERIES * PROF_SLICES * PROF_TOTAL_BYTES
+/// The labels' names: a table of (label, C string), looked for from the label's place on.
+pub const PROF_NAMES_AT: u64 = PROF_STAMPS_AT + PROF_QUERIES * 8
+const PROF_NAMES: u64 = 0x4000
 /// The handle in the pool's vk::UniqueHandle, after its deleter.
 const PROF_POOL_HANDLE: u64 = PROF_POOL + 24
 
-@target(os: "windows")
-pub shareable extern service ProfCpp {
-    fn new(instance: u64, s: u64) -> u64 = "bb_prof_new";
-    fn head(period: f64) = "bb_prof_head";
-    fn sum(ms: f64, frames: u64, labels: u64) = "bb_prof_sum";
-    fn line(p: u64, key: u64, ms: f64, each: f64) = "bb_prof_line";
-    /// The label's text, the first time.
-    fn label(p: u64, key: u64, text: u64) = "bb_prof_label";
-}
 pub bundle ProfOs = { AllOs }
 pub bundle ProfSys = { ProfOs, std.Unsafe }
 
 /// The profiler if BB_GPU_PROFILE=1 asks for it, once; else 0.
 pub fn prof_init(instance: u64, s: u64) -> u64 needs { ProfSys } {
     if sched_setting(b"BB_GPU_PROFILE\0") != 0x131 || guest.r64(PROF_OBJECT) != 0 { return guest.r64(PROF_OBJECT) }
-    let p = ProfCpp.new(instance, s) // its members, no query pool yet
-    let dev = guest.r64(p + PROF_DEVICE)
+    let p = guest.Kernel.calloc(1, PROF_BYTES)
+    let own = guest.Kernel.calloc(1, PROF_NAMES_AT + PROF_NAMES * 16)
+    if p == 0 || own == 0 { guest.halt("cannot allocate the GPU profile") }
+    let dev = guest.r64(instance + INST_DEVICE + 16)
+    guest.w64(p + PROF_DEVICE, dev)
+    guest.w64(p + PROF_SCHEDULER, s)
+    guest.w64(p + PROF_WINDOW, sched_now())
     let q = vk.Scratch.new(2048)
     let info = q.put(vk.QueryPoolCreateInfo { query_type: vk.QUERY_TYPE_TIMESTAMP, query_count: (PROF_SLICES * PROF_QUERIES).to_u32() })
     let result = vk.create_query_pool(dev, info, 0, p + PROF_POOL_HANDLE)
@@ -43,10 +42,8 @@ pub fn prof_init(instance: u64, s: u64) -> u64 needs { ProfSys } {
     let period = vk.get<vk.PhysicalDeviceProperties>(props).limits.timestamp_period.to_f64()
     std.ffi.MutPtr.from_raw<f64>(p + PROF_PERIOD_NS).write(period)
     device_done(mut q)
-    let own = guest.Kernel.calloc(1, PROF_STAMPS_AT + PROF_QUERIES * 8)
-    if own == 0 { guest.halt("cannot allocate the GPU profile") }
     guest.w64(PROF_OWN, own)
-    ProfCpp.head(period)
+    guest.say("GPU profile: on (timestamp period ${hang_fixed(period, 2)} ns)")
     guest.w64(PROF_OBJECT, p)
     p
 }
@@ -69,10 +66,25 @@ priv fn prof_stamp(p: u64, query: u64) needs { SchedSys } {
 
 /// Starts a segment of `key`, with its name.
 pub fn prof_mark(p: u64, key: u64, label: str) needs { SchedSys } {
-    let text = guest.cstr(label)
-    ProfCpp.label(p, key, text)
-    guest.Kernel.free(text)
+    if !prof_named(key) { prof_name(key, label) }
     prof_write(p, key)
+}
+/// Where a label's name is or would be; 0 when the table is full.
+priv fn prof_name_at(key: u64) -> u64 needs { std.Unsafe } {
+    let names = guest.r64(PROF_OWN) + PROF_NAMES_AT
+    let from = (key ^ key >> 32 ^ key >> 14) & (PROF_NAMES - 1)
+    for i in 0..PROF_NAMES {
+        let at = names + (from + i & PROF_NAMES - 1) * 16
+        if guest.r64(at + 8) == 0 || guest.r64(at) == key { return at }
+    }
+    0
+}
+fn prof_named(key: u64) -> bool needs { std.Unsafe } { let at = prof_name_at(key); at == 0 || guest.r64(at + 8) != 0 }
+/// Names a label that has no name yet.
+fn prof_name(key: u64, name: str) needs { guest.Sys } {
+    let at = prof_name_at(key)
+    guest.w64(at, key)
+    guest.w64(at + 8, guest.cstr(name))
 }
 /// Starts a segment of `key`.
 pub fn prof_write(p: u64, key: u64) needs { SchedSys } {
@@ -150,7 +162,7 @@ priv fn prof_print(p: u64) needs { ProfSys } {
     let n = guest.r64(PROF_LABELS)
     let sum: f64 = 0.0
     for i in 0..n { sum += prof_get(own + PROF_TOTALS_AT + i * PROF_TOTAL_BYTES + 8) }
-    ProfCpp.sum(sum / frames.to_f64(), frames, n)
+    guest.say("GPU profile: ${hang_fixed(sum / frames.to_f64(), 2)} ms/frame over $frames frames, $n labels")
     for _ in 0..std.num.min(n, 30) {
         // The largest that is left.
         let best: u64 = 0
@@ -158,7 +170,16 @@ priv fn prof_print(p: u64) needs { ProfSys } {
             let at = own + PROF_TOTALS_AT + i * PROF_TOTAL_BYTES
             if guest.r64(at + 16) != 0 && (best == 0 || prof_get(at + 8) > prof_get(best + 8)) { best = at }
         }
-        ProfCpp.line(p, guest.r64(best), prof_get(best + 8) / frames.to_f64(), guest.r64(best + 16).to_f64() / frames.to_f64())
+        let name = prof_name_at(guest.r64(best))
+        let text = if name != 0 && guest.r64(name + 8) != 0 { guest.text(guest.r64(name + 8)) } else { "" }
+        let ms = hang_fixed(prof_get(best + 8) / frames.to_f64(), 3)
+        let each = hang_fixed(guest.r64(best + 16).to_f64() / frames.to_f64(), 1)
+        let line = "  "
+        std.text.push_pad_start(mut line, ms, 6, std.text.Char(32))
+        line.push(" ms/frame ")
+        std.text.push_pad_start(mut line, each, 5, std.text.Char(32))
+        line.push("/frame  $text")
+        guest.say(line)
         guest.w64(best + 16, 0)
     }
     guest.w64(PROF_LABELS, 0)
@@ -175,14 +196,23 @@ pub fn prof_write_c(p: u64, key: u64) { provide { std.Unsafe } { provide { ProfO
 @c_fn("bb_gpu_prof_frame")
 pub fn prof_frame_c(p: u64) { provide { std.Unsafe } { provide { ProfOs } { prof_frame(p) } } }
 
+/// For the upscalers' C++. Nothing without the profiler.
+@target(os: "windows")
+@c_fn("bb_gpu_prof_mark")
+pub fn prof_mark_c(key: u64, label: u64) {
+    provide { std.Unsafe } { provide { ProfOs } { let p = guest.r64(PROF_OBJECT); if p != 0 { prof_mark(p, key, guest.text(label)) } } }
+}
+
 @target(os: "windows")
 pub shareable extern service ProfOwn {
+    @c_symbol("bb_gpu_prof_mark") fn prof_mark() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_prof_init") fn prof_init() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_prof_write") fn prof_write() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_prof_frame") fn prof_frame() -> std.ffi.CFn<u64>;
 }
 pub fn prof_ports() -> Vec<guest.Port> needs { ProfOwn } {
     [
+        guest.Port { name: "gpu_prof_mark", at: ProfOwn.prof_mark().raw() }
         guest.Port { name: "gpu_prof_init", at: ProfOwn.prof_init().raw() }
         guest.Port { name: "gpu_prof_write", at: ProfOwn.prof_write().raw() }
         guest.Port { name: "gpu_prof_frame", at: ProfOwn.prof_frame().raw() }

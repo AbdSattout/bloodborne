@@ -1,5 +1,5 @@
-// What the copy shader's shortcut (gpu/shader_hle.blood) gets from C++: the dispatch, and the functions of the renderer
-// it calls. gpu_tests/ref/pipelines.cpp has functions of its own here.
+// What the copy shader's shortcut (gpu/shader_hle.blood) is given: the dispatch, and in the tests functions in place of the
+// renderer's.
 #pragma once
 #include "common/types.h"
 #include "pipelines.h"
@@ -20,11 +20,8 @@ struct CopyDoors { // HLE_DOOR_... in gpu/shader_hle.blood
     u64 (*handle)(u64 buffer);
     s32 (*queue)(void *r);
     u64 device;
-    const u32 *code;
-    u64 code_bytes;
     void *scheduler;
     RecordDoors record;
-    void *ranges, *batch, *place, *regions; // Blood's own loops: called as C calls them, they get slices
 };
 struct CopyJob { // HLE_... in gpu/shader_hle.blood
     const void *info;
@@ -37,7 +34,7 @@ struct CopyJob { // HLE_... in gpu/shader_hle.blood
     void *rasterizer;
     const CopyDoors *doors;
 };
-static_assert(sizeof(CopyDoors) == 192 && sizeof(CopyJob) == 80);
+static_assert(sizeof(CopyDoors) == 144 && sizeof(CopyJob) == 80);
 
 inline CopyJob MakeCopyJob(const Shader::Info &info, const AmdGpu::ComputeProgram &program, void *rasterizer, const CopyDoors *doors) {
     const auto user = info.UserData();

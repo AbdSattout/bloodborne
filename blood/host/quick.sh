@@ -39,7 +39,7 @@ for f in "${gpu[@]}"; do
     old=; for i in $(grep -hoE '#include "(\.\./[^"]+|[a-z_]+\.cpp)"' "$f" | cut -d'"' -f2); do [[ $o -nt $(dirname "$f")/$i ]] || old=1; done
     if [[ -n $old || ! $o -nt $f || ! $o -nt host/ported_gpu/port_gpu.h || $f == net_tests/* && ! $o -nt net_tests/ref/ref.h ]]; then
         gpu_flags "$built" "$f" "$o.flags"
-        clang++ "@$o.flags" -w -Ihost/ported_gpu -Iout -c "$f" -o "$o" & jobs+=($!)
+        clang++ "@$o.flags" -w -Ihost/ported_gpu -Igpu_tests/glue -Iout -c "$f" -o "$o" & jobs+=($!)
     fi
 done
 for j in "${jobs[@]:-}"; do [[ -z $j ]] || wait "$j"; done

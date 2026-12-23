@@ -76,20 +76,6 @@ bool Runtime::IsBufferAccessed(const Buffer *buffer, u64 offset, u64 size, bool 
     return gpu_runtime_is_accessed(this, buffer, offset, size, check_read_access);
 }
 void Runtime::FlushBarriers() { gpu_runtime_flush_barriers(this); }
-
-// What to resume afterwards, 0 for nothing. `what` is a constant: its address is part of the label.
-static u64 Mark(Runtime &runtime, const char *what, const Image &image) {
-    auto *profiler = GpuProfiler::Get();
-    if (!profiler || !profiler->Records(&runtime.GetScheduler())) return 0;
-    const u64 resume = profiler->Current();
-    const auto &info = image.info;
-    const u64 key = u64(what) << 20 ^ u64(info.pixel_format) << 40 ^ u64(info.size.width) << 16 ^ info.size.height ^ 0x7A5Full;
-    profiler->Mark(key, [&] { return fmt::format("{} {} {}x{}", what, vk::to_string(info.pixel_format), info.size.width, info.size.height); });
-    return resume;
-}
-// Its users in C++: the scene's proxies.
-Runtime::TransferMark::TransferMark(Runtime &runtime, const char *what, const Image &image) : profiler{GpuProfiler::Get()}, resume{Mark(runtime, what, image)} {}
-Runtime::TransferMark::~TransferMark() { if (resume) profiler->Resume(resume); }
 } // namespace Vulkan
 
 namespace VideoCore {

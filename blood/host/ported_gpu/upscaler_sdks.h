@@ -62,9 +62,7 @@ inline void Facts(const Instance *i, u64 *out) {
 
 // `hashed`: one key for each label.
 inline void Mark(u64 key, const char *label, u32 hashed) {
-    if (auto *profiler = GpuProfiler::Get()) {
-        profiler->Mark(hashed ? key ^ std::hash<std::string_view>{}(label) : key, [label] { return std::string{label}; });
-    }
+    gpu_prof_mark(hashed ? key ^ std::hash<std::string_view>{}(label) : key, label);
 }
 
 
