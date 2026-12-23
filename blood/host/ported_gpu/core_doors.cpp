@@ -2,10 +2,19 @@
 #include "port_gpu.h"
 #include "bbport_guest_memory.h"
 #include "bbport_toggles.h"
-#include "core/platform.h"
+#include "common/signal_context.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include <xxhash.h>
+
+// For the recompiler's walk of a shader's tables, which leaves out what faults.
+namespace Common {
+BLOOD(u64, gpu_fault_context, (void *info, u32 what, u64 value))
+void *GetRip(void *info) { return reinterpret_cast<void *>(gpu_fault_context(info, 0, 0)); }
+void IncrementRip(void *info, u64 length) { gpu_fault_context(info, 1, length); }
+void SetGpr(void *info, Gpr reg, u64 value) { gpu_fault_context(info, reg == Gpr::Rdi ? 2 : 3, value); }
+bool IsWriteError(void *info) { return gpu_fault_context(info, 4, 0) != 0; }
+} // namespace Common
 
 extern "C" {
 // N_ in gpu/counters.blood.
@@ -22,8 +31,6 @@ void bb_gpu_counters(const void **out) noexcept {
     };
     std::memcpy(out, all, sizeof(all));
 }
-// The interrupts the event queues and the video output are registered with.
-void bb_gpu_irq(u64 id) noexcept { Platform::IrqC::Instance()->Signal(static_cast<Platform::InterruptId>(id)); }
 // Memory of the game that may not be there: 0 then, and `to` is empty.
 u32 bb_gpu_guest_read(void *to, u64 from, u64 bytes) noexcept { return BbGuest::Read(to, from, bytes); }
 u64 bb_gpu_hash(const void *at, u64 bytes, u64 seed) noexcept { return XXH3_64bits_withSeed(at, bytes, seed); }

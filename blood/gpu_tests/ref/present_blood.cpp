@@ -1,9 +1,9 @@
-// The port's presenter for gpu_tests/present.blood: its glue, with Blood's functions given by the test.
+// The port's presenter for gpu_tests/present.blood: with Blood's functions given by the test.
 #define SimVulkan VulkanBlood
 #include "present_side.h"
 #undef printf
 #define host_port_add present_blood_port_add
-#include "../../host/ported_gpu/vk_presenter.cpp"
+#include "present_glue.h"
 #include <windows.h>
 #define REF extern "C" __declspec(dllexport)
 
@@ -16,7 +16,7 @@ REF void present_blood_give(const char *name, void *at) {
 namespace SimVulkan {
 std::atomic<int> *side_settings;
 static std::atomic<int> *Settings() { return side_settings; }
-// The glue's table with the test's clock in it.
+// The table with the test's clock in it.
 static void (*open_swapchain)(const PresentWorld *);
 static void OpenSwapchain(const PresentWorld *w) {
     world.now = [] { return u64(PresentSim::now); };

@@ -48,8 +48,6 @@ pub shareable extern service CpOs {
     @indirect fn c3(fp: u64, a: u64, b: u64, c: u64) -> u64;
     @indirect fn c4(fp: u64, a: u64, b: u64, c: u64, d: u64) -> u64;
     @indirect fn c5(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64;
-    /// `Platform::IrqC::Signal`
-    fn irq(id: u64) = "bb_gpu_irq";
     @c_symbol("bb_gpu_run_eop") fn eop() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_run_eos") fn eos() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_run_dma") fn dma() -> std.ffi.CFn<u64>;
@@ -88,7 +86,7 @@ priv fn cp_wait_copies(r: u64) needs { CpSys } {
 }
 priv fn cp_irq(id: u64) needs { CpSys } {
     let f = cpx(CPX_IRQ)
-    if f == 0 { CpOs.irq(id) } else { let _ = CpOs.c1(f, id) }
+    if f == 0 { irq_signal(id) } else { let _ = CpOs.c1(f, id) }
 }
 /// Whether an optimization of bbport_toggles.h is switched off.
 @inline priv fn cp_off(bit: u64) -> bool needs { std.Unsafe } { guest.r64(cpx(CPX_TOGGLES)) & bit != 0 }
@@ -275,11 +273,11 @@ priv fn cp_retire(r: u64) needs { CpSys } {
 
 // ---- what other threads want done on the command thread
 
-// An entry: a C function, its four arguments, and whether somebody waits for it.
+// An entry: a C function, its three arguments, and whether somebody waits for it.
 const CPC_CALL: u64 = 0
 const CPC_ARGUMENTS: u64 = 8
-const CPC_WAITED: u64 = 40
-const CPC_BYTES: u64 = 48
+const CPC_WAITED: u64 = 32
+const CPC_BYTES: u64 = 40
 /// A ring of them, how many were sent and how many of those have run. Under the submit lock.
 const CPV_CALLS: u64 = CPV + 0x120
 const CPV_CALLS_SENT: u64 = CPV + 0x140
@@ -287,15 +285,18 @@ const CPV_CALLS_RUN: u64 = CPV + 0x148
 /// Who waits sleeps here.
 const CPV_CALLS_DONE: u64 = CPV + 0x150
 
-/// Has the command thread call the C function `call(a, b, c, d)`; `wait`: returns when it has.
-@overflow(wrap) pub fn commands_send(cp: u64, call: u64, a: u64, b: u64, c: u64, d: u64, wait: bool) needs { guest.Sys } {
+/// SendCommand: the C function `run(a, b, c)` on the command thread.
+pub fn commands_send(run: u64, a: u64, b: u64, c: u64) needs { guest.Sys } { commands_add(run, a, b, c, false) }
+/// The same, and returns when it has run. Not for the command thread itself.
+pub fn commands_call(run: u64, a: u64, b: u64, c: u64) needs { guest.Sys } { commands_add(run, a, b, c, true) }
+@overflow(wrap) priv fn commands_add(run: u64, a: u64, b: u64, c: u64, wait: bool) needs { guest.Sys } {
+    let cp = guest.load64(CPV_CP)
     guest.Kernel.lock(cp + CP_SUBMIT_MUTEX)
     let e = ring_push(CPV_CALLS, CPC_BYTES)
-    guest.w64(e + CPC_CALL, call)
+    guest.w64(e + CPC_CALL, run)
     guest.w64(e + CPC_ARGUMENTS, a)
     guest.w64(e + CPC_ARGUMENTS + 8, b)
     guest.w64(e + CPC_ARGUMENTS + 16, c)
-    guest.w64(e + CPC_ARGUMENTS + 24, d)
     guest.w64(e + CPC_WAITED, if wait { 1 } else { 0 })
     let place = guest.r64(CPV_CALLS_SENT) + 1
     guest.w64(CPV_CALLS_SENT, place)
@@ -317,13 +318,13 @@ const CPV_CALLS_DONE: u64 = CPV + 0x150
         guest.Kernel.lock(cp + CP_SUBMIT_MUTEX)
         let e = ring_at(CPV_CALLS, 0, CPC_BYTES)
         let call = guest.r64(e + CPC_CALL)
-        let a = [guest.r64(e + CPC_ARGUMENTS), guest.r64(e + CPC_ARGUMENTS + 8), guest.r64(e + CPC_ARGUMENTS + 16), guest.r64(e + CPC_ARGUMENTS + 24)]
+        let a = [guest.r64(e + CPC_ARGUMENTS), guest.r64(e + CPC_ARGUMENTS + 8), guest.r64(e + CPC_ARGUMENTS + 16)]
         let waited = guest.r64(e + CPC_WAITED) != 0
         ring_pop(CPV_CALLS)
         let _ = guest.add32(cp + CP_NUM_COMMANDS, 0xffff_ffff)
         guest.Kernel.unlock(cp + CP_SUBMIT_MUTEX)
         if cpx(CPX_COUNT) != 0 { let _ = guest.add64(counter(N_COMMANDS), 1) }
-        let _ = CpOs.c4(call, a[0], a[1], a[2], a[3])
+        let _ = CpOs.c3(call, a[0], a[1], a[2])
         guest.Kernel.lock(cp + CP_SUBMIT_MUTEX)
         guest.w64(CPV_CALLS_RUN, guest.r64(CPV_CALLS_RUN) + 1)
         guest.Kernel.unlock(cp + CP_SUBMIT_MUTEX)

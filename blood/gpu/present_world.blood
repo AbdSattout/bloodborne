@@ -1,7 +1,9 @@
 /// What the swapchain, the passes and the presenter share: C++ around them, their memory and their small helpers.
 namespace gpu
 
-/// The table that C++ gives, `PresentWorld` of host/ported_gpu/present_world.h: facts, then functions.
+/// `PresentWorld` of host/ported_gpu/present_world.h: facts, then functions. In the game C++ gives what it has, the
+/// objects and frame generation; the rest of the facts is Blood's (`present_facts`), and what has no function in the
+/// table is in `present_do`. gpu_tests give functions for all.
 const PW_SURFACE: u64 = 0
 const PW_GRAPHICS_FAMILY: u64 = 8
 const PW_PRESENT_FAMILY: u64 = 16
@@ -55,6 +57,12 @@ const PW_OVER_BUDGET: u64 = 424
 const PW_NOW: u64 = 432
 const PW_SLEEP: u64 = 440
 const PW_YIELD: u64 = 448
+/// The objects: Vulkan::Instance, Frontend::WindowSDL, Vulkan::Rasterizer.
+const PW_INSTANCE: u64 = 456
+const PW_THE_WINDOW: u64 = 464
+const PW_RASTERIZER: u64 = 472
+/// What the scheduler still has in C++.
+const PW_LATER_AT_ONCE: u64 = 480
 
 /// In PW_FLAGS.
 const PRESENT_CAN_ID: u64 = 1
@@ -79,6 +87,13 @@ const PRESENT_LOST_AT: u64 = V_PRESENT + 0x3c50
 const PRESENT_OVER_WITH: u64 = V_PRESENT + 0x3c70
 /// How a file is opened to write it.
 const PRESENT_WRITE: u64 = V_PRESENT + 0x3c90
+/// Who waits for the GPU, for the list of BB_FRAME_STATS: PRESENT_SITES places in the original.
+const PRESENT_SITES_AT: u64 = V_PRESENT + 0x3d00
+const PRESENT_SITES: [u32; 3] = [627, 704, 874]
+const PRESENT_SITE_BYTES: u64 = 32
+/// Of the thread that draws: a display buffer's description for the texture cache, and that of a view of it.
+const PRESENT_SHOWN: u64 = V_PRESENT + 0x3e00
+const PRESENT_SHOWN_VIEW: u64 = V_PRESENT + 0x3fc0
 /// What the original keeps in variables of functions; gpu_tests do not clear it between two runs.
 pub const PRESENTER_LASTING: u64 = V_PRESENT + 0x4000
 const PRESENTER: u64 = V_PRESENT + 0x4100
@@ -94,11 +109,14 @@ pub shareable extern service PresentC {
     fn write(from: u64, size: u64, n: u64, file: u64) -> u64 = "fwrite";
     fn close(file: u64) -> i32 = "fclose";
 }
-pub bundle PrOs = { LlOs, ImageCpp, PresentC }
+pub bundle PrOs = { AllOs }
 pub bundle PrSys = { PrOs, std.Unsafe }
 
 @inline priv fn pw(at: u64) -> u64 needs { std.Unsafe } { guest.r64(guest.r64(PRESENT_WORLD) + at) }
-@inline priv fn pw_call(f: u64, a: u64, b: u64, c: u64, d: u64) -> u64 needs { PrSys } { LowLatencyOs.call(pw(f), a, b, c, d) }
+@inline priv fn pw_call(f: u64, a: u64, b: u64, c: u64, d: u64) -> u64 needs { PrSys } {
+    let fp = pw(f)
+    if fp != 0 { LowLatencyOs.call(fp, a, b, c, d) } else { present_do(f, a, b, c, d) }
+}
 @inline priv fn pw_flag(flag: u64) -> bool needs { std.Unsafe } { pw(PW_FLAGS) & flag != 0 }
 
 struct PresentSize { width: u32, height: u32 }
@@ -183,9 +201,150 @@ priv fn present_view(image: u64, format: u32, alpha: u32, at: str, why: str) -> 
     view
 }
 
+// ---- the game's world
+
+@inline priv fn present_do(f: u64, a: u64, b: u64, c: u64, d: u64) -> u64 needs { PrSys } {
+    match f {
+        // Width, and height << 32.
+        PW_WINDOW => { let w = pw(PW_THE_WINDOW); guest.r32(w + WINDOW_WIDTH).to_u64() | guest.r32(w + WINDOW_HEIGHT).to_u64() << 32 }
+        PW_ON_HDR_DISPLAY => guest.r8(pw(PW_THE_WINDOW) + WINDOW_ON_HDR_DISPLAY).to_u64(),
+        PW_REFRESH_HZ => display_refresh_hz().to_u64(),
+        PW_END_RENDERING => { sched_end_rendering(a); 0 }
+        PW_COMMANDS => sched_command_buffer(a),
+        PW_TICK => sched_tick(a),
+        PW_SEMAPHORE => guest.r64(a + SCHED_WORK_SEMAPHORE_SEMAPHORE + GROUND_UNIQUE_HANDLE),
+        PW_FLUSH => { sched_submit(a, b); 0 }
+        PW_WAIT => { sched_wait(a, b, present_site(1)); 0 }
+        PW_WAIT_SUBMITTED => { sched_wait_submitted(a, present_site(0)); 0 }
+        PW_FINISH => { sched_finish(a, present_site(2)); 0 }
+        PW_SET_QUEUE => { sched_set_queue(a, b); 0 }
+        PW_QUEUE => guest.r64(a + SCHED_EXECUTION_QUEUE),
+        // When the GPU is done with what is recorded so far: c(a copy of the four words at d).
+        PW_LATER => {
+            let words = [guest.r64(d), guest.r64(d + 8), guest.r64(d + 16), guest.r64(d + 24)]
+            // At once: on the thread that waits for it, not when the scheduler next looks.
+            if b == 0 { sched_defer(a, c, words) } else { let _ = LowLatencyOs.call(pw(PW_LATER_AT_ONCE), a, c, d, 0) }
+            0
+        }
+        PW_DISPLAY => {
+            // `TemporalUpscaler::Display`: image, format, width and height.
+            let at = PRESENT_SHOWN
+            if !upscaler_display(guest.r64(pw(PW_RASTERIZER) + RAS_UPSCALER), a, at) { return 0 }
+            guest.w64(b, guest.r64(at))
+            guest.w64(b + 8, guest.r64(at + 12))
+            1
+        }
+        PW_FIND => {
+            let c = pw(PW_RASTERIZER) + RAS_TEXTURE_CACHE
+            let id = present_shown_image(PRESENT_SHOWN, a, b)
+            tex_update(c, id)
+            id.to_u64()
+        }
+        PW_TO_COPY => {
+            let image = present_transit(a, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.PIPELINE_STAGE_2_ALL_TRANSFER_BIT, vk.ACCESS_2_TRANSFER_READ_BIT)
+            guest.w64(b, guest.r64(guest.r64(image + IMAGE_BACKING) + BACKING_IMAGE + UNIQUE_IMAGE_IMAGE))
+            guest.w64(b + 8, guest.r64(image + IMAGE_INFO + INFO_SIZE_WIDTH))
+            0
+        }
+        PW_TO_READ => {
+            let c_ = pw(PW_RASTERIZER) + RAS_TEXTURE_CACHE
+            let v = PRESENT_SHOWN_VIEW
+            present_view_info(v)
+            guest.w32(v + VIEW_FORMAT, b.to_u32())
+            // Its alpha is not to blend with the UI.
+            guest.w32(v + VIEW_MAPPING + 12, vk.COMPONENT_SWIZZLE_ONE)
+            let view = tex_find_view(c_, tex_image(c_, a.to_u32()), v, true)
+            guest.w64(c, guest.r64(view + IMAGE_VIEW_IMAGE_VIEW + GROUND_UNIQUE_HANDLE))
+            let image = present_transit(a, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, vk.PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, vk.ACCESS_2_SHADER_READ_BIT)
+            guest.w64(c + 8, guest.r64(image + IMAGE_INFO + INFO_SIZE_WIDTH))
+            0
+        }
+        PW_OVERLAY_PRESENTED => { overlay_presented(clock_ns()); 0 }
+        PW_OVERLAY_VISIBLE => if overlay_visible(clock_ns()) { 1 } else { 0 },
+        PW_OVERLAY_DRAW => { overlay_render(a, b, (c & 0xffff_ffff).to_u32(), (c >> 32).to_u32()); 0 }
+        PW_NEXT_FRAME => { checks_frame(); 0 }
+        PW_LOST => { device_lost(pw(PW_INSTANCE), guest.text(a)); 0 }
+        PW_OVER_BUDGET => { device_over_budget(false); 0 }
+        _ => { guest.halt("the presenter has no function at $f"); 0 }
+    }
+}
+
+/// For `sched_wait`: C++'s std::source_location of PRESENT_SITES[i].
+@inline priv fn present_site(i: u64) -> u64 { PRESENT_SITES_AT + i * PRESENT_SITE_BYTES }
+
+/// The image of the game's display buffer at `address`, which its attribute group describes; `desc`: room for an
+/// `ImageDesc`.
+priv fn present_shown_image(desc: u64, group: u64, address: u64) -> u32 needs { PrSys } {
+    let _ = guest.Kernel.fill(desc, 0, DESC_BYTES)
+    guest.w32(desc + DESC_INFO_META_INFO_HTILE_CLEAR_MASK, 0xffff_ffff)
+    guest.w64(desc + DESC_INFO_RESOURCES, 1 | 1 << 32)
+    guest.w32(desc + DESC_INFO_NUM_SAMPLES, 1)
+    present_view_info(desc + DESC_VIEW_INFO)
+    guest.w32(desc + DESC_TYPE, PRESENT_AS_VIDEO_OUT)
+    image_info_shown(desc + DESC_INFO, group, address)
+    textures_find(pw(PW_RASTERIZER) + RAS_TEXTURE_CACHE, desc, false)
+}
+/// `BindingType`
+const PRESENT_AS_VIDEO_OUT: u32 = 4
+/// An `ImageViewInfo` as it is before anything is said.
+priv fn present_view_info(v: u64) needs { guest.Sys } {
+    let _ = guest.Kernel.fill(v, 0, VIEW_BYTES)
+    guest.w64(v + VIEW_TYPE, TYPE_2D)
+    guest.w32(v + VIEW_FORMAT, vk.FORMAT_R8G8B8A8_UNORM)
+    guest.w64(v + VIEW_RANGE_EXTENT, 1 | 1 << 32)
+}
+priv fn present_transit(id: u64, layout: u32, stage: u64, access: u64) -> u64 needs { PrSys } {
+    let r = pw(PW_RASTERIZER)
+    let runtime = guest.r64(r + RAS_RUNTIME)
+    let image = tex_image(r + RAS_TEXTURE_CACHE, id.to_u32())
+    let _ = runtime_transit(runtime, image, layout, stage, access, 0)
+    runtime_flush_barriers(runtime)
+    image
+}
+
+/// The game registers a display buffer: the texture cache has an image for it from now on.
+pub fn present_surface(group: u64, address: u64) needs { PrSys } {
+    let desc = guest.Kernel.malloc(DESC_BYTES)
+    if desc == 0 { guest.halt("out of memory: $DESC_BYTES bytes") }
+    let image = tex_image(pw(PW_RASTERIZER) + RAS_TEXTURE_CACHE, present_shown_image(desc, group, address))
+    guest.Kernel.free(desc)
+    let usage = image + IMAGE_USAGE_VO_SURFACE
+    guest.w32(usage, guest.r32(usage) | 1 << IMAGE_USAGE_VO_SURFACE_BIT)
+}
+
+/// Adds to what C++ gives for the swapchain.
+priv fn present_facts(w: u64) needs { PrSys } {
+    let device = guest.r64(w + PW_INSTANCE)
+    let family = guest.r32(device + INST_QUEUE_FAMILY_INDEX).to_u64()
+    guest.w64(w + PW_GRAPHICS_FAMILY, family)
+    guest.w64(w + PW_PRESENT_FAMILY, family)
+    guest.w64(w + PW_GRAPHICS_QUEUE, guest.r64(device + INST_GRAPHICS_QUEUE))
+    guest.w64(w + PW_PRESENT_QUEUE, guest.r64(device + INST_PRESENT_QUEUE))
+    let flags = if guest.r8(device + INST_PRESENT_ID) != 0 { PRESENT_CAN_ID } else { 0 }
+    if emu_on(EMU_HDR) { flags |= PRESENT_WANT_HDR }
+    if emu_on(EMU_HDR_GAMMA) { flags |= PRESENT_WANT_HDR_GAMMA }
+    if emu_on(EMU_VRR) { flags |= PRESENT_WANT_VRR }
+    if emu_on(EMU_MARKERS) { flags |= PRESENT_WANT_MARKERS }
+    if emu_on(EMU_FSR1) { flags |= PRESENT_WANT_FSR }
+    if emu_on(EMU_RCAS) { flags |= PRESENT_WANT_RCAS }
+    guest.w64(w + PW_FLAGS, flags)
+    guest.w64(w + PW_FRAME_LIMIT, emu_frame_limit().to_u64())
+    guest.w64(w + PW_PRESENT_MODE, guest.cstr(emu_present_mode()))
+    guest.w64(w + PW_RCAS_ATTENUATION, std.f32.to_bits(emu_number(EMU_RCAS_ATTENUATION).to_f32() / 1000.0f32).to_u64())
+    let file = guest.cstr("vk_presenter.cpp")
+    for i in 0u64..PRESENT_SITES.len() {
+        let at = present_site(i)
+        guest.w64(at, at + 8)
+        guest.w64(at + 8, file)
+        guest.w64(at + 16, file)
+        guest.w32(at + 24, PRESENT_SITES[i])
+    }
+}
+
 /// Before the swapchain is made.
 priv fn present_world_open(world: u64) needs { PrSys } {
     guest.w64(PRESENT_WORLD, world)
+    if guest.r64(world + PW_WINDOW) == 0 { present_facts(world) }
     for i in 0u64..PRESENT_NAMES.len() { guest.put_bytes(PRESENT_NAMES_AT[i], std.bytes.of_str(PRESENT_NAMES[i])) }
 }
 const PRESENT_NAMES: [str; 7] = ["main", "Host/Post processing", "Host/FSR", "Present", "waiting for a frame", "presentation frame", "wb"]

@@ -12,6 +12,7 @@
 #define private public
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #undef private
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
@@ -23,7 +24,16 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
 
+namespace VideoCore {
+BLOOD(void, gpu_pages_open, (Vulkan::Rasterizer *rasterizer, const void *outside))
+struct PageManager::Impl {};
+PageManager::PageManager(Vulkan::Rasterizer *rasterizer) { gpu_pages_open(rasterizer, nullptr); }
+PageManager::~PageManager() = default;
+} // namespace VideoCore
+
 namespace Vulkan {
+BLOOD(DrawPreparation *, gpu_prep_new, (PipelineCache * cache))
+DrawPreparation::~DrawPreparation() = default;
 BLOOD(void, gpu_ras_open, (const u64 *doors))
 BLOOD(void, gpu_ras_draw, (Rasterizer * self, u32 indexed, u32 first, const PreparedDraw *prepared))
 BLOOD(void, gpu_ras_draw_indirect, (Rasterizer * self, u32 indexed, u64 args, u64 count, u32 stride, u32 most, u64 sgprs))
@@ -187,7 +197,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     OpenDoors(instance);
     if (BindHelperWanted()) StartBindHelper(bind_helper);
     // Before the rasterizer is bound: Liverpool enqueues buffers only once it sees it.
-    draw_prep = std::make_unique<DrawPreparation>(pipeline_cache);
+    draw_prep.reset(gpu_prep_new(&pipeline_cache));
     scene_targets = std::make_unique<SceneTargets>(instance, scheduler, runtime, texture_cache);
     // Object motion first: it fixes the buffer addresses the motion shader variants embed.
     object_motion = std::make_unique<ObjectMotion>(instance, scheduler);

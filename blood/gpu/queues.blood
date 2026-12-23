@@ -10,8 +10,8 @@
 ///     draw_prep.blood        draws prepared ahead on other threads
 ///     commands.blood         BB_DCB_CHECK and BB_DCB_STATS
 ///
-/// For the threads of the game: `command_processor_new`, `submit_graphics`, `submit_compute`, `submit_done`,
-/// `submit_is_idle`, `commands_send`, and `compute_queue_new` with its two beside it.
+/// For the threads of the game: `command_processor_new`, `submit_graphics`, `submit_compute`, `commands_frame_done`,
+/// `commands_idle`, `commands_send`, and `compute_queue_new` with its two beside it.
 ///
 /// `cp` is the address of the original's object (`struct Liverpool`, CP_ in layout_commands.blood): the pipeline cache,
 /// which is C++, reads the registers there. What the queues have the renderer do is in queues_outside.blood.
@@ -32,6 +32,8 @@ const CPV_COPIES: u64 = CPV + 40
 const CPV_CHECK: u64 = CPV + 44
 const CPV_STATS: u64 = CPV + 48
 const CPV_ASYNC_FENCES: u64 = CPV + 52
+/// BB_WORK_RETIRED=0: `commands_idle` once all is read.
+const CPV_READ_IS_DONE: u64 = CPV + 56
 /// For the arguments of one call, on the command thread.
 const CPV_ARGS: u64 = CPV + 0x80
 /// Fences handed to the draw recording thread and not known to be done: a ring of CPF_ entries.
@@ -367,6 +369,7 @@ pub fn commands_open(cp: u64, world: u64) needs { guest.Sys } {
     guest.w32(CPV_STATS, if cp_flag("BB_DCB_STATS") { 1 } else { 0 })
     let fences = match guest.env("BB_ASYNC_FENCES") { .Some(v) => v.starts_with("1"), .None => false }
     guest.w32(CPV_ASYNC_FENCES, if fences { 1 } else { 0 })
+    guest.w32(CPV_READ_IS_DONE, if (guest.env("BB_WORK_RETIRED") ?? "").starts_with("0") { 1 } else { 0 })
     guest.w64(CPV_STOP, 0)
     // What an object before this one left.
     guest.w64(CPV_FENCES + CPR_COUNT, 0)
@@ -420,7 +423,7 @@ pub fn command_thread_c(cp: u64) -> u32 {
 }
 
 /// The game has submitted a frame.
-pub fn submit_done(cp: u64) needs { guest.Sys } {
+pub fn commands_frame_done(cp: u64) needs { guest.Sys } {
     guest.Kernel.lock(cp + CP_SUBMIT_MUTEX)
     atomic_set8(cp + CP_SUBMIT_DONE, 1)
     submit_wake_one(cp)
@@ -429,11 +432,9 @@ pub fn submit_done(cp: u64) needs { guest.Sys } {
 
 /// Whether every submission is read, and also the draw recording thread and the fences left to later are done.
 /// BB_WORK_RETIRED=0: not the latter.
-pub fn submit_is_idle(cp: u64) -> bool needs { guest.Sys } {
-    if guest.load32(CPV_RETIRED) == 0 { guest.store32(CPV_RETIRED, match guest.env("BB_WORK_RETIRED") { .Some(v) => if v.starts_with("0") { 1 } else { 2 }, .None => 2 }) }
-    guest.load32(cp + CP_NUM_SUBMITS) == 0 && (guest.load32(CPV_RETIRED) == 1 || guest.r8(cp + CP_WORK_RETIRED) != 0)
+pub fn commands_idle(cp: u64) -> bool needs { guest.Sys } {
+    guest.load32(cp + CP_NUM_SUBMITS) == 0 && (guest.r8(cp + CP_WORK_RETIRED) != 0 || guest.r32(CPV_READ_IS_DONE) != 0)
 }
-const CPV_RETIRED: u64 = CPV + 0x6c
 
 /// A compute queue of the game: its ring of `words` words, where it reads how far the GPU is, and the pipe its fences
 /// interrupt. Returns its number, from 0.
@@ -583,23 +584,8 @@ pub fn submit_compute_c(cp: u64, queue: u32, acb: u64, words: u64) {
 @c_fn("bb_gpu_command_processor_new")
 pub fn command_processor_new_c() -> u64 { provide { std.Unsafe } { provide { AllOs } { command_processor_new() } } }
 @target(os: "windows")
-@c_fn("bb_gpu_submit_done")
-pub fn submit_done_c(cp: u64) { provide { std.Unsafe } { provide { guest.Os } { submit_done(cp) } } }
-@target(os: "windows")
-@c_fn("bb_gpu_submit_is_idle")
-pub fn submit_is_idle_c(cp: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { if submit_is_idle(cp) { 1 } else { 0 } } } }
-@target(os: "windows")
-@c_fn("bb_gpu_compute_queue_new")
-pub fn compute_queue_new_c(cp: u64, ring: u64, place: u64, words: u32, pipe: u32) -> u32 { provide { std.Unsafe } { provide { guest.Os } { compute_queue_new(cp, ring, place, words, pipe) } } }
-@target(os: "windows")
-@c_fn("bb_gpu_compute_queue_free")
-pub fn compute_queue_free_c(cp: u64, index: u32) { provide { std.Unsafe } { provide { guest.Os } { compute_queue_free(cp, index) } } }
-@target(os: "windows")
-@c_fn("bb_gpu_compute_queue_at")
-pub fn compute_queue_at_c(cp: u64, index: u32) -> u64 { provide { std.Unsafe } { provide { guest.Os } { compute_queue_at(cp, index) } } }
-@target(os: "windows")
 @c_fn("bb_gpu_commands_send")
-pub fn commands_send_c(cp: u64, call: u64, a: u64, b: u64, c: u64, d: u64, wait: u32) { provide { std.Unsafe } { provide { guest.Os } { commands_send(cp, call, a, b, c, d, wait != 0) } } }
+pub fn commands_send_c(run: u64, a: u64, b: u64, c: u64, wait: u32) { provide { std.Unsafe } { provide { guest.Os } { if wait != 0 { commands_call(run, a, b, c) } else { commands_send(run, a, b, c) } } } }
 
 /// The checksum of `count` words more.
 @target(os: "windows")
@@ -616,11 +602,6 @@ pub shareable extern service QueuesOwn {
     @c_symbol("bb_gpu_pm4_hash") fn hash() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_eop_signal") fn eop_signal() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_command_processor_new") fn new() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_submit_done") fn done() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_submit_is_idle") fn is_idle() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_compute_queue_new") fn queue_new() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_compute_queue_free") fn queue_free() -> std.ffi.CFn<u64>;
-    @c_symbol("bb_gpu_compute_queue_at") fn queue_at() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_commands_send") fn send() -> std.ffi.CFn<u64>;
 }
 
@@ -634,11 +615,6 @@ pub fn queues_ports() -> Vec<guest.Port> needs { QueuesOwn } {
         guest.Port { name: "gpu_pm4_hash", at: QueuesOwn.hash().raw() }
         guest.Port { name: "gpu_eop_signal", at: QueuesOwn.eop_signal().raw() }
         guest.Port { name: "gpu_command_processor_new", at: QueuesOwn.new().raw() }
-        guest.Port { name: "gpu_submit_done", at: QueuesOwn.done().raw() }
-        guest.Port { name: "gpu_submit_is_idle", at: QueuesOwn.is_idle().raw() }
-        guest.Port { name: "gpu_compute_queue_new", at: QueuesOwn.queue_new().raw() }
-        guest.Port { name: "gpu_compute_queue_free", at: QueuesOwn.queue_free().raw() }
-        guest.Port { name: "gpu_compute_queue_at", at: QueuesOwn.queue_at().raw() }
         guest.Port { name: "gpu_commands_send", at: QueuesOwn.send().raw() }
     ]
 }
