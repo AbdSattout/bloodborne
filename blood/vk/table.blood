@@ -1,0 +1,116 @@
+/// The table of Vulkan functions, and room for the structures they are given.
+namespace vk
+
+/// Fixed, like the runtime's variables (guest/memory.blood): a call is one load and one indirect call.
+pub const TABLE: u64 = 0x7_0040_0000
+const TABLE_BYTES: u64 = 0x1_0000
+
+@inline priv fn entry(slot: u64) -> u64 needs { std.Unsafe } { guest.r64(TABLE + slot * 8) }
+
+@target(os: "windows")
+pub shareable extern service Library {
+    fn load(@ptr path: [u16]) -> u64 = "LoadLibraryW";
+    fn proc(module: u64, @ptr name: [u8]) -> u64 = "GetProcAddress";
+}
+
+/// What a program provides, and what a function that calls Vulkan needs.
+pub bundle Os = { Api, Vma, guest.Os }
+pub bundle Sys = { Os, std.Unsafe }
+
+/// The loader's `vkGetInstanceProcAddr`, 0 without Vulkan.
+pub fn loader() -> u64 needs { Sys, Library } {
+    let module = Library.load(bridge.wide("vulkan-1.dll"))
+    if module == 0 { 0 } else { Library.proc(module, b"vkGetInstanceProcAddr\0") }
+}
+
+/// Makes the table, with the functions that need no instance. Then `with_instance` and `with_device`. While C++
+/// still owns the device, give it C++'s handles: both sides then use the same one.
+pub fn open(get_instance_proc_addr: u64) -> bool needs { Sys } {
+    if guest.Kernel.alloc(TABLE, TABLE_BYTES, 0x3000, 4) != TABLE { return false }
+    guest.w64(TABLE + AT_GET_INSTANCE_PROC_ADDR * 8, get_instance_proc_addr)
+    fill(0, false)
+    true
+}
+
+pub fn with_instance(instance: u64) needs { Sys } { fill(instance, false) }
+
+/// The device's own functions, without the loader's detour.
+pub fn with_device(device: u64) needs { Sys } { fill(device, true) }
+
+priv fn fill(from: u64, device: bool) needs { Sys } {
+    let slot: u64 = 0
+    for all in names() {
+        if slot != AT_GET_INSTANCE_PROC_ADDR {
+            for name in all.split(" ") {
+                let text = std.bytes.of_str(name)
+                text.push(0)
+                let at = Scratch.lend(text)
+                let f = if device { get_device_proc_addr(from, at) } else { get_instance_proc_addr(from, at) }
+                guest.Kernel.free(at)
+                if f != 0 { guest.w64(TABLE + slot * 8, f); break }
+            }
+        }
+        slot += 1
+    }
+}
+
+/// Whether the device (or instance) has the function with this index; the optional ones need asking.
+pub fn has(slot: u64) -> bool needs { std.Unsafe } { entry(slot) != 0 }
+
+/// Memory for the structures of one call, or of one command after another: `put` returns an address for a
+/// pointer field or parameter, good until `reset`. One for each thread; nothing is allocated after `new`.
+pub struct Scratch { priv at: u64, priv used: u64, priv size: u64 }
+
+pub fn Scratch.new(bytes: u64) -> Scratch needs { guest.Sys } { Scratch { at: guest.Kernel.calloc(1, bytes), used: 0, size: bytes } }
+
+@inline pub fn Scratch.reset(mut s: Scratch) { s.used = 0 }
+
+@inline pub fn Scratch.room(mut s: Scratch, bytes: u64) -> u64 {
+    let at = s.at + s.used
+    s.used += (bytes + 15) & 0xffff_ffff_ffff_fff0
+    if s.used > s.size { no_room() }
+    at
+}
+
+@cold priv fn no_room() { let none: [u8; 1] = [0]; let _ = none[none.len().black_box()] }
+
+@inline pub fn Scratch.put<T: std.Copy>(mut s: Scratch, move v: T) -> u64 needs { std.Unsafe } {
+    let at = s.room(std.mem.size_of<T>())
+    std.ffi.MutPtr.from_raw<T>(at).write(move v)
+    at
+}
+
+pub fn Scratch.put_all<T: std.Copy>(mut s: Scratch, all: [T]) -> u64 needs { std.Unsafe } {
+    let at = s.room(std.mem.size_of<T>() * all.len())
+    for i in 0..all.len() { std.ffi.MutPtr.from_raw<T>(at).write_at(i, all[i].clone()) }
+    at
+}
+
+/// A C string of its own; the caller frees it.
+priv fn Scratch.lend(b: [u8]) -> u64 needs { guest.Sys } {
+    let at = guest.Kernel.calloc(b.len(), 1)
+    guest.put_bytes(at, b)
+    at
+}
+
+@inline pub fn get<T: std.Copy>(at: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(at).read() }
+
+/// Ends the program unless `result` is success, as the original's ASSERT does.
+@inline pub fn check(result: i32, what: str) needs { guest.Sys } {
+    if result != SUCCESS { failed(result, what) }
+}
+
+@cold priv fn failed(result: i32, what: str) needs { guest.Sys } { guest.halt("Vulkan: $what: ${result_name(result)}") }
+
+pub fn result_name(result: i32) -> str {
+    match result {
+        SUCCESS => "success", NOT_READY => "not ready", TIMEOUT => "timeout", INCOMPLETE => "incomplete",
+        ERROR_OUT_OF_HOST_MEMORY => "out of memory", ERROR_OUT_OF_DEVICE_MEMORY => "out of video memory",
+        ERROR_INITIALIZATION_FAILED => "initialization failed", ERROR_DEVICE_LOST => "device lost",
+        ERROR_LAYER_NOT_PRESENT => "layer not present", ERROR_EXTENSION_NOT_PRESENT => "extension not present",
+        ERROR_FEATURE_NOT_PRESENT => "feature not present", ERROR_INCOMPATIBLE_DRIVER => "incompatible driver",
+        ERROR_FORMAT_NOT_SUPPORTED => "format not supported", ERROR_SURFACE_LOST_KHR => "surface lost",
+        SUBOPTIMAL_KHR => "suboptimal", ERROR_OUT_OF_DATE_KHR => "out of date",
+        _ => "error $result",
+    }
+}

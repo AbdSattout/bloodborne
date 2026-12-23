@@ -33,6 +33,10 @@ describes. `tools/release.sh --pack 0.0.1` then builds and packs the rest.
 
     guest/               raw memory, atomics and locks for the runtime, and the table of the game's imports
     runtime/             the PlayStation's system services, a file for each of the original's src/runtime_*.c
+    vk/                  Vulkan for Blood, made from vk.xml; vk_smoke/ tries it without the game
+    gpu/                 the graphics that are Blood already; GRAPHICS.md is the plan for the rest
+    host/ported_gpu/     what is left in C++ of the graphics files Blood has replaced
+    gpu_tests/           runs graphics pieces in Blood and in the original's C++, and compares
     host/ported/         what is left in C of the services Blood has replaced
     tests/               runs services in Blood and in the original's C, and compares
     bridge/              machine code between the two calling conventions, and the memory it lives in
