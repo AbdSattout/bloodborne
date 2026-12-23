@@ -37,6 +37,7 @@ in the launcher, and before it a real evening of two people playing: no test her
 | `net/codec.blood`, `net/stream.blood`, `net/transport.blood`, `net/transport_p2p.blood` | pieces 1, 2 and 7: packets and keys, streams, the UDP socket between players with everything on it. `guest_net.cpp` still sees classes (`host/ported_net/transport.cpp`); they go with piece 4 |
 | `net/pc.blood`, `net/netctl.blood`, `net/resolver.blood` | piece 5: this PC's addresses, `sceNetCtl`, names to addresses |
 | `net/manager.blood`, `net/auth.blood`, `net/lookup.blood` | piece 12: the player's account, the ticket for the game's web server, who a name is. They ask `NpHandler`, in C++, through `host/ported_net/manager.cpp` |
+| `net/rooms.blood`, `net/room_requests.blood`, `net/room_answers.blood`, `net/room_contexts.blood` | pieces 16 to 18: the game's 27 matching functions, what goes to the server and comes back, the trees for the game's callbacks and the thread that calls them. They ask client and signaling through the table in `host/ported_net/np_matching2.cpp`; the rooms themselves are still the original's maps (`net/room_cache.blood`), because signaling's glue walks them |
 | `net_tests/shadnet.blood` | a small shadNet server on 127.0.0.1: both sides can sign in, and look players up |
 | `net_tests/` | Blood and C++ on the same input in one process, with servers on 127.0.0.1 (`loopback.blood`); compares results and log lines |
 | `host/quick.sh netref`, `tools/cut.py`, `host/CMakeLists.txt` | know `host/ported_net/`, and give its files the compiler flags of `bbnet` |
@@ -269,6 +270,11 @@ so no DLL would go, and a new version could only be tested with a real router.
 - Blood logs a name that is not UTF-8 with replacement signs; the lookup gets the bytes as they are.
 - An answer to `sceNpLookupNpId` that comes when the request is aborted, deleted or its context gone is dropped; the
   original writes it to the game's memory all the same.
+- Rooms: a message from another player in a room is not logged with its content (`BuildRoomMessagePayload`); the first
+  line of `SetRoomDataInternal` and `SetRoomDataExternal` says `caller=0x0`. An answer to "where is this player" that comes
+  after the 5 s is dropped, where the original keeps it for ever. An answer that is faster than the note of its request
+  is not lost. No context without parameters or NP ID: an error, where the original crashes. Lists of more than 65,536,
+  or without an address, count as empty.
 - `probe` answers at once when a server refuses the connection; the original waited out its 3 s.
 - `transport` keeps at most 8,192 datagrams for a socket (the original only counts bytes, so empty ones had no end), and 4,096
   addresses behind the relay. An address in `BB_P2P_ADDRESS` that is none leaves the players' network off.
