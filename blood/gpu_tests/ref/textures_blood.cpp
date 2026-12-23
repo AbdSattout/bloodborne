@@ -1,6 +1,8 @@
 // The port's texture cache for gpu_tests/textures.blood: its glue, with Blood's functions given by the test.
 #define SIDE(name) tex_blood_##name
 #include "textures.h"
+#define TEXTURES_WATCH \
+    [](PageManager *t, u64 at, u64 size, u64 track) { track ? t->UpdatePageWatchers<true>(at, size) : t->UpdatePageWatchers<false>(at, size); }
 #define host_port_add tex_blood_port_add
 #include "../../host/ported_gpu/texture_cache.cpp"
 #include "textures_steps.h"

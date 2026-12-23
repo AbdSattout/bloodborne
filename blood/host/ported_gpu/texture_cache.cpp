@@ -18,10 +18,14 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
-#include "video_core/texture_cache/host_compatibility.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/texture_cache/tile_manager.h"
 #include <vk_mem_alloc.h>
+
+// Who watches pages: gpu/pages.blood directly. The test gives a function of its own.
+#ifndef TEXTURES_WATCH
+#define TEXTURES_WATCH nullptr
+#endif
 
 namespace VideoCore {
 BLOOD(void, gpu_textures_open, (TextureCache * cache, const void *outside))
@@ -80,9 +84,7 @@ TextureCache::TextureCache(const Vulkan::Instance &instance_, Vulkan::Scheduler 
     static const struct Outside {
         u64 (*now)() = [] { return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); };
         u64 (*tick)(Scheduler *) = [](Scheduler *s) { return s->CurrentTick(); };
-        void (*watch)(PageManager *, u64, u64, u64) = [](PageManager *t, u64 at, u64 size, u64 track) {
-            track ? t->UpdatePageWatchers<true>(at, size) : t->UpdatePageWatchers<false>(at, size);
-        };
+        void (*watch)(PageManager *, u64, u64, u64) = TEXTURES_WATCH;
         u64 (*new_image)(TextureCache *, const ImageInfo *) = [](TextureCache *c, const ImageInfo *info) -> u64 {
             return c->slot_images.insert(c->instance, c->runtime, c->slot_image_views, *info).index;
         };
@@ -93,12 +95,6 @@ TextureCache::TextureCache(const Vulkan::Instance &instance_, Vulkan::Scheduler 
         ImageView *(*find_view)(Image *, const ImageViewInfo *, u64) = [](Image *image, const ImageViewInfo *info, u64 samples) {
             return &image->FindView(*info, samples != 0);
         };
-        u64 (*compatible)(u64, u64) = [](u64 a, u64 b) -> u64 { return IsVulkanFormatCompatible(vk::Format(a), vk::Format(b)); };
-        u64 (*mip_of)(const ImageInfo *, const ImageInfo *) = [](const ImageInfo *a, const ImageInfo *b) -> u64 { return u32(a->MipOf(*b)); };
-        u64 (*slice_of)(const ImageInfo *, const ImageInfo *, u64) = [](const ImageInfo *a, const ImageInfo *b, u64 mip) -> u64 {
-            return u32(a->SliceOf(*b, s32(mip)));
-        };
-        void (*update_size)(ImageInfo *) = [](ImageInfo *info) { info->UpdateSize(); };
         void (*copy)(TextureCache *, u64, Image *, Image *, u64, u64) = [](TextureCache *c, u64 what, Image *from, Image *to, u64 mip, u64 slice) {
             if (what == 0) c->runtime.CopyColorAndDepth(from, to);
             else if (what == 1) c->runtime.CopyImage(from, to);
@@ -186,7 +182,7 @@ TextureCache::TextureCache(const Vulkan::Instance &instance_, Vulkan::Scheduler 
         std::atomic<u64> *counters[6] = {&BbStats::images_registered, &BbStats::image_upload_bytes, &BbStats::fault_tex_skips,
             &BbStats::t_fault_tex_wait, &BbStats::t_fault_tex, &BbStats::t_refresh};
     } outside;
-    static_assert(sizeof(Outside) == 352);
+    static_assert(sizeof(Outside) == 320);
     static_assert(sizeof(TextureCache) == 83608 && sizeof(ImageDesc) == 440 && sizeof(Image) == 712 && sizeof(ImageView) == 88);
     gpu_textures_open(this, &outside);
 }
