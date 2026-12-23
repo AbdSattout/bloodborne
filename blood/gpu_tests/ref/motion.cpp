@@ -42,6 +42,8 @@ REF void motion_env(const char *setting) { _putenv(setting); }
 REF void motion_flush() { std::fflush(stdout); }
 
 namespace Vulkan {
+/// Blood keeps no C++ set of the images with proxies; gpu_tests/glue/motion.cpp asks Blood.
+u32 (*motion_tracks)(const SceneTargets *, u64 uid);
 /// A device that stays: NVIDIA's driver (621.01) has threads that sometimes crash when the last one goes and the next
 /// one comes at once, as the many short tests here would do it.
 static void KeepOne() { static const Instance *kept = new Instance(0, false); (void)kept; }
@@ -312,7 +314,7 @@ void Scene(Out &out, u64 seed, u32 steps, bool threaded) {
             view.range.extent.levels = levels;
             view.is_storage = rng(4) == 0;
             const auto t = targets.SampleProxy(image, view);
-            out.Put(7, std::array{u32(t.has_value()), u32(targets.ProxyCurrent(image, level, levels)), u32(targets.Tracks(image.image_uid))});
+            out.Put(7, std::array{u32(t.has_value()), u32(targets.ProxyCurrent(image, level, levels)), u32((motion_tracks ? motion_tracks(&targets, image.image_uid) : targets.Tracks(image.image_uid)))});
             if (t) {
                 seen(8, *t);
                 out.Put(9, u32(targets.PrepareSample(image, level)));

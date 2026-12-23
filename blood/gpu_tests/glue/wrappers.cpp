@@ -1,3 +1,3 @@
-// The functions of the original's classes that only the tests' C++ calls, over Blood's: linked into bbhost.dll together with
-// the tests' objects ($BB_GPU_OBJECTS of host/quick.sh), never into the game's.
+// The files here that a door into the original includes, too, under other names: for bbhost.dll with the tests' objects
+// ($BB_GPU_OBJECTS of host/quick.sh).
 #include "vk_scheduler.cpp"

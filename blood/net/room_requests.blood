@@ -1,0 +1,806 @@
+/// What the game asks of the server about rooms, the server's answers, and what it tells us of the rooms by itself: from
+/// np_matching2_mm.cpp and np_matching2_signaling.cpp. A request goes out as a message behind its length and gets a
+/// number; the answer comes on the client's reading thread with the same number, and becomes an event for the game's
+/// callback (room_contexts.blood).
+namespace net
+
+/// Over the server below.
+const REQUESTS_LOCK: u64 = V_ROOMS + 0
+const SERVER_ON: u64 = V_ROOMS + 8
+/// Address and port as the network has them.
+const SERVER_ADDRESS: u64 = V_ROOMS + 12
+const SERVER_PORT: u64 = V_ROOMS + 16
+/// Requests without an answer yet: a list of `PENDING_...`.
+const PENDING_LOCK: u64 = V_ROOMS + 24
+const PENDING: u64 = V_ROOMS + 32
+const PENDING_COUNT: u64 = V_ROOMS + 40
+/// Threads that wait for a player's address: a list of `ASKED_...`.
+const ASKED_LOCK: u64 = V_ROOMS + 48
+const ASKED_CONDITION: u64 = V_ROOMS + 56
+const ASKED: u64 = V_ROOMS + 64
+
+const PENDING_NEXT: u64 = 0
+const PENDING_NUMBER: u64 = 8
+const PENDING_ID: u64 = 16
+const PENDING_EVENT: u64 = 20
+const PENDING_REQUEST: u64 = 24
+const PENDING_CALL: u64 = 32
+const PENDING_ARG: u64 = 40
+const PENDING_BYTES: u64 = 48
+
+const ASKED_NEXT: u64 = 0
+const ASKED_NUMBER: u64 = 8
+const ASKED_DONE: u64 = 16
+const ASKED_ERROR: u64 = 20
+const ASKED_BODY: u64 = 24
+const ASKED_SIZE: u64 = 32
+const ASKED_BYTES: u64 = 40
+/// As long as the original waits.
+const ASKED_MS: u64 = 5000
+
+/// The server's commands, `MmCommand`.
+const CMD_START: u16 = 100
+const CMD_CREATE: u16 = 101
+const CMD_JOIN: u16 = 102
+const CMD_LEAVE: u16 = 103
+const CMD_SEARCH: u16 = 104
+const CMD_WHERE_IS: u16 = 105
+const CMD_STOP: u16 = 106
+const CMD_SET_INTERNAL: u16 = 108
+const CMD_SET_EXTERNAL: u16 = 109
+const CMD_KICKOUT: u16 = 110
+const CMD_WORLDS: u16 = 111
+const CMD_SET_MEMBER: u16 = 116
+
+@target(os: "windows")
+pub shareable extern service RequestsOwn {
+    @c_symbol("bb_rooms_context") fn context() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rooms_release") fn release() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rooms_signaling") fn signaling() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rooms_server") fn server() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rooms_address") fn address() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rooms_reply") fn reply() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rooms_event") fn event() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rooms_message") fn message() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_rooms_where_is") fn where_is() -> std.ffi.CFn<u64>;
+}
+pub fn requests_ports() -> Vec<guest.Port> needs { RequestsOwn } {
+    [
+        guest.Port { name: "rooms_context", at: RequestsOwn.context().raw() },
+        guest.Port { name: "rooms_release", at: RequestsOwn.release().raw() },
+        guest.Port { name: "rooms_signaling", at: RequestsOwn.signaling().raw() },
+        guest.Port { name: "rooms_server", at: RequestsOwn.server().raw() },
+        guest.Port { name: "rooms_address", at: RequestsOwn.address().raw() },
+        guest.Port { name: "rooms_reply", at: RequestsOwn.reply().raw() },
+        guest.Port { name: "rooms_event", at: RequestsOwn.event().raw() },
+        guest.Port { name: "rooms_message", at: RequestsOwn.message().raw() },
+        guest.Port { name: "rooms_where_is", at: RequestsOwn.where_is().raw() },
+    ]
+}
+
+priv fn request_log(level: u32, at: str, message: str) needs { guest.Sys } { room_log(level, "np_matching2_mm.cpp:$at", message) }
+
+// The server.
+
+/// Whose rooms these are now, and whether it has any.
+@target(os: "windows")
+@c_fn("bb_rooms_server")
+pub fn requests_server(on: u32, address: u32, port: u32) {
+    provide { std.Unsafe } { provide { guest.Os } {
+        let has = on & 0xff != 0
+        guest.Kernel.lock(REQUESTS_LOCK)
+        guest.w32(SERVER_ON, if has { 1 } else { 0 })
+        guest.w32(SERVER_ADDRESS, address)
+        guest.w32(SERVER_PORT, if has { port & 0xffff } else { 0 })
+        guest.Kernel.unlock(REQUESTS_LOCK)
+        request_log(LOG_INFO, "861 SetMmShadNetClient", "ShadNet features: matching2_enabled=$has")
+    } }
+}
+/// On, address, port.
+priv fn requests_to() -> (bool, u32, u16) needs { guest.Sys } {
+    guest.Kernel.lock(REQUESTS_LOCK)
+    defer guest.Kernel.unlock(REQUESTS_LOCK)
+    (guest.r32(SERVER_ON) != 0, guest.r32(SERVER_ADDRESS), guest.r16(SERVER_PORT))
+}
+@target(os: "windows")
+@c_fn("bb_rooms_address")
+pub fn room_address_c(ip: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { room_address(guest.text(ip)) } } }
+
+priv fn world_ready() -> bool needs { RoomSys } { room_world(ROOM_WORLD_READY, 0, 0, 0, 0) & 0xff != 0 }
+/// Sends a message; its number.
+priv fn world_send(command: u16, m: [u8]) -> u64 needs { RoomSys } {
+    let body: Vec<u8> = Vec.with_capacity(m.len() + 4)
+    body.push_u32_le(m.len().to_u32())
+    body.push_bytes(m)
+    let at = guest.Kernel.malloc(body.len())
+    if at == 0 { guest.halt("no memory for a request about rooms") }
+    guest.put_bytes(at, body)
+    let number = room_world(ROOM_WORLD_SEND, command.to_u64(), at, body.len(), 0)
+    guest.Kernel.free(at)
+    number
+}
+/// How long the message behind its length is; 0 when it is not all there.
+priv fn body_length(b: [u8]) -> u64 {
+    if b.len() < 4 { return 0 }
+    let n = b[0].to_u64() | (b[1].to_u64() << 8) | (b[2].to_u64() << 16) | (b[3].to_u64() << 24)
+    if b.len() - 4 < n { 0 } else { n }
+}
+priv fn body_message(b: [u8]) -> Vec<u8> {
+    let m: Vec<u8> = []
+    let n = body_length(b)
+    if n != 0 { m.push_bytes(b[4..4 + n]) }
+    m
+}
+
+// Requests.
+
+/// Asks, and remembers who gets the answer. An error is for the game's call; what comes later is for the callback.
+priv fn request(id: u16, number: u32, event: u32, command: u16, m: [u8]) -> u32 needs { RoomSys } {
+    if !world_ready() {
+        request_log(LOG_ERROR, "958 MmSubmitRequest", "cmd=$command not connected")
+        return M2_NO_CONTEXT
+    }
+    let ctx = context_get(id)
+    if ctx == 0 {
+        request_log(LOG_ERROR, "964 MmSubmitRequest", "cmd=$command invalid ctx=$id")
+        return M2_NO_CONTEXT
+    }
+    defer context_release(ctx)
+    let call = context_answer_take(ctx)
+    if !requests_to().0 && event != M2_CONTEXT_STARTED && event != M2_CONTEXT_STOPPED {
+        request_log(LOG_INFO, "972 MmSubmitRequest", "matching2 backend disabled; failing ctx=$id reqId=$number event=${room_x(event.to_u64())} cmd=$command")
+        if event != M2_GET_WORLDS { event_request(ctx, number, event, M2_NO_SERVER, call, 0); return 0 }
+        request_log(LOG_INFO, "978 MmSubmitRequest", "matching2 backend disabled; returning empty world")
+        event_request(ctx, number, event, 0, call, answer_worlds(GetWorldInfoListReply { worlds: [MatchingWorld { world_id: 1 }] }))
+        return 0
+    }
+    request_log(LOG_INFO, "1012 MmSubmitRequest", "ctx=$id reqId=$number event=${room_x(event.to_u64())} cmd=$command aVariant=false callback=${room_x(call.0)} arg=${room_x(call.1)}")
+    let p = guest.Kernel.calloc(1, PENDING_BYTES)
+    if p == 0 { guest.halt("no memory for a request about rooms") }
+    guest.w16(p + PENDING_ID, id)
+    guest.w32(p + PENDING_EVENT, event)
+    guest.w32(p + PENDING_REQUEST, number)
+    guest.w64(p + PENDING_CALL, call.0)
+    guest.w64(p + PENDING_ARG, call.1)
+    // Locked while it is sent, so that no answer is faster than this.
+    guest.Kernel.lock(PENDING_LOCK)
+    let sent = world_send(command, m)
+    let _ = pending_take(sent)
+    guest.w64(p + PENDING_NUMBER, sent)
+    guest.w64(p + PENDING_NEXT, guest.r64(PENDING))
+    guest.w64(PENDING, p)
+    guest.w64(PENDING_COUNT, guest.r64(PENDING_COUNT) + 1)
+    guest.Kernel.unlock(PENDING_LOCK)
+    request_log(LOG_DEBUG, "1021 MmSubmitRequest", "submit cmd=$command pkt_id=$sent ctx=$id reqId=$number")
+    0
+}
+
+/// Under the lock: takes a request out of the list. Who, event, request, callback, argument.
+priv fn pending_take(number: u64) -> Option<(u16, u32, u32, (u64, u64))> needs { guest.Sys } {
+    let link = PENDING
+    while guest.r64(link) != 0 {
+        let p = guest.r64(link)
+        if guest.r64(p + PENDING_NUMBER) == number {
+            guest.w64(link, guest.r64(p + PENDING_NEXT))
+            guest.w64(PENDING_COUNT, guest.r64(PENDING_COUNT) - 1)
+            let all = (guest.r16(p + PENDING_ID), guest.r32(p + PENDING_EVENT), guest.r32(p + PENDING_REQUEST), (guest.r64(p + PENDING_CALL), guest.r64(p + PENDING_ARG)))
+            guest.Kernel.free(p)
+            return .Some(all)
+        }
+        link = p + PENDING_NEXT
+    }
+    .None
+}
+
+pub fn request_start(id: u16) needs { RoomSys } {
+    let _ = request(id, 0, M2_CONTEXT_STARTED, CMD_START, ContextStartRequest { ctx_id: id.to_u32() }.encode())
+    let ctx = context_get(id)
+    if ctx != 0 { tell_address(ctx); context_release(ctx) }
+}
+pub fn request_stop(id: u16) -> u32 needs { RoomSys } { request(id, 0, M2_CONTEXT_STOPPED, CMD_STOP, ContextStopRequest { ctx_id: id.to_u32() }.encode()) }
+
+/// Shows the server, by a packet from the socket for the other players, where they reach this one.
+priv fn tell_address(ctx: u64) needs { RoomSys } {
+    let to = requests_to()
+    if !to.0 || guest.r8(ctx + MCTX_STARTED) == 0 || guest.r8(ctx + MCTX_ONLINE_ID) == 0 { return }
+    if room_world(ROOM_WORLD_TRANSPORT, 0, 0, 0, 0) & 0xff == 0 || to.1 == 0 || to.2 == 0 { return }
+    let ping = guest.Kernel.calloc(1, STUN_BYTES)
+    if ping == 0 { return }
+    guest.w8(ping, 1)
+    let _ = guest.Kernel.copy(ping + 1, ctx + MCTX_ONLINE_ID, 16)
+    let local = low32(room_world(ROOM_WORLD_LOCAL, 0, 0, 0, 0))
+    guest.w32(ping + 17, local)
+    let sent = low32(room_world(ROOM_WORLD_SEND_TO, ping, STUN_BYTES, to.1.to_u64(), to.2.to_u64()))
+    guest.Kernel.free(ping)
+    if log_on(LOG_DEBUG) {
+        let rc = if sent < 0x8000_0000 { "$sent" } else { "-${0x1_0000_0000u64 - sent.to_u64()}" }
+        room_log(LOG_DEBUG, "np_matching2_signaling.cpp:75 SendMatching2StunPing", "Matching2 STUN ping: ctx=${guest.r16(ctx + MCTX_CTX_ID)} online_id='${room_text(ctx + MCTX_ONLINE_ID, 16)}' server=${room_x(to.1.to_u64())}:${room_port(to.2.to_u32())} local_ip=${room_x(local.to_u64())} rc=$rc")
+    }
+}
+/// 1, the online ID's 16 bytes, the address in the own network.
+const STUN_BYTES: u64 = 21
+
+// The game's lists and data. Neither its counts nor its sizes are to be trusted.
+const LIST_MOST: u64 = 0x1_0000
+/// No packet can have more.
+const DATA_MOST: u64 = 0x80_0000
+priv fn list_count(at: u64, n: u64) -> u64 { if at == 0 || n > LIST_MOST { 0 } else { n } }
+/// What a list's place and count at `field` give.
+priv fn list_of(field: u64) -> (u64, u64) needs { guest.Sys } {
+    let at = guest.r64(field)
+    (at, list_count(at, guest.r64(field + 8)))
+}
+
+priv fn attribute_data(at: u64) -> Vec<u8> needs { guest.Sys } {
+    let data = guest.r64(at + M2_BIN_ATTR_DATA)
+    let n = guest.r64(at + M2_BIN_ATTR_DATA_SIZE)
+    if data == 0 || n > DATA_MOST { let none: Vec<u8> = []; return none }
+    guest.bytes(data, n)
+}
+priv fn attribute(at: u64) -> MatchingBinAttr needs { guest.Sys } { MatchingBinAttr { attr_id: guest.r16(at + M2_BIN_ATTR_ID).to_u32(), data: attribute_data(at) } }
+/// Of the list at `field`; in the log as `name`, if it has one.
+priv fn attributes(field: u64, name: str) -> Vec<MatchingBinAttr> needs { guest.Sys } {
+    let all: Vec<MatchingBinAttr> = []
+    let list = list_of(field)
+    for i in 0..list.1 {
+        let at = list.0 + i * M2_BIN_ATTR_BYTES
+        let a = attribute(at)
+        if name != "" && log_on(LOG_INFO) {
+            request_log(LOG_INFO, "125 LogBinAttr", "  $name[$i]: id=${room_x(a.attr_id.to_u64())} size=${guest.r64(at + M2_BIN_ATTR_DATA_SIZE)} data=${room_hex(a.data, 96)}")
+        }
+        all.push(move a)
+    }
+    all
+}
+priv fn numbers(field: u64, name: str) -> Vec<MatchingIntAttr> needs { guest.Sys } {
+    let all: Vec<MatchingIntAttr> = []
+    let list = list_of(field)
+    for i in 0..list.1 {
+        let at = list.0 + i * M2_INT_ATTR_BYTES
+        let a = MatchingIntAttr { attr_id: guest.r16(at + M2_INT_ATTR_ID).to_u32(), attr_value: guest.r32(at + M2_INT_ATTR_NUM) }
+        request_log(LOG_INFO, "129 LogIntAttr", "  $name[$i]: id=${room_x(a.attr_id.to_u64())} value=${a.attr_value}")
+        all.push(move a)
+    }
+    all
+}
+/// `OrbisNpOnlineId`: 16 characters, a zero and three more.
+const ONLINE_ID_BYTES: u64 = 20
+priv fn names(field: u64) -> Vec<str> needs { guest.Sys } {
+    let all: Vec<str> = []
+    let list = list_of(field)
+    for i in 0..list.1 { all.push(room_text(list.0 + i * ONLINE_ID_BYTES, 16)) }
+    all
+}
+priv fn low32(v: u64) -> u32 { (v & 0xffff_ffff).to_u32() }
+
+/// Attributes of a new room go where their number says, whichever list the game put them in.
+priv fn create_attributes(mut m: CreateRoomRequest, field: u64, name: str, source: str) needs { guest.Sys } {
+    let list = list_of(field)
+    for i in 0..list.1 {
+        let at = list.0 + i * M2_BIN_ATTR_BYTES
+        let a = attribute(at)
+        let size = guest.r64(at + M2_BIN_ATTR_DATA_SIZE)
+        let id = a.attr_id
+        if log_on(LOG_INFO) { request_log(LOG_INFO, "125 LogBinAttr", "  $name[$i]: id=${room_x(id.to_u64())} size=$size data=${room_hex(a.data, 96)}") }
+        let (line, place) = match id {
+            0x57 | 0x58 => { m.internal_bin_attrs.push(move a); ("147", "internal") },
+            0x55 | 0x56 => { m.external_bin_attrs.push(move a); ("154", "external") },
+            0x54 => { m.external_search_bin_attrs.push(move a); ("160", "search external") },
+            _ => {
+                request_log(LOG_WARNING, "164 AppendCreateRoomBinAttrById", "CreateJoinRoom: unexpected bin attr id=${room_x(id.to_u64())} from $source size=$size")
+                continue
+            },
+        }
+        request_log(LOG_INFO, "$line AppendCreateRoomBinAttrById", "CreateJoinRoom: routed bin attr id=${room_x(id.to_u64())} from $source to $place size=$size")
+    }
+}
+
+/// `q` is the game's M2_CREATE_JOIN_ROOM_REQUEST.
+pub fn request_create(id: u16, number: u32, q: u64) -> u32 needs { RoomSys } {
+    let password = guest.r64(q + M2_CREATE_JOIN_ROOM_REQUEST_ROOM_PASSWD)
+    let label = guest.r64(q + M2_CREATE_JOIN_ROOM_REQUEST_JOIN_GROUP_LABEL)
+    let mask = guest.r64(q + M2_CREATE_JOIN_ROOM_REQUEST_PASSWD_SLOT_MASK)
+    let m = CreateRoomRequest {
+        req_id: number, max_slots: guest.r16(q + M2_CREATE_JOIN_ROOM_REQUEST_MAX_SLOT).to_u32(), team_id: guest.r8(q + M2_CREATE_JOIN_ROOM_REQUEST_TEAM_ID).to_u32(),
+        world_id: guest.r32(q + M2_CREATE_JOIN_ROOM_REQUEST_WORLD_ID), lobby_id: low32(guest.r64(q + M2_CREATE_JOIN_ROOM_REQUEST_LOBBY_ID)), flags: guest.r32(q + M2_CREATE_JOIN_ROOM_REQUEST_FLAGS),
+        group_config_count: low32(guest.r64(q + M2_CREATE_JOIN_ROOM_REQUEST_GROUP_CONFIGS)), allowed_user_count: low32(guest.r64(q + M2_CREATE_JOIN_ROOM_REQUEST_ALLOWED_USERS)),
+        blocked_user_count: low32(guest.r64(q + M2_CREATE_JOIN_ROOM_REQUEST_BLOCKED_USERS)), internal_bin_attr_count: low32(guest.r64(q + M2_CREATE_JOIN_ROOM_REQUEST_INTERNAL_BIN_ATTRS)),
+        join_group_label_present: label != 0, room_password_present: password != 0, has_passwd_slot_mask: mask != 0,
+    }
+    if log_on(LOG_INFO) {
+        let room = "maxSlot=${m.max_slots} world=${m.world_id} lobby=${guest.r64(q + M2_CREATE_JOIN_ROOM_REQUEST_LOBBY_ID)} flags=${room_x(m.flags.to_u64())}"
+        let search = "searchInt=${guest.r64(q + M2_CREATE_JOIN_ROOM_REQUEST_EXTERNAL_SEARCH_INT_ATTRS)} searchBin=${guest.r64(q + M2_CREATE_JOIN_ROOM_REQUEST_EXTERNAL_SEARCH_BIN_ATTRS)}"
+        let bins = "internalBin=${guest.r64(q + M2_CREATE_JOIN_ROOM_REQUEST_INTERNAL_BIN_ATTRS)} $search extBin=${guest.r64(q + M2_CREATE_JOIN_ROOM_REQUEST_EXTERNAL_BIN_ATTRS)}"
+        request_log(LOG_INFO, "1044 MmCreateJoinRoom", "ctx=$id reqId=$number $room $bins memberBin=${guest.r64(q + M2_CREATE_JOIN_ROOM_REQUEST_MEMBER_INTERNAL_BIN_ATTRS)}")
+    }
+    if password != 0 { m.room_password = guest.bytes(password, M2_SESSION_PASSWORD_BYTES) }
+    if mask != 0 { m.passwd_slot_mask = guest.r64(mask) }
+    if label != 0 { m.join_group_label = guest.bytes(label, M2_GROUP_LABEL_BYTES) }
+    let groups = list_of(q + M2_CREATE_JOIN_ROOM_REQUEST_GROUP_CONFIG)
+    for i in 0..groups.1 {
+        let g = groups.0 + i * M2_ROOM_GROUP_CONFIG_BYTES
+        let one = MatchingRoomGroupConfig {
+            slot_count: guest.r32(g + M2_ROOM_GROUP_CONFIG_SLOTS), has_label: guest.r8(g + M2_ROOM_GROUP_CONFIG_HAS_LABEL) != 0, has_passwd: guest.r8(g + M2_ROOM_GROUP_CONFIG_HAS_PASSWORD) != 0,
+        }
+        if one.has_label { one.label = guest.bytes(g + M2_ROOM_GROUP_CONFIG_LABEL, M2_GROUP_LABEL_BYTES) }
+        m.group_configs.push(move one)
+    }
+    m.allowed_online_ids = names(q + M2_CREATE_JOIN_ROOM_REQUEST_ALLOWED_USER)
+    m.blocked_online_ids = names(q + M2_CREATE_JOIN_ROOM_REQUEST_BLOCKED_USER)
+    create_attributes(mut m, q + M2_CREATE_JOIN_ROOM_REQUEST_INTERNAL_BIN_ATTR, "createInternalBin", "internalBinAttr")
+    m.external_search_int_attrs = numbers(q + M2_CREATE_JOIN_ROOM_REQUEST_EXTERNAL_SEARCH_INT_ATTR, "createExternalSearchInt")
+    create_attributes(mut m, q + M2_CREATE_JOIN_ROOM_REQUEST_EXTERNAL_SEARCH_BIN_ATTR, "createExternalSearchBin", "externalSearchBinAttr")
+    create_attributes(mut m, q + M2_CREATE_JOIN_ROOM_REQUEST_EXTERNAL_BIN_ATTR, "createExternalBin", "externalBinAttr")
+    m.member_bin_attrs = attributes(q + M2_CREATE_JOIN_ROOM_REQUEST_MEMBER_INTERNAL_BIN_ATTR, "createMemberInternalBin")
+    let signaling = guest.r64(q + M2_CREATE_JOIN_ROOM_REQUEST_SIGNALING_PARAM)
+    if signaling != 0 {
+        m.sig_type = guest.r8(signaling + M2_SIGNALING_OPT_PARAM_TYPE).to_u32()
+        m.sig_flag = guest.r8(signaling + M2_SIGNALING_OPT_PARAM_FLAG).to_u32()
+        m.sig_main_member = guest.r16(signaling + M2_SIGNALING_OPT_PARAM_MEMBER_ID).to_u32()
+    }
+    request(id, number, M2_CREATE_JOIN, CMD_CREATE, m.encode())
+}
+
+pub fn request_join(id: u16, number: u32, q: u64) -> u32 needs { RoomSys } {
+    let m = JoinRoomRequest {
+        room_id: guest.r64(q + M2_JOIN_ROOM_REQUEST_ROOM_ID), req_id: number, team_id: guest.r8(q + M2_JOIN_ROOM_REQUEST_TEAM_ID).to_u32(), join_flags: guest.r32(q + M2_JOIN_ROOM_REQUEST_FLAGS),
+        blocked_user_count: low32(guest.r64(q + M2_JOIN_ROOM_REQUEST_BLOCKED_USERS)), blocked_online_ids: names(q + M2_JOIN_ROOM_REQUEST_BLOCKED_USER),
+        member_bin_attrs: attributes(q + M2_JOIN_ROOM_REQUEST_ROOM_MEMBER_BIN_INTERNAL_ATTR, ""), room_password_present: guest.r64(q + M2_JOIN_ROOM_REQUEST_ROOM_PASSWD) != 0,
+        join_group_label_present: guest.r64(q + M2_JOIN_ROOM_REQUEST_JOIN_GROUP_LABEL) != 0,
+    }
+    request(id, number, M2_JOIN, CMD_JOIN, m.encode())
+}
+
+pub fn request_leave(id: u16, number: u32, q: u64) -> u32 needs { RoomSys } {
+    request(id, number, M2_LEAVE, CMD_LEAVE, LeaveRoomRequest { room_id: guest.r64(q + M2_LEAVE_ROOM_REQUEST_ROOM_ID), req_id: number }.encode())
+}
+pub fn request_worlds(id: u16, number: u32, q: u64) -> u32 needs { RoomSys } {
+    request(id, number, M2_GET_WORLDS, CMD_WORLDS, GetWorldInfoListRequest { server_id: guest.r16(q + M2_GET_WORLD_INFO_LIST_REQUEST_SERVER_ID).to_u32() }.encode())
+}
+pub fn request_kickout(id: u16, number: u32, q: u64) -> u32 needs { RoomSys } {
+    let m = KickoutRoomMemberRequest {
+        room_id: guest.r64(q + M2_KICKOUT_ROOM_MEMBER_REQUEST_ROOM_ID), req_id: number, target_member_id: guest.r16(q + M2_KICKOUT_ROOM_MEMBER_REQUEST_MEMBER_ID).to_u32(),
+        block_kick_flag: guest.r8(q + M2_KICKOUT_ROOM_MEMBER_REQUEST_BLOCK_KICK_FLAG).to_u32(),
+    }
+    request(id, number, M2_KICKOUT, CMD_KICKOUT, m.encode())
+}
+
+pub fn request_search(id: u16, number: u32, q: u64) -> u32 needs { RoomSys } {
+    let range = q + M2_SEARCH_ROOM_REQUEST_RANGE_FILTER
+    let m = SearchRoomRequest {
+        world_id: guest.r32(q + M2_SEARCH_ROOM_REQUEST_WORLD_ID), lobby_id: guest.r64(q + M2_SEARCH_ROOM_REQUEST_LOBBY_ID), range_filter_start: guest.r32(range + M2_RANGE_FILTER_START),
+        range_filter_max: guest.r32(range + M2_RANGE_FILTER_MAX), flag_filter: guest.r32(q + M2_SEARCH_ROOM_REQUEST_FLAGS1), flag_attr: guest.r32(q + M2_SEARCH_ROOM_REQUEST_FLAGS2),
+    }
+    let debug = log_on(LOG_DEBUG)
+    if debug {
+        let counts = "intN=${guest.r64(q + M2_SEARCH_ROOM_REQUEST_INT_FILTERS)} binN=${guest.r64(q + M2_SEARCH_ROOM_REQUEST_BIN_FILTERS)} attrN=${guest.r64(q + M2_SEARCH_ROOM_REQUEST_ATTRS)}"
+        request_log(LOG_DEBUG, "1230 MmSearchRoom", "search world=${m.world_id} lobby=${m.lobby_id} range=${m.range_filter_start}+${m.range_filter_max} flags=${room_x(m.flag_filter.to_u64())}/${room_x(m.flag_attr.to_u64())} $counts")
+    }
+    let ints = list_of(q + M2_SEARCH_ROOM_REQUEST_INT_FILTER)
+    for i in 0..ints.1 {
+        let f = ints.0 + i * M2_INT_SEARCH_FILTER_BYTES
+        let a = f + M2_INT_SEARCH_FILTER_ATTR
+        let one = MatchingIntSearchFilter { op: guest.r8(f + M2_INT_SEARCH_FILTER_SEARCH_OPERATOR).to_u32(), attr_id: guest.r16(a + M2_INT_ATTR_ID).to_u32(), attr_value: guest.r32(a + M2_INT_ATTR_NUM) }
+        if debug { request_log(LOG_DEBUG, "1234 MmSearchRoom", "  intFilter[$i] op=${one.op} id=${room_x(one.attr_id.to_u64())} num=${one.attr_value}") }
+        m.int_filters.push(move one)
+    }
+    let bins = list_of(q + M2_SEARCH_ROOM_REQUEST_BIN_FILTER)
+    for i in 0..bins.1 {
+        let f = bins.0 + i * M2_BIN_SEARCH_FILTER_BYTES
+        let a = f + M2_BIN_SEARCH_FILTER_ATTR
+        m.bin_filters.push(MatchingBinSearchFilter { op: guest.r8(f + M2_BIN_SEARCH_FILTER_SEARCH_OPERATOR).to_u32(), attr_id: guest.r16(a + M2_BIN_ATTR_ID).to_u32(), data: attribute_data(a) })
+    }
+    let ids = list_of(q + M2_SEARCH_ROOM_REQUEST_ATTR)
+    for i in 0..ids.1 { m.attr_ids.push(guest.r16(ids.0 + i * 2).to_u32()) }
+    request(id, number, M2_SEARCH, CMD_SEARCH, m.encode())
+}
+
+pub fn request_set_internal(id: u16, number: u32, q: u64) -> u32 needs { RoomSys } {
+    let mask = guest.r64(q + M2_SET_ROOM_DATA_INTERNAL_REQUEST_PASSWORD_SLOT_MASK)
+    let m = SetRoomDataInternalRequest {
+        req_id: number, room_id: guest.r64(q + M2_SET_ROOM_DATA_INTERNAL_REQUEST_ROOM_ID), flag_filter: guest.r32(q + M2_SET_ROOM_DATA_INTERNAL_REQUEST_FLAG_FILTER),
+        flag_attr: guest.r32(q + M2_SET_ROOM_DATA_INTERNAL_REQUEST_FLAG_ATTR), has_passwd_mask: mask != 0, passwd_slot_mask: if mask != 0 { guest.r64(mask) } else { 0 },
+    }
+    let flags = "flags=${room_x(m.flag_filter.to_u64())}/${room_x(m.flag_attr.to_u64())}"
+    request_log(LOG_INFO, "1363 MmSetRoomDataInternal", "ctx=$id reqId=$number room=${m.room_id} $flags binAttrs=${guest.r64(q + M2_SET_ROOM_DATA_INTERNAL_REQUEST_ROOM_BIN_ATTR_INTERNAL_NUM)} passwdMask=${room_x(mask)}")
+    m.bin_attrs = attributes(q + M2_SET_ROOM_DATA_INTERNAL_REQUEST_ROOM_BIN_ATTR_INTERNAL, "internalBin")
+    request(id, number, M2_SET_INTERNAL, CMD_SET_INTERNAL, m.encode())
+}
+
+pub fn request_set_member(id: u16, number: u32, q: u64) -> u32 needs { RoomSys } {
+    let m = SetRoomMemberDataInternalRequest {
+        req_id: number, room_id: guest.r64(q + M2_SET_ROOM_MEMBER_DATA_INTERNAL_REQUEST_ROOM_ID), member_id: guest.r16(q + M2_SET_ROOM_MEMBER_DATA_INTERNAL_REQUEST_MEMBER_ID).to_u32(),
+        team_id: guest.r8(q + M2_SET_ROOM_MEMBER_DATA_INTERNAL_REQUEST_TEAM_ID).to_u32(), flag_filter: guest.r32(q + M2_SET_ROOM_MEMBER_DATA_INTERNAL_REQUEST_FLAG_FILTER),
+        flag_attr: guest.r32(q + M2_SET_ROOM_MEMBER_DATA_INTERNAL_REQUEST_FLAG_ATTR),
+    }
+    let flags = "flags=${room_x(m.flag_filter.to_u64())}/${room_x(m.flag_attr.to_u64())}"
+    request_log(LOG_INFO, "1389 MmSetRoomMemberDataInternal", "ctx=$id reqId=$number room=${m.room_id} member=${m.member_id} team=${m.team_id} $flags binAttrs=${guest.r64(q + M2_SET_ROOM_MEMBER_DATA_INTERNAL_REQUEST_ROOM_MEMBER_BIN_ATTR_INTERNAL_NUM)}")
+    m.bin_attrs = attributes(q + M2_SET_ROOM_MEMBER_DATA_INTERNAL_REQUEST_ROOM_MEMBER_BIN_ATTR_INTERNAL, "memberInternalBin")
+    request(id, number, M2_SET_MEMBER, CMD_SET_MEMBER, m.encode())
+}
+
+pub fn request_set_external(id: u16, number: u32, q: u64) -> u32 needs { RoomSys } {
+    let m = SetRoomDataExternalRequest { req_id: number, room_id: guest.r64(q + M2_SET_ROOM_DATA_EXTERNAL_REQUEST_ROOM_ID) }
+    let ints = guest.r64(q + M2_SET_ROOM_DATA_EXTERNAL_REQUEST_ROOM_SEARCHABLE_INT_ATTR_EXTERNAL_NUM)
+    let search = guest.r64(q + M2_SET_ROOM_DATA_EXTERNAL_REQUEST_ROOM_SEARCHABLE_BIN_ATTR_EXTERNAL_NUM)
+    request_log(LOG_INFO, "1408 MmSetRoomDataExternal", "ctx=$id reqId=$number room=${m.room_id} searchInt=$ints searchBin=$search extBin=${guest.r64(q + M2_SET_ROOM_DATA_EXTERNAL_REQUEST_ROOM_BIN_ATTR_EXTERNAL_NUM)}")
+    m.search_int_attrs = numbers(q + M2_SET_ROOM_DATA_EXTERNAL_REQUEST_ROOM_SEARCHABLE_INT_ATTR_EXTERNAL, "externalSearchInt")
+    m.search_bin_attrs = attributes(q + M2_SET_ROOM_DATA_EXTERNAL_REQUEST_ROOM_SEARCHABLE_BIN_ATTR_EXTERNAL, "externalSearchBin")
+    m.ext_bin_attrs = attributes(q + M2_SET_ROOM_DATA_EXTERNAL_REQUEST_ROOM_BIN_ATTR_EXTERNAL, "externalBin")
+    request(id, number, M2_SET_EXTERNAL, CMD_SET_EXTERNAL, m.encode())
+}
+
+// Answers.
+
+/// An answer of the server: its command, the request's number, the error, the body.
+pub fn request_answered(command: u16, number: u64, error: u8, body: [u8]) needs { RoomSys } {
+    if command == CMD_WHERE_IS { return asked_answered(number, error, body) }
+    guest.Kernel.lock(PENDING_LOCK)
+    let found = pending_take(number)
+    let left = guest.r64(PENDING_COUNT)
+    guest.Kernel.unlock(PENDING_LOCK)
+    if found is .Some(p) {
+        request_log(LOG_DEBUG, "832 OnMatchingReply", "reply pkt_id=$number cmd=$command -> ctx=${p.0} reqId=${p.2} event=${room_x(p.1.to_u64())}")
+        let ctx = context_get(p.0)
+        if ctx == 0 { return }
+        request_done(ctx, p.1, p.2, p.3, error.to_u32(), body)
+        context_release(ctx)
+        return
+    }
+    request_log(LOG_WARNING, "825 OnMatchingReply", "reply pkt_id=$number cmd=$command has no pending entry (have $left)")
+}
+@target(os: "windows")
+@c_fn("bb_rooms_reply")
+pub fn request_answered_c(command: u32, number: u64, error: u32, body: u64, bytes: u64) {
+    provide { std.Unsafe } { provide { guest.Os, RoomStore, RoomWorld } { request_answered(low16(command), number, low8(error), guest.bytes(body, bytes)) } }
+}
+
+priv fn request_done(ctx: u64, event: u32, number: u32, call: (u64, u64), error: u32, body: [u8]) needs { RoomSys } {
+    if event == M2_CONTEXT_STARTED || event == M2_CONTEXT_STOPPED { return event_context(ctx, event, error) }
+    event_request(ctx, number, event, error, call, if error == 0 { request_data(ctx, event, body_message(body)) } else { 0 })
+    if error == 0 && (event == M2_JOIN || event == M2_CREATE_JOIN) { let _ = room_world(ROOM_WORLD_MEET, ctx, 0, 0, 0) }
+}
+
+/// What the callback gets; 0 for nothing. Attributes that were set have no answer but the error.
+priv fn request_data(ctx: u64, event: u32, m: [u8]) -> u64 needs { RoomSys } {
+    try {
+        match event {
+            M2_CREATE_JOIN => {
+                let r = CreateRoomReply.decode(m, MESSAGE_LIMITS)?
+                if r.details is .Some(d) { answer_join(ctx, d) } else { 0 }
+            },
+            M2_JOIN => {
+                let r = JoinRoomReply.decode(m, MESSAGE_LIMITS)?
+                if r.details is .Some(d) { answer_join(ctx, d) } else { 0 }
+            },
+            M2_LEAVE => {
+                let r = LeaveRoomReply.decode(m, MESSAGE_LIMITS)?
+                event_all_dead(ctx, r.room_id, M2_ENDED_BY_ME)
+                answer_leave(ctx, r)
+            },
+            M2_GET_WORLDS => answer_worlds(GetWorldInfoListReply.decode(m, MESSAGE_LIMITS)?),
+            M2_SEARCH => answer_search(SearchRoomReply.decode(m, MESSAGE_LIMITS)?),
+            _ => 0,
+        }
+    } catch { proto.Error { .. } => 0 }
+}
+
+// Where another player is.
+
+/// Asks the server for a player's address and waits for it: address and port as the network has them.
+pub fn request_where_is(name: str) -> Option<(u32, u16)> needs { RoomSys } {
+    if !requests_to().0 || !world_ready() { return .None }
+    if room_world(ROOM_WORLD_READING, 0, 0, 0, 0) & 0xff != 0 {
+        request_log(LOG_DEBUG, "1464 RequestSignalingInfos", "'$name': deferred to the handshake thread")
+        return .None
+    }
+    let w = guest.Kernel.calloc(1, ASKED_BYTES)
+    if w == 0 { return .None }
+    let m = RequestSignalingInfosRequest { target_npid: name.clone() }.encode()
+    guest.Kernel.lock(ASKED_LOCK)
+    guest.w64(w + ASKED_NUMBER, world_send(CMD_WHERE_IS, m))
+    guest.w64(w + ASKED_NEXT, guest.r64(ASKED))
+    guest.w64(ASKED, w)
+    asked_wait(w)
+    let link = ASKED
+    while guest.r64(link) != w { link = guest.r64(link) + ASKED_NEXT }
+    guest.w64(link, guest.r64(w + ASKED_NEXT))
+    guest.Kernel.unlock(ASKED_LOCK)
+    let done = guest.r32(w + ASKED_DONE) != 0
+    let error = guest.r32(w + ASKED_ERROR)
+    let body = guest.bytes(guest.r64(w + ASKED_BODY), guest.r64(w + ASKED_SIZE))
+    guest.Kernel.free(guest.r64(w + ASKED_BODY))
+    guest.Kernel.free(w)
+    if !done { request_log(LOG_WARNING, "1478 RequestSignalingInfos", "timed out for '$name'"); return .None }
+    if error != 0 { return .None }
+    let answer = body_message(body)
+    if answer.is_empty() { return .None }
+    let r = try { RequestSignalingInfosReply.decode(answer, MESSAGE_LIMITS)? } catch { proto.Error { .. } => { return .None } }
+    let port = low16(r.target_port)
+    if r.target_ip == "" || port == 0 { return .None }
+    let text = std.bytes.of_str(r.target_ip)
+    text.push(0)
+    let address: u32 = 0
+    if RoomWorld.address(2, text, mut address) <= 0 { return .None }
+    let turned = room_port(port.to_u32())
+    request_log(LOG_INFO, "1506 RequestSignalingInfos", "received peer='$name' ip=${r.target_ip} port=$port addr_nbo=${room_x(address.to_u64())} port_nbo=${room_x(turned.to_u64())}")
+    .Some((address, turned))
+}
+/// Under the lock: until it is there or the time is over.
+priv fn asked_wait(w: u64) needs { guest.Sys } {
+    let from: u64 = 0
+    let each: u64 = 0
+    let _ = guest.Kernel.counter(mut from)
+    let _ = guest.Kernel.frequency(mut each)
+    while guest.r32(w + ASKED_DONE) == 0 {
+        let now: u64 = 0
+        let _ = guest.Kernel.counter(mut now)
+        let gone = (now - from) / (each / 1000)
+        if gone >= ASKED_MS { return }
+        let _ = guest.Kernel.sleep_on(ASKED_CONDITION, ASKED_LOCK, (ASKED_MS - gone).to_u32(), 0)
+    }
+}
+/// An answer that nobody waits for any more is nobody's.
+priv fn asked_answered(number: u64, error: u8, body: [u8]) needs { guest.Sys } {
+    guest.Kernel.lock(ASKED_LOCK)
+    let w = guest.r64(ASKED)
+    while w != 0 && (guest.r64(w + ASKED_NUMBER) != number || guest.r32(w + ASKED_DONE) != 0) { w = guest.r64(w + ASKED_NEXT) }
+    if w != 0 {
+        let at = guest.Kernel.malloc(body.len() + 1)
+        if at != 0 {
+            guest.put_bytes(at, body)
+            guest.w64(w + ASKED_BODY, at)
+            guest.w64(w + ASKED_SIZE, body.len())
+        }
+        guest.w32(w + ASKED_ERROR, error.to_u32())
+        guest.w32(w + ASKED_DONE, 1)
+    }
+    guest.Kernel.unlock(ASKED_LOCK)
+    guest.Kernel.wake_all(ASKED_CONDITION)
+}
+/// For the signaling in C++. `name` has `n` bytes.
+@target(os: "windows")
+@c_fn("bb_rooms_where_is")
+pub fn request_where_is_c(name: u64, n: u64, address: u64, port: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, RoomStore, RoomWorld } {
+        if address == 0 || port == 0 { return 0 }
+        if request_where_is(std.text.from_utf8_lossy(guest.bytes(name, n).view_of())) is .Some(found) {
+            guest.w32(address, found.0)
+            guest.w16(port, found.1)
+            return 1
+        }
+        0
+    } }
+}
+
+// What the server tells by itself.
+
+/// A room or a member has changed: remembers it and tells the game.
+pub fn room_changed(n: NotifyRoomEvent) needs { RoomSys } {
+    let ctx = context_get(low16(n.ctx_id))
+    if ctx == 0 { return }
+    room_changed_in(ctx, n)
+    context_release(ctx)
+}
+@target(os: "windows")
+@c_fn("bb_rooms_event")
+pub fn room_changed_c(message: u64, bytes: u64) {
+    provide { std.Unsafe } { provide { guest.Os, RoomStore, RoomWorld } {
+        try { room_changed(NotifyRoomEvent.decode(guest.bytes(message, bytes), MESSAGE_LIMITS)?) } catch { proto.Error { .. } => {} }
+    } }
+}
+
+priv fn room_changed_in(ctx: u64, n: NotifyRoomEvent) needs { RoomSys } {
+    let event = low16(n.event).to_u32()
+    let c = RoomStore.lock(guest.r16(ctx + MCTX_CTX_ID))
+    let none = MatchingRoomMemberData {}
+    let (data, left) = if n.member is .Some(m) { room_change(ctx, c, event, n, m) } else { room_change(ctx, c, event, n, none) }
+    RoomStore.unlock(c)
+    if data == 0 { return }
+    request_log(LOG_DEBUG, "709 HandleRoomEvent", "RoomEvent ctx=${n.ctx_id} room=${n.room_id} event=${room_x(n.event.to_u64())} cause=${n.event_cause}")
+    event_room(ctx, n.room_id, event, data)
+    if event == M2_MEMBER_JOINED { let _ = room_world(ROOM_WORLD_MEET, ctx, 0, 0, 0) }
+    if left != 0 {
+        let member = if n.member is .Some(m) { low16(m.member_id) } else { 0 }
+        request_log(LOG_INFO, "744 HandleRoomEvent", "room ${n.room_id}: member $member left, its connection $left closed")
+        let _ = room_world(ROOM_WORLD_LEAVE_PEER, left.to_u64(), 0, 0, 0)
+    }
+}
+
+/// With the cache `c` locked. The block for the callback, 0 for a room or member nobody knows; and the connection of a
+/// member that left.
+priv fn room_change(ctx: u64, c: u64, event: u32, n: NotifyRoomEvent, m: MatchingRoomMemberData) -> (u64, u32) needs { RoomSys } {
+    let cause = low8(n.event_cause)
+    let id = low16(m.member_id)
+    if event == M2_KICKED_OUT {
+        let b = Block.new(block_part(M2_ROOM_UPDATE_BYTES))
+        let out = b.take(M2_ROOM_UPDATE_BYTES)
+        guest.w8(out + M2_ROOM_UPDATE_EVENT_CAUSE, cause)
+        guest.wi32(out + M2_ROOM_UPDATE_ERROR_CODE, n.error_code)
+        return (out, 0)
+    }
+    if event != M2_MEMBER_JOINED && event != M2_MEMBER_LEFT && event != M2_ROOM_UPDATED && event != M2_MEMBER_UPDATED {
+        request_log(LOG_WARNING, "703 HandleRoomEvent", "unhandled room event ${room_x(n.event.to_u64())}")
+        return (0, 0)
+    }
+    let rc = RoomStore.room(c, n.room_id, ROOM_FIND)
+    if rc == 0 { return (0, 0) }
+    if event == M2_ROOM_UPDATED { return (room_updated(rc, n), 0) }
+    if event == M2_MEMBER_JOINED {
+        let mc = remember_member(c, rc, m, true)
+        for a in m.bin_attrs_internal { let _ = remember_bin(mc, a) }
+        return (member_event(rc, mc, cause), 0)
+    }
+    let mc = RoomStore.member(rc, id, ROOM_FIND)
+    if mc == 0 { return (0, 0) }
+    if event == M2_MEMBER_UPDATED { return (member_updated(rc, mc, m), 0) }
+    let data = member_event(rc, mc, cause)
+    event_signaling(ctx, n.room_id, id, M2_DEAD, M2_ENDED_BY_PEER)
+    let peer = RoomStore.peer(c, id, ROOM_FIND)
+    let connection = if peer != 0 { guest.r32(peer + PEER_CONN_ID) } else { 0 }
+    let _ = RoomStore.member(rc, id, ROOM_DROP)
+    let _ = RoomStore.peer(c, id, ROOM_DROP)
+    (data, connection)
+}
+
+/// How much of a block a member takes, from what is remembered of it.
+priv fn member_part(mc: u64) -> u64 needs { guest.Sys, RoomStore } {
+    let n = block_part(M2_ROOM_MEMBER_DATA_INTERNAL_BYTES) + block_part(M2_ROOM_GROUP_BYTES)
+    let bins: u64 = 0
+    let id: u64 = 0
+    let from: u64 = 0
+    while true {
+        let bin = RoomStore.bin_next(mc, from, mut id)
+        if bin == 0 { break }
+        from = id + 1
+        bins += 1
+        let bytes: u64 = 0
+        let _ = RoomStore.bin_data(bin, mut bytes)
+        n += block_part(bytes)
+    }
+    n + block_part(bins * M2_ROOM_MEMBER_BIN_ATTR_INTERNAL_BYTES)
+}
+priv fn member_put(mut b: Block, rc: u64, mc: u64) -> u64 needs { guest.Sys, RoomStore } {
+    let at = b.take(M2_ROOM_MEMBER_DATA_INTERNAL_BYTES)
+    guest.w16(at + M2_ROOM_MEMBER_DATA_INTERNAL_MEMBER_ID, guest.r16(mc + MC_MEMBER_ID))
+    guest.w8(at + M2_ROOM_MEMBER_DATA_INTERNAL_TEAM_ID, guest.r8(mc + MC_TEAM_ID))
+    guest.w8(at + M2_ROOM_MEMBER_DATA_INTERNAL_NAT_TYPE, guest.r8(mc + MC_NAT_TYPE))
+    guest.w32(at + M2_ROOM_MEMBER_DATA_INTERNAL_FLAG_ATTR, guest.r32(mc + MC_FLAG_ATTR))
+    guest.w64(at + M2_ROOM_MEMBER_DATA_INTERNAL_JOIN_DATE, guest.r64(mc + MC_JOIN_DATE))
+    let _ = guest.Kernel.copy(at + M2_ROOM_MEMBER_DATA_INTERNAL_NP_ID, mc + MC_NP_ID, NP_ID_BYTES)
+    let number = guest.r8(mc + MC_GROUP_ID)
+    let group = if number != 0 { RoomStore.group(rc, number, ROOM_FIND) } else { 0 }
+    if group != 0 {
+        let to = b.take(M2_ROOM_GROUP_BYTES)
+        let _ = guest.Kernel.copy(to, group, M2_ROOM_GROUP_BYTES)
+        guest.w64(at + M2_ROOM_MEMBER_DATA_INTERNAL_ROOM_GROUP, to)
+    }
+    let count: u64 = 0
+    let id: u64 = 0
+    let from: u64 = 0
+    while RoomStore.bin_next(mc, from, mut id) != 0 { from = id + 1; count += 1 }
+    let bins = b.list(count, M2_ROOM_MEMBER_BIN_ATTR_INTERNAL_BYTES)
+    guest.w64(at + M2_ROOM_MEMBER_DATA_INTERNAL_ROOM_MEMBER_BIN_ATTR_INTERNAL, bins)
+    guest.w64(at + M2_ROOM_MEMBER_DATA_INTERNAL_ROOM_MEMBER_BIN_ATTR_INTERNAL_NUM, count)
+    from = 0
+    for i in 0..count {
+        let bin = RoomStore.bin_next(mc, from, mut id)
+        from = id + 1
+        let to = bins + i * M2_ROOM_MEMBER_BIN_ATTR_INTERNAL_BYTES
+        guest.w64(to + M2_ROOM_MEMBER_BIN_ATTR_INTERNAL_LAST_UPDATE_TICK, guest.r64(bin + BC_UPDATE_DATE))
+        let bytes: u64 = 0
+        let data = RoomStore.bin_data(bin, mut bytes)
+        put_bin(to + M2_ROOM_MEMBER_BIN_ATTR_INTERNAL_BIN_ATTR, guest.r16(bin + BC_ID).to_u32(), mut b, guest.bytes(data, bytes))
+    }
+    at
+}
+
+/// A member came or left.
+priv fn member_event(rc: u64, mc: u64, cause: u8) -> u64 needs { guest.Sys, RoomStore } {
+    let b = Block.new(block_part(M2_ROOM_MEMBER_UPDATE_BYTES) + member_part(mc))
+    let out = b.take(M2_ROOM_MEMBER_UPDATE_BYTES)
+    guest.w64(out + M2_ROOM_MEMBER_UPDATE_ROOM_MEMBER_DATA_INTERNAL, member_put(mut b, rc, mc))
+    guest.w8(out + M2_ROOM_MEMBER_UPDATE_EVENT_CAUSE, cause)
+    out
+}
+
+/// A member's team, flags or data have changed. The event has all its data, and a list of what is new.
+priv fn member_updated(rc: u64, mc: u64, m: MatchingRoomMemberData) -> u64 needs { guest.Sys, RoomStore } {
+    let before = guest.r32(mc + MC_FLAG_ATTR)
+    guest.w8(mc + MC_TEAM_ID, low8(m.team_id))
+    guest.w32(mc + MC_FLAG_ATTR, m.flag_attr)
+    guest.w8(mc + MC_GROUP_ID, low8(m.group_id))
+    for a in m.bin_attrs_internal { guest.w64(remember_bin(mc, a) + BC_UPDATE_DATE, a.update_date) }
+    let news = m.bin_attrs_internal.len()
+    let b = Block.new(block_part(M2_ROOM_MEMBER_DATA_INTERNAL_UPDATE_BYTES) + member_part(mc) + block_part(12) + block_part(news * 8))
+    let out = b.take(M2_ROOM_MEMBER_DATA_INTERNAL_UPDATE_BYTES)
+    let member = member_put(mut b, rc, mc)
+    let values = b.take(12)
+    guest.w32(values, m.flag_attr)
+    guest.w32(values + 4, before)
+    guest.w8(values + 8, low8(m.team_id))
+    guest.w64(out + M2_ROOM_MEMBER_DATA_INTERNAL_UPDATE_CHG_ROOM_MEMBER_DATA_INTERNAL, member)
+    guest.w64(out + M2_ROOM_MEMBER_DATA_INTERNAL_UPDATE_CHG_FLAG_ATTR, values)
+    guest.w64(out + M2_ROOM_MEMBER_DATA_INTERNAL_UPDATE_PREV_FLAG_ATTR, values + 4)
+    guest.w64(out + M2_ROOM_MEMBER_DATA_INTERNAL_UPDATE_CHG_TEAM_ID, values + 8)
+    let list = b.list(news, 8)
+    guest.w64(out + M2_ROOM_MEMBER_DATA_INTERNAL_UPDATE_CHG_ROOM_MEMBER_BIN_ATTR_INTERNAL, list)
+    guest.w64(out + M2_ROOM_MEMBER_DATA_INTERNAL_UPDATE_CHG_ROOM_MEMBER_BIN_ATTR_INTERNAL_NUM, news)
+    let bins = guest.r64(member + M2_ROOM_MEMBER_DATA_INTERNAL_ROOM_MEMBER_BIN_ATTR_INTERNAL)
+    for i in 0..news {
+        let at = bins
+        // All of them are there: they have just been remembered.
+        while guest.r16(at + M2_ROOM_MEMBER_BIN_ATTR_INTERNAL_BIN_ATTR + M2_BIN_ATTR_ID) != low16(m.bin_attrs_internal[i].attr_id) { at += M2_ROOM_MEMBER_BIN_ATTR_INTERNAL_BYTES }
+        guest.w64(list + i * 8, at)
+    }
+    out
+}
+
+/// The room's flags, password places or data have changed. The event has all groups, but of the data what is new.
+priv fn room_updated(rc: u64, n: NotifyRoomEvent) -> u64 needs { guest.Sys, RoomStore } {
+    let flags = guest.r32(rc + RC_FLAGS)
+    let mask = guest.r64(rc + RC_PASSWD_SLOT_MASK)
+    guest.w32(rc + RC_FLAGS, n.flags)
+    if n.has_passwd_mask { guest.w64(rc + RC_PASSWD_SLOT_MASK, n.passwd_slot_mask) }
+    let groups: u64 = 0
+    let id: u64 = 0
+    let from: u64 = 0
+    while RoomStore.group_next(rc, from, mut id) != 0 { from = id + 1; groups += 1 }
+    let count = n.bin_attrs.len()
+    let size = block_part(M2_ROOM_DATA_INTERNAL_UPDATE_BYTES) + block_part(M2_ROOM_DATA_INTERNAL_BYTES) + block_part(24)
+    size += block_part(groups * M2_ROOM_GROUP_BYTES) + block_part(groups * 8) + bins_bytes(n.bin_attrs, M2_ROOM_BIN_ATTR_INTERNAL_BYTES) + block_part(count * 8)
+    let b = Block.new(size)
+    let out = b.take(M2_ROOM_DATA_INTERNAL_UPDATE_BYTES)
+    let room = b.take(M2_ROOM_DATA_INTERNAL_BYTES)
+    let values = b.take(24)
+    room_from_cache(room, rc)
+    guest.w64(values, guest.r64(rc + RC_PASSWD_SLOT_MASK))
+    guest.w64(values + 8, mask)
+    guest.w32(values + 16, n.flags)
+    guest.w32(values + 20, flags)
+    guest.w64(out + M2_ROOM_DATA_INTERNAL_UPDATE_CHG_ROOM_DATA_INTERNAL, room)
+    guest.w64(out + M2_ROOM_DATA_INTERNAL_UPDATE_CHG_ROOM_PASSWORD_SLOT_MASK, values)
+    guest.w64(out + M2_ROOM_DATA_INTERNAL_UPDATE_PREV_ROOM_PASSWORD_SLOT_MASK, values + 8)
+    guest.w64(out + M2_ROOM_DATA_INTERNAL_UPDATE_CHG_FLAG_ATTR, values + 16)
+    guest.w64(out + M2_ROOM_DATA_INTERNAL_UPDATE_PREV_FLAG_ATTR, values + 20)
+
+    let group_list = b.list(groups, M2_ROOM_GROUP_BYTES)
+    let group_places = b.list(groups, 8)
+    from = 0
+    for i in 0..groups {
+        let to = group_list + i * M2_ROOM_GROUP_BYTES
+        let _ = guest.Kernel.copy(to, RoomStore.group_next(rc, from, mut id), M2_ROOM_GROUP_BYTES)
+        guest.w64(group_places + i * 8, to)
+        from = id + 1
+    }
+    guest.w64(room + M2_ROOM_DATA_INTERNAL_ROOM_GROUP, group_list)
+    guest.w64(room + M2_ROOM_DATA_INTERNAL_ROOM_GROUPS, groups)
+    guest.w64(out + M2_ROOM_DATA_INTERNAL_UPDATE_CHG_ROOM_GROUP, group_places)
+    guest.w64(out + M2_ROOM_DATA_INTERNAL_UPDATE_CHG_ROOM_GROUP_NUM, groups)
+
+    let bins = b.list(count, M2_ROOM_BIN_ATTR_INTERNAL_BYTES)
+    let bin_places = b.list(count, 8)
+    for i in 0..count {
+        let to = bins + i * M2_ROOM_BIN_ATTR_INTERNAL_BYTES
+        guest.w64(to + M2_ROOM_BIN_ATTR_INTERNAL_LAST_UPDATE_TICK, n.bin_attrs[i].update_date)
+        guest.w16(to + M2_ROOM_BIN_ATTR_INTERNAL_MEMBER_ID, low16(n.bin_attrs[i].update_member_id))
+        put_bin(to + M2_ROOM_BIN_ATTR_INTERNAL_BIN_ATTR, n.bin_attrs[i].attr_id, mut b, n.bin_attrs[i].data)
+        guest.w64(bin_places + i * 8, to)
+    }
+    guest.w64(room + M2_ROOM_DATA_INTERNAL_INTERNAL_BIN_ATTR, bins)
+    guest.w64(room + M2_ROOM_DATA_INTERNAL_INTERNAL_BIN_ATTRS, count)
+    guest.w64(out + M2_ROOM_DATA_INTERNAL_UPDATE_CHG_ROOM_BIN_ATTR_INTERNAL, bin_places)
+    guest.w64(out + M2_ROOM_DATA_INTERNAL_UPDATE_CHG_ROOM_BIN_ATTR_INTERNAL_NUM, count)
+    out
+}
+
+/// Somebody sent the room a message, which the game does not do.
+pub fn room_message(id: u16, room: u64) needs { guest.Sys } {
+    let ctx = context_get(id)
+    if ctx == 0 { return }
+    event_message(ctx, room)
+    context_release(ctx)
+}
+@target(os: "windows")
+@c_fn("bb_rooms_message")
+pub fn room_message_c(id: u32, room: u64) { provide { std.Unsafe } { provide { guest.Os } { room_message(low16(id), room) } } }

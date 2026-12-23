@@ -5,7 +5,8 @@
 # out/ref/bbgpuref.dll: the unchanged graphics, for gpu_tests/; with `netref` out/ref/bbnetref.dll: the unchanged online
 # side, for net_tests/. Runs in an MSYS2 CLANG64 shell.
 # $BB_GPU_OBJECTS: objects that take the place of the same ones in the graphics library
-# (shader/ref/build.sh and `gpuref` make them).
+# (shader/ref/build.sh makes them), or the tests' doors of the pieces whose classes the tests use as C++ does; with
+# those comes gpu_tests/glue: what only they still call of these classes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 built=${BB_BUILT:-$PWD}; tree=$built/..; obj=out/quick; ref=${1:-}; [[ -z $ref ]] || obj=out/quick-ref
@@ -30,7 +31,9 @@ done
 # The graphics and online side: glue of the pieces that are Blood, or the tests' doors into the original.
 . host/gpu_flags.sh
 gpu=(host/ported_gpu/*.cpp host/ported_net/*.cpp); python tools/cut.py "$tree" out "${gpu[@]}"
-[[ -z $ref ]] || gpu=(); [[ $ref != gpuref ]] || gpu=(gpu_tests/ref/*.cpp gpu_tests/glue/wrappers.cpp); [[ $ref != netref ]] || gpu=(net_tests/ref/*.cpp)
+[[ -z $ref ]] || gpu=(); [[ $ref != gpuref ]] || gpu=(gpu_tests/ref/*.cpp); [[ $ref != netref ]] || gpu=(net_tests/ref/*.cpp)
+# (not those that a door into the original includes itself)
+[[ -n $ref || -z ${BB_GPU_OBJECTS:-} ]] || for f in gpu_tests/glue/*.cpp; do grep -q "include \"../glue/$(basename "$f")\"" gpu_tests/ref/*.cpp || gpu+=("$f"); done
 for f in "${gpu[@]}"; do
     o=$obj/$(echo "$f" | tr '/.' '__').o; objects+=("$o")
     old=; for i in $(grep -hoE '#include "(\.\./[^"]+|[a-z_]+\.cpp)"' "$f" | cut -d'"' -f2); do [[ $o -nt $(dirname "$f")/$i ]] || old=1; done
@@ -42,10 +45,7 @@ done
 for j in "${jobs[@]:-}"; do [[ -z $j ]] || wait "$j"; done
 # The libraries of the full build's link (host/build.sh writes them down).
 libs=$(sed -E "s#^gpu/#$built/out/host/gpu/#" "$built/out/host/libs.txt")
-# The tests' objects for bbhost.dll call more of the classes than the game does.
-wrappers=out/quick-ref/gpu_tests_glue_wrappers_cpp.o
 if [[ $ref == gpuref ]]; then
-    for i in "${!objects[@]}"; do [[ ${objects[i]} != "$wrappers" ]] || unset "objects[i]"; done
     clang++ -O2 -g -shared -mwindows -o out/ref/bbgpuref.dll "${objects[@]}" $libs
     echo "Built out/ref/bbgpuref.dll"; exit
 fi
@@ -60,7 +60,7 @@ if [[ -n $ref ]]; then
     clang++ -O2 -g -shared -mwindows "$obj/bbref.def" -o out/ref/bbref.dll "${objects[@]}" $libs
     echo "Built out/ref/bbref.dll"; exit
 fi
-clang++ -O2 -g -shared -mwindows host/bbhost.def -o "$obj/bbhost.dll" "${objects[@]}" ${BB_GPU_OBJECTS:+$BB_GPU_OBJECTS $wrappers} $libs
+clang++ -O2 -g -shared -mwindows host/bbhost.def -o "$obj/bbhost.dll" "${objects[@]}" ${BB_GPU_OBJECTS:-} $libs
 llvm-strip --strip-debug -o out/bin/bbhost.dll "$obj/bbhost.dll"
 llvm-dlltool -m i386:x86-64 -d host/bbhost.def -l guest/lib/bbhost.lib
 cp -u /clang64/lib/libSDL3.dll.a guest/lib/SDL3.lib
