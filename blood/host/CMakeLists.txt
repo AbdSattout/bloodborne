@@ -20,9 +20,10 @@ endif()
 # original's object there alone.
 file(GLOB PORTED_GPU CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/ported_gpu/*.cpp)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/cut.py ${PORT} ${CMAKE_BINARY_DIR} ${PORTED_GPU}
+file(GLOB PORTED_NET CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/ported_net/*.cpp)
+execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/cut.py ${PORT} ${CMAKE_BINARY_DIR} ${PORTED_GPU} ${PORTED_NET}
     COMMAND_ERROR_IS_FATAL ANY)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${PORTED_GPU} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/cut.py)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${PORTED_GPU} ${PORTED_NET} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/cut.py)
 add_library(bbgpu_ported OBJECT ${PORTED_GPU})
 foreach (what INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS CXX_STANDARD)
     get_target_property(value bbgpu ${what})
@@ -44,7 +45,17 @@ foreach (glue ${PORTED_GPU})
 endforeach()
 target_include_directories(bbgpu_ported PRIVATE ${CMAKE_BINARY_DIR})
 target_link_libraries(bbgpu_ported PRIVATE bbgpu)
-add_library(bbhost SHARED host.c $<TARGET_OBJECTS:bbgpu_ported> ${PORTED} ${RUNTIME} ${PORT}/src/compat_win.c ${CHALICE}
+# And for the online side, before libbbnet.a.
+add_library(bbnet_ported OBJECT ${PORTED_NET})
+foreach (what INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS CXX_STANDARD)
+    get_target_property(value bbnet ${what})
+    if (value)
+        set_target_properties(bbnet_ported PROPERTIES ${what} "${value}")
+    endif()
+endforeach()
+target_include_directories(bbnet_ported PRIVATE ${CMAKE_BINARY_DIR})
+target_link_libraries(bbnet_ported PRIVATE bbnet)
+add_library(bbhost SHARED host.c $<TARGET_OBJECTS:bbgpu_ported> $<TARGET_OBJECTS:bbnet_ported> ${PORTED} ${RUNTIME} ${PORT}/src/compat_win.c ${CHALICE}
     ${CMAKE_CURRENT_SOURCE_DIR}/bbhost.def)
 set_target_properties(bbhost PROPERTIES C_STANDARD 11 PREFIX "")
 target_include_directories(bbhost PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PORT} ${PORT}/src)

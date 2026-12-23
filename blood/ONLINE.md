@@ -1,0 +1,270 @@
+# Porting online play to Blood
+
+What is left in C++ is `gpu/bbnet/`: shadPS4's network, NP and shadNet code with our changes, 64,033 lines. This file
+says what of it is needed, how the parts hang together, how each is tested without the internet, and who can port what at
+the same time. Read `PORTING.md` first and `GRAPHICS.md`, "How a piece moves": the same rules and tools hold here, above
+all that the C++ in `gpu/` stays unchanged.
+
+**In short.** The game reaches a third: **21,800 of 64,000 lines**, and since it imports none of the newer "A" functions,
+about 20,000 have to be ported. Another 90,000 lines are generated from one `.proto` file; in Blood they are 5,900,
+generated too, **and there already**. 19 pieces are left: 10 need nobody, 7 more can start behind the glue. When all is
+done, 47 DLLs with 6.5 MB go (44 of abseil, protobuf, its UTF-8 check, libssl), which today are loaded at every start,
+offline too.
+
+**Nobody can lose anything by it yet**: offline none of this code runs, and Blood's launcher always starts offline
+(`launcher/play.blood` sets `BB_ONLINE=0`; only the original's Python launcher has the switch). So the last step is a page
+in the launcher, and before it a real evening of two people playing: no test here can stand in for that.
+
+## Rules on top of the others
+
+- **Never connect to a real server, never make an account.** All tests run against servers of our own on 127.0.0.1.
+- **Bind to 127.0.0.1 only**, or Windows asks the user about the firewall. The original's P2P socket binds to 0.0.0.0
+  (`StartLocked` in `net_p2p.cpp`): do not run that function, nor the game with `BB_ONLINE=1`, before piece 7 has a
+  setting for the address. `Transport::Create` takes the address as an argument and is fine.
+- The game's own fallback address (`BB_SERVER_INFO_URL`, unset) is a real server. `0` turns it off.
+- What comes from a server or another player is not to be trusted, sizes above all: Blood traps, and a trap ends the game.
+  Look at every length before it is used, also where the C++ does not.
+
+## Working already
+
+| | |
+|---|---|
+| `net/` | the package. `all.blood` lists the pieces, `memory.blood` gives each its block of variables, `log.blood` writes the original's log lines |
+| `net/messages.blood` | all 102 messages of shadNet's protocol, made by `blood run net_gen.main` from the original's `shadnet.proto` with Blood's own `proto` package. 30,600 random and broken ones: the same bytes, the same refused |
+| `net/layout_game.blood` | where the fields of the 162 structures lie that cross to the game (`NET_...`, `CTL_...`, `HTTP_...`, `NP_...`, `M2_...` for matching, `SIG_...`, `SCORE_...`, `WEB_...`), from the compiler, by `tools/layout.py net/layouts/game.txt` |
+| `net/packet.blood`, `net/sock.blood` | shadNet's packet header; Windows' sockets with what a client needs |
+| `net/probe.blood` | the example, a whole file moved: `shadnet/server_probe.cpp`, with `host/ported_net/probe.cpp`, `net_tests/probe.blood`, `net_tests/ref/probe.cpp` |
+| `net_tests/` | Blood and C++ on the same input in one process, with servers on 127.0.0.1 (`loopback.blood`); compares results and log lines |
+| `host/quick.sh netref`, `tools/cut.py`, `host/CMakeLists.txt` | know `host/ported_net/`, and give its files the compiler flags of `bbnet` |
+
+    # in blood/, after the exports of PORTING.md
+    (cd .. && $MAIN/.local/toolchain/sh.sh "BB_BUILT=$BB bash blood/host/quick.sh")          # out/bin/bbhost.dll
+    (cd .. && $MAIN/.local/toolchain/sh.sh "BB_BUILT=$BB bash blood/host/quick.sh netref")   # out/ref/bbnetref.dll
+    blood build net_tests.main -o out/bin/net-tests.exe --release
+    (cd out/bin && ./net-tests.exe ../ref/bbnetref.dll probe)
+
+A piece is `net/x.blood`, two lines in `net/all.blood`, `host/ported_net/x.cpp`, `net_tests/x.blood`, two lines in
+`net_tests/main.blood`, `net_tests/ref/x.cpp`. The line number in a log line is that of the macro's **last** line. Private
+names begin with the piece's name: all pieces and the 102 messages share the namespace `net`.
+
+**The game's functions.** A piece that has a function the game imports lists it in `net.imports()` (`guest.Import`, as in
+the runtime). In an online launch the loader takes it from there; what is missing there comes from C++
+(`services_resolve`), and offline launches keep `runtime/services.blood`. So functions move one by one. But a group that
+shares its objects (all sockets, all of HTTP, a kind of context) moves in one commit.
+
+## What there is
+
+| | lines | |
+|---|---|---|
+| compiled, reached by the game online | 21,800 | code of functions; counted from the 165 imports and the start |
+| compiled, not reached | 18,000 | whole files: `http2`, `ssl`, `np_party`, `np_partner`, `np_tus`, `np_web_api2/`, `np_handler_invitation`; most of `net_kernel`, `np_handler_tus`, `np_utility`; stubs of functions the game does not import in all others |
+| never compiled | 3,900 | `np_trophy`, `trophy_ui`, `np_commerce/`, `np_profile_dialog/`, `np_sns_facebook_dialog`: Blood has its own |
+| declarations, tables, comments | 20,300 | |
+| *not counted above:* generated by protoc | 90,267 | `net/messages.blood` |
+| *in `third_party/`:* cpp-httplib, wepoll | 22,500 | see "Libraries" |
+
+**165 of the game's imports are this side's**: 35 `sceNet`, 6 `sceNetCtl`, 24 `sceHttp`, 2 `sceSsl`, 20 of `sceNp` itself, 2 to
+compare names, 4 `sceNpAuth`, 27 `sceNpMatching2`, 7 `sceNpSignaling`, 14 `sceNpScore`, 7 `sceNpLookup`, 17 `sceNpWebApi`. Every
+one has an online version in C++ and an offline one in Blood. Trophies, the shop and the profile dialog stay with the
+runtime in both.
+
+**The 24 imports that the log missed in "497 of 521 are Blood" are not online's.** 16 are the film player
+(`sceAvPlayer`: Init, PostInit, AddSource, SetLooping, Close, Start, Stop, IsActive, Pause, Resume, GetVideoDataEx, CurrentTime,
+StreamCount, GetStreamInfo, EnableStream, GetAudioData), which is piece 11 of GRAPHICS.md. 8 are `sceVideoOut` (AddFlipEvent,
+Close, GetFlipStatus, Open, RegisterBuffers, SetBufferAttribute, SetFlipRate, SubmitFlip): `gpu/video_out.blood` does their
+work, but C++ still registers them; they only have to be listed in `gpu.imports()`. With both the count is 521 of 521
+offline. In an online launch 165 of them come from C++, and those are what this file is about.
+
+**Offline**, C++ of this side runs four things at the start and nothing after: it fills its table of functions, reads
+`npbind.dat` ("Co-op: CUSA03173, NP communication id ..."), and `NpHandler::Initialize` finds that it is offline.
+
+## How it hangs together
+
+```
+the game
+ ├ sceNet ........ net.cpp ── net_translate ── guest_net ── host_net ── Windows, wepoll
+ │                    │                            └── p2p_transport ── p2p_tcp, p2p_codec ── p2p_crypto
+ │                    ├ net_resolver, net_log                ▲
+ │                    └ net_p2p, net_p2p_ioctl ──────────────┘◄────────────┐
+ ├ sceNetCtl ..... netctl ── net_util, net_ctl_obj                         │ (signaling's packets use
+ ├ sceHttp ....... http.cpp ── httplib, OpenSSL, zlib                      │  the same UDP socket)
+ ├ sceNpWebApi ... np_web_api ── np_web_api_internal ── http.cpp           │
+ ├ sceNpScore .... np_score ── np_handler_score ─┐                         │
+ ├ sceNp, Auth, Lookup ... np_manager, ... ──────┤                         │
+ │                                          np_handler ── client ── TCP to the shadNet server
+ ├ sceNpMatching2  np_matching2 ── _internal, _mm┘          ▲              │
+ │                    └── _signaling ── signaling_handler ──┴──────────────┤
+ └ sceNpSignaling  np_signaling, _helpers ── _state, _transport ───────────┘
+```
+
+Nothing outside `bbnet/` calls into it but the table of functions and the four calls at the start. It calls outside for
+threads that run the game's code (`runtime_thread_spawn`, Blood), the clock and the log. `NpHandler` is one object that owns
+nearly all NP state, matching's and signaling's too.
+
+**Threads**
+
+| thread | does | calls the game? |
+|---|---|---|
+| ShadNet:Connect | up to 4 attempts, 1 s apart doubling to 8 s; then ends | no |
+| ShadNet:Reader | reads packets and calls the handlers in place | no: it queues |
+| ShadNet:Writer | sends the queue; keeps alive after 60 s of silence | no |
+| NpHandler's worker, NpHandler's grace | reconnects lost users; tells the game "signed out" only if that takes too long | no |
+| P2P transport | the one UDP socket: receives, runs the timers of all its TCP connections | no |
+| signaling runtime | every 5 ms: packets, handshakes, pings to peers; now and then its address to the server | no |
+| signaling activation | asks the server for a peer's address (waits for the reply, so it has its own thread) | no |
+| "SceNpMatching2Ex", signaling's dispatcher | **guest threads**: they call the game's callbacks for rooms and peers | yes |
+| one for each HTTP request, one for each name lookup | the work, then ends | no |
+| the game's own | everything else. State changes of NP and NetCtl reach the game only inside `sceNpCheckCallback` and `sceNetCtlCheckCallback` | |
+
+**State.** Every library has its globals behind one mutex: sockets and epolls (`g_objects`, ids up to 128 sockets), HTTP
+(`g_state`), web API (`g_contexts`, recursive), scores, lookups. `NpHandler` has about ten: clients, pending requests of each
+kind by packet number, sign-in state, friends, matching cache. Orders that must stay: `m_mutex_sign_state` before
+`m_mutex_clients`, and the signaling lock (recursive) before matching's cache (`SyncMatching2Peers`). **No lock is held while
+the game's code runs.** `sceNetErrnoLoc` and the last web API error are thread locals (`guest.Kernel.fls_*`).
+
+**What the game gets.** Ids (`s32`) for all objects, never addresses. Out parameters in its own memory, written by the
+reader thread in the case of scores: the request keeps the game's pointers until the reply. Callbacks with a tree of
+structures (`layout_game.blood`) that live until the callback returns; Blood builds one in a single block, freed after the
+call. Everything is little endian but addresses and ports in `sockaddr`.
+
+## The protocols
+
+**The shadNet server**, plain TCP (port 31313 unless the setting says another), little endian. The header is in
+`net/packet.blood`. The server speaks first: ServerInfo with a `u32` version, which must be 1. A packet has at most 8 MiB.
+
+| packet | body |
+|---|---|
+| request | `u32` length, message. Scores and trophies have the 12 bytes of the communication id before it |
+| reply | `u8` error, then `u32` length and message if there is one. Its number is the request's |
+| notification | `u32` length, message |
+| notification 17, a web API event | fields, each behind a `u32` length: service, `u32` label, type, data, from, to, then a count of at most 256 pairs of texts, two `u64` accounts |
+
+Sign-in: Login (0), GetToken (39), GetServerFeatures (12), SetClientVersion (13), each after the reply to the one before.
+Then in any order: scores 30 to 38, lookup 41, rooms 100 to 116. Notifications: friends 5 to 8, room event 10, room message 11,
+service refused 18, client refused 19, "somebody wants to connect to you" 100. Limits: 10 s to connect, 30 s to sign in. The
+password goes in clear text: do not log requests.
+
+**Between players**, all on one UDP socket (port 3658, else one of the next 16):
+
+| | |
+|---|---|
+| data | `ff`, flags and kind, source and destination port (big endian, 2 bytes each), 4 bytes of digest if flag `20`, content |
+| stream | `ff`, flags and kind, digest if flag `20`, a TCP segment: the original has its own TCP (`p2p_tcp.cpp`) |
+| flags | `80` always, `40` broadcast (one port only), `20` digest |
+| kind | 3 to 6 data, 7 to 10 stream: +1 encrypted, +2 signed |
+| encrypted | 4 bytes IV (repeated 4 times), AES-128-CFB128 |
+| signed | first 4 bytes of HMAC-SHA1 over the encrypted content |
+| digest | first 4 bytes of HMAC-SHA1 with the communication id as key and nothing as text |
+| signaling | data from and to port 65535. `SHAD`, a kind: 5 ping, 6 pong (17 bytes), 7 handshake (62), 10 control (50); structures in `np_signaling_state.h` |
+| to the server | `01`, 16 bytes name, own address (21 bytes); back come address and port as it sees them (6 bytes) |
+| through the server | `SMRL`, 2 send or 3 deliver, address, port, then the packet: used when a peer has not answered for 4 s |
+
+## Libraries
+
+| | used by | in Blood |
+|---|---|---|
+| protobuf, 44 abseil DLLs | client, handler, scores, matching | the `proto` package. Done |
+| OpenSSL (libcrypto and zlib stay in the release: ffmpeg's DLLs need them) | http (TLS), p2p_crypto | HMAC-SHA1 is in `std.crypto`. Its AES is only public as AES-GCM, so the AES of a block comes from Windows' BCrypt, which `net/` links; CFB is a loop around it. Random bytes: BCrypt too |
+| cpp-httplib, zlib | http | **WinHTTP**, which `win/http.blood` already uses for the launcher: TLS, keep-alive, gzip, Windows' certificates. That also makes `windows_trust.h` needless: it teaches OpenSSL Windows' roots |
+| wepoll | host_net | `WSAPoll` over the sockets of one epoll, at most 128, and a loopback pair to wake it |
+| miniupnpc | net_upnp | the only one to stay behind glue, or to go: `BB_UPNP` is off by default |
+| Boost, fmt, nlohmann, magic_enum | everywhere | not needed |
+
+Blood's own `tls` speaks TLS 1.3 only and `http` stands on it; what the community server speaks is not known here, and
+WinHTTP takes both. What WinHTTP cannot do is `BB_HOST_ROUTES` (connect to another address, keep the name): a small
+`CONNECT` proxy on 127.0.0.1 inside the game, only when this is set, gives the same.
+
+`std.sys.Net` needs effects that callbacks and game threads do not have; use `net/sock.blood`.
+
+## Testing without internet and account
+
+| what | how |
+|---|---|
+| packets, codecs, tables, structures | random input, both sides, bytes equal: `net_tests/messages.blood` |
+| P2P's TCP | it gets time and segments as arguments. Two connections of either side joined by a list; the same random losses, order and times; the same segments must come out. Then Blood against C++ |
+| sockets | the same series of calls on both, against each other and against a plain socket on 127.0.0.1. Errors too: refused, aborted, would block |
+| the client | a server that plays a script (`net_tests/loopback.blood`): both must send the same bytes and report the same events. It needs one that also *reads*: piece 10 makes it, the others use it |
+| HTTP | a loopback server with fixed answers: lengths, chunks, gzip, redirects, silence. `SHADPS4_HTTP_HOST_OVERRIDES_JSON` with `{"*": "http://127.0.0.1:PORT"}` sends everything there. TLS: only that a wrong certificate is refused |
+| rooms, scores | a small shadNet server in `net_tests/`, a few hundred lines: signs anybody in, keeps rooms and scores in memory. It proves that both sides agree, not that the real server would: for that compare the requests' bytes |
+| two players | two processes on 127.0.0.1 with that server: one opens a room, the other finds it, they shake hands and send data |
+| the game | offline `game.sh` for every piece, that nothing broke. Online only when pieces 7, 8 and 10 can be kept on 127.0.0.1: overrides as above, `BB_SHADNET_SERVER=127.0.0.1:PORT`, `BB_SERVER_INFO_URL=0`. What the game wants from its web server is not known here; it may end at its error message |
+
+## The pieces
+
+*Lines* are the whole files; *port* what is reached, less what only "A" functions need. Difficulty: 1 easy, 2 needs care,
+3 threads with consequences. No two pieces share a C++ file (but `np_matching2_internal.cpp`, where 16 and 18 cut different
+functions and share one glue file), a Blood file or a block of variables.
+
+### Wave 1: can start now, need nobody
+
+| piece | C++ files | lines | port | imports | how it meets the C++ that is left | test | |
+|---|---|---|---|---|---|---|---|
+| **1 codec** | `p2p_crypto`, `p2p_codec` | 374 | 290 | | `FramingCodec` and `Keyring` stay as empty classes; the keys live in Blood | bytes | 1 |
+| **2 stream** | `p2p_tcp` | 878 | 770 | | `TcpConnection` stays a class with a handle; `emit` is a C function | segments | 3 |
+| **3 translate** | `net_translate`, `net_log` | 928 | 560 | | 25 plain functions | every input | 1 |
+| **4 objects** | `host_net`, `guest_net`, wepoll | 2,660 | 1,820 | | about 45 functions on ids; the class of P2P sockets is asked through the glue until 7 | series of calls | 3 |
+| **5 the PC** | `net_util`, `netctl`, `net_ctl_obj`, `net_resolver`, `net_upnp`, `net_kernel` | 2,120 | 700 | 6 | 10 getters for `netctl`; the resolver's ids come from 4 | equal answers on this PC | 1 |
+| **8 http** | `http`, `windows_trust.h` | 4,828 | 2,200 | 24, 2 `sceSsl` | 11 functions, called by the web API | loopback server | 2 |
+| **10 client** | `client` | 1,141 | 960 | | `ShadNetClient`: about 15 methods and its callbacks, which the glue keeps | script server | 2 |
+| **12 manager** | `np_manager`, `np_common`, `np_auth`, `np_utility` | 3,467 | 900 | 33 | asks `NpHandler` about 10 things through the glue | series of calls | 2 |
+| **13 scores** | `np_score`, `np_handler_score` | 3,047 | 1,450 | 14 | sends through the client, gets replies from the handler | requests' bytes, replies into equal memory | 2 |
+| **14 signaling** | `signaling_handler`, `np_signaling_state`, `_transport` | 2,549 | 1,950 | | its state is a member of `NpHandler`: moves whole, leaves that empty. **Together with 15 if one agent has time** | two engines joined by a list, time given | 3 |
+
+### Wave 2: better after others, can start now behind the glue
+
+| piece | C++ files | lines | port | imports | after | test | |
+|---|---|---|---|---|---|---|---|
+| **6 net** | `net` | 3,056 | 1,240 | 35 | 3, 4 | series of calls with the game's structures | 2 |
+| **7 transport** | `p2p_transport`, `net_p2p`, `net_p2p_ioctl` | 1,399 | 1,070 | | 1, 2 | two on 127.0.0.1, one Blood, one C++, with losses. Adds the setting for the address | 3 |
+| **9 web API** | `np_web_api`, `np_web_api_internal`, `np_handler_web_api` | 3,423 | 1,670 | 17 | 8 | loopback server; events pushed in | 2 |
+| **15 signaling's functions** | `np_signaling`, `np_signaling_helpers` | 1,242 | 560 | 7 | 14 | series of calls; order of callbacks | 2 |
+| **16 rooms: answers** | `np_matching2_internal`: the `Build...` functions | 1,340 | 450 | | | random messages, equal trees (compare by walking) | 2 |
+| **17 rooms: requests, events** | `np_matching2_mm` | 1,510 | 900 | | 10, 16 | requests' bytes; the same notifications, the same callbacks | 3 |
+| **18 rooms: functions** | `np_matching2`, `_signaling`, contexts and dispatcher of `_internal` | 2,100 | 1,100 | 27 | 14, 17 | series of calls | 2 |
+
+### Wave 3
+
+| piece | C++ files | lines | port | note | |
+|---|---|---|---|---|---|
+| **11 handler** | `np_handler`, `_friends`, `_trophy` | 1,303 | 850 | the middle of everything: last of NP, when its members are empty | 3 |
+| **19 the end** | `bbnet_glue`, settings | 1,400 | 200 | `bbnet` leaves the link; then the 47 DLLs go | 1 |
+| **20 the switch** | Blood's launcher: server, name, password, relay | new | ~400 | with the original's rules (`launcher/bbport_launcher_win.py`); after a real test by two people | 2 |
+
+**Which pieces free which library**: protobuf and abseil 10, 11, 13, 16, 17; OpenSSL 1 and 8; cpp-httplib 8; wepoll 4.
+
+### What to hand out
+
+- **First: 1, 3, 8, 10, 13, 16.** They are pure or closed, tested to the byte, and free the most: 8 is the largest with the
+  least risk, 10 makes the server that five others test with. Of these 1 and 3 take an agent the shortest.
+- **Next, or at once with ten agents: 2, 4, 5, 12.** Then 14 with 15, 6, 7, 9, 17, 18, and 11, 19 at the end.
+- **Do not give away yet: 20.**
+- If only some of it is wanted: 8 to 13 are signing in, the game's web server and the scores, without any connection between
+  players. By the names of the requests in `http.cpp` that is where ghosts and notes go; nobody has checked. Co-op needs all.
+
+## Not to be ported
+
+The files listed as not reached or never compiled; in the rest every function whose name is not in the game's 165 and that
+no reached one calls. Static reach is generous in three places, where the port can leave out more:
+
+- `a_variant` is only set by `sceNpMatching2CreateContextA`, which the game does not import. So all `Build...PayloadA`,
+  `MmCreateJoinRoomA`, `MmJoinRoomA` and the "A" halves of the events are dead.
+- Neither are `SendRoomMessage`, `RegisterRoomMessageCallback`, `GetRoomDataInternal`, `GetUserInfoList`, `GetRoomDataExternalList`,
+  `GetRoomMemberDataExternalList` or `SetUserInfo`: their requests are never sent and their replies never come. A room message
+  that arrives is only logged.
+- `np_handler_tus`, and title storage in `NpHandler`, wait for replies to requests that nobody can send.
+
+IPv6, Linux and macOS branches go. UPnP: decide in piece 5; without it players use the relay or open the port by hand.
+
+## Differences known
+
+- `probe` answers at once when a server refuses the connection; the original waited out its 3 s.
+- Blood's `proto` refuses a message with a number of more than 64 bits, or a field number of more than 29; protobuf drops the
+  upper bits. No encoder writes such.
+
+## How these numbers were made
+
+Lines reached: the relocations and calls in `bbnet`'s object files (`llvm-objdump`), walked from the 165 functions the game
+imports and the `bbnet_...` calls, each function counted with its lines from the debug information. Virtual calls and
+callbacks count as reached when their address is taken, so this is an upper bound. Imports: the names in the linked game
+image against the `LIB_FUNCTION` lines and Blood's lists; the log line "Imports: ... are Blood" agrees. Nothing here was
+measured in an online game.

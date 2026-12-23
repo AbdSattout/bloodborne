@@ -4,7 +4,7 @@ one function at a time.
 
     python tools/cut.py ORIGINAL_ROOT OUT GLUE.cpp...
 
-A glue file in host/ported_gpu/ names what goes, one function a line, by the start of its definition:
+A glue file in host/ported_gpu/ or host/ported_net/ names what goes, one function a line, by the start of its definition:
 
     // CUT video_core/amdgpu/liverpool.cpp: void Liverpool::ApplyGraphicsRegisterPacket(
 
@@ -16,7 +16,7 @@ for glue in sys.argv[3:]:
     for path, start in re.findall(r"^// CUT (\S+): (.+?)\s*$", pathlib.Path(glue).read_text(encoding="utf-8"), re.M):
         files.setdefault(path, []).append(start)
 for path, starts in files.items():
-    source = next(p for p in (root / "gpu/shadps4" / path, root / "gpu" / path) if p.exists())
+    source = next(p for p in (root / "gpu/shadps4" / path, root / "gpu/bbnet/vendor/shadps4" / path, root / "gpu" / path) if p.exists())
     lines = source.read_text(encoding="utf-8").splitlines()
     for start in starts:
         at = [i for i, l in enumerate(lines) if l.startswith(start)]
