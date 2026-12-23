@@ -88,15 +88,15 @@ pub shareable extern service BuffersOut {
     /// Runs `run(a)` when the GPU is done with the current tick.
     @indirect fn buffers_f_later(fp: u64, scheduler: u64, run: u64, a: u64);
     /// A copy of the game's memory (BbCopy::Item, 48 bytes) that is done before the commands of now start.
-    @indirect fn buffers_f_queue_copy(fp: u64, scheduler: u64, item: u64);
+    @indirect fn buffers_f_queue_copy(fp: u64, scheduler: u64, @ptr item: [u64]);
     /// The same for a large one.
-    @indirect fn buffers_f_start_copy(fp: u64, item: u64);
+    @indirect fn buffers_f_start_copy(fp: u64, @ptr item: [u64]);
     /// Runs `run(a)` on a copy thread, done before the commands of now start.
     @indirect fn buffers_f_start(fp: u64, run: u64, a: u64);
     /// Runs `run(a, i)` for each `i` below `n` on several threads, and returns when all are done.
     @indirect fn buffers_f_parallel(fp: u64, n: u64, run: u64, a: u64);
     /// `out` is a StagingBufferRef.
-    @indirect fn buffers_f_staging(fp: u64, pool: u64, out: u64, size: u64, kind: u32, alignment: u64);
+    @indirect fn buffers_f_staging(fp: u64, pool: u64, @ptr mut out: [u64], size: u64, kind: u32, alignment: u64);
     /// Room in a stream as an offset, or all ones.
     @indirect fn buffers_f_reserve(fp: u64, stream: u64, size: u64, alignment: u64) -> u64;
     @indirect fn buffers_f_map(fp: u64, stream: u64, size: u64, alignment: u64) -> u64;
@@ -126,7 +126,7 @@ pub shareable extern service BuffersOut {
     @indirect fn buffers_f_over_budget(fp: u64);
     @indirect fn buffers_f_lost(fp: u64, instance: u64, @ptr where_: [u8]);
     /// Video memory used and the driver's budget, two words. 0 when the driver does not say.
-    @indirect fn buffers_f_memory_use(fp: u64, instance: u64, out: u64) -> u32;
+    @indirect fn buffers_f_memory_use(fp: u64, instance: u64, @ptr mut out: [u64]) -> u32;
     /// The original's log lines, by number.
     @indirect fn buffers_f_log(fp: u64, line: u32, a: u64, b: u64);
 }
@@ -163,9 +163,15 @@ const BUFFERS_OFF_RELEASE: u64 = 1u64 << 60
 }
 @inline priv fn buffers_tick() -> u64 needs { BuffersSys } { BuffersOut.buffers_f_tick(guest.r64(BUFFERS_F_TICK), guest.r64(BUFFERS_SCHEDULER)) }
 @inline priv fn buffers_is_free(tick: u64) -> bool needs { BuffersSys } { BuffersOut.buffers_f_is_free(guest.r64(BUFFERS_F_IS_FREE), guest.r64(BUFFERS_SCHEDULER), tick) != 0 }
-/// `out`: STAGING_REF_BYTES
-@inline priv fn buffers_staging(out: u64, size: u64, kind: u32, alignment: u64) needs { BuffersSys } {
-    BuffersOut.buffers_f_staging(guest.r64(BUFFERS_F_STAGING), guest.r64(BUFFERS_POOL), out, size, kind, alignment)
+/// Memory for commands of the current tick. `mapped`: for the CPU.
+@derive(Copy) priv struct BuffersStaging { buffer: u64, offset: u64, size: u64, mapped: u64 }
+/// HostUncached (CPU to GPU) and HostCached (GPU to CPU) of the original.
+const BUFFERS_TO_GPU: u32 = 1
+const BUFFERS_TO_CPU: u32 = 2
+@inline priv fn buffers_staging(size: u64, kind: u32, alignment: u64) -> BuffersStaging needs { BuffersSys } {
+    let out: [u64; 5] = [0u64; 5]
+    BuffersOut.buffers_f_staging(guest.r64(BUFFERS_F_STAGING), guest.r64(BUFFERS_POOL), mut out, size, kind, alignment)
+    BuffersStaging { buffer: out[0], offset: out[1], size: out[2], mapped: out[3] }
 }
 @inline priv fn buffers_copy(from: u64, to: u64, list: u64) needs { BuffersSys } {
     BuffersOut.buffers_f_copy(guest.r64(BUFFERS_F_COPY), guest.r64(BUFFERS_RUNTIME), from, to, copies_at(list), copies_count(list))
@@ -181,5 +187,28 @@ const BUFFERS_OFF_RELEASE: u64 = 1u64 << 60
     if guest.r8(buffer + BUFFER_IS_COHERENT) == 0 { BuffersOut.buffers_f_flush(guest.r64(BUFFERS_F_FLUSH), buffer, offset, size) }
 }
 @inline priv fn buffers_log(line: u32, a: u64, b: u64) needs { BuffersSys } { BuffersOut.buffers_f_log(guest.r64(BUFFERS_F_LOG), line, a, b) }
+
+/// Writes one of Vulkan's structures to memory that only this caller uses, and returns `at`.
+@inline priv fn buffers_put<T: std.Copy>(at: u64, move v: T) -> u64 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<T>(at).write(move v)
+    at
+}
+
+/// The number at the start of an environment variable as C reads it, or `otherwise` when it is not set.
+@overflow(wrap) priv fn buffers_env(name: str, otherwise: u64) -> u64 needs { guest.Sys } {
+    if guest.env(name) is .Some(text) {
+        let n: u64 = 0
+        let started = false
+        for c in std.bytes.of_str(text) {
+            if c >= 48 && c <= 57 {
+                if n > 0x1999_9999_9999_9998 { return 0xffff_ffff_ffff_ffff }
+                n = n * 10 + (c - 48).to_u64()
+                started = true
+            } else if started || c != 32 { break }
+        }
+        return n
+    }
+    otherwise
+}
 
 priv fn buffers_hex(v: u64) -> str { "0x${std.text.fmt_hex_u64(v, 1)}" }

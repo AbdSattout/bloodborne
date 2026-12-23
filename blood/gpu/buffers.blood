@@ -1,0 +1,463 @@
+/// The game's memory for the GPU. A draw asks for a range (`buffers_obtain`) and gets a buffer and an offset: small ones
+/// that are only read go through a stream, everything else is an arena (arena.blood), where the pages the CPU changed
+/// since the last time (dirty.blood) are copied first. What the GPU writes stays there until the CPU needs it
+/// (`buffers_read`). From buffer_cache.cpp.
+///
+/// The GPU's thread calls these, except `buffers_invalidate`, `buffers_write_fault` and `buffers_read`, which come from
+/// page faults on any thread and go to the GPU's thread when there is something to copy back.
+namespace gpu
+
+const BUFFERS: u64 = V_BUFFERS + 0x600
+/// The C++ StreamBuffer.
+const BUFFERS_STREAM: u64 = BUFFERS + 0
+/// Bytes given free around a write that faulted, 0 for none.
+const BUFFERS_WINDOW: u64 = BUFFERS + 8
+/// What the GPU wrote, exactly; dirty.blood knows whole pages.
+pub const BUFFERS_MODIFIED: u64 = BUFFERS + 16
+/// The tick of the last write to each of them.
+pub const BUFFERS_STAMPS: u64 = BUFFERS + 40
+/// Address and size of what the command being recorded writes.
+pub const BUFFERS_OPEN: u64 = BUFFERS + 64
+// The copy back on a queue of its own, under a lock.
+const BUFFERS_SIDE_LOCK: u64 = BUFFERS + 88
+const BUFFERS_SIDE_POOL: u64 = BUFFERS + 96
+const BUFFERS_SIDE_COMMANDS: u64 = BUFFERS + 104
+const BUFFERS_SIDE_FENCE: u64 = BUFFERS + 112
+const BUFFERS_SIDE_FAILED: u64 = BUFFERS + 120
+// Functions here for the C++ that calls them on another thread.
+const BUFFERS_RUN_COPY: u64 = BUFFERS + 128
+const BUFFERS_RUN_JOB: u64 = BUFFERS + 136
+const BUFFERS_RUN_PART: u64 = BUFFERS + 144
+const BUFFERS_RUN_BACK: u64 = BUFFERS + 152
+
+/// Texel buffers known not to be an image: address, size and the number of the images at that time.
+const BUFFERS_MISSES: u64 = V_BUFFERS + 0x6000
+const MISS_BYTES: u64 = 24
+/// VkBufferImageCopy for each level of an image.
+const BUFFERS_LEVELS: u64 = V_BUFFERS + 0x8000
+const LEVEL_BYTES: u64 = 56
+const BUFFERS_SIDE_CALL: u64 = V_BUFFERS + 0x8400
+
+/// What is only read and not larger goes through the stream.
+const BUFFERS_STREAMED: u64 = 0x4000
+const BUFFERS_MIB: u64 = 0x10_0000
+
+/// `at`: the C++ object. `stream`: its stream.
+pub fn buffers_open(at: u64, stream: u64) needs { BuffersSys, BuffersRun } {
+    guest.w64(BUFFERS_STREAM, stream)
+    guest.w64(BUFFERS_RUN_COPY, BuffersRun.buffers_run_copy().raw())
+    guest.w64(BUFFERS_RUN_JOB, BuffersRun.buffers_run_job().raw())
+    guest.w64(BUFFERS_RUN_PART, BuffersRun.buffers_run_part().raw())
+    guest.w64(BUFFERS_RUN_BACK, BuffersRun.buffers_run_back().raw())
+    let _ = guest.Kernel.fill(BUFFERS_MISSES, 0xff, 256 * MISS_BYTES)
+    let kib = std.num.min(std.num.max(buffers_env("BB_FAULT_WINDOW", 256), 4), 1024)
+    let window: u64 = 4
+    while window < kib { window *= 2 }
+    guest.w64(BUFFERS_WINDOW, if window == 4 { 0 } else { window * 1024 })
+    dirty_open()
+    arena_open(at)
+}
+
+/// The GPU must be done.
+pub fn buffers_close() needs { BuffersSys } {
+    if guest.r64(BUFFERS_SIDE_FENCE) != 0 { vk.destroy_fence(device(), guest.r64(BUFFERS_SIDE_FENCE), 0) }
+    if guest.r64(BUFFERS_SIDE_POOL) != 0 { vk.destroy_command_pool(device(), guest.r64(BUFFERS_SIDE_POOL), 0) }
+    faults_close()
+    arena_close()
+}
+
+// ---- for draws ----
+
+/// A buffer with the game's memory from `address` on, and where in it that is. `written`: the GPU will write there.
+/// `texel`: for a texel buffer, which may read what is in an image.
+@overflow(wrap) pub fn buffers_obtain(address: u64, size: u32, written: bool, texel: bool, mut offset: u64) -> u64 needs { BuffersSys } {
+    let bytes = size.to_u64()
+    if !written && bytes <= BUFFERS_STREAMED && !dirty_by_gpu(address, bytes) { return buffers_stream(address, bytes, mut offset) }
+    let first = arena_blocks(address)
+    let last = arena_blocks(address + bytes - 1)
+    let arena = arena_at(first, last)
+    // Before the memory: what makes room for it must not take this.
+    arena_note_use(address, bytes)
+    arena_reside(arena, first, last)
+    buffers_synchronize(arena, address, bytes, written, texel)
+    if written {
+        ranges_add(BUFFERS_MODIFIED, address, address + bytes)
+        // Draws write the same range over and over.
+        let end = rows_end(BUFFERS_OPEN)
+        if rows_begin(BUFFERS_OPEN) == end || guest.r64(end - 16) != address || guest.r64(end - 8) != bytes { buffers_open_write(address, bytes) }
+    }
+    offset = address - guest.r64(arena + BUFFER_CPU_ADDR)
+    arena
+}
+
+@inline priv fn buffers_open_write(address: u64, bytes: u64) needs { guest.Sys } {
+    let at = rows_push(BUFFERS_OPEN, 16)
+    guest.w64(at, address)
+    guest.w64(at + 8, bytes)
+}
+
+@inline @overflow(wrap) priv fn buffers_stream(address: u64, bytes: u64, mut offset: u64) -> u64 needs { BuffersSys } {
+    let stream = guest.r64(BUFFERS_STREAM)
+    let step = guest.r64(BUFFERS_UNIFORM_STEP)
+    if guest.r64(stream + BUFFER_MAPPED_DATA + 8) != 0 && !buffers_disabled(BUFFERS_OFF_DEFERRED_STREAM) {
+        let at = BuffersOut.buffers_f_reserve(guest.r64(BUFFERS_F_RESERVE), stream, bytes, step)
+        if at != 0xffff_ffff_ffff_ffff {
+            buffers_queue_copy(address, guest.r64(stream + BUFFER_MAPPED_DATA) + at, bytes, stream)
+            offset = at
+            return stream
+        }
+    }
+    let at = BuffersOut.buffers_f_map(guest.r64(BUFFERS_F_MAP), stream, bytes, step)
+    buffers_read_game(address, guest.r64(stream + BUFFER_MAPPED_DATA) + at, bytes)
+    BuffersOut.buffers_f_commit(guest.r64(BUFFERS_F_COMMIT), stream)
+    offset = at
+    stream
+}
+
+/// Copies the game's memory to `to` in the mapped `buffer` on another thread, before the GPU starts with the commands of
+/// now.
+@inline priv fn buffers_queue_copy(address: u64, to: u64, bytes: u64, buffer: u64) needs { BuffersSys } {
+    let item: [u64; 6] = [guest.r64(BUFFERS_RUN_COPY), 0, address, to, bytes, buffer]
+    BuffersOut.buffers_f_queue_copy(guest.r64(BUFFERS_F_QUEUE_COPY), guest.r64(BUFFERS_SCHEDULER), item)
+}
+
+/// That copy.
+@overflow(wrap) pub fn buffers_copy_now(item: u64) needs { BuffersSys } {
+    let to = guest.r64(item + 24)
+    let bytes = guest.r64(item + 32)
+    let buffer = guest.r64(item + 40)
+    buffers_read_game(guest.r64(item + 16), to, bytes)
+    buffers_flush(buffer, to - guest.r64(buffer + BUFFER_MAPPED_DATA), bytes)
+}
+
+/// The same for the data of a texture, which is only copied out of: it needs no arena.
+@overflow(wrap) pub fn buffers_obtain_for_image(address: u64, size: u32, mut offset: u64) -> u64 needs { BuffersSys } {
+    let bytes = size.to_u64()
+    if dirty_by_gpu(address, bytes) { return buffers_obtain(address, size, false, false, mut offset) }
+    let staging = buffers_staging(bytes, BUFFERS_TO_GPU, guest.r64(BUFFERS_STORAGE_STEP))
+    offset = staging.offset
+    if buffers_disabled(BUFFERS_OFF_DEFERRED_UPLOADS) {
+        buffers_read_game(address, staging.mapped, staging.size)
+        buffers_flush(staging.buffer, staging.offset, staging.size)
+        return staging.buffer
+    }
+    let at: u64 = 0
+    while at < staging.size {
+        let n = std.num.min(BUFFERS_MIB, staging.size - at)
+        if staging.size < BUFFERS_MIB { buffers_queue_copy(address + at, staging.mapped + at, n, staging.buffer) } else {
+            let item: [u64; 6] = [guest.r64(BUFFERS_RUN_COPY), 0, address + at, staging.mapped + at, n, staging.buffer]
+            BuffersOut.buffers_f_start_copy(guest.r64(BUFFERS_F_START_COPY), item)
+        }
+        at += BUFFERS_MIB
+    }
+    staging.buffer
+}
+
+/// Everything in the arenas is as the CPU left it, for shaders that read the game's memory by address.
+@overflow(wrap) pub fn buffers_synchronize_all() needs { BuffersSys } {
+    let i: u64 = 0
+    while i < ranges_count(ARENA_RESIDENT) {
+        let e = range(ARENA_RESIDENT, i)
+        let first = guest.r64(e + RANGE_START)
+        // 32 bits, as in the original.
+        buffers_synchronize(arena_of(first), arena_bytes(first), arena_bytes(guest.r64(e + RANGE_END) - first) & 0xffff_ffff, false, false)
+        i += 1
+    }
+}
+
+@inline priv fn buffers_synchronize(arena: u64, address: u64, bytes: u64, written: bool, texel: bool) needs { BuffersSys } {
+    let list = dirty_upload(address, bytes, written)
+    let from = if list != 0 { buffers_upload(arena, list) } else { 0 }
+    if written { dirty_uploaded(address, bytes) }
+    if list != 0 {
+        buffers_copy(from, arena, list)
+        copies_give(list)
+    }
+    if texel && !written { buffers_from_image(arena, address, bytes) }
+}
+
+// ---- copies to the GPU ----
+
+/// Copies the game's memory in `list` to staging, or starts that, and turns the list into copies from there to the arena.
+@overflow(wrap) priv fn buffers_upload(arena: u64, list: u64) -> u64 needs { BuffersSys } {
+    let total = copies_total(list)
+    let n = copies_count(list)
+    let base = guest.r64(arena + BUFFER_CPU_ADDR)
+    let _ = guest.add64(guest.r64(BUFFERS_S_UPLOADED), total)
+    let staging = buffers_staging(total, BUFFERS_TO_GPU, 0)
+    if buffers_disabled(BUFFERS_OFF_DEFERRED_UPLOADS) {
+        guest.w64(list + COPIES_NOTE, staging.mapped)
+        if total >= 2 * BUFFERS_MIB && n > 1 {
+            BuffersOut.buffers_f_parallel(guest.r64(BUFFERS_F_PARALLEL), n, guest.r64(BUFFERS_RUN_PART), list)
+        } else { for i in 0..n { buffers_part(list, i) } }
+        buffers_flush(staging.buffer, staging.offset, staging.size)
+    } else if total < BUFFERS_MIB {
+        for i in 0..n {
+            let c = copies_at(list) + i * COPY_BYTES
+            buffers_queue_copy(guest.r64(c + COPY_TO), staging.mapped + guest.r64(c + COPY_FROM), guest.r64(c + COPY_SIZE), staging.buffer)
+        }
+    } else {
+        // Jobs of about 1 MiB.
+        let job: u64 = 0
+        for i in 0..n {
+            let c = copies_at(list) + i * COPY_BYTES
+            if job == 0 {
+                job = copies_take()
+                guest.w64(job + COPIES_NOTE, staging.mapped)
+                guest.w64(job + COPIES_NOTE + 8, staging.buffer)
+                guest.w64(job + COPIES_NOTE + 16, staging.offset)
+                guest.w64(job + COPIES_NOTE + 24, staging.size)
+            }
+            copies_add(job, guest.r64(c + COPY_FROM), guest.r64(c + COPY_TO), guest.r64(c + COPY_SIZE))
+            if copies_total(job) >= BUFFERS_MIB || i + 1 == n {
+                BuffersOut.buffers_f_start(guest.r64(BUFFERS_F_START), guest.r64(BUFFERS_RUN_JOB), job)
+                job = 0
+            }
+        }
+    }
+    for i in 0..n {
+        let c = copies_at(list) + i * COPY_BYTES
+        guest.w64(c + COPY_FROM, guest.r64(c + COPY_FROM) + staging.offset)
+        guest.w64(c + COPY_TO, guest.r64(c + COPY_TO) - base)
+    }
+    staging.buffer
+}
+
+@overflow(wrap) pub fn buffers_part(list: u64, i: u64) needs { BuffersSys } {
+    let c = copies_at(list) + i * COPY_BYTES
+    buffers_read_game(guest.r64(c + COPY_TO), guest.r64(list + COPIES_NOTE) + guest.r64(c + COPY_FROM), guest.r64(c + COPY_SIZE))
+}
+
+pub fn buffers_job(list: u64) needs { BuffersSys } {
+    for i in 0..copies_count(list) { buffers_part(list, i) }
+    buffers_flush(guest.r64(list + COPIES_NOTE + 8), guest.r64(list + COPIES_NOTE + 16), guest.r64(list + COPIES_NOTE + 24))
+    copies_give(list)
+}
+
+/// 1 + TextureCache::MetaType::HTile
+const BUFFERS_META_HTILE: u32 = 3
+const BUFFERS_DEPTH_UNCOMPRESSED: u32 = 0xf
+
+/// A texel buffer over an image gets what is in the image.
+@overflow(wrap) priv fn buffers_from_image(arena: u64, address: u64, bytes: u64) needs { BuffersSys } {
+    let textures = guest.r64(BUFFERS_TEXTURES)
+    let at = address - guest.r64(arena + BUFFER_CPU_ADDR)
+    let meta = BuffersOut.buffers_f_is_meta(guest.r64(BUFFERS_F_IS_META), textures, address)
+    if meta == BUFFERS_META_HTILE { buffers_fill(arena, at, bytes, BUFFERS_DEPTH_UNCOMPRESSED); return }
+    if meta != 0 { buffers_log(BUFFERS_LOG_META, (meta - 1).to_u64(), 0) }
+    // Most are no image, and stay none until images come or go.
+    let images = BuffersOut.buffers_f_images_at(guest.r64(BUFFERS_F_IMAGES_AT), textures)
+    let miss = BUFFERS_MISSES + ((address >> 6 ^ (bytes * 0x9e37_79b1 & 0xffff_ffff)) & 255) * MISS_BYTES
+    if guest.r64(miss) == address && guest.r64(miss + 8) == bytes && guest.r64(miss + 16) == images && !buffers_disabled(BUFFERS_OFF_TEXTURE_MEMO) { return }
+    let id = BuffersOut.buffers_f_find_image(guest.r64(BUFFERS_F_FIND_IMAGE), textures, address, bytes)
+    if id == 0xffff_ffff {
+        guest.w64(miss, address)
+        guest.w64(miss + 8, bytes)
+        guest.w64(miss + 16, images)
+        return
+    }
+    let image = BuffersOut.buffers_f_image(guest.r64(BUFFERS_F_IMAGE), textures, guest.r64(BUFFERS_RUNTIME), id)
+    let info = image + IMAGE_INFO
+    if guest.r64(info + INFO_GUEST_ADDRESS) != address {
+        guest.halt("Texel buffer aliases image subresources ${buffers_hex(address)} : ${buffers_hex(guest.r64(info + INFO_GUEST_ADDRESS))}")
+    }
+    let n: u64 = 0
+    while n < std.num.min(guest.r32(info + INFO_RESOURCES_LEVELS), 16).to_u64() {
+        // Size, pitch, height and offset.
+        let level = info + INFO_MIPS_LAYOUT + n * 16
+        let start = guest.r32(level + 12).to_u64()
+        if at + start + guest.r32(level).to_u64() > guest.r64(arena + BUFFER_SIZE_BYTES) { break }
+        let _ = buffers_put(BUFFERS_LEVELS + n * LEVEL_BYTES, vk.BufferImageCopy {
+            buffer_offset: start, buffer_row_length: guest.r32(level + 4), buffer_image_height: guest.r32(level + 8),
+            image_subresource: vk.ImageSubresourceLayers {
+                aspect_mask: guest.r32(image + IMAGE_ASPECT_MASK) & ~vk.IMAGE_ASPECT_STENCIL_BIT, mip_level: n.to_u32(),
+                layer_count: guest.r32(info + INFO_RESOURCES_LAYERS),
+            },
+            image_extent: vk.Extent3D {
+                width: std.num.max(guest.r32(info + INFO_SIZE_WIDTH) >> n.to_u32(), 1), height: std.num.max(guest.r32(info + INFO_SIZE_HEIGHT) >> n.to_u32(), 1),
+                depth: std.num.max(guest.r32(info + INFO_SIZE_DEPTH) >> n.to_u32(), 1),
+            },
+        })
+        n += 1
+    }
+    if n == 0 { return }
+    BuffersOut.buffers_f_tile(guest.r64(BUFFERS_F_TILE), textures, image, BUFFERS_LEVELS, n, arena, at)
+    // A write to what the GPU changed: a copy back must see it.
+    if ranges_meet(BUFFERS_MODIFIED, address, address + bytes) { buffers_open_write(address, bytes) }
+}
+
+// ---- copies back ----
+
+/// The draw, dispatch or copy that writes what `buffers_obtain` gave for writing is recorded: a copy back needs to wait
+/// for this submission alone.
+@inline pub fn buffers_close_writes() needs { BuffersSys } { if rows_bytes(BUFFERS_OPEN) != 0 { buffers_stamp() } }
+
+@overflow(wrap) priv fn buffers_stamp() needs { BuffersSys } {
+    let tick = buffers_tick()
+    let i = rows_begin(BUFFERS_OPEN)
+    while i < rows_end(BUFFERS_OPEN) {
+        let address = guest.r64(i)
+        ranges_put(BUFFERS_STAMPS, address, address + guest.r64(i + 8), tick, address)
+        i += 16
+    }
+    rows_clear(BUFFERS_OPEN)
+}
+
+/// The CPU writes there, or the memory goes away. `held`: this thread may use the cache itself.
+pub fn buffers_invalidate(address: u64, size: u64, held: bool) needs { BuffersSys } {
+    let from = address
+    let left = size
+    while dirty_invalidate(mut from, mut left) { buffers_read(address, size, true, held) }
+}
+
+/// The CPU's write there faulted: it is allowed, and beside it too.
+@overflow(wrap) pub fn buffers_write_fault(address: u64, size: u64, held: bool) needs { BuffersSys } {
+    let window = buffers_window()
+    let left = dirty_fault(address, size, window)
+    if left == DIRTY_DONE { return }
+    if left == DIRTY_COPY_BACK { buffers_read(address, size, true, held) } else { buffers_invalidate(address, size, held) }
+    if window != 0 { dirty_extend(address & ~(window - 1), window) }
+}
+
+/// The same for what lies around `address` alone.
+@overflow(wrap) pub fn buffers_extend_fault(address: u64) needs { BuffersSys } {
+    let window = buffers_window()
+    if window != 0 { dirty_extend(address & ~(window - 1), window) }
+}
+
+@inline priv fn buffers_window() -> u64 needs { std.Unsafe } { if buffers_disabled(BUFFERS_OFF_FAULT_WINDOW) { 0 } else { guest.r64(BUFFERS_WINDOW) } }
+
+/// Copies back what the GPU changed there. `written`: the CPU will write there.
+pub fn buffers_read(address: u64, size: u64, written: bool, held: bool) needs { BuffersSys } {
+    if held { buffers_read_here(address, size, written); return }
+    BuffersOut.buffers_f_on_gpu_thread(guest.r64(BUFFERS_F_ON_GPU_THREAD), guest.r64(BUFFERS_LIVERPOOL), guest.r64(BUFFERS_RUN_BACK), address, size, if written { 1 } else { 0 })
+}
+
+/// The GPU's changes are many small ranges, so everything in the 512 KiB around it is copied at once.
+const BUFFERS_BACK: u64 = 0x8_0000
+
+@overflow(wrap) pub fn buffers_read_here(address: u64, size: u64, written: bool) needs { BuffersSys } {
+    // Blocks of 32 bits, as in the original.
+    let arena = arena_at(arena_blocks(address) & 0xffff_ffff, arena_blocks(address + size - 1) & 0xffff_ffff)
+    let base = guest.r64(arena + BUFFER_CPU_ADDR)
+    let start = std.num.max(address & ~(BUFFERS_BACK - 1), base)
+    let end = std.num.min(std.num.max(start + BUFFERS_BACK, address + size), base + guest.r64(arena + BUFFER_SIZE_BYTES))
+    buffers_download(arena, start, end - start)
+    if written { dirty_mark_cpu(address, size) }
+}
+
+@overflow(wrap) priv fn buffers_download(arena: u64, address: u64, size: u64) needs { BuffersSys } {
+    let base = guest.r64(arena + BUFFER_CPU_ADDR)
+    let open = false
+    let o = rows_begin(BUFFERS_OPEN)
+    while o < rows_end(BUFFERS_OPEN) {
+        if guest.r64(o) < address + size && address < guest.r64(o) + guest.r64(o + 8) { open = true }
+        o += 16
+    }
+    let pages = dirty_downloads(address, size)
+    if pages == 0 { return }
+    // The parts of them that the GPU wrote, and the submission of the last write; 0 when it is not recorded yet.
+    let list = copies_take()
+    let total: u64 = 0
+    let tick: u64 = 0
+    for p in 0..copies_count(pages) {
+        let run = copies_at(pages) + p * COPY_BYTES
+        let from = guest.r64(run + COPY_TO)
+        let to = from + guest.r64(run + COPY_SIZE)
+        let i = ranges_first(BUFFERS_MODIFIED, from)
+        while i < ranges_count(BUFFERS_MODIFIED) && guest.r64(range(BUFFERS_MODIFIED, i) + RANGE_START) < to {
+            let e = range(BUFFERS_MODIFIED, i)
+            let start = std.num.max(from, guest.r64(e + RANGE_START))
+            let n = std.num.min(to, guest.r64(e + RANGE_END)) - start
+            copies_add(list, start - base, total, n)
+            // No two in one cache line.
+            total += (n + 63) & ~63
+            i += 1
+        }
+        ranges_cut(BUFFERS_MODIFIED, from, to)
+        i = ranges_first(BUFFERS_STAMPS, from)
+        while i < ranges_count(BUFFERS_STAMPS) && guest.r64(range(BUFFERS_STAMPS, i) + RANGE_START) < to {
+            tick = std.num.max(tick, guest.r64(range(BUFFERS_STAMPS, i) + RANGE_VALUE))
+            i += 1
+        }
+        ranges_cut(BUFFERS_STAMPS, from, to)
+    }
+    copies_give(pages)
+    if total == 0 { copies_give(list); return }
+    let staging = buffers_staging(total, BUFFERS_TO_CPU, 0)
+    let n = copies_count(list)
+    for i in 0..n {
+        let c = copies_at(list) + i * COPY_BYTES
+        guest.w64(c + COPY_TO, guest.r64(c + COPY_TO) + staging.offset)
+    }
+    // Waiting for the one submission that wrote it is much shorter than for all of them.
+    if open || tick == 0 || tick >= buffers_tick() || !buffers_side_copy(arena, staging.buffer, list, tick) {
+        buffers_copy(arena, staging.buffer, list)
+        BuffersOut.buffers_f_finish(guest.r64(BUFFERS_F_FINISH), guest.r64(BUFFERS_SCHEDULER))
+    }
+    if guest.r8(staging.buffer + BUFFER_IS_COHERENT) == 0 {
+        BuffersOut.buffers_f_invalidate(guest.r64(BUFFERS_F_INVALIDATE), staging.buffer, staging.offset, staging.size)
+    }
+    for i in 0..n {
+        let c = copies_at(list) + i * COPY_BYTES
+        BuffersOut.buffers_f_write_game(guest.r64(BUFFERS_F_WRITE_GAME), guest.r64(BUFFERS_MEMORY), base + guest.r64(c + COPY_FROM),
+            staging.mapped + (guest.r64(c + COPY_TO) - staging.offset), guest.r64(c + COPY_SIZE))
+    }
+    copies_give(list)
+    dirty_unmark_gpu(address, size)
+}
+
+/// Copies on the queue for this, after the submission with `tick`, and waits. False when it cannot.
+priv fn buffers_side_copy(from: u64, to: u64, list: u64, tick: u64) -> bool needs { BuffersSys } {
+    if guest.r64(BUFFERS_READBACK_QUEUE) == 0 || guest.r64(BUFFERS_SIDE_FAILED) != 0 { return false }
+    guest.Kernel.lock(BUFFERS_SIDE_LOCK)
+    let done = buffers_side_copy_locked(from, to, list, tick)
+    guest.Kernel.unlock(BUFFERS_SIDE_LOCK)
+    done
+}
+
+priv fn buffers_side_copy_locked(from: u64, to: u64, list: u64, tick: u64) -> bool needs { BuffersSys } {
+    let call = BUFFERS_SIDE_CALL
+    if guest.r64(BUFFERS_SIDE_POOL) == 0 && !buffers_side_open() { guest.w64(BUFFERS_SIDE_FAILED, 1); return false }
+    let commands = guest.r64(BUFFERS_SIDE_COMMANDS)
+    if vk.begin_command_buffer(commands, buffers_put(call, vk.CommandBufferBeginInfo { flags: vk.COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT })) != vk.SUCCESS { return false }
+    vk.cmd_copy_buffer(commands, guest.r64(from + BUFFER_BUFFER_BUFFER), guest.r64(to + BUFFER_BUFFER_BUFFER), copies_count(list).to_u32(), copies_at(list))
+    let barrier = buffers_put(call, vk.MemoryBarrier2 {
+        src_stage_mask: vk.PIPELINE_STAGE_2_COPY_BIT, src_access_mask: vk.ACCESS_2_TRANSFER_WRITE_BIT,
+        dst_stage_mask: vk.PIPELINE_STAGE_2_HOST_BIT, dst_access_mask: vk.ACCESS_2_HOST_READ_BIT,
+    })
+    vk.cmd_pipeline_barrier2(commands, buffers_put(call + 64, vk.DependencyInfo { memory_barrier_count: 1, p_memory_barriers: barrier }))
+    if vk.end_command_buffer(commands) != vk.SUCCESS { return false }
+    // That submission may still be on its way to the driver; a timeline may be waited for before.
+    guest.w64(call, tick)
+    guest.w64(call + 8, vk.PIPELINE_STAGE_TRANSFER_BIT.to_u64())
+    let timeline = buffers_put(call + 16, vk.TimelineSemaphoreSubmitInfo { wait_semaphore_value_count: 1, p_wait_semaphore_values: call })
+    let submit = buffers_put(call + 80, vk.SubmitInfo {
+        p_next: timeline, wait_semaphore_count: 1, p_wait_semaphores: BUFFERS_TIMELINE, p_wait_dst_stage_mask: call + 8,
+        command_buffer_count: 1, p_command_buffers: BUFFERS_SIDE_COMMANDS,
+    })
+    let result = vk.queue_submit(guest.r64(BUFFERS_READBACK_QUEUE), 1, submit, guest.r64(BUFFERS_SIDE_FENCE))
+    if result == vk.ERROR_DEVICE_LOST {
+        BuffersOut.buffers_f_lost(guest.r64(BUFFERS_F_LOST), guest.r64(BUFFERS_INSTANCE), b"readback submit\0")
+        guest.halt("Device lost during readback")
+    }
+    if result != vk.SUCCESS { guest.w64(BUFFERS_SIDE_FAILED, 1); return false }
+    let waited = vk.wait_for_fences(device(), 1, BUFFERS_SIDE_FENCE, 1, 0xffff_ffff_ffff_ffff)
+    if waited == vk.ERROR_DEVICE_LOST { BuffersOut.buffers_f_lost(guest.r64(BUFFERS_F_LOST), guest.r64(BUFFERS_INSTANCE), b"readback\0") }
+    vk.check(waited, "Readback wait failed")
+    let _ = vk.reset_fences(device(), 1, BUFFERS_SIDE_FENCE)
+    true
+}
+
+priv fn buffers_side_open() -> bool needs { BuffersSys } {
+    let call = BUFFERS_SIDE_CALL
+    let info = buffers_put(call, vk.CommandPoolCreateInfo { flags: vk.COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queue_family_index: guest.r32(BUFFERS_QUEUE_FAMILY) })
+    if vk.create_command_pool(device(), info, 0, call + 64) != vk.SUCCESS { return false }
+    guest.w64(BUFFERS_SIDE_POOL, guest.r64(call + 64))
+    let commands = vk.allocate_command_buffers(device(), buffers_put(call, vk.CommandBufferAllocateInfo { command_pool: guest.r64(BUFFERS_SIDE_POOL), command_buffer_count: 1 }), call + 64)
+    let fence = vk.create_fence(device(), buffers_put(call, vk.FenceCreateInfo {}), 0, call + 72)
+    if fence == vk.SUCCESS { guest.w64(BUFFERS_SIDE_FENCE, guest.r64(call + 72)) }
+    if commands != vk.SUCCESS || fence != vk.SUCCESS { return false }
+    guest.w64(BUFFERS_SIDE_COMMANDS, guest.r64(call + 64))
+    true
+}
