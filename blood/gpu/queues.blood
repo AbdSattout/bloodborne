@@ -1,0 +1,590 @@
+/// The command queues of the emulated GPU: one for graphics, 56 for compute. Threads of the game submit command
+/// buffers; one thread, the command thread, reads them all, a while from each queue in turn. A queue that waits
+/// (WaitRegMem, a semaphore, the constant engine) keeps where it was and gives way to the next. From
+/// amdgpu/liverpool.cpp, whose tasks were coroutines; here a submission is a record with a stack of frames:
+///
+///     queues.blood           submissions, the command thread's loop, what a snapshot of a hang says about them
+///     graphics_packets.blood graphics command buffers and the constant engine's
+///     compute_packets.blood  compute command buffers
+///     fences.blood           what runs in order with the draws: fences, writes, DMA, flips
+///     draw_prep.blood        draws prepared ahead on other threads
+///     commands.blood         BB_DCB_CHECK and BB_DCB_STATS
+///
+/// The C++ object (`struct Liverpool`, CP_ in layout_commands.blood) stays where its fields are, since the rest of
+/// the renderer reads the registers there; `cp` is its address. What C++ does for this is in the table CpWorld in
+/// host/ported_gpu/command_world.h.
+namespace gpu
+
+const CPV: u64 = V_PM4
+/// The object, or 0.
+const CPV_CP: u64 = CPV + 0
+/// The command thread is to end. Under the submit lock.
+const CPV_STOP: u64 = CPV + 8
+/// Nanoseconds: what the performance counter ticks in a second.
+const CPV_CLOCK: u64 = CPV + 16
+/// The packet the command thread is at, for the snapshot of a hang.
+const CPV_AT: u64 = CPV + 24
+/// What it waits for without giving way: CPD_
+const CPV_DOING: u64 = CPV + 32
+const CPV_COPIES: u64 = CPV + 40
+const CPV_CHECK: u64 = CPV + 44
+const CPV_STATS: u64 = CPV + 48
+const CPV_ASYNC_FENCES: u64 = CPV + 52
+/// For the arguments of one call, on the command thread.
+const CPV_ARGS: u64 = CPV + 0x80
+/// Fences handed to the draw recording thread and not known to be done: a ring of CPF_ entries.
+const CPV_FENCES: u64 = CPV + 0x100
+/// Submissions of each queue, a ring of addresses, CPR_BYTES each. Under the queue's lock.
+const CPV_RINGS: u64 = CPV + 0x200
+const CPV_WORLD: u64 = CPV + 0xc00
+/// What each queue waits for: CPW_BYTES each.
+const CPV_WAITS: u64 = CPV + 0x1000
+/// The constant engine's memory.
+const CPV_CONSTANTS: u64 = CPV + 0x4000
+const CPV_CONSTANTS_BYTES: u64 = 0xc000
+
+const CP_QUEUES: u32 = 57
+const CPD_NOTHING: u64 = 0
+const CPD_LABEL: u64 = 1
+const CPD_CONSTANTS: u64 = 2
+const CPD_IDLE: u64 = 3
+const CPD_END: u64 = 4
+
+// The table (host/ported_gpu/command_world.h), by place.
+const CPX_COMMANDS: u64 = 0
+const CPX_DRAIN: u64 = 1
+const CPX_WAIT_SIGNALS: u64 = 2
+const CPX_WAIT_COPIES: u64 = 3
+const CPX_DRAW: u64 = 4
+const CPX_DRAW_INDIRECT: u64 = 5
+const CPX_DISPATCH: u64 = 6
+const CPX_DISPATCH_INDIRECT: u64 = 7
+const CPX_FILL: u64 = 8
+const CPX_COPY: u64 = 9
+const CPX_READ_GDS: u64 = 10
+const CPX_IN_ORDER: u64 = 11
+const CPX_PIPE_HEAD: u64 = 12
+const CPX_PIPE_REACHED: u64 = 13
+const CPX_PIPE_IDLE: u64 = 14
+const CPX_PENDING_WRITE: u64 = 15
+const CPX_DOWNLOADS: u64 = 16
+const CPX_FINISH: u64 = 17
+const CPX_FRAME_END: u64 = 18
+const CPX_RETIRE: u64 = 19
+const CPX_FENCE: u64 = 20
+const CPX_AFTER_COPIES: u64 = 21
+const CPX_IRQ: u64 = 22
+const CPX_MARKER: u64 = 23
+const CPX_RECORDING: u64 = 24
+const CPX_CLOCK: u64 = 25
+const CPX_PREP: u64 = 26
+// Not functions: a flag, then addresses.
+const CPX_COUNT: u64 = 27
+const CPX_PACKETS: u64 = 28
+const CPX_SUBMISSIONS: u64 = 29
+const CPX_IDLE_NS: u64 = 30
+const CPX_TOGGLES: u64 = 31
+const CPX_COPY_BUFFERS: u64 = 32
+const CPX_ALL: u64 = 33
+
+@target(os: "windows")
+pub shareable extern service CpOs {
+    @indirect fn c1(fp: u64, a: u64) -> u64;
+    @indirect fn c2(fp: u64, a: u64, b: u64) -> u64;
+    @indirect fn c3(fp: u64, a: u64, b: u64, c: u64) -> u64;
+    @indirect fn c4(fp: u64, a: u64, b: u64, c: u64, d: u64) -> u64;
+    @indirect fn c5(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64;
+    @c_symbol("bb_gpu_run_eop") fn eop() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_run_eos") fn eos() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_run_dma") fn dma() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_run_flip") fn flip() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_run_write") fn write() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_run_zpass") fn zpass() -> std.ffi.CFn<u64>;
+}
+pub bundle CpSys = { guest.Sys, CpOs }
+
+@inline priv fn cpx(i: u64) -> u64 needs { std.Unsafe } { guest.r64(CPV_WORLD + i * 8) }
+
+// `DrawPipe::Reason`, besides the opcodes.
+const DRAIN_CONSTANTS: u64 = 256
+const DRAIN_COMMANDS: u64 = 257
+const DRAIN_COMPUTE: u64 = 258
+const DRAIN_END: u64 = 259
+
+/// Waits until the draw recording thread has run everything it was given. `line`: of liverpool.cpp, for BB_FRAME_STATS.
+@inline priv fn cp_drain(r: u64, reason: u64, line: u64) needs { std.Unsafe, CpOs } { let _ = CpOs.c3(cpx(CPX_DRAIN), r, reason, line) }
+@inline priv fn cp_wait_signals(r: u64) needs { std.Unsafe, CpOs } { let _ = CpOs.c1(cpx(CPX_WAIT_SIGNALS), r) }
+@inline priv fn cp_wait_copies(r: u64) needs { std.Unsafe, CpOs } { let _ = CpOs.c1(cpx(CPX_WAIT_COPIES), r) }
+@inline priv fn cp_irq(id: u64) needs { std.Unsafe, CpOs } { let _ = CpOs.c1(cpx(CPX_IRQ), id) }
+/// Whether an optimization of bbport_toggles.h is switched off.
+@inline priv fn cp_off(bit: u64) -> bool needs { std.Unsafe } { guest.r64(cpx(CPX_TOGGLES)) & bit != 0 }
+
+// Interrupts (`Platform::InterruptId`).
+const IRQ_FLIP: u64 = 8
+const IRQ_IDLE: u64 = 9
+const IRQ_EOP: u64 = 0x40
+
+// ---- rings ----
+
+// First the entries' address, then room for how many (a power of two), the oldest, and how many there are.
+const CPR_DATA: u64 = 0
+const CPR_ROOM: u64 = 8
+const CPR_FIRST: u64 = 16
+const CPR_COUNT: u64 = 24
+const CPR_BYTES: u64 = 32
+
+/// Where entry `i` from the oldest on is.
+@inline @overflow(wrap) priv fn ring_at(r: u64, i: u64, bytes: u64) -> u64 needs { std.Unsafe } {
+    guest.r64(r + CPR_DATA) + ((guest.r64(r + CPR_FIRST) + i) & (guest.r64(r + CPR_ROOM) - 1)) * bytes
+}
+@inline priv fn ring_count(r: u64) -> u64 needs { std.Unsafe } { guest.r64(r + CPR_COUNT) }
+/// Room for one more at the end.
+@inline @overflow(wrap) priv fn ring_push(r: u64, bytes: u64) -> u64 needs { guest.Sys } {
+    let n = ring_count(r)
+    if n == guest.r64(r + CPR_ROOM) { ring_grow(r, bytes) }
+    guest.w64(r + CPR_COUNT, n + 1)
+    ring_at(r, n, bytes)
+}
+@inline @overflow(wrap) priv fn ring_pop(r: u64) needs { std.Unsafe } {
+    guest.w64(r + CPR_FIRST, guest.r64(r + CPR_FIRST) + 1)
+    guest.w64(r + CPR_COUNT, guest.r64(r + CPR_COUNT) - 1)
+}
+@cold @overflow(wrap) priv fn ring_grow(r: u64, bytes: u64) needs { guest.Sys } {
+    let n = ring_count(r)
+    let room = std.num.max(n * 2, 64)
+    let new = guest.Kernel.malloc(room * bytes)
+    if new == 0 { guest.halt("out of memory: ${room * bytes} bytes") }
+    for i in 0..n { let _ = guest.Kernel.copy(new + i * bytes, ring_at(r, i, bytes), bytes) }
+    guest.Kernel.free(guest.r64(r + CPR_DATA))
+    guest.w64(r + CPR_DATA, new)
+    guest.w64(r + CPR_ROOM, room)
+    guest.w64(r + CPR_FIRST, 0)
+}
+
+// ---- submissions ----
+
+// A submission. Its first frames lie in it; those of nested buffers are allocated.
+const CPT_STARTED: u64 = 0
+/// The frame being read.
+const CPT_FRAME: u64 = 8
+/// The constant engine's, 0 when it has none or is done; whether it has one.
+const CPT_CONSTANTS: u64 = 16
+const CPT_HAS_CONSTANTS: u64 = 24
+/// The number of a graphics submission for the draw preparation; NO_SEQ without.
+const CPT_SEQ: u64 = 32
+/// The draw preparation's block that holds the commands, or 0.
+const CPT_BLOCK: u64 = 40
+/// The compute queue, from 0.
+const CPT_VQID: u64 = 48
+/// BB_DCB_CHECK: the commands as they were submitted, 0 without; when, and after how many others.
+const CPT_CHECK: u64 = 56
+const CPT_SUBMITTED: u64 = 64
+const CPT_AHEAD: u64 = 72
+const CPT_TOP: u64 = 80
+const CPT_TOP_CONSTANTS: u64 = CPT_TOP + CPF_BYTES
+const CPT_BYTES: u64 = CPT_TOP_CONSTANTS + CPF_BYTES
+
+// A frame: one command buffer. `at` and `end` are addresses; the end never moves.
+/// The frame that called this one, 0 for the submission's own.
+const CPF_UP: u64 = 0
+const CPF_AT: u64 = 8
+const CPF_START: u64 = 16
+const CPF_END: u64 = 24
+/// The opcode of the packet that waits, 0 when none does.
+const CPF_WAIT: u64 = 32
+/// Frames above this one.
+const CPF_DEPTH: u64 = 40
+/// WaitOnDeCounterDiff: the difference.
+const CPF_DIFFERENCE: u64 = 48
+/// Compute: the packet, which may lie in the queue's own memory, and the words of it that are in this buffer.
+const CPF_HEADER: u64 = 56
+const CPF_NEXT: u64 = 64
+/// Compute: dispatches whose sizes a DMA before them would write (a ring of packet and address).
+const CPF_PATCHES: u64 = 72
+const CPF_BYTES: u64 = CPF_PATCHES + CPR_BYTES
+
+const NO_SEQ: u64 = 0xffff_ffff_ffff_ffff
+/// The longest packet, a little more: behind a copy of a command buffer this much can be read.
+const PACKET_MOST: u64 = 0x1_0040
+
+priv fn frame_open(f: u64, up: u64, at: u64, words: u64) needs { guest.Sys } {
+    let _ = guest.Kernel.fill(f, 0, CPF_BYTES)
+    guest.w64(f + CPF_UP, up)
+    guest.w64(f + CPF_AT, at)
+    guest.w64(f + CPF_START, at)
+    guest.w64(f + CPF_END, at + words * 4)
+    if up != 0 { guest.w64(f + CPF_DEPTH, guest.r64(up + CPF_DEPTH) + 1) }
+}
+
+/// A buffer that `up` calls.
+@cold priv fn frame_nested(up: u64, at: u64, words: u64) -> u64 needs { guest.Sys } {
+    let f = guest.Kernel.malloc(CPF_BYTES)
+    if f == 0 { guest.halt("out of memory: $CPF_BYTES bytes") }
+    frame_open(f, up, at, words)
+    f
+}
+
+/// Leaves `f` and returns the frame that called it, or 0.
+priv fn frame_close(f: u64) -> u64 needs { guest.Sys } {
+    if guest.r64(f + CPF_PATCHES) != 0 { guest.Kernel.free(guest.r64(f + CPF_PATCHES)) }
+    let up = guest.r64(f + CPF_UP)
+    if up != 0 { guest.Kernel.free(f) }
+    up
+}
+
+@inline @overflow(wrap) priv fn queue_lock(cp: u64, q: u64) -> u64 { cp + CP_MAPPED_QUEUES + q * CP_QUEUE_BYTES + CP_QUEUE_ACCESS }
+@inline @overflow(wrap) priv fn queue_ring(q: u64) -> u64 { CPV_RINGS + q * CPR_BYTES }
+/// The compute program of a queue, CS_BYTES.
+@inline @overflow(wrap) priv fn queue_program(cp: u64, q: u64) -> u64 { cp + CP_MAPPED_QUEUES + q * CP_QUEUE_BYTES + CP_QUEUE_CS_STATE }
+
+// std::condition_variable_any: a condition, and the address of a mutex of its own that every notification takes, so
+// that none falls between a waiter's leaving the outer lock and its sleep.
+priv fn submit_wake_one(cp: u64) needs { guest.Sys } {
+    let own = guest.r64(cp + CP_SUBMIT_CV + 8)
+    guest.Kernel.lock(own)
+    guest.Kernel.unlock(own)
+    guest.Kernel.wake(cp + CP_SUBMIT_CV)
+}
+priv fn submit_wake_all(cp: u64) needs { guest.Sys } {
+    let own = guest.r64(cp + CP_SUBMIT_CV + 8)
+    guest.Kernel.lock(own)
+    guest.Kernel.unlock(own)
+    guest.Kernel.wake_all(cp + CP_SUBMIT_CV)
+}
+/// With the submit lock.
+priv fn submit_sleep(cp: u64) needs { guest.Sys } {
+    let own = guest.r64(cp + CP_SUBMIT_CV + 8)
+    guest.Kernel.lock(own)
+    guest.Kernel.unlock(cp + CP_SUBMIT_MUTEX)
+    let _ = guest.Kernel.sleep_on(cp + CP_SUBMIT_CV, own, 0xffff_ffff, 0)
+    guest.Kernel.unlock(own)
+    guest.Kernel.lock(cp + CP_SUBMIT_MUTEX)
+}
+
+/// One more submission is there: the command thread is to look.
+priv fn submit_count(cp: u64) needs { guest.Sys } {
+    let _ = guest.add32(cp + CP_NUM_SUBMITS, 1)
+    atomic_set8(cp + CP_WORK_RETIRED, 0)
+    submit_wake_one(cp)
+    guest.Kernel.unlock(cp + CP_SUBMIT_MUTEX)
+}
+
+// std::atomic<bool>. A byte's store is one; what else goes with it is under the submit lock, which orders it.
+@inline priv fn atomic_set8(at: u64, v: u8) needs { std.Unsafe } { guest.w8(at, v) }
+
+/// SubmitGfx: the game's thread hands over a graphics command buffer and the constant engine's.
+@overflow(wrap) pub fn submit_graphics(cp: u64, dcb: u64, dcb_words: u64, ccb: u64, ccb_words: u64) needs { CpSys } {
+    let r = guest.r64(cp + CP_RASTERIZER)
+    let prep = if r != 0 { CpOs.c1(cpx(CPX_PREP), r) } else { 0 }
+    // The copy for the draw preparation is made before the queue's lock, which the command thread needs to find work.
+    let block = if prep != 0 { prep_build(dcb, dcb_words) } else { 0 }
+    // The command thread reads the commands as they were submitted (BB_COPY_GPU_BUFFERS=0: the game's memory when it
+    // gets there). Bloodborne reuses one command buffer without waiting for the GPU: 28 to 84 ms after submitting it,
+    // with 7 to 56 submissions still queued ahead, it wrote a later frame's commands over it (BB_DCB_CHECK). Read half
+    // written, a zero ended it, and the picture stayed smeared for the rest of the session. The game uses no nested
+    // buffers, so this copy covers all it submits; the draw preparation's is of the same submission and is shared.
+    let copies = guest.r32(CPV_COPIES) != 0
+    let check = !copies && guest.r32(CPV_CHECK) != 0
+    let own_dcb = if check || copies && block == 0 { dcb_words } else { 0 }
+    let own_ccb = if copies || check { ccb_words } else { 0 }
+    // A packet cut off by the end of the buffer may say it is up to 64 KiB long, and is read as such.
+    let t = guest.Kernel.malloc(CPT_BYTES + (own_dcb + own_ccb) * 4 + if own_dcb + own_ccb != 0 { PACKET_MOST } else { 0 })
+    if t == 0 { guest.halt("out of memory: a command buffer of ${own_dcb + own_ccb} words") }
+    let _ = guest.Kernel.fill(t, 0, CPT_BYTES)
+    let room = t + CPT_BYTES
+    if own_ccb != 0 { let _ = guest.Kernel.copy(room, ccb, own_ccb * 4) }
+    if own_dcb != 0 { let _ = guest.Kernel.copy(room + own_ccb * 4, dcb, own_dcb * 4) }
+    frame_open(t + CPT_TOP, 0, if !copies { dcb } else if block != 0 { guest.r64(block + PB_COMMANDS) } else { room + own_ccb * 4 }, dcb_words)
+    frame_open(t + CPT_TOP_CONSTANTS, 0, if copies { room } else { ccb }, ccb_words)
+    guest.w64(t + CPT_FRAME, t + CPT_TOP)
+    if ccb_words != 0 {
+        guest.w64(t + CPT_CONSTANTS, t + CPT_TOP_CONSTANTS)
+        guest.w64(t + CPT_HAS_CONSTANTS, 1)
+    }
+    if check {
+        guest.w64(t + CPT_CHECK, room + own_ccb * 4)
+        guest.w64(t + CPT_SUBMITTED, hang_ticks())
+    }
+    if copies && block != 0 {
+        prep_keep(block)
+        guest.w64(t + CPT_BLOCK, block)
+    }
+    // Numbering, handing to the preparation and queueing under one lock keep the three orders the same.
+    let ring = queue_ring(0)
+    guest.Kernel.lock(queue_lock(cp, 0))
+    let seq = NO_SEQ
+    if prep != 0 {
+        seq = guest.r64(cp + CP_GFX_SUBMIT_SEQ)
+        guest.w64(cp + CP_GFX_SUBMIT_SEQ, seq + 1)
+        prep_enqueue(seq, block)
+    }
+    guest.w64(t + CPT_SEQ, seq)
+    guest.w64(t + CPT_AHEAD, ring_count(ring))
+    guest.w64(ring_push(ring, 8), t)
+    guest.Kernel.unlock(queue_lock(cp, 0))
+    guest.Kernel.lock(cp + CP_SUBMIT_MUTEX)
+    submit_count(cp)
+}
+
+/// SubmitAsc: the same for `words` words of compute queue `ring`, from 1.
+pub fn submit_compute(cp: u64, queue: u32, acb: u64, words: u64) needs { CpSys } {
+    if queue == 0 || queue >= CP_QUEUES { assert_failed("liverpool.cpp:1832 SubmitAsc", "Invalid virtual ASC queue index"); return }
+    let q = queue.to_u64()
+    let t = guest.Kernel.malloc(CPT_BYTES)
+    if t == 0 { guest.halt("out of memory: $CPT_BYTES bytes") }
+    let _ = guest.Kernel.fill(t, 0, CPT_BYTES)
+    frame_open(t + CPT_TOP, 0, acb, words)
+    guest.w64(t + CPT_FRAME, t + CPT_TOP)
+    guest.w64(t + CPT_SEQ, NO_SEQ)
+    guest.w64(t + CPT_VQID, q - 1)
+    guest.Kernel.lock(queue_lock(cp, q))
+    guest.w64(ring_push(queue_ring(q), 8), t)
+    guest.Kernel.unlock(queue_lock(cp, q))
+    guest.Kernel.lock(cp + CP_SUBMIT_MUTEX)
+    if guest.r32(cp + CP_NUM_MAPPED_QUEUES) < queue + 1 { guest.store32(cp + CP_NUM_MAPPED_QUEUES, queue + 1) }
+    submit_count(cp)
+}
+
+// ---- the command thread ----
+
+@inline priv fn cp_ns() -> u64 needs { guest.Sys } {
+    let t = hang_ticks()
+    let f = guest.r64(CPV_CLOCK)
+    t / f * 1_000_000_000 + t % f * 1_000_000_000 / f
+}
+
+/// Runs what other threads want done on this one (SendCommand). It touches the caches and the scheduler, so the draw
+/// recording thread runs dry first.
+@inline priv fn cp_commands(cp: u64) needs { std.Unsafe, CpOs } { if guest.r32(cp + CP_NUM_COMMANDS) != 0 { let _ = CpOs.c1(cpx(CPX_COMMANDS), cp) } }
+
+/// `Liverpool::Process`: until `commands_stop`.
+@overflow(wrap) pub fn commands_loop(cp: u64) needs { CpSys } {
+    while guest.load64(CPV_STOP) == 0 {
+        let start = cp_ns()
+        guest.w64(CPV_DOING, CPD_IDLE)
+        guest.Kernel.lock(cp + CP_SUBMIT_MUTEX)
+        while guest.load64(CPV_STOP) == 0 && guest.load32(cp + CP_NUM_COMMANDS) == 0 && guest.load32(cp + CP_NUM_SUBMITS) == 0 && guest.r8(cp + CP_SUBMIT_DONE) == 0 {
+            submit_sleep(cp)
+        }
+        guest.Kernel.unlock(cp + CP_SUBMIT_MUTEX)
+        guest.w64(CPV_DOING, CPD_NOTHING)
+        let _ = guest.add64(cpx(CPX_IDLE_NS), cp_ns() - start)
+        if guest.load64(CPV_STOP) != 0 { break }
+        let q: u32 = 0xffff_ffff
+        guest.w32(cp + CP_CURR_QID, q)
+        while guest.load32(cp + CP_NUM_SUBMITS) != 0 || guest.load32(cp + CP_NUM_COMMANDS) != 0 {
+            cp_commands(cp)
+            q = (q + 1) % guest.load32(cp + CP_NUM_MAPPED_QUEUES)
+            guest.w32(cp + CP_CURR_QID, q)
+            let lock = queue_lock(cp, q.to_u64())
+            let ring = queue_ring(q.to_u64())
+            guest.Kernel.lock(lock)
+            let t = if ring_count(ring) != 0 { guest.r64(ring_at(ring, 0, 8)) } else { 0 }
+            guest.Kernel.unlock(lock)
+            if t == 0 { continue }
+            if !(if q == 0 { graphics_run(cp, t) } else { compute_run(cp, t) }) { continue }
+            if guest.r64(t + CPT_BLOCK) != 0 { prep_release(guest.r64(t + CPT_BLOCK)) }
+            guest.Kernel.free(t)
+            guest.Kernel.lock(lock)
+            ring_pop(ring)
+            let _ = guest.add32(cp + CP_NUM_SUBMITS, 0xffff_ffff)
+            guest.Kernel.lock(cp + CP_SUBMIT_MUTEX)
+            submit_wake_all(cp)
+            guest.Kernel.unlock(cp + CP_SUBMIT_MUTEX)
+            guest.Kernel.unlock(lock)
+        }
+        let r = guest.r64(cp + CP_RASTERIZER)
+        if guest.r8(cp + CP_SUBMIT_DONE) != 0 {
+            if r != 0 { let _ = CpOs.c1(cpx(CPX_FRAME_END), r) }
+            // A byte of a word whose other bytes nobody uses. Exchanged, so that what follows cannot come before it.
+            let _ = guest.swap32(cp + CP_SUBMIT_DONE, 0)
+        }
+        // The game takes the GPU's being idle (sceGnmSubmitDone) as its work being done and frees the objects that hold
+        // its fences' labels. The labels must be written before: by the draw recording thread, and the fences it left
+        // to the Vulkan recording thread. Else a late fence lands in freed memory. The same when sceGnmSubmitDone finds
+        // the GPU idle and does not wait at all: read (num_submits 0) is not done until here (work_retired).
+        if r != 0 {
+            guest.w64(CPV_DOING, CPD_END)
+            cp_drain(r, DRAIN_END, 192)
+            cp_wait_signals(r)
+        }
+        guest.Kernel.lock(cp + CP_SUBMIT_MUTEX)
+        if guest.load32(cp + CP_NUM_SUBMITS) == 0 { atomic_set8(cp + CP_WORK_RETIRED, 1) }
+        guest.Kernel.unlock(cp + CP_SUBMIT_MUTEX)
+        cp_irq(IRQ_IDLE)
+    }
+}
+
+/// Ends `commands_loop`: the thread leaves it after the submissions there are.
+pub fn commands_stop(cp: u64) needs { guest.Sys } {
+    guest.Kernel.lock(cp + CP_SUBMIT_MUTEX)
+    guest.store64(CPV_STOP, 1)
+    guest.Kernel.unlock(cp + CP_SUBMIT_MUTEX)
+    submit_wake_all(cp)
+}
+
+/// Before the command thread starts. `world` is copied.
+pub fn commands_open(cp: u64, world: u64) needs { guest.Sys, CpOs } {
+    let clock: u64 = 0
+    let _ = guest.Kernel.frequency(mut clock)
+    guest.w64(CPV_CLOCK, clock)
+    guest.w64(DCB_WINDOW, hang_ticks())
+    for i in 0..CPX_ALL { guest.w64(CPV_WORLD + i * 8, guest.r64(world + i * 8)) }
+    guest.w32(CPV_COPIES, cpx(CPX_COPY_BUFFERS).to_u32())
+    guest.w32(CPV_CHECK, if cp_flag("BB_DCB_CHECK") { 1 } else { 0 })
+    guest.w32(CPV_STATS, if cp_flag("BB_DCB_STATS") { 1 } else { 0 })
+    let fences = match guest.env("BB_ASYNC_FENCES") { .Some(v) => v.starts_with("1"), .None => false }
+    guest.w32(CPV_ASYNC_FENCES, if fences { 1 } else { 0 })
+    guest.w64(CPV_STOP, 0)
+    // What an object before this one left.
+    guest.w64(CPV_FENCES + CPR_COUNT, 0)
+    for q in 0..CP_QUEUES { guest.w64(queue_ring(q.to_u64()) + CPR_COUNT, 0); wait_forget(q) }
+    guest.store64(CPV_CP, cp)
+}
+
+/// `EmulatorSettingsImpl::Flag` with false for one that is not set.
+priv fn cp_flag(name: str) -> bool needs { guest.Sys } { match guest.env(name) { .Some(v) => v.starts_with("1") || v.starts_with("y") || v.starts_with("t"), .None => false } }
+
+// ---- what a snapshot of a hang says ----
+
+// What a queue waits for. The kind is written last.
+/// The opcode, 0 while the queue does not wait.
+const CPW_KIND: u64 = 0
+const CPW_PACKET: u64 = 8
+const CPW_ADDRESS: u64 = 16
+/// WaitRegMem: function and space (its second word), reference, mask.
+const CPW_INFO: u64 = 24
+const CPW_REFERENCE: u64 = 32
+const CPW_MASK: u64 = 40
+const CPW_START: u64 = 48
+const CPW_SINCE: u64 = 56
+const CPW_BYTES: u64 = 64
+
+@inline @overflow(wrap) priv fn wait_slot(q: u32) -> u64 { CPV_WAITS + q.to_u64() * CPW_BYTES }
+
+/// The packet at `packet` of the current queue starts to wait.
+@cold @overflow(wrap) priv fn wait_note(cp: u64, op: u32, packet: u64, start: u64) needs { guest.Sys } {
+    let s = wait_slot(guest.r32(cp + CP_CURR_QID))
+    guest.w64(s + CPW_PACKET, packet)
+    guest.w64(s + CPW_START, start)
+    guest.w64(s + CPW_ADDRESS, match op {
+        OP_WAIT_REG_MEM => wait_address(packet),
+        OP_MEM_SEMAPHORE => semaphore_address(packet),
+        _ => packet + 4,
+    })
+    guest.w64(s + CPW_INFO, guest.r32(packet + 4).to_u64())
+    if op == OP_WAIT_REG_MEM {
+        guest.w64(s + CPW_REFERENCE, guest.r32(packet + 16).to_u64())
+        guest.w64(s + CPW_MASK, guest.r32(packet + 20).to_u64())
+    }
+    guest.w64(s + CPW_SINCE, cp_ns())
+    guest.store64(s + CPW_KIND, op.to_u64())
+}
+@inline priv fn wait_over(cp: u64) needs { std.Unsafe } { guest.w64(wait_slot(guest.r32(cp + CP_CURR_QID)) + CPW_KIND, 0) }
+
+@inline priv fn wait_forget(q: u32) needs { std.Unsafe } { guest.w64(wait_slot(q) + CPW_KIND, 0) }
+
+/// 4 or 8 bytes at `at`, or nothing when it cannot be read.
+priv fn report_word(at: u64, bytes: u64) -> Option<u64> needs { HangSys } {
+    let v = [0u64]
+    let got: u64 = 0
+    if bridge.Win.read_memory(HANG_PROCESS, at, mut v[0..1], bytes, mut got) == 0 || got != bytes { return .None }
+    .Some(v[0])
+}
+
+const REPORT_TESTS: [str; 8] = ["anything", "less than", "at most", "equal to", "not equal to", "at least", "more than", "(reserved)"]
+
+/// A few lines for the snapshot of a hang: what the command thread is doing, and for every queue with submissions what
+/// it waits for: the address, the value wanted and the value there now. Any thread may ask, whatever the others do.
+@overflow(wrap) pub fn commands_report() -> str needs { HangSys } {
+    let cp = guest.load64(CPV_CP)
+    if cp == 0 { return "GPU command thread: not started\n" }
+    let doing = match guest.load64(CPV_DOING) {
+        CPD_LABEL => "waits for the display's label",
+        CPD_CONSTANTS => "waits for the constant engine",
+        CPD_IDLE => "has nothing to do",
+        CPD_END => "waits for the draw recording thread at the end of the submissions",
+        _ => "reads commands",
+    }
+    let q = guest.load32(cp + CP_CURR_QID)
+    let text = "GPU command thread (${guest.load32(cp + CP_GPU_TID)}): $doing; ${guest.load32(cp + CP_NUM_SUBMITS)} submissions not done, ${guest.load32(cp + CP_NUM_COMMANDS)} calls from other threads waiting, submit done ${guest.r8(cp + CP_SUBMIT_DONE)}, work retired ${guest.r8(cp + CP_WORK_RETIRED)}, last at queue ${if q == 0xffff_ffff { "none" } else { "$q" }}, packet ${dcb_hex(guest.load64(CPV_AT))}\n"
+    let now = cp_ns()
+    for i in 0..CP_QUEUES {
+        let waiting = guest.load64(queue_ring(i.to_u64()) + CPR_COUNT)
+        if waiting == 0 { continue }
+        text.push("  queue $i (${if i == 0 { "graphics" } else { "compute pipe ${(i - 1) / 8} queue ${(i - 1) % 8}" }}): $waiting submissions")
+        let s = wait_slot(i)
+        let kind = guest.load64(s + CPW_KIND).to_u32()
+        if kind == 0 { text.push(", waits for nothing\n"); continue }
+        let packet = guest.load64(s + CPW_PACKET)
+        let at = guest.load64(s + CPW_ADDRESS)
+        text.push(", packet at +${dcb_hex(packet - guest.load64(s + CPW_START))} of the buffer at ${dcb_hex(guest.load64(s + CPW_START))} has waited ${hang_fixed((now - guest.load64(s + CPW_SINCE)).to_f64() / 1e9, 1)} s: ")
+        match kind {
+            OP_WAIT_REG_MEM => {
+                let info = guest.load64(s + CPW_INFO).to_u32()
+                let mask = guest.load64(s + CPW_MASK).to_u32()
+                let there = report_word(at, 4)
+                if (info >> 4) & 1 == 0 {
+                    let reg = at & 0xffff
+                    text.push("WaitRegMem on register ${dcb_hex(reg)}")
+                    there = if reg < REGS.to_u64() { .Some(guest.load32(cp + CP_REGS + reg * 4).to_u64()) } else { .None }
+                } else { text.push("WaitRegMem at ${dcb_hex(at)}") }
+                text.push(" wants ${REPORT_TESTS[(info & 7).to_u64()]} ${dcb_hex(guest.load64(s + CPW_REFERENCE))} under mask ${dcb_hex(mask.to_u64())}, there now: ")
+                text.push(match there { .Some(v) => "${dcb_hex(v)} (${dcb_hex(v & mask.to_u64())} under the mask)\n", .None => "cannot be read\n" })
+            }
+            OP_MEM_SEMAPHORE => text.push("MemSemaphore at ${dcb_hex(at)} wants more than 0, there now: ${match report_word(at, 8) { .Some(v) => dcb_hex(v), .None => "cannot be read" }}\n"),
+            OP_REWIND => text.push("Rewind wants bit 31 of the packet at ${dcb_hex(at)}, there now: ${match report_word(at, 4) { .Some(v) => dcb_hex(v), .None => "cannot be read" }}\n"),
+            _ => text.push("opcode ${dcb_hex(kind.to_u64())}\n"),
+        }
+    }
+    text
+}
+
+// ---- for C++ ----
+
+@target(os: "windows")
+@c_fn("bb_gpu_commands_open")
+pub fn commands_open_c(cp: u64, world: u64) { provide { std.Unsafe } { provide { guest.Os, CpOs } { commands_open(cp, world) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_commands_loop")
+pub fn commands_loop_c(cp: u64) { provide { std.Unsafe } { provide { guest.Os, CpOs } { commands_loop(cp) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_commands_stop")
+pub fn commands_stop_c(cp: u64) { provide { std.Unsafe } { provide { guest.Os } { commands_stop(cp) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_submit_graphics")
+pub fn submit_graphics_c(cp: u64, dcb: u64, dcb_words: u64, ccb: u64, ccb_words: u64) {
+    provide { std.Unsafe } { provide { guest.Os, CpOs } { submit_graphics(cp, dcb, dcb_words, ccb, ccb_words) } }
+}
+@target(os: "windows")
+@c_fn("bb_gpu_submit_compute")
+pub fn submit_compute_c(cp: u64, queue: u32, acb: u64, words: u64) {
+    provide { std.Unsafe } { provide { guest.Os, CpOs } { submit_compute(cp, queue, acb, words) } }
+}
+/// The checksum of `count` words more.
+@target(os: "windows")
+@c_fn("bb_gpu_pm4_hash")
+pub fn pm4_hash_c(checksum: u64, words: u64, count: u32) -> u64 { provide { std.Unsafe } { pm4_hash(checksum, words, count) } }
+
+@target(os: "windows")
+pub shareable extern service QueuesOwn {
+    @c_symbol("bb_gpu_commands_open") fn open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_commands_loop") fn loop_() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_commands_stop") fn stop() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_submit_graphics") fn graphics() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_submit_compute") fn compute() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_pm4_hash") fn hash() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_eop_signal") fn eop_signal() -> std.ffi.CFn<u64>;
+}
+
+pub fn queues_ports() -> Vec<guest.Port> needs { QueuesOwn } {
+    [
+        guest.Port { name: "gpu_commands_open", at: QueuesOwn.open().raw() }
+        guest.Port { name: "gpu_commands_loop", at: QueuesOwn.loop_().raw() }
+        guest.Port { name: "gpu_commands_stop", at: QueuesOwn.stop().raw() }
+        guest.Port { name: "gpu_submit_graphics", at: QueuesOwn.graphics().raw() }
+        guest.Port { name: "gpu_submit_compute", at: QueuesOwn.compute().raw() }
+        guest.Port { name: "gpu_pm4_hash", at: QueuesOwn.hash().raw() }
+        guest.Port { name: "gpu_eop_signal", at: QueuesOwn.eop_signal().raw() }
+    ]
+}

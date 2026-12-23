@@ -1,0 +1,896 @@
+/// Draws prepared ahead of the command thread, on processors the game leaves idle. From
+/// renderer_vulkan/vk_draw_prep.cpp.
+///
+/// Every graphics command buffer that is submitted gets a block with a copy of its commands. The scanner, one thread,
+/// runs the register side of them all in order and notes for each the checksum at its start and the registers it
+/// wrote. Any number of workers take the nearest buffers ahead of the command thread, get to their starting state with
+/// those notes, and choose pipeline, resources and vertex inputs of each direct draw. The command thread uses a prepared
+/// draw only when the checksums of the registers are equal and the user data it computes itself equals the worker's;
+/// else it does the work itself. Workers never create or compile anything.
+///
+/// The threads, and choosing the pipeline, are C++ (host/ported_gpu/vk_draw_prep.cpp), which has what this needs in
+/// the table PrepWorld.
+namespace gpu
+
+const DPV: u64 = V_DRAW_PREP
+/// The object, or 0.
+const DPV_PREP: u64 = DPV + 0
+/// Its threads are to end. Under the lock, as all until DPV_POOL_LOCK.
+const DPV_STOP: u64 = DPV + 8
+/// The command thread has said which registers it starts with.
+const DPV_READY: u64 = DPV + 16
+/// The registers, their checksum, at the start of submission `TAIL_SEQ`, the oldest there is: where a thread that was
+/// left behind starts again.
+const DPV_TAIL_REGS: u64 = DPV + 24
+const DPV_TAIL_SEQ: u64 = DPV + 32
+const DPV_TAIL_SUM: u64 = DPV + 40
+const DPV_BASELINE_SEQ: u64 = DPV + 48
+/// Blocks by the number of their submission, a ring of addresses.
+const DPV_BLOCKS: u64 = DPV + 64
+const DPV_LOCK: u64 = DPV + 96
+/// The scanner sleeps here, and the workers here.
+const DPV_SCAN: u64 = DPV + 104
+const DPV_WORK: u64 = DPV + 112
+/// What is free: blocks and chunks, under a lock of its own.
+const DPV_POOL_LOCK: u64 = DPV + 128
+const DPV_FREE_BLOCKS: u64 = DPV + 136
+const DPV_FREE_CHUNKS: u64 = DPV + 144
+/// When BB_FRAME_STATS last printed; whether it is set, plus 1.
+const DPV_WINDOW: u64 = DPV + 152
+const DPV_FRAME_STATS: u64 = DPV + 160
+const DPV_WORLD: u64 = DPV + 0x100
+/// The submission the command thread is at. Workers read it for every draw.
+const DPV_GPU_SEQ: u64 = DPV + 0x180
+/// Its block, or 0, and its next draw. The command thread's own.
+const DPV_CURRENT: u64 = DPV + 0x1c0
+const DPV_DRAW: u64 = DPV + 0x1c8
+/// The scanner's `RegDirty`.
+const DPV_DIRTY: u64 = DPV + 0x200
+
+// The table (`struct PrepWorld` in host/ported_gpu/command_world.h), by place.
+const DPX_PREPARE: u64 = 0
+const DPX_KEEP: u64 = 1
+const DPX_DROP: u64 = 2
+const DPX_READ: u64 = 3
+const DPX_HASH: u64 = 4
+const DPX_ALL: u64 = 5
+@inline priv fn dpx(i: u64) -> u64 needs { std.Unsafe } { guest.r64(DPV_WORLD + i * 8) }
+
+// What C++ found for a draw (`struct PrepHand`, there too).
+const HAND_KEY: u64 = 0
+const HAND_STAGES: u64 = 8
+/// The vertex shader's `Info`, or 0 when it reads no buffers, and the attributes.
+const HAND_VERTEX: u64 = 16
+const HAND_ATTRIBUTES: u64 = 24
+const HAND_ATTRIBUTES_END: u64 = 32
+/// `Info` of each stage.
+const HAND_INFOS: u64 = 40
+
+// A block: what the preparation knows of one submission. It counts who holds it; the last one to leave it puts it on
+// the list of free ones, with its memory.
+const PB_NEXT: u64 = 0
+const PB_HOLDERS: u64 = 8
+const PB_SEQ: u64 = 16
+/// The commands, their words, and for how many bytes there is room. Behind them PACKET_MOST bytes more can be read.
+const PB_COMMANDS: u64 = 24
+const PB_WORDS: u64 = 32
+const PB_COMMANDS_ROOM: u64 = 40
+/// `PreparedDraw`s, how many, and the room.
+const PB_DRAWS: u64 = 48
+const PB_COUNT: u64 = 56
+const PB_DRAWS_ROOM: u64 = 64
+/// The scanner's: checksums before and after, then the registers written, DELTA_BYTES for each 32 of them.
+const PB_START_SUM: u64 = 72
+const PB_END_SUM: u64 = 80
+const PB_RESET: u64 = 88
+const PB_DELTA: u64 = 96
+const PB_DELTA_COUNT: u64 = 104
+const PB_DELTA_ROOM: u64 = 112
+const PB_SCANNED: u64 = 120
+const PB_CLAIMED: u64 = 124
+const PB_GPU_DONE: u64 = 128
+/// Chunks with what the draws point to.
+const PB_CHUNKS: u64 = 136
+/// For the C++ shared pointer that keeps the block while draws are recorded.
+const PB_SHARED: u64 = 192
+const PB_BYTES: u64 = 320
+
+/// The number of 32 registers in the file, then the registers.
+const DELTA_BYTES: u64 = 136
+
+// A chunk: the next one, its bytes, then its data.
+const CHUNK_NEXT: u64 = 0
+const CHUNK_SIZE: u64 = 8
+const CHUNK_DATA: u64 = 16
+const CHUNK_ROOM: u64 = 0x1_0000
+
+const DRAW_READY: u32 = 1
+const DRAW_UNAVAILABLE: u32 = 2
+
+priv fn prep_malloc(bytes: u64) -> u64 needs { guest.Sys } {
+    let at = guest.Kernel.malloc(bytes)
+    if at == 0 { guest.halt("out of memory: $bytes bytes for the draw preparation") }
+    at
+}
+
+// ---- blocks ----
+
+priv fn block_take() -> u64 needs { guest.Sys } {
+    guest.Kernel.lock(DPV_POOL_LOCK)
+    let b = guest.r64(DPV_FREE_BLOCKS)
+    if b != 0 { guest.w64(DPV_FREE_BLOCKS, guest.r64(b + PB_NEXT)) }
+    guest.Kernel.unlock(DPV_POOL_LOCK)
+    if b == 0 {
+        b = prep_malloc(PB_BYTES)
+        let _ = guest.Kernel.fill(b, 0, PB_BYTES)
+    }
+    guest.w32(b + PB_HOLDERS, 1)
+    guest.w32(b + PB_SCANNED, 0)
+    guest.w32(b + PB_CLAIMED, 0)
+    guest.w32(b + PB_GPU_DONE, 0)
+    guest.w64(b + PB_DELTA_COUNT, 0)
+    b
+}
+
+/// Makes the memory at `field` of the block hold `bytes`, the room noted at `room`. What was in it is lost.
+@inline priv fn block_room(field: u64, room: u64, bytes: u64) needs { guest.Sys } {
+    if bytes > guest.r64(room) { block_grow(field, room, bytes) }
+}
+@cold @overflow(wrap) priv fn block_grow(field: u64, room: u64, bytes: u64) needs { guest.Sys } {
+    let all = (bytes + bytes / 4 + 0xffff) & 0xffff_ffff_ffff_0000
+    guest.Kernel.free(guest.r64(field))
+    guest.w64(field, prep_malloc(all))
+    guest.w64(room, all)
+}
+
+@inline pub fn prep_keep(b: u64) needs { guest.Sys } { let _ = guest.add32(b + PB_HOLDERS, 1) }
+
+pub fn prep_release(b: u64) needs { guest.Sys } {
+    if guest.add32(b + PB_HOLDERS, 0xffff_ffff) != 1 { return }
+    guest.Kernel.lock(DPV_POOL_LOCK)
+    let c = guest.r64(b + PB_CHUNKS)
+    while c != 0 {
+        let next = guest.r64(c + CHUNK_NEXT)
+        if guest.r64(c + CHUNK_SIZE) == CHUNK_ROOM {
+            guest.w64(c + CHUNK_NEXT, guest.r64(DPV_FREE_CHUNKS))
+            guest.w64(DPV_FREE_CHUNKS, c)
+        } else { guest.Kernel.free(c) }
+        c = next
+    }
+    guest.w64(b + PB_CHUNKS, 0)
+    guest.w64(b + PB_NEXT, guest.r64(DPV_FREE_BLOCKS))
+    guest.w64(DPV_FREE_BLOCKS, b)
+    guest.Kernel.unlock(DPV_POOL_LOCK)
+}
+
+@inline priv fn is_direct_draw(op: u32) -> bool { op == OP_DRAW_INDEX_2 || op == OP_DRAW_INDEX_OFFSET_2 || op == OP_DRAW_INDEX_AUTO }
+
+/// The game's thread, outside the queue's lock: a block with a copy of the commands, which the caller holds. 0 when
+/// nothing is prepared (BB_PREP_WORKERS=0).
+@overflow(wrap) pub fn prep_build(commands: u64, words: u64) -> u64 needs { guest.Sys } {
+    if guest.r64(DPV_PREP) == 0 { return 0 }
+    let b = block_take()
+    block_room(b + PB_COMMANDS, b + PB_COMMANDS_ROOM, words * 4 + PACKET_MOST)
+    let copy = guest.r64(b + PB_COMMANDS)
+    let _ = guest.Kernel.copy(copy, commands, words * 4)
+    guest.w64(b + PB_WORDS, words)
+    // The copy is counted: the game may still write to its own.
+    let draws: u64 = 0
+    let at = copy
+    let end = copy + words * 4
+    while at < end {
+        let header = guest.r32(at)
+        if pm4_type(header) == 3 {
+            at += pm4_words(header).to_u64() * 4 + 4
+            if at <= end && is_direct_draw(pm4_opcode(header)) { draws += 1 }
+        } else if pm4_type(header) == 2 { at += 4 } else { break }
+    }
+    guest.w64(b + PB_COUNT, draws)
+    block_room(b + PB_DRAWS, b + PB_DRAWS_ROOM, draws * PREPARED_BYTES)
+    let first = guest.r64(b + PB_DRAWS)
+    for i in 0..draws { guest.w32(first + i * PREPARED_BYTES + PREPARED_STATE, 0) }
+    b
+}
+
+// ---- the command thread ----
+
+/// Under the queue's lock, so that blocks come in the order of their numbers. The caller's hold on the block goes with it.
+pub fn prep_enqueue(seq: u64, b: u64) needs { guest.Sys } {
+    if b == 0 { return }
+    guest.w64(b + PB_SEQ, seq)
+    guest.Kernel.lock(DPV_LOCK)
+    guest.w64(ring_push(DPV_BLOCKS, 8), b)
+    guest.Kernel.unlock(DPV_LOCK)
+    guest.Kernel.wake(DPV_SCAN)
+}
+
+/// How many submissions the scanner may be behind before it starts again from the command thread's registers. On a busy
+/// processor the threads here can starve.
+const SCAN_LAG: u64 = 64
+
+@inline priv fn blocks_front() -> u64 needs { std.Unsafe } { guest.r64(ring_at(DPV_BLOCKS, 0, 8)) }
+
+/// The command thread starts submission `seq` with these registers.
+@overflow(wrap) pub fn prep_begin(seq: u64, regs: u64, checksum: u64) needs { guest.Sys, CpOs } {
+    guest.w64(DPV_DRAW, 0)
+    prep_drop()
+    if guest.r64(DPV_PREP) == 0 { return }
+    guest.store64(DPV_GPU_SEQ, seq)
+    guest.Kernel.lock(DPV_LOCK)
+    let restart = false
+    if guest.r64(DPV_READY) == 0 {
+        guest.w64(DPV_BASELINE_SEQ, seq)
+        guest.w64(DPV_READY, 1)
+        prep_tail(seq, regs, checksum)
+        restart = true
+    }
+    if ring_count(DPV_BLOCKS) != 0 && seq > guest.r64(DPV_TAIL_SEQ) + SCAN_LAG {
+        let front = blocks_front()
+        if guest.r64(front + PB_SEQ) < seq && guest.load32(front + PB_SCANNED) == 0 {
+            prep_tail(seq, regs, checksum)
+            while ring_count(DPV_BLOCKS) != 0 && guest.r64(blocks_front() + PB_SEQ) < seq { blocks_pop() }
+            let prep = guest.r64(DPV_PREP)
+            guest.w64(prep + PREP_REBASES, guest.r64(prep + PREP_REBASES) + 1)
+            restart = true
+        }
+    }
+    let b: u64 = 0
+    if ring_count(DPV_BLOCKS) != 0 {
+        let first = guest.r64(blocks_front() + PB_SEQ)
+        if seq >= first && seq - first < ring_count(DPV_BLOCKS) {
+            b = guest.r64(ring_at(DPV_BLOCKS, seq - first, 8))
+            // For the C++ pointer, which gives it back itself.
+            prep_keep(b)
+        }
+    }
+    guest.Kernel.unlock(DPV_LOCK)
+    if restart {
+        guest.Kernel.wake(DPV_SCAN)
+        guest.Kernel.wake_all(DPV_WORK)
+    }
+    if b != 0 {
+        guest.w64(DPV_CURRENT, b)
+        let _ = CpOs.c2(dpx(DPX_KEEP), guest.r64(DPV_PREP), b)
+    }
+}
+
+priv fn prep_tail(seq: u64, regs: u64, checksum: u64) needs { guest.Sys } {
+    let _ = guest.Kernel.copy(guest.r64(DPV_TAIL_REGS), regs, REGS_BYTES)
+    guest.w64(DPV_TAIL_SEQ, seq)
+    guest.w64(DPV_TAIL_SUM, checksum)
+}
+priv fn blocks_pop() needs { guest.Sys } {
+    let b = blocks_front()
+    ring_pop(DPV_BLOCKS)
+    prep_release(b)
+}
+priv fn prep_drop() needs { std.Unsafe, CpOs } {
+    if guest.r64(DPV_CURRENT) == 0 { return }
+    guest.w64(DPV_CURRENT, 0)
+    let _ = CpOs.c1(dpx(DPX_DROP), guest.r64(DPV_PREP))
+}
+
+/// The `PreparedDraw` for the next direct draw of the current submission, or 0.
+@inline @overflow(wrap) priv fn prep_next() -> u64 needs { std.Unsafe } {
+    let b = guest.r64(DPV_CURRENT)
+    if b == 0 { return 0 }
+    let i = guest.r64(DPV_DRAW)
+    if i >= guest.r64(b + PB_COUNT) { return 0 }
+    guest.w64(DPV_DRAW, i + 1)
+    if cp_off(OFF_DRAW_PREPARATION) { return 0 }
+    guest.r64(b + PB_DRAWS) + i * PREPARED_BYTES
+}
+const OFF_DRAW_PREPARATION: u64 = 0x2000
+
+/// The command thread is done with its submission.
+pub fn prep_end() needs { guest.Sys, CpOs } {
+    if guest.r64(DPV_CURRENT) != 0 {
+        guest.store32(guest.r64(DPV_CURRENT) + PB_GPU_DONE, 1)
+        prep_drop()
+    }
+    if guest.r64(DPV_PREP) == 0 { return }
+    // Lets go of the oldest that are done.
+    guest.Kernel.lock(DPV_LOCK)
+    while ring_count(DPV_BLOCKS) != 0 && guest.r64(DPV_READY) != 0 {
+        let b = blocks_front()
+        if guest.load32(b + PB_GPU_DONE) == 0 { break }
+        if guest.r64(b + PB_SEQ) >= guest.r64(DPV_BASELINE_SEQ) {
+            // What it wrote moves the tail's registers to the start of the next.
+            if guest.load32(b + PB_SCANNED) == 0 { break }
+            delta_apply(b, guest.r64(DPV_TAIL_REGS))
+            guest.w64(DPV_TAIL_SEQ, guest.r64(b + PB_SEQ) + 1)
+            guest.w64(DPV_TAIL_SUM, guest.r64(b + PB_END_SUM))
+        }
+        blocks_pop()
+    }
+    guest.Kernel.unlock(DPV_LOCK)
+}
+
+// ---- the scanner ----
+
+/// Notes the registers `dirty` says were written, with the values they have in `regs`.
+@overflow(wrap) priv fn delta_note(b: u64, regs: u64, dirty: u64) needs { guest.Sys } {
+    guest.w64(b + PB_RESET, guest.r8(dirty + DIRTY_RESET).to_u64())
+    let n: u64 = 0
+    for i in 0..DIRTY_WORDS { n += guest.r64(dirty + i * 8).popcount() }
+    block_room(b + PB_DELTA, b + PB_DELTA_ROOM, n * DELTA_BYTES)
+    guest.w64(b + PB_DELTA_COUNT, n)
+    let to = guest.r64(b + PB_DELTA)
+    for i in 0..DIRTY_WORDS {
+        let bits = guest.r64(dirty + i * 8)
+        while bits != 0 {
+            let part = i * 64 + bits.trailing_zeros()
+            bits &= bits - 1
+            guest.w64(to, part)
+            registers_copy(to + 8, regs + part * 128)
+            to += DELTA_BYTES
+        }
+    }
+}
+priv fn delta_apply(b: u64, regs: u64) needs { std.Unsafe } {
+    if guest.r64(b + PB_RESET) != 0 { regs_defaults(regs) }
+    let from = guest.r64(b + PB_DELTA)
+    for i in 0..guest.r64(b + PB_DELTA_COUNT) { registers_copy(regs + guest.r64(from + i * DELTA_BYTES) * 128, from + i * DELTA_BYTES + 8) }
+}
+/// 32 registers.
+@inline @overflow(wrap) priv fn registers_copy(to: u64, from: u64) needs { std.Unsafe } { for i in 0u64..16 { guest.w64(to + i * 8, guest.r64(from + i * 8)) } }
+
+/// The scanner's thread; `regs` is a register file of its own.
+@overflow(wrap) pub fn prep_scan(regs: u64) needs { guest.Sys } {
+    let checksum: u64 = 0
+    let next: u64 = 0
+    let started = false
+    while true {
+        guest.Kernel.lock(DPV_LOCK)
+        loop {
+            if guest.r64(DPV_STOP) != 0 { break }
+            if guest.r64(DPV_READY) != 0 {
+                if !started || next < guest.r64(DPV_TAIL_SEQ) { break }
+                let n = ring_count(DPV_BLOCKS)
+                if n != 0 && guest.r64(guest.r64(ring_at(DPV_BLOCKS, n - 1, 8)) + PB_SEQ) >= next { break }
+            }
+            let _ = guest.Kernel.sleep_on(DPV_SCAN, DPV_LOCK, 0xffff_ffff, 0)
+        }
+        if guest.r64(DPV_STOP) != 0 {
+            guest.Kernel.unlock(DPV_LOCK)
+            return
+        }
+        if !started || next < guest.r64(DPV_TAIL_SEQ) {
+            // At the start, or left behind: from the command thread's registers.
+            let _ = guest.Kernel.copy(regs, guest.r64(DPV_TAIL_REGS), REGS_BYTES)
+            checksum = guest.r64(DPV_TAIL_SUM)
+            next = guest.r64(DPV_TAIL_SEQ)
+            started = true
+            guest.Kernel.unlock(DPV_LOCK)
+            continue
+        }
+        // Blocks not scanned are only let go when the scanner is left behind, so the next is still there.
+        let b = guest.r64(ring_at(DPV_BLOCKS, next - guest.r64(blocks_front() + PB_SEQ), 8))
+        prep_keep(b)
+        guest.Kernel.unlock(DPV_LOCK)
+        guest.w64(b + PB_START_SUM, checksum)
+        for i in 0..DIRTY_WORDS + 1 { guest.w64(DPV_DIRTY + i * 8, 0) }
+        checksum = pm4_replay(regs, guest.r64(b + PB_COMMANDS), guest.r64(b + PB_WORDS).to_u32(), checksum, DPV_DIRTY)
+        delta_note(b, regs, DPV_DIRTY)
+        guest.w64(b + PB_END_SUM, checksum)
+        guest.Kernel.lock(DPV_LOCK)
+        guest.store32(b + PB_SCANNED, 1)
+        guest.Kernel.unlock(DPV_LOCK)
+        next += 1
+        // One more buffer is work for one worker; those that are busy look again before they sleep.
+        guest.Kernel.wake(DPV_WORK)
+        prep_release(b)
+    }
+}
+
+// ---- the workers ----
+
+// A worker's own memory: the chunk it fills, how much of it is used, and the blocks on its way to the next one.
+const DPW_BLOCK: u64 = 0
+const DPW_CHUNK: u64 = 8
+const DPW_USED: u64 = 16
+const DPW_PATH: u64 = 32
+const DPW_BYTES: u64 = 64
+
+/// The nearest block that is scanned, not taken, and not reached by the command thread, or 0. Under the lock.
+priv fn block_claimable() -> u64 needs { guest.Sys } {
+    if guest.r64(DPV_READY) == 0 { return 0 }
+    let from = std.num.max(guest.load64(DPV_GPU_SEQ), guest.r64(DPV_TAIL_SEQ))
+    for i in 0..ring_count(DPV_BLOCKS) {
+        let b = guest.r64(ring_at(DPV_BLOCKS, i, 8))
+        if guest.r64(b + PB_SEQ) >= from && guest.load32(b + PB_SCANNED) != 0 && guest.r32(b + PB_CLAIMED) == 0 { return b }
+    }
+    0
+}
+
+/// A worker's thread. `hand` is where C++ puts what it finds, `regs` a register file for this thread.
+@overflow(wrap) pub fn prep_work(hand: u64, regs: u64) needs { guest.Sys, CpOs } {
+    let w = prep_malloc(DPW_BYTES)
+    let _ = guest.Kernel.fill(w, 0, DPW_BYTES)
+    let path = w + DPW_PATH
+    // The submission at whose start `regs` is.
+    let position = NO_SEQ
+    while true {
+        guest.Kernel.lock(DPV_LOCK)
+        let b: u64 = 0
+        while guest.r64(DPV_STOP) == 0 {
+            b = block_claimable()
+            if b != 0 { break }
+            let _ = guest.Kernel.sleep_on(DPV_WORK, DPV_LOCK, 0xffff_ffff, 0)
+        }
+        if b == 0 {
+            guest.Kernel.unlock(DPV_LOCK)
+            break
+        }
+        guest.w32(b + PB_CLAIMED, 1)
+        prep_keep(b)
+        let seq = guest.r64(b + PB_SEQ)
+        let tail = guest.r64(DPV_TAIL_SEQ)
+        // The way there is over what the blocks between wrote. A place already let go, or past it, starts from the tail.
+        if position == NO_SEQ || position < tail || position > seq {
+            let _ = guest.Kernel.copy(regs, guest.r64(DPV_TAIL_REGS), REGS_BYTES)
+            position = tail
+        }
+        let front = guest.r64(blocks_front() + PB_SEQ)
+        while position < seq {
+            let step = guest.r64(ring_at(DPV_BLOCKS, position - front, 8))
+            prep_keep(step)
+            guest.w64(ring_push(path, 8), step)
+            position += 1
+        }
+        guest.Kernel.unlock(DPV_LOCK)
+        while ring_count(path) != 0 {
+            let step = guest.r64(ring_at(path, 0, 8))
+            ring_pop(path)
+            delta_apply(step, regs)
+            prep_release(step)
+        }
+        prep_block(w, b, hand, regs)
+        prep_release(b)
+        position = seq + 1
+    }
+    guest.Kernel.free(guest.r64(path + CPR_DATA))
+    guest.Kernel.free(w)
+}
+
+/// Prepares the draws of one block.
+@overflow(wrap) priv fn prep_block(w: u64, b: u64, hand: u64, regs: u64) needs { guest.Sys, CpOs } {
+    guest.w64(w + DPW_BLOCK, b)
+    guest.w64(w + DPW_CHUNK, 0)
+    let checksum = guest.r64(b + PB_START_SUM)
+    let seq = guest.r64(b + PB_SEQ)
+    let draw = guest.r64(b + PB_DRAWS)
+    let at = guest.r64(b + PB_COMMANDS)
+    let end = at + guest.r64(b + PB_WORDS) * 4
+    while at < end {
+        let header = guest.r32(at)
+        if pm4_type(header) != 3 {
+            if pm4_type(header) != 2 { break }
+            at += 4
+            continue
+        }
+        let next = at + pm4_words(header).to_u64() * 4 + 4
+        if next > end { break }
+        checksum = pm4_apply(regs, at, checksum, 0)
+        at = next
+        if !is_direct_draw(pm4_opcode(header)) { continue }
+        // Once the command thread is past it, a draw is no longer worth preparing.
+        if seq >= guest.load64(DPV_GPU_SEQ) { prep_draw(w, draw, hand, regs, checksum) }
+        draw += PREPARED_BYTES
+    }
+}
+
+@overflow(wrap) priv fn prep_draw(w: u64, draw: u64, hand: u64, regs: u64, checksum: u64) needs { guest.Sys, CpOs } {
+    let stages = CpOs.c1(dpx(DPX_PREPARE), hand)
+    if stages > PREP_STAGES {
+        guest.store32(draw + PREPARED_STATE, DRAW_UNAVAILABLE)
+        return
+    }
+    guest.w64(draw + PREPARED_REG_CHECKSUM, checksum)
+    let _ = guest.Kernel.copy(draw + PREPARED_KEY, guest.r64(hand + HAND_KEY), PREPARED_NUM_STAGES - PREPARED_KEY)
+    guest.w32(draw + PREPARED_NUM_STAGES, stages.to_u32())
+    for i in 0..stages {
+        let found = guest.r64(hand + HAND_STAGES) + i * PREP_FOUND_BYTES
+        let s = draw + PREPARED_STAGES + i * PREP_STAGE_BYTES
+        guest.w64(s + PREP_STAGE_PROGRAM, guest.r64(found + PREP_FOUND_PROGRAM))
+        guest.w64(s + PREP_STAGE_HASH, guest.r64(found + PREP_FOUND_HASH))
+        guest.w32(s + PREP_STAGE_HW_STAGE, guest.r32(found + PREP_FOUND_HW_STAGE))
+        guest.w64(s + PREP_STAGE_PGM_BASE, guest.r64(found + PREP_FOUND_PGM_BASE))
+        let flat = guest.r64(found + PREP_FOUND_FLAT)
+        let bytes = vector_bytes(flat)
+        let to = flat_take(w, bytes)
+        let _ = guest.Kernel.copy(to, vector_begin(flat), bytes)
+        guest.w64(s + PREP_STAGE_FLAT, to)
+        guest.w32(s + PREP_STAGE_FLAT_SIZE, (bytes / 4).to_u32())
+        prep_resources(w, s, guest.r64(hand + HAND_INFOS + i * 8))
+    }
+    let vertex = draw + PREPARED_VERTEX
+    guest.w8(vertex + PREP_INPUTS_VALID, 0)
+    if guest.r64(hand + HAND_VERTEX) != 0 { prep_vertex(w, vertex, hand, regs) }
+    guest.store32(draw + PREPARED_STATE, DRAW_READY)
+}
+/// `MaxShaderStages`
+const PREP_STAGES: u64 = 6
+
+/// Room for `bytes` that lasts as long as the block, at a multiple of 8. Chunks never move.
+@inline @overflow(wrap) priv fn flat_take(w: u64, bytes: u64) -> u64 needs { guest.Sys } {
+    let c = guest.r64(w + DPW_CHUNK)
+    let used = guest.r64(w + DPW_USED)
+    if c == 0 || bytes > CHUNK_ROOM - used { return flat_chunk(w, bytes) }
+    guest.w64(w + DPW_USED, std.num.min((used + bytes + 7) & 0xffff_ffff_ffff_fff8, CHUNK_ROOM))
+    c + CHUNK_DATA + used
+}
+@cold @overflow(wrap) priv fn flat_chunk(w: u64, bytes: u64) -> u64 needs { guest.Sys } {
+    let c: u64 = 0
+    if bytes <= CHUNK_ROOM {
+        guest.Kernel.lock(DPV_POOL_LOCK)
+        c = guest.r64(DPV_FREE_CHUNKS)
+        if c != 0 { guest.w64(DPV_FREE_CHUNKS, guest.r64(c + CHUNK_NEXT)) }
+        guest.Kernel.unlock(DPV_POOL_LOCK)
+    }
+    if c == 0 {
+        c = prep_malloc(CHUNK_DATA + std.num.max(bytes, CHUNK_ROOM))
+        guest.w64(c + CHUNK_SIZE, std.num.max(bytes, CHUNK_ROOM))
+    }
+    let b = guest.r64(w + DPW_BLOCK)
+    guest.w64(c + CHUNK_NEXT, guest.r64(b + PB_CHUNKS))
+    guest.w64(b + PB_CHUNKS, c)
+    if bytes <= CHUNK_ROOM {
+        guest.w64(w + DPW_CHUNK, c)
+        guest.w64(w + DPW_USED, std.num.min((bytes + 7) & 0xffff_ffff_ffff_fff8, CHUNK_ROOM))
+    }
+    c + CHUNK_DATA
+}
+
+// ---- resources ----
+
+// `SharpFetchPostOp`.
+const POST_OR_DW1: u8 = 1
+const POST_ADD_PROGRAM: u8 = 2
+const POST_CUBE_TO_ARRAY: u8 = 3
+const POST_NO_ANISO_FOR_ONE_LOD: u8 = 4
+const POST_REPEAT: u8 = 5
+const POST_LAST_TEXEL: u8 = 6
+const POST_CLEAR_ANISO: u8 = 7
+
+/// `SharpFetch`: `n` words of a descriptor, each from the flattened user data or known when the shader was compiled.
+/// False when one is unknown; then nothing is written.
+@inline @overflow(wrap) priv fn sharp_fetch(immediates: u64, offsets: u64, mask: u8, flat: u64, to: u64, n: u64) -> bool needs { std.Unsafe } {
+    for i in 0..n { if guest.r16(offsets + i * 2) == 0xffff { return false } }
+    let m = mask.to_u32()
+    for i in 0..n {
+        guest.w32(to + i * 4, guest.r32(if (m >> i.to_u32()) & 1 != 0 { flat + guest.r16(offsets + i * 2).to_u64() * 4 } else { immediates + i * 4 }))
+    }
+    true
+}
+
+/// The descriptors of a stage, read from its flattened user data, so that the command thread only binds them.
+@overflow(wrap) priv fn prep_resources(w: u64, s: u64, info: u64) needs { guest.Sys } {
+    let flat = guest.r64(info + SHADER_FLATTENED_UD_BUF)
+    // Their numbers lie behind the lists.
+    let images = guest.r64(info + SHADER_IMAGES + IMAGES_MOST * IMAGE_RES_BYTES)
+    let samplers = guest.r64(info + SHADER_SAMPLERS + SAMPLERS_MOST * SAMPLER_RES_BYTES)
+    let buffers = guest.r64(info + SHADER_BUFFERS + BUFFERS_MOST * BUFFER_RES_BYTES)
+    let to = flat_take(w, images * 32)
+    let hashes = flat_take(w, images * 8)
+    guest.w64(s + PREP_STAGE_IMAGE_SHARPS, to)
+    guest.w64(s + PREP_STAGE_IMAGE_HASHES, hashes)
+    for i in 0..images {
+        let res = info + SHADER_IMAGES + i * IMAGE_RES_BYTES
+        image_sharp(res, flat, to + i * 32)
+        guest.w64(hashes + i * 8, image_desc_hash(res, to + i * 32))
+    }
+    to = flat_take(w, samplers * 16)
+    guest.w64(s + PREP_STAGE_SAMPLER_SHARPS, to)
+    for i in 0..samplers { sampler_sharp(info + SHADER_SAMPLERS + i * SAMPLER_RES_BYTES, flat, to + i * 16) }
+    to = flat_take(w, buffers * 16)
+    guest.w64(s + PREP_STAGE_BUFFER_SHARPS, to)
+    for i in 0..buffers { buffer_sharp(info + SHADER_BUFFERS + i * BUFFER_RES_BYTES, flat, guest.r64(info + SHADER_PGM_BASE), to + i * 16) }
+    guest.w32(s + PREP_STAGE_NUM_IMAGES, images.to_u32())
+    guest.w32(s + PREP_STAGE_NUM_SAMPLERS, samplers.to_u32())
+    guest.w32(s + PREP_STAGE_NUM_BUFFERS, buffers.to_u32())
+}
+const BUFFERS_MOST: u64 = 40
+const IMAGES_MOST: u64 = 64
+const SAMPLERS_MOST: u64 = 16
+
+@inline priv fn image_type(at: u64) -> u32 needs { std.Unsafe } { guest.r32(at + 12) >> 28 }
+
+/// `ImageResource::GetSharp`.
+@overflow(wrap) priv fn image_sharp(res: u64, flat: u64, to: u64) needs { std.Unsafe } {
+    let r128 = guest.r8(res + IMAGE_RES_IS_R128) != 0
+    let depth = guest.r8(res + IMAGE_RES_IS_DEPTH) != 0
+    if r128 {
+        guest.w64(to + 16, 0)
+        guest.w64(to + 24, 0)
+    }
+    if !sharp_fetch(res + IMAGE_RES_SHARP_FETCH_IMMEDIATES, res + IMAGE_RES_SHARP_FETCH_OFFSETS, guest.r8(res + IMAGE_RES_SHARP_FETCH_LOAD_MASK), flat, to, if r128 { 4 } else { 8 }) {
+        image_null(to, depth)
+        return
+    }
+    // The short form has no pitch: it is the width.
+    if r128 { guest.w64(to + 16, (guest.r64(to + 8) & 0x3fff) << 13) }
+    if guest.r8(res + IMAGE_RES_POST_OP) == POST_CUBE_TO_ARRAY {
+        guest.w32(to + 12, (guest.r32(to + 12) & 0x0fff_ffff) | 13 << 28)
+        let w4 = guest.r32(to + 16)
+        guest.w32(to + 16, (w4 & 0xffff_e000) | (((w4 & 0x1fff) + 1) * 6 - 1) & 0x1fff)
+    }
+    if image_type(to) & 8 == 0 { image_null(to, depth); return }
+    if depth {
+        let df = remap_data_format((guest.r32(to + 4) >> 20) & 0x3f)
+        if df != DF_16 && df != DF_32 { image_null(to, true) }
+    }
+}
+/// `Image::Null`: a 2D image of 8 bits for each of four channels, or of 32 for depth.
+@overflow(wrap) priv fn image_null(to: u64, depth: bool) needs { std.Unsafe } {
+    guest.w64(to, if depth { 4u64 << 52 | 7u64 << 58 } else { 10u64 << 52 })
+    guest.w64(to + 8, 4u64 << 32 | 5u64 << 35 | 6u64 << 38 | 7u64 << 41 | 13u64 << 52 | 9u64 << 60)
+    guest.w64(to + 16, 0)
+    guest.w64(to + 24, 0)
+}
+/// `ImageDescHash`: the key of the renderer's cache of texture descriptions.
+@overflow(wrap) priv fn image_desc_hash(res: u64, sharp: u64) -> u64 needs { std.Unsafe } {
+    let flags = guest.r8(res + IMAGE_RES_IS_WRITTEN).to_u64() | guest.r8(res + IMAGE_RES_IS_DEPTH).to_u64() << 1 | guest.r8(res + IMAGE_RES_IS_ARRAY).to_u64() << 2
+    let h = flags * 0x9e37_79b9_7f4a_7c15
+    for i in 0u64..4 {
+        h = (h ^ guest.r64(sharp + i * 8)) * 0xff51_afd7_ed55_8ccd
+        h ^= h >> 32
+    }
+    h
+}
+
+/// `SamplerResource::GetSharp`.
+@overflow(wrap) priv fn sampler_sharp(res: u64, flat: u64, to: u64) needs { std.Unsafe } {
+    guest.w64(to, 0)
+    guest.w64(to + 8, 0)
+    let _ = sharp_fetch(res + SAMPLER_RES_SHARP_FETCH_IMMEDIATES, res + SAMPLER_RES_SHARP_FETCH_OFFSETS, guest.r8(res + SAMPLER_RES_SHARP_FETCH_LOAD_MASK), flat, to, 4)
+    let v = guest.r32(to)
+    // The way coordinates are clamped is in bits 0 to 8, the most anisotropy in 9 to 11, its threshold in 16 to 18.
+    guest.w32(to, match guest.r8(res + SAMPLER_RES_POST_OP) {
+        POST_NO_ANISO_FOR_ONE_LOD => if (guest.r32(flat + guest.r16(res + SAMPLER_RES_POST_OP_TSHARP_DW3_OFF).to_u64() * 4) >> 12) & 0xff == 0 { v & 0xffff_f1ff } else { v },
+        POST_REPEAT => v & 0xffff_fe00,
+        POST_LAST_TEXEL => (v & 0xffff_fe00) | 0o22,
+        POST_CLEAR_ANISO => v & 0xfff8_f1ff,
+        _ => v,
+    })
+}
+
+/// `BufferResource::GetSharp`; the emulator's own buffers have none.
+@overflow(wrap) priv fn buffer_sharp(res: u64, flat: u64, program: u64, to: u64) needs { std.Unsafe } {
+    if guest.r8(res + BUFFER_RES_BUFFER_TYPE) == 0 && sharp_fetch(res + BUFFER_RES_SHARP_FETCH_IMMEDIATES, res + BUFFER_RES_SHARP_FETCH_OFFSETS, guest.r8(res + BUFFER_RES_SHARP_FETCH_LOAD_MASK), flat, to, 4) {
+        match guest.r8(res + BUFFER_RES_POST_OP) {
+            POST_OR_DW1 => guest.w32(to + 4, guest.r32(to + 4) | guest.r32(res + BUFFER_RES_POST_OP_DW1_MASK)),
+            POST_ADD_PROGRAM => sharp_base_add(to, program),
+            _ => {}
+        }
+        if guest.r32(to + 12) >> 30 == 0 { return }
+    }
+    // `Buffer::Null`
+    guest.w64(to, 1)
+    guest.w64(to + 8, 0)
+}
+/// The address is a field of 40 bits.
+@inline @overflow(wrap) priv fn sharp_base_add(to: u64, v: u64) needs { std.Unsafe } {
+    let q = guest.r64(to)
+    guest.w64(to, (q & 0xffff_ff00_0000_0000) | (q + v) & 0xff_ffff_ffff)
+}
+
+// ---- vertex inputs ----
+
+/// The sgpr of an attribute whose descriptor is in the user data itself (`IR::NumScalarRegs`).
+const SGPR_NONE: u8 = 104
+const R_STEP_RATE_0: u64 = 0xa2a8
+
+// Bytes of vk::VertexInputAttributeDescription2EXT and vk::VertexInputBindingDescription2EXT.
+const VERTEX_DESC_BYTES: u64 = 32
+
+/// `VertexAttribute::GetSharp`.
+@overflow(wrap) priv fn attribute_sharp(a: u64, info: u64, to: u64) needs { std.Unsafe, CpOs } {
+    let user = guest.r64(info + SHADER_USER_DATA)
+    let sgpr = guest.r8(a + FETCH_SGPR_BASE)
+    let offset = guest.r8(a + FETCH_DWORD_OFFSET).to_u64() * 4
+    if sgpr == SGPR_NONE {
+        guest.w64(to, guest.r64(user + offset))
+        guest.w64(to + 8, guest.r64(user + offset + 8))
+    } else {
+        let table = guest.r64(user + sgpr.to_u64() * 4) & 0xffff_ffff_ffff
+        guest.w64(to, 0)
+        guest.w64(to + 8, 0)
+        // Some draws leave the pointer null, and one that is not can point nowhere: both read as an empty descriptor.
+        if table >= 0x1_0000 { let _ = CpOs.c3(dpx(DPX_READ), to, table + offset, 16) }
+    }
+    sharp_base_add(to, guest.r8(a + FETCH_INST_OFFSET).to_u64())
+    let format = guest.r8(a + FETCH_DATA_FORMAT).to_u32()
+    if format != 0 { guest.w32(to + 12, (guest.r32(to + 12) & 0xfff8_0fff) | (format & 15) << 15 | (guest.r8(a + FETCH_NUM_FORMAT).to_u32() & 7) << 12) }
+}
+
+@inline priv fn sharp_base(at: u64) -> u64 needs { std.Unsafe } { guest.r64(at) & 0xff_ffff_ffff }
+/// `Buffer::GetSize`.
+@inline @overflow(wrap) priv fn sharp_size(at: u64) -> u32 needs { std.Unsafe } {
+    let stride = (guest.r32(at + 4) >> 16) & 0x3fff
+    if stride == 0 { guest.r32(at + 8) } else { stride * guest.r32(at + 8) }
+}
+
+/// The vertex buffers of a draw: descriptions for Vulkan, descriptors, and their memory put together to ranges.
+@overflow(wrap) priv fn prep_vertex(w: u64, out: u64, hand: u64, regs: u64) needs { guest.Sys, CpOs } {
+    let info = guest.r64(hand + HAND_VERTEX)
+    let first = guest.r64(hand + HAND_ATTRIBUTES)
+    let n = (guest.r64(hand + HAND_ATTRIBUTES_END) - first) / FETCH_BYTES
+    let attributes = flat_take(w, n * VERTEX_DESC_BYTES)
+    let bindings = flat_take(w, n * VERTEX_DESC_BYTES)
+    let buffers = flat_take(w, n * 16)
+    let index = flat_take(w, n)
+    let ranges = flat_take(w, n * 16)
+    let many: u64 = 0
+    for i in 0..n {
+        let a = first + i * FETCH_BYTES
+        let buffer = buffers + i * 16
+        attribute_sharp(a, info, buffer)
+        // The game may still be writing the descriptor: one of unknown format is left to the command thread, which
+        // reads it once the draw is submitted.
+        let w3 = guest.r32(buffer + 12)
+        let df = vsharp_data_format(w3)
+        let format = if df == DF_INVALID { vertex_input_format(buffer) } else { try_surface_format(df, vsharp_number_format(w3)) }
+        if format == 0 { return }
+        let place = guest.r8(a + FETCH_SEMANTIC).to_u32()
+        let d = attributes + i * VERTEX_DESC_BYTES
+        guest.w64(d, 1_000_352_002)
+        guest.w64(d + 8, 0)
+        guest.w32(d + 16, place)
+        guest.w32(d + 20, place)
+        guest.w32(d + 24, format)
+        guest.w32(d + 28, 0)
+        d = bindings + i * VERTEX_DESC_BYTES
+        let rate = guest.r8(a + FETCH_INSTANCE_DATA)
+        guest.w64(d, 1_000_352_001)
+        guest.w64(d + 8, 0)
+        guest.w32(d + 16, place)
+        guest.w32(d + 20, vertex_input_stride(buffer))
+        guest.w32(d + 24, if rate == 0 { 0 } else { 1 })
+        guest.w32(d + 28, if rate == 1 || rate == 2 { guest.r32(regs + (R_STEP_RATE_0 + rate.to_u64() - 1) * 4) } else { 1 })
+        let base = sharp_base(buffer)
+        let size = sharp_size(buffer).to_u64()
+        if base == 0 || size == 0 { continue }
+        // Sorted by where they start.
+        let at = many
+        while at > 0 && guest.r64(ranges + at * 16 - 16) > base {
+            guest.w64(ranges + at * 16, guest.r64(ranges + at * 16 - 16))
+            guest.w64(ranges + at * 16 + 8, guest.r64(ranges + at * 16 - 8))
+            at -= 1
+        }
+        guest.w64(ranges + at * 16, base)
+        guest.w64(ranges + at * 16 + 8, base + size)
+        many += 1
+    }
+    // Ranges that touch become one.
+    let merged: u64 = 0
+    for i in 0..many {
+        let base = guest.r64(ranges + i * 16)
+        let end = guest.r64(ranges + i * 16 + 8)
+        let last = ranges + merged * 16 - 16
+        if merged == 0 || guest.r64(last + 8) < base {
+            guest.w64(last + 16, base)
+            guest.w64(last + 24, end)
+            merged += 1
+        } else if guest.r64(last + 8) < end { guest.w64(last + 8, end) }
+    }
+    let to = index
+    for i in 0..n {
+        let base = sharp_base(buffers + i * 16)
+        if base == 0 || sharp_size(buffers + i * 16) == 0 { continue }
+        let m: u64 = 0
+        while m < merged && !(base >= guest.r64(ranges + m * 16) && base < guest.r64(ranges + m * 16 + 8)) { m += 1 }
+        guest.w8(to, (m & 0xff).to_u8())
+        to += 1
+    }
+    guest.w64(out + PREP_INPUTS_ATTRIBUTES, attributes)
+    guest.w64(out + PREP_INPUTS_BINDINGS, bindings)
+    guest.w64(out + PREP_INPUTS_BUFFERS, buffers)
+    guest.w64(out + PREP_INPUTS_RANGE_INDEX, index)
+    guest.w64(out + PREP_INPUTS_RANGES, ranges)
+    guest.w32(out + PREP_INPUTS_COUNT, n.to_u32())
+    guest.w32(out + PREP_INPUTS_NUM_RANGES, merged.to_u32())
+    guest.w64(out + PREP_INPUTS_BUFFERS_HASH, if n == 0 { 0 } else { CpOs.c2(dpx(DPX_HASH), buffers, n * 16) })
+    guest.w8(out + PREP_INPUTS_VALID, 1)
+}
+
+// ---- start, end and statistics ----
+
+/// Before the threads start: how many workers there are to be, besides the scanner; with 0 there is no scanner either.
+/// `world` is copied. Workers only take idle time and whole buffers, so more of them only use more idle processors: half
+/// of those the program may use.
+pub fn prep_open(prep: u64, world: u64) -> u32 needs { guest.Sys, CopyOs } {
+    let mine: u64 = 0
+    let system: u64 = 0
+    let _ = CopyOs.affinity(COPY_THIS_PROCESS, mut mine, mut system)
+    let threads = std.num.max(mine.popcount(), 1)
+    let n = match guest.env("BB_PREP_WORKERS") {
+        .Some(v) => std.num.clamp(copy_atoi(v), 0, 16).to_u64(),
+        .None => std.num.clamp(threads / 2, 1, 8),
+    }
+    for i in 0..DPX_ALL { guest.w64(DPV_WORLD + i * 8, guest.r64(world + i * 8)) }
+    guest.w64(DPV_STOP, 0)
+    guest.w64(DPV_READY, 0)
+    guest.w64(DPV_CURRENT, 0)
+    if n != 0 {
+        if guest.r64(DPV_TAIL_REGS) == 0 { guest.w64(DPV_TAIL_REGS, prep_malloc(REGS_BYTES)) }
+        guest.store64(DPV_PREP, prep)
+    }
+    guest.say("GPU: draw preparation workers: $n (+1 scanner, $threads hardware threads)")
+    n.to_u32()
+}
+
+/// The threads are to end.
+pub fn prep_stop() needs { guest.Sys } {
+    guest.Kernel.lock(DPV_LOCK)
+    guest.w64(DPV_STOP, 1)
+    guest.Kernel.unlock(DPV_LOCK)
+    guest.Kernel.wake_all(DPV_SCAN)
+    guest.Kernel.wake_all(DPV_WORK)
+}
+/// They have.
+pub fn prep_close() needs { guest.Sys, CpOs } {
+    prep_drop()
+    guest.store64(DPV_PREP, 0)
+    while ring_count(DPV_BLOCKS) != 0 { blocks_pop() }
+}
+
+/// BB_FRAME_STATS: every 5 s how many prepared draws were used. Asked every 1,024 draws.
+@cold @overflow(wrap) pub fn prep_count(prep: u64) needs { guest.Sys } {
+    if guest.r64(DPV_FRAME_STATS) == 0 { guest.w64(DPV_FRAME_STATS, if guest.env("BB_FRAME_STATS") is .Some(_) { 2 } else { 1 }) }
+    if guest.r64(DPV_FRAME_STATS) == 1 { return }
+    let now = hang_ticks()
+    let clock: u64 = 0
+    let _ = guest.Kernel.frequency(mut clock)
+    if guest.r64(DPV_WINDOW) == 0 { guest.w64(DPV_WINDOW, now) }
+    if now - guest.r64(DPV_WINDOW) < clock * 5 { return }
+    guest.w64(DPV_WINDOW, now)
+    guest.say("Draw preparation: ${guest.r64(prep + PREP_USED)} prepared pipelines used, ${guest.r64(prep + PREP_UNUSED)} not (${guest.r32(prep + PREP_WORKER_COUNT)} workers, ${guest.r64(prep + PREP_REBASES)} scanner rebases)")
+    guest.w64(prep + PREP_USED, 0)
+    guest.w64(prep + PREP_UNUSED, 0)
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_prep_open")
+pub fn prep_open_c(prep: u64, world: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os, CopyOs } { prep_open(prep, world) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_prep_stop")
+pub fn prep_stop_c() { provide { std.Unsafe } { provide { guest.Os } { prep_stop() } } }
+@target(os: "windows")
+@c_fn("bb_gpu_prep_close")
+pub fn prep_close_c() { provide { std.Unsafe } { provide { guest.Os, CpOs } { prep_close() } } }
+@target(os: "windows")
+@c_fn("bb_gpu_prep_scan")
+pub fn prep_scan_c(regs: u64) { provide { std.Unsafe } { provide { guest.Os } { prep_scan(regs) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_prep_work")
+pub fn prep_work_c(hand: u64, regs: u64) { provide { std.Unsafe } { provide { guest.Os, CpOs } { prep_work(hand, regs) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_prep_release")
+pub fn prep_release_c(b: u64) { provide { std.Unsafe } { provide { guest.Os } { prep_release(b) } } }
+@target(os: "windows")
+@c_fn("bb_gpu_prep_count")
+pub fn prep_count_c(prep: u64) { provide { std.Unsafe } { provide { guest.Os } { prep_count(prep) } } }
+
+@target(os: "windows")
+pub shareable extern service PrepOwn {
+    @c_symbol("bb_gpu_prep_open") fn open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_prep_stop") fn stop() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_prep_close") fn close() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_prep_scan") fn scan() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_prep_work") fn work() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_prep_release") fn release() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_gpu_prep_count") fn count() -> std.ffi.CFn<u64>;
+}
+
+pub fn prep_ports() -> Vec<guest.Port> needs { PrepOwn } {
+    [
+        guest.Port { name: "gpu_prep_open", at: PrepOwn.open().raw() }
+        guest.Port { name: "gpu_prep_stop", at: PrepOwn.stop().raw() }
+        guest.Port { name: "gpu_prep_close", at: PrepOwn.close().raw() }
+        guest.Port { name: "gpu_prep_scan", at: PrepOwn.scan().raw() }
+        guest.Port { name: "gpu_prep_work", at: PrepOwn.work().raw() }
+        guest.Port { name: "gpu_prep_release", at: PrepOwn.release().raw() }
+        guest.Port { name: "gpu_prep_count", at: PrepOwn.count().raw() }
+    ]
+}
