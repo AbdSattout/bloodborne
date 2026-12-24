@@ -1,0 +1,424 @@
+/// Native x86-64 Linux launch path. This is the Blood counterpart of the non-Windows half of src/probe.c:
+/// low mappings and main stack, POSIX process services, SysV adapters, and SA_SIGINFO/ucontext recovery.
+/// It intentionally starts a core-only CPU runtime; there is no GPU, network, media, SDL, or Win32 dependency.
+namespace loader
+
+const S_TRY_READ: u64 = 48
+
+@target(os: "linux")
+pub shareable extern service LinuxHost {
+    fn write(fd: i32, @ptr data: [u8], n: u64) -> i64 = "write";
+    fn mallopt(parameter: i32, value: i32) -> i32 = "mallopt";
+    fn pthread_attr_init(attr: u64) -> i32 = "pthread_attr_init";
+    fn pthread_attr_destroy(attr: u64) -> i32 = "pthread_attr_destroy";
+    fn pthread_attr_setstack(attr: u64, stack: u64, bytes: u64) -> i32 = "pthread_attr_setstack";
+    fn pthread_create(mut thread: u64, attr: u64, start: u64, argument: u64) -> i32 = "pthread_create";
+    fn pthread_join(thread: u64, result: u64) -> i32 = "pthread_join";
+}
+
+/// Exported Blood runtime entry points used by the loader itself.
+@target(os: "linux")
+pub shareable extern service LinuxCalls {
+    fn memory_reserve() = "bb_memory_reserve";
+    fn memory_low(size: u64, access: u32) -> u64 = "bb_memory_low";
+}
+
+@target(os: "linux")
+pub shareable extern service LinuxOwn {
+    @c_symbol("bb_main_thread") fn main_thread() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_fault") fn fault() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_unresolved") fn unresolved() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_guest_exit") fn guest_exit() -> std.ffi.CFn<u64>;
+    @indirect fn enter(fp: u64, guest: u64, @ptr mut regs: [u64]) -> u64;
+}
+
+pub bundle LinuxOs = { bridge.Linux, LinuxHost, LinuxCalls, LinuxOwn, guest.Os, runtime.CoreOwn }
+
+fn linux_main() -> u8 needs { LinuxOs, std.Unsafe, std.sys.Host } {
+        if std.os.args().len() == 0 {
+            std.sys.Stdio.eprintln("Usage: bb-blood boot.bin [--cpu-only] [--strict-imports] [--patches file]")
+            return 1
+        }
+        // Match the native probe's heap policy: guest-visible host allocations should not be needlessly
+        // pushed above the PS4's 40-bit pointer range. Guest entry arguments and stacks are low regardless.
+        let _ = LinuxHost.mallopt(-2, 1)       // M_ARENA_MAX
+        let _ = LinuxHost.mallopt(-3, 32 * 1024 * 1024) // M_MMAP_THRESHOLD
+        if bridge.map_fixed(STATE, PAGE, bridge.PROT_READ | bridge.PROT_WRITE) != STATE {
+            std.sys.Stdio.eprintln("ERROR: cannot place the loader's state")
+            return 21
+        }
+        if !guest.open() { linux_stop("cannot place the runtime's variables; native guest entry requires x86-64") }
+        runtime.open()
+        LinuxCalls.memory_reserve()
+        let stack = LinuxCalls.memory_low(MAIN_STACK, 3)
+        if stack == 0 { linux_stop("cannot allocate the low guest main stack") }
+        let attrs = guest.Kernel.calloc(1, 128)
+        if attrs == 0 || LinuxHost.pthread_attr_init(attrs) != 0 { linux_stop("cannot initialize main thread attributes") }
+        if LinuxHost.pthread_attr_setstack(attrs, stack, MAIN_STACK) != 0 { linux_stop("cannot assign the low guest main stack") }
+        let thread: u64 = 0
+        let made = LinuxHost.pthread_create(mut thread, attrs, LinuxOwn.main_thread().raw(), 0)
+        let _ = LinuxHost.pthread_attr_destroy(attrs)
+        guest.Kernel.free(attrs)
+        if made != 0 { linux_stop("cannot create the main thread: $made") }
+        if LinuxHost.pthread_join(thread, 0) != 0 { linux_stop("cannot join the main thread") }
+        1
+}
+
+fn linux_stop(message: str) needs { LinuxOs, std.sys.Host } {
+    std.sys.Stdio.eprintln("ERROR: $message")
+    guest.Kernel.exit(1)
+}
+
+@target(os: "linux")
+@c_fn("bb_main_thread")
+pub fn linux_main_thread(_arg: u64) -> u64 {
+    provide { std.Unsafe } { provide { LinuxOs, std.sys.Host } { linux_run() } }
+    1
+}
+
+struct LinuxOptions {
+    boot: str
+    strict: bool = false
+    patches: str = ""
+}
+
+fn linux_options() -> LinuxOptions needs { LinuxOs, std.sys.Host } {
+    let args = std.os.args()
+    let o = LinuxOptions { boot: args[0].clone() }
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--cpu-only" { i += 1; continue }
+        if a == "--strict-imports" { o.strict = true; i += 1; continue }
+        if a == "--patches" {
+            if i + 1 >= args.len() { linux_stop("--patches needs a file") }
+            o.patches = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if a == "--app0" || a == "--user" || a == "--content-profile" || a == "--timeout" {
+            linux_stop("$a is not implemented by the core-only Linux loader")
+        }
+        linux_stop("unknown option: $a")
+    }
+    o
+}
+
+fn linux_read_file(path: str, what: str) -> Vec<u8> needs { LinuxOs, std.sys.Host } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { linux_stop("cannot open $what: $path"); [] } }
+}
+
+fn linux_install_faults() needs { LinuxOs, std.sys.Host } {
+    let action = std.os.LinuxSigaction {
+        handler: LinuxOwn.fault().raw(), mask: [0u64; 16], flags: 4, pad: 0, restorer: 0,
+    }
+    // SA_SIGINFO: SIGSEGV, SIGBUS and SIGILL carry siginfo_t and ucontext_t to Blood.
+    if bridge.Linux.signal(11, action, 0) != 0 || bridge.Linux.signal(7, action, 0) != 0 || bridge.Linux.signal(4, action, 0) != 0 {
+        linux_stop("sigaction failed")
+    }
+}
+
+fn linux_state(slot: u64) -> u64 needs { bridge.Linux } {
+    let value: [u64; 1] = [0u64]
+    let _ = bridge.Linux.peek(mut value[0..1], STATE + slot * 8, 8)
+    value[0]
+}
+
+fn linux_set_state(slot: u64, value: u64) needs { bridge.Linux } {
+    let _ = bridge.Linux.poke(STATE + slot * 8, [value], 8)
+}
+
+fn linux_run() needs { LinuxOs, std.sys.Host, std.Unsafe } {
+    say("Loader: written in Blood; native Linux core-only CPU path")
+    let o = linux_options()
+    linux_install_faults()
+    let file = linux_read_file(o.boot, "boot file; run prepare.py first")
+    let boot = parse(file, o.strict) catch { BadBoot { why } => { linux_stop(why); return } }
+
+    let image = LinuxCalls.memory_low(round_page(boot.size), 3)
+    if image == 0 { linux_stop("cannot place the game image below 1 TiB") }
+    let _ = bridge.Linux.copy_in(image, file[boot.image_at..boot.image_at + boot.size], boot.size)
+    linux_set_state(S_IMAGE_SIZE, boot.size)
+    linux_set_state(S_IMAGE, image)
+    if boot.bindings.len() != 0 {
+        let bytes = boot.bindings.len() * NAME_BYTES
+        let names = LinuxCalls.memory_low(round_page(bytes), 3)
+        if names == 0 { linux_stop("cannot place import names") }
+        let _ = bridge.Linux.copy_in(names, file[boot.names_at..boot.names_at + bytes], bytes)
+        linux_set_state(S_NAMES, names)
+    }
+    linux_set_state(S_IMPORTS, boot.bindings.len())
+    linux_set_state(S_MODULES, boot.modules.len())
+    for i in 0..boot.modules.len() {
+        linux_set_state(S_MODULES + 1 + i * 2, boot.modules[i].base)
+        linux_set_state(S_MODULES + 2 + i * 2, boot.modules[i].size)
+    }
+
+    // All executable adapters are emitted by Blood into low memory. The SysV host/guest adapters are the
+    // reviewed implementations in bridge/thunk.blood, not a second detached launcher or a C shim.
+    let code = LinuxCalls.memory_low(0x1_0000, 3)
+    if code == 0 { linux_stop("cannot place guest adapters") }
+    let at = code
+    let enter = bridge.put_linux(mut at, bridge.host_to_guest())
+    let reader = bridge.put_linux(mut at, bridge.try_read())
+    linux_set_state(S_TRY_READ, reader)
+    let guest_exit = bridge.put_linux(mut at, bridge.guest_to_host("", LinuxOwn.guest_exit().raw()))
+    let unresolved = bridge.put_linux(mut at, bridge.guest_to_host_variadic(LinuxOwn.unresolved().raw()))
+    let linked = linux_link(boot, image, unresolved)
+    linux_protect(code, 0x1_0000, 5)
+
+    if o.patches != "" {
+        linux_apply_patches(linux_read_file(o.patches, "patch file"), boot, image) catch { BadBoot { why } => linux_stop(why) }
+    }
+    // Linux owns GS for the guest TCB already; the reviewed runtime sets gs:[0], so no Windows TEB rewrite.
+    say("Guest TCB loads use gs:[0]; native Linux TLS offset=${runtime.tcb_offset()}")
+    linux_protect_image(boot, image)
+    say("Mapped ${boot.size} bytes, ${boot.segments.len()} segments; applied ${boot.relocs.len()} relocations; $linked imports found")
+
+    if boot.linked {
+        for m in boot.modules {
+            if m.tls_module != 0 { runtime.set_module_tls(m.tls_module, image + m.tls_address, m.tls_filesz, m.tls_memsz) }
+        }
+        let tls = boot.main_tls
+        runtime.set_main_tls(image + tls.address, tls.filesz, tls.memsz, tls.align)
+        runtime.attach_main()
+        runtime.set_procparam(image + boot.procparam)
+        for i in 0..boot.modules.len() {
+            let init = boot.modules[i].init
+            say("Starting linked module $i at image offset 0x${hex(init)}; native bindings=${boot.bound}")
+            let regs: [u64; 11] = [0u64; 11]
+            let result = LinuxOwn.enter(enter, image + init, mut regs[0..11]) & 0xffff_ffff
+            say("Module $i initializer returned $result")
+            if result != 0 { linux_stop("module initializer failed") }
+        }
+    }
+
+    say("Entering original x86-64 code at guest offset 0x${hex(boot.entry)}, from Blood")
+    linux_set_state(S_ENTERED, 1)
+    let params = LinuxCalls.memory_low(PAGE, 3)
+    if params == 0 { linux_stop("cannot place guest start parameters") }
+    let argv0 = params + 128
+    let _ = bridge.Linux.copy_in(argv0, b"/app0/eboot.bin\0", 16)
+    let _ = bridge.Linux.poke(params, [1, argv0, 0], 24)
+    let regs: [u64; 11] = [0u64; 11]
+    regs[0] = params
+    regs[1] = guest_exit
+    let _ = LinuxOwn.enter(enter, image + boot.entry, mut regs[0..11])
+    linux_stop("entry unexpectedly returned")
+}
+
+/// Segment flags (1 execute, 2 write, 4 read) as POSIX page protection.
+fn linux_protect(at: u64, bytes: u64, flags: u64) needs { LinuxOs, std.sys.Host } {
+    let prot = (if (flags & 4) != 0 { bridge.PROT_READ } else { 0 })
+        | (if (flags & 2) != 0 { bridge.PROT_WRITE } else { 0 })
+        | (if (flags & 1) != 0 { bridge.PROT_EXEC } else { 0 })
+    if !bridge.protect(at, bytes, prot) { linux_stop("mprotect failed") }
+}
+
+fn linux_protect_image(boot: Boot, image: u64) needs { LinuxOs, std.sys.Host } {
+    let pages = round_page(boot.size) / PAGE
+    let flags: Vec<u8> = [0u8 for _ in 0..pages]
+    for s in boot.segments {
+        for p in s.address / PAGE..std.num.min(round_page(s.address + round_page(s.size)) / PAGE, pages) { flags[p] = s.flags.to_u8() }
+    }
+    let p: u64 = 0
+    while p < pages {
+        let run = p
+        while run < pages && flags[run] == flags[p] { run += 1 }
+        linux_protect(image + p * PAGE, (run - p) * PAGE, flags[p].to_u64())
+        p = run
+    }
+}
+
+/// Linux import table. guest.Table is intentionally Windows-based because its adapter writer uses bridge.Win;
+/// this has the same lookup semantics with the native writer.
+struct LinuxTable { found: Map<str, u64>, data: Map<str, u64>, next: u64 }
+
+fn LinuxTable.new() -> LinuxTable { LinuxTable { found: Map.new(), data: Map.new(), next: guest.THUNKS } }
+
+fn LinuxTable.add(mut table: LinuxTable, all: [guest.Import]) needs { guest.Sys, bridge.Linux } {
+    for i in all {
+        match i.kind {
+            .Function => {},
+            .Native => { let _ = table.found.insert(i.name.clone(), i.at); continue },
+            .Data => { let _ = table.data.insert(i.name.clone(), i.at); continue },
+        }
+        let code = if i.sig == "*" { bridge.guest_to_host_variadic(i.at) } else { bridge.guest_to_host(i.sig, i.at) }
+        if table.next + code.bytes.len() + 16 > guest.THUNKS + guest.THUNKS_BYTES { guest.halt("no room for the game's functions"); return }
+        let _ = table.found.insert(i.name.clone(), bridge.put_linux(mut table.next, code))
+    }
+}
+
+fn LinuxTable.close(table: LinuxTable) needs { guest.Sys, bridge.Linux } {
+    if !bridge.protect(guest.THUNKS, guest.THUNKS_BYTES, bridge.PROT_READ | bridge.PROT_EXEC) { guest.halt("cannot protect the adapters") }
+}
+
+fn LinuxTable.find(table: LinuxTable, at: u64) -> u64 needs { guest.Sys } {
+    let found = table.found.get(guest.text(at)) ?? 0
+    if found != 0 { return found }
+    let known = guest.symbol(at)
+    if known == 0 { 0 } else { table.found.get(guest.text(known)) ?? 0 }
+}
+
+fn LinuxTable.find_data(table: LinuxTable, at: u64) -> u64 needs { guest.Sys } { table.data.get(guest.text(at)) ?? 0 }
+
+fn linux_link(boot: Boot, image: u64, unresolved: u64) -> u64 needs { LinuxOs, std.sys.Host, std.Unsafe } {
+    let n = boot.bindings.len()
+    let traps = LinuxCalls.memory_low(round_page((n + 1) * 32), 3)
+    let data_traps = LinuxCalls.memory_low((n + 1) * PAGE, 3)
+    if traps == 0 || data_traps == 0 { linux_stop("cannot place the import traps") }
+    linux_protect(data_traps, (n + 1) * PAGE, 0)
+    let stubs: Vec<u8> = Vec.with_capacity(n * 32)
+    for i in 0..n {
+        // mov rsi, rdi; mov edi, index; mov rax, unresolved; jmp rax
+        for b in b"\x48\x89\xfe\xbf" { stubs.push(b) }
+        for k in 0..4 { stubs.push(((i >> (k * 8)) & 255).to_u8()) }
+        stubs.push(0x48)
+        stubs.push(0xb8)
+        for k in 0..8 { stubs.push(((unresolved >> (k * 8)) & 255).to_u8()) }
+        stubs.push(0xff)
+        stubs.push(0xe0)
+        while stubs.len() % 32 != 0 { stubs.push(0xcc) }
+    }
+    let _ = bridge.Linux.copy_in(traps, stubs, stubs.len())
+    let table = LinuxTable.new()
+    table.add(runtime.core_imports())
+    table.close()
+    let found: Vec<u64> = [0u64 for _ in 0..n * 2]
+    let asked: Vec<bool> = [false for _ in 0..n * 2]
+    let provided: u64 = 0
+    for r in boot.relocs {
+        let value = image + r.value
+        if r.kind != 0 {
+            let slot = r.value * 2 + r.kind - 1
+            if !asked[slot] {
+                asked[slot] = true
+                let name = linux_state(S_NAMES) + r.value * NAME_BYTES
+                if boot.linked { found[slot] = if r.kind == 1 { table.find(name) } else { table.find_data(name) } }
+                if found[slot] != 0 { provided += 1 }
+            }
+            let binding = boot.bindings[r.value]
+            if found[slot] != 0 { value = found[slot] + r.addend }
+            else if boot.linked && binding.address != 0 {
+                if binding.kind != r.kind || !mapped(boot.segments, binding.address, r.addend + 1) { linux_stop("native export kind/range mismatch") }
+                value = image + binding.address + r.addend
+            } else if r.kind == 2 { value = data_traps + r.value * PAGE + r.addend }
+            else { value = traps + r.value * 32 }
+        }
+        let _ = bridge.Linux.poke(image + r.target, [value], 8)
+    }
+    linux_protect(traps, round_page((n + 1) * 32), 5)
+    say("Imports: $provided host bindings resolved; unresolved calls remain diagnostic traps")
+    provided
+}
+
+fn linux_apply_patches(d: Vec<u8>, boot: Boot, image: u64) needs { LinuxOs, std.sys.Host } fails { BadBoot } {
+    check(d.len() >= 24 && d[0..8].eq(b"BBPATCH2"), "invalid patch file")?
+    let r = Reader { at: 8 }
+    let base = r.u64(d)?
+    let count = r.u64(d)?
+    let bytes: u64 = 0
+    let rebased: u64 = 0
+    for _ in 0..count {
+        let offset = r.u64(d)?
+        let length = r.u64(d)?
+        check(length != 0 && length <= 4096 && patchable(boot.segments, offset, length) && r.at + length <= d.len(), "bad patch entry")?
+        let _ = bridge.Linux.copy_in(image + offset, d[r.at..r.at + length], length)
+        for x in boot.relocs {
+            if !(x.target < offset + length && offset < x.target + 8) { continue }
+            check(x.kind == 0 && x.target >= offset && x.target + 8 <= offset + length, "patch overlaps a relocation")?
+            let value = std.bytes.load_u64_le(d, r.at + x.target - offset)
+            check(value >= base && patchable(boot.segments, value - base, 1), "patch writes a pointer outside the image")?
+            let _ = bridge.Linux.poke(image + x.target, [image + (value - base)], 8)
+            rebased += 1
+        }
+        r.at += length
+        bytes += length
+    }
+    check(r.at == d.len(), "trailing data in patch file")?
+    say("Patches: $count writes, $bytes bytes applied, $rebased pointers rebased")
+}
+
+/// The first unsupported import is fatal and named. It never pretends that the operation succeeded.
+@target(os: "linux")
+@c_fn("bb_unresolved")
+pub fn linux_unresolved(frame: u64) -> u64 {
+    provide { std.Unsafe } { provide { LinuxOs, std.sys.Host } {
+        let index = std.ffi.Ptr.from_raw<u64>(frame - 8).read() & 0xffff_ffff
+        let argument = std.ffi.Ptr.from_raw<u64>(frame - 16).read()
+        let caller = std.ffi.Ptr.from_raw<u64>(frame + 8).read().wrapping_sub(linux_state(S_IMAGE))
+        if index >= linux_state(S_IMPORTS) { linux_stop("bad import trap index") }
+        let name = linux_state(S_NAMES) + index * NAME_BYTES
+        say("STOP: first unsupported PS4 import: ${guest.text(name)} (index $index)")
+        say("API: ${runtime.import_name(name)}")
+        say("Caller return offset: 0x${hex(caller)}; first argument: 0x${hex(argument)}")
+        for m in 0..linux_state(S_MODULES) {
+            let base = linux_state(S_MODULES + 1 + m * 2)
+            if caller >= base && caller - base < linux_state(S_MODULES + 2 + m * 2) { say("Caller in linked module $m: +0x${hex(caller - base)}") }
+        }
+        runtime.report()
+        say(if linux_state(S_ENTERED) != 0 { "Original guest entry instructions executed; game initialization is incomplete." } else { "Native libc initialization is incomplete; game entry has not run." })
+        guest.Kernel.exit_now(20)
+        0
+    } }
+}
+
+// x86-64 glibc ucontext_t: uc_mcontext begins at 40, followed by gregset_t in REG_* order.
+const UC_GREGLIST: u64 = 40
+const UC_RIP: u64 = UC_GREGLIST + 16 * 8
+const UC_RSP: u64 = UC_GREGLIST + 19 * 8
+const UC_RBP: u64 = UC_GREGLIST + 10 * 8
+
+/// Returns the recovery RIP for bridge.sysv_try_read, or zero when this is not its guarded load.
+pub fn linux_recovered_rip(rip: u64, reader: u64) -> u64 {
+    if reader != 0 && rip == reader { rip + bridge.TRY_READ_FAILED } else { 0 }
+}
+
+fn linux_put_text(text: [u8]) needs { LinuxHost } { let _ = LinuxHost.write(2, text, text.len()) }
+
+fn linux_put_hex(value: u64) needs { LinuxHost } {
+    let text: [u8; 18] = [48u8; 18]
+    text[1] = 'x'
+    for i in 0..16 {
+        let digit = ((value >> (60 - i * 4)) & 15).to_u8()
+        text[i + 2] = if digit < 10 { '0' + digit } else { 'a' + digit - 10 }
+    }
+    linux_put_text(text[0..18])
+}
+
+/// Allocation-free fatal report. The guarded-read recovery above is the only fault that resumes guest code
+/// in this core-only milestone; unexpected faults terminate instead of looping on the same instruction.
+@target(os: "linux")
+@c_fn("bb_fault", signal_safe: true)
+pub fn linux_fault(sig: i32, info: u64, context: u64) needs { bridge.Linux, LinuxHost } {
+    if info == 0 || context == 0 { bridge.Linux.exit_now(128 + sig) }
+    let rip: [u64; 1] = [0u64]
+    let _ = bridge.Linux.peek(mut rip[0..1], context + UC_RIP, 8)
+    if sig == 11 || sig == 7 {
+        let recovered = linux_recovered_rip(rip[0], linux_state(S_TRY_READ))
+        if recovered != 0 {
+            let _ = bridge.Linux.poke(context + UC_RIP, [recovered], 8)
+            return
+        }
+    }
+    if linux_state(S_FATAL_THREAD) != 0 { bridge.Linux.exit_now(128 + sig) }
+    linux_set_state(S_FATAL_THREAD, 1)
+    let address: [u64; 1] = [0u64]
+    let _ = bridge.Linux.peek(mut address[0..1], info + 16, 8)
+    linux_put_text(b"Fault: signal ")
+    linux_put_hex(sig.to_u64())
+    linux_put_text(b" at RIP ")
+    linux_put_hex(rip[0])
+    linux_put_text(b", address ")
+    linux_put_hex(address[0])
+    linux_put_text(b"\n  rsp ")
+    let rsp: [u64; 1] = [0u64]
+    let _ = bridge.Linux.peek(mut rsp[0..1], context + UC_RSP, 8)
+    linux_put_hex(rsp[0])
+    linux_put_text(b" rbp ")
+    let rbp: [u64; 1] = [0u64]
+    let _ = bridge.Linux.peek(mut rbp[0..1], context + UC_RBP, 8)
+    linux_put_hex(rbp[0])
+    linux_put_text(b"\n")
+    bridge.Linux.exit_now(128 + sig)
+}

@@ -1,0 +1,332 @@
+/// Native launch-path runtime tests. guest.open installs the x86-64 raw-atomic block used by the shared
+/// Blood algorithms, so execution is explicitly limited to x86-64; aarch64 can still typecheck and cross-build it.
+namespace runtime
+
+const TEST_PHYS: u64 = 0
+const TEST_FIRST: u64 = 8
+const TEST_SECOND: u64 = 16
+const TEST_FLEX: u64 = 24
+const TEST_RESERVED: u64 = 32
+const TEST_QUERY: u64 = 128
+
+pub shareable extern service NativeMemory {
+    fn size() -> u64 = "bb_memory_direct_size";
+    fn allocate(low: i64, high: i64, size: u64, alignment: u64, type: i32, out: u64) -> u32 = "bb_memory_direct_allocate";
+    fn map(inout: u64, size: u64, prot: u32, flags: u32, phys: i64, alignment: u64) -> u32 = "bb_memory_direct_map";
+    fn release(start: u64, size: u64) -> u32 = "bb_memory_direct_release";
+    fn unmap(address: u64, size: u64) -> u32 = "bb_memory_unmap";
+    fn flexible(inout: u64, size: u64, prot: u32, flags: u32) -> u32 = "bb_memory_flexible_map";
+    fn reserve(inout: u64, size: u64, flags: u32, alignment: u64) -> u32 = "bb_memory_reserve_range";
+    fn protect(address: u64, size: u64, prot: u32) -> u32 = "bb_memory_protect";
+    fn protection(address: u64, start: u64, end: u64, prot: u64) -> u32 = "bb_memory_query_protection";
+    fn query(address: u64, flags: u32, info: u64, info_size: u64) -> u32 = "bb_memory_query";
+    fn low(size: u64, access: u32) -> u64 = "bb_memory_low";
+    fn mapped(address: u64, size: u64) -> i32 = "bb_memory_is_mapped";
+    fn clamp(address: u64, size: u64) -> u64 = "bb_memory_clamp";
+}
+
+priv fn native_x86() -> bool {
+    match std.os.host_arch_raw() { .Some(arch) => arch is std.os.CpuArch.X86_64, .None => false }
+}
+
+priv fn native_memory_scenario() needs { MemorySys, NativeMemory, LinuxRuntime } {
+    native_linux_atomics()
+    let room = guest.Kernel.calloc(1, 4096)
+    assert room != 0
+    let pool = NativeMemory.size()
+    let bytes: u64 = 0x1_0000
+    assert NativeMemory.allocate(0, pool.to_i64(), bytes, 0, 3, room + TEST_PHYS) == 0
+    let phys = guest.r64(room + TEST_PHYS)
+
+    // Fixed mappings must never replace host memory outside the PS4 user range or wrap at its end.
+    guest.w64(room + TEST_FIRST, 0x1000)
+    assert NativeMemory.map(room + TEST_FIRST, bytes, 3, 0x10, phys.to_i64(), 0) == MEM_INVALID
+    guest.w64(room + TEST_FIRST, bridge.USER_MAX - 0x4000)
+    assert NativeMemory.map(room + TEST_FIRST, bytes, 3, 0x10, phys.to_i64(), 0) == MEM_INVALID
+
+    let first: u64 = 0x20_0000_0000
+    let second: u64 = 0x20_0100_0000
+    guest.w64(room + TEST_FIRST, first)
+    guest.w64(room + TEST_SECOND, second)
+    assert NativeMemory.map(room + TEST_FIRST, bytes, 3, 0x10, phys.to_i64(), 0) == 0
+    assert NativeMemory.map(room + TEST_SECOND, bytes, 3, 0x10, phys.to_i64(), 0) == 0
+    assert guest.r64(room + TEST_FIRST) == first && guest.r64(room + TEST_SECOND) == second
+
+    // Two fixed mappings of one physical allocation are genuine memfd aliases, not copies.
+    guest.w64(first + 0x123, 0x1122_3344_5566_7788)
+    assert guest.r64(second + 0x123) == 0x1122_3344_5566_7788
+    guest.w64(second + 0x123, 0xaabb_ccdd_eeff_0011)
+    assert guest.r64(first + 0x123) == 0xaabb_ccdd_eeff_0011
+    assert NativeMemory.mapped(first, bytes) == 1 && NativeMemory.clamp(first, bytes * 2) == bytes
+    assert NativeMemory.protect(first, 0x4000, 1) == 0
+    assert NativeMemory.protection(first, room + 64, room + 72, room + 80) == 0
+    assert guest.r64(room + 64) == first && guest.r64(room + 72) == first + 0x4000
+    assert guest.r32(room + 80) == 1
+    assert NativeMemory.protect(first, 0x4000, 3) == 0
+
+    guest.w64(room + TEST_FLEX, 0)
+    assert NativeMemory.flexible(room + TEST_FLEX, bytes, 3, 0) == 0
+    let flexible = guest.r64(room + TEST_FLEX)
+    assert flexible >= bridge.USER_MIN && flexible < bridge.USER_MAX
+    guest.w64(flexible, 0xfeed_face_cafe_beef)
+    assert NativeMemory.query(flexible, 0, room + TEST_QUERY, 72) == 0
+    assert guest.r64(room + TEST_QUERY) == flexible
+    assert guest.r32(room + TEST_QUERY + 24) == 3
+    assert guest.r32(room + TEST_QUERY + 32) == 17
+
+    let reserved: u64 = 0x20_0200_0000
+    guest.w64(room + TEST_RESERVED, reserved)
+    assert NativeMemory.reserve(room + TEST_RESERVED, bytes, 0x10, 0) == 0
+    assert guest.r64(room + TEST_RESERVED) == reserved
+    assert NativeMemory.query(reserved, 0, room + TEST_QUERY, 72) == 0
+    assert guest.r32(room + TEST_QUERY + 32) == 0
+    assert NativeMemory.mapped(reserved, bytes) == 0
+
+    let low = NativeMemory.low(0x4000, 3)
+    assert low >= LOW_MIN && low < bridge.USER_MIN
+    guest.w64(low, 0x8080_7070_6060_5050)
+    assert guest.r64(low) == 0x8080_7070_6060_5050
+
+    // Releasing physical memory removes every alias and punching the memfd hole makes reuse read as zero.
+    assert NativeMemory.release(phys, bytes) == 0
+    assert NativeMemory.mapped(first, bytes) == 0 && NativeMemory.mapped(second, bytes) == 0
+    assert NativeMemory.allocate(0, pool.to_i64(), bytes, 0, 3, room + TEST_PHYS) == 0
+    assert guest.r64(room + TEST_PHYS) == phys
+    guest.w64(room + TEST_FIRST, first)
+    assert NativeMemory.map(room + TEST_FIRST, bytes, 3, 0x10, phys.to_i64(), 0) == 0
+    for i in 0..bytes / 8 { assert guest.r64(first + i * 8) == 0 }
+
+    assert NativeMemory.unmap(first, bytes) == 0
+    assert NativeMemory.unmap(flexible, bytes) == 0
+    assert NativeMemory.unmap(reserved, bytes) == 0
+    assert NativeMemory.release(phys, bytes) == 0
+    guest.Kernel.free(room)
+}
+
+pub shareable extern service NativeSync {
+    fn mutex_init(out: u64, attr: u64) -> u32 = "bb_mutex_init";
+    fn mutex_destroy(handle: u64) -> u32 = "bb_mutex_destroy";
+    fn mutex_lock(handle: u64) -> u32 = "bb_mutex_lock";
+    fn mutex_unlock(handle: u64) -> u32 = "bb_mutex_unlock";
+    fn cond_init(out: u64) -> u32 = "bb_cond_init";
+    fn cond_destroy(cond: u64) -> u32 = "bb_cond_destroy";
+    fn cond_wait(cond: u64, mutex: u64) -> u32 = "bb_cond_wait";
+    fn cond_signal(cond: u64) -> u32 = "bb_cond_signal";
+    fn sema_create(out: u64, name: u64, attr: u32, initial: i32, maximum: i32, options: u64) -> u32 = "bb_sema_create";
+    fn sema_wait(id: u32, need: i32, timeout: u64) -> u32 = "bb_sema_wait";
+    fn sema_signal(id: u32, count: i32) -> u32 = "bb_sema_signal";
+    fn sema_delete(id: u32) -> u32 = "bb_sema_delete";
+    fn rw_init(out: u64, attr: u64) -> u32 = "bb_rwlock_init";
+    fn rw_destroy(handle: u64) -> u32 = "bb_rwlock_destroy";
+    fn rw_rdlock(handle: u64) -> u32 = "bb_rwlock_rdlock";
+    fn rw_wrlock(handle: u64) -> u32 = "bb_rwlock_wrlock";
+    fn rw_tryrdlock(handle: u64) -> u32 = "bb_rwlock_tryrdlock";
+    fn rw_trywrlock(handle: u64) -> u32 = "bb_rwlock_trywrlock";
+    fn rw_unlock(handle: u64) -> u32 = "bb_rwlock_unlock";
+}
+
+pub shareable extern service NativeThread {
+    fn attr_init(out: u64) -> u32 = "bb_attr_init";
+    fn attr_destroy(slot: u64) -> u32 = "bb_attr_destroy";
+    fn attr_stack(slot: u64, size: u64) -> u32 = "bb_attr_set_stack";
+    fn create(out: u64, slot: u64, entry: u64, argument: u64, name: u64) -> u32 = "bb_thread_create";
+    fn join(t: u64, result: u64) -> u32 = "bb_thread_join";
+}
+
+const SYNC_MUTEX: u64 = 0
+const SYNC_COND: u64 = 8
+const SYNC_COUNTER: u64 = 16
+const SYNC_STARTED: u64 = 24
+const SYNC_RELEASE: u64 = 28
+const SYNC_DONE: u64 = 32
+const SYNC_SEMA: u64 = 36
+const SYNC_RESULT: u64 = 40
+const SYNC_ERRORS: u64 = 44
+const SYNC_RW: u64 = 48
+const SYNC_BYTES: u64 = 64
+
+priv fn native_read32(at: u64) -> u32 needs { guest.LinuxNative } {
+    let value: [u32; 1] = [0u32]
+    let _ = guest.LinuxNative.copy_u32_out(mut value[0..1], at, 4)
+    value[0]
+}
+
+priv fn native_write32(at: u64, value: u32) needs { guest.LinuxNative } {
+    let _ = guest.LinuxNative.copy_u32_in(at, [value], 4)
+}
+
+priv fn native_read64(at: u64) -> u64 needs { guest.LinuxNative } {
+    let value: [u64; 1] = [0u64]
+    let _ = guest.LinuxNative.copy_u64_out(mut value[0..1], at, 8)
+    value[0]
+}
+
+priv fn native_write64(at: u64, value: u64) needs { guest.LinuxNative } {
+    let _ = guest.LinuxNative.copy_u64_in(at, [value], 8)
+}
+
+@c_fn("bb_native_test_mutex_contender")
+pub fn native_test_mutex_contender(state: u64) -> u64 needs { guest.Kernel, guest.LinuxNative, NativeSync } {
+    for _ in 0..5000 {
+        if NativeSync.mutex_lock(state + SYNC_MUTEX) != 0 { native_write32(state + SYNC_ERRORS, 1); return 0 }
+        native_write64(state + SYNC_COUNTER, native_read64(state + SYNC_COUNTER) + 1)
+        if NativeSync.mutex_unlock(state + SYNC_MUTEX) != 0 { native_write32(state + SYNC_ERRORS, 1); return 0 }
+    }
+    0
+}
+
+@c_fn("bb_native_test_condition_waiter")
+pub fn native_test_condition_waiter(state: u64) -> u64 needs { guest.Kernel, guest.LinuxNative, NativeSync } {
+    if NativeSync.mutex_lock(state + SYNC_MUTEX) != 0 { native_write32(state + SYNC_ERRORS, 1); return 0 }
+    guest.LinuxNative.atomic_store32(state + SYNC_STARTED, 1, 5)
+    guest.Kernel.wake_all_at(state + SYNC_STARTED)
+    while native_read32(state + SYNC_RELEASE) == 0 {
+        if NativeSync.cond_wait(state + SYNC_COND, state + SYNC_MUTEX) != 0 { native_write32(state + SYNC_ERRORS, 1); break }
+    }
+    native_write32(state + SYNC_DONE, native_read32(state + SYNC_DONE) + 1)
+    if NativeSync.mutex_unlock(state + SYNC_MUTEX) != 0 { native_write32(state + SYNC_ERRORS, 1) }
+    0
+}
+
+@c_fn("bb_native_test_semaphore_waiter")
+pub fn native_test_semaphore_waiter(state: u64) -> u64 needs { guest.Kernel, guest.LinuxNative, NativeSync } {
+    guest.LinuxNative.atomic_store32(state + SYNC_STARTED, 1, 5)
+    guest.Kernel.wake_all_at(state + SYNC_STARTED)
+    native_write32(state + SYNC_RESULT, NativeSync.sema_wait(native_read32(state + SYNC_SEMA), 1, 0))
+    0
+}
+
+priv fn native_start(start: u64, state: u64) -> u64 needs { guest.LinuxNative } {
+    let thread: u64 = 0
+    if guest.LinuxNative.pthread_create(mut thread, 0, start, state) != 0 { 0 } else { thread }
+}
+
+priv fn native_wait_started(state: u64) needs { guest.Sys } {
+    while guest.load32(state + SYNC_STARTED) == 0 { let _ = guest.Kernel.yield() }
+}
+
+priv fn native_sync_scenario() needs { guest.Sys, guest.LinuxNative, NativeSync, NativeTestFns } {
+    let state = guest.Kernel.calloc(1, SYNC_BYTES)
+    assert state != 0
+    assert NativeSync.mutex_init(state + SYNC_MUTEX, 0) == 0
+    assert NativeSync.cond_init(state + SYNC_COND) == 0
+    let threads: [u64; 4] = [0u64; 4]
+    let contender = NativeTestFns.mutex_contender().raw()
+    for i in 0..4 { threads[i] = native_start(contender, state); assert threads[i] != 0 }
+    for thread in threads { assert guest.LinuxNative.pthread_join(thread, 0) == 0 }
+    assert guest.r64(state + SYNC_COUNTER) == 20_000
+    assert guest.r32(state + SYNC_ERRORS) == 0
+
+    let waiter = native_start(NativeTestFns.condition_waiter().raw(), state)
+    assert waiter != 0
+    native_wait_started(state)
+    assert NativeSync.mutex_lock(state + SYNC_MUTEX) == 0
+    guest.store32(state + SYNC_RELEASE, 1)
+    assert NativeSync.cond_signal(state + SYNC_COND) == 0
+    assert NativeSync.mutex_unlock(state + SYNC_MUTEX) == 0
+    assert guest.LinuxNative.pthread_join(waiter, 0) == 0
+    assert guest.r32(state + SYNC_DONE) == 1 && guest.r32(state + SYNC_ERRORS) == 0
+
+    guest.w32(state + SYNC_STARTED, 0)
+    assert NativeSync.sema_create(state + SYNC_SEMA, guest.cstr("native-test"), 0, 0, 1, 0) == 0
+    let sleeping = native_start(NativeTestFns.semaphore_waiter().raw(), state)
+    assert sleeping != 0
+    native_wait_started(state)
+    assert NativeSync.sema_signal(guest.r32(state + SYNC_SEMA), 1) == 0
+    assert guest.LinuxNative.pthread_join(sleeping, 0) == 0
+    assert guest.r32(state + SYNC_RESULT) == 0
+    assert NativeSync.sema_delete(guest.r32(state + SYNC_SEMA)) == 0
+
+    assert NativeSync.rw_init(state + SYNC_RW, 0) == 0
+    let rw = guest.r64(state + SYNC_RW)
+    assert NativeSync.rw_rdlock(state + SYNC_RW) == 0
+    assert NativeSync.rw_rdlock(state + SYNC_RW) == 0
+    assert NativeSync.rw_trywrlock(state + SYNC_RW) == kernel_error(16)
+    assert NativeSync.rw_unlock(state + SYNC_RW) == 0
+    assert NativeSync.rw_unlock(state + SYNC_RW) == 0
+    assert NativeSync.rw_wrlock(state + SYNC_RW) == 0
+    assert NativeSync.rw_tryrdlock(state + SYNC_RW) == kernel_error(16)
+    assert NativeSync.rw_unlock(state + SYNC_RW) == 0
+    assert NativeSync.rw_destroy(state + SYNC_RW) == 0
+    assert NativeSync.cond_destroy(state + SYNC_COND) == 0
+    assert NativeSync.mutex_destroy(state + SYNC_MUTEX) == 0
+    guest.Kernel.free(state)
+}
+
+priv fn native_thread_scenario() needs { guest.Sys, ThreadOs, ThreadOwn, MemoryOs, NativeThread, LinuxRuntime } {
+    thread_open()
+    assert tcb_offset() == 0
+    let template = guest.Kernel.calloc(1, 128)
+    assert template != 0
+    guest.w32(template, 0x544c_5321)
+    set_main_tls(template, 4, 128, 16)
+    attach_main()
+    let main_record = current()
+
+    let code = guest.Kernel.alloc(0, 0x1000, 0x3000, 0x40)
+    assert code != 0
+    // mov rax, gs:[0]; ret -- return the guest TCB through the real SysV entry adapter.
+    guest.put_bytes(code, b"\x65\x48\x8b\x04\x25\x00\x00\x00\x00\xc3")
+    // mov rax, rsp; ret -- expose the pthread's actual guest stack address.
+    guest.put_bytes(code + 16, b"\x48\x89\xe0\xc3")
+    // mov rax, rdi; ret -- verify the guest argument register and join result.
+    guest.put_bytes(code + 32, b"\x48\x89\xf8\xc3")
+    // movabs rax, THREAD_EXIT; jmp rax -- leave guest frames without a host unwinder.
+    guest.w8(code + 48, 0x48)
+    guest.w8(code + 49, 0xb8)
+    guest.w64(code + 50, guest.r64(THREAD_EXIT))
+    guest.w16(code + 58, 0xe0ff)
+
+    let main_tcb = guest.enter(code, [0])
+    assert main_tcb == guest.r64(main_record + T_TCB)
+    assert guest.r64(main_tcb) == main_tcb && guest.r64(main_tcb + 8) == THREAD_DTV
+    assert guest.r64(main_tcb + 16) == main_record
+    assert guest.r32(main_tcb - 128) == 0x544c_5321
+
+    let room = guest.Kernel.calloc(1, 64)
+    assert room != 0
+    assert NativeThread.attr_init(room + 8) == 0
+    assert NativeThread.attr_stack(room + 8, 0x2_0000) == 0
+    let name = guest.cstr("native-test")
+    assert NativeThread.create(room, room + 8, code, 0, name) == 0
+    let thread = guest.r64(room)
+    assert NativeThread.join(thread, room + 16) == 0
+    let tcb = guest.r64(room + 16)
+    assert tcb != 0 && tcb == guest.r64(thread + T_TCB)
+    assert guest.r64(tcb) == tcb && guest.r64(tcb + 16) == thread
+    assert guest.r32(tcb - 128) == 0x544c_5321
+
+    assert NativeThread.create(room, room + 8, code + 16, 0, name) == 0
+    assert NativeThread.join(guest.r64(room), room + 16) == 0
+    let stack = guest.r64(room + 16)
+    assert stack >= LOW_MIN && stack < bridge.USER_MIN
+
+    assert NativeThread.create(room, room + 8, code + 32, 0x1234_5678_9abc_def0, name) == 0
+    assert NativeThread.join(guest.r64(room), room + 16) == 0
+    assert guest.r64(room + 16) == 0x1234_5678_9abc_def0
+
+    assert NativeThread.create(room, room + 8, code + 48, 0x1122_3344_5566_7788, name) == 0
+    assert NativeThread.join(guest.r64(room), room + 16) == 0
+    assert guest.r64(room + 16) == 0x1122_3344_5566_7788
+    assert NativeThread.attr_destroy(room + 8) == 0
+    guest.Kernel.free(room)
+}
+
+pub shareable extern service NativeTestFns {
+    @c_symbol("bb_native_test_mutex_contender") fn mutex_contender() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("bb_native_test_condition_waiter") fn condition_waiter() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("bb_native_test_semaphore_waiter") fn semaphore_waiter() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+@target(os: "linux")
+test "x86-64 native memory synchronization pthread stacks and GS TLS" {
+    if !native_x86() { return }
+    provide { std.Unsafe } {
+        provide { guest.Os, guest.LinuxNative, MemoryOs, ThreadOs, LinuxRuntime, ThreadOwn, NativeMemory, NativeSync, NativeThread, NativeTestFns } {
+            assert guest.open()
+            native_memory_scenario()
+            native_sync_scenario()
+            native_thread_scenario()
+        }
+    }
+}

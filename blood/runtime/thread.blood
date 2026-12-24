@@ -70,39 +70,125 @@ const M_ERRNO: u64 = 8
 const M_BLOCKS: u64 = 16
 const M_BYTES: u64 = 16 + TLS_MODULES * 8
 
-@target(os: "windows")
 pub shareable extern service ThreadOs {
     fn create(sec: u64, stack: u64, start: u64, argument: u64, flags: u32, id: u64) -> u64 = "CreateThread";
     fn resume(thread: u64) -> u32 = "ResumeThread";
     fn describe(thread: u64, @ptr name: [u16]) -> i32 = "SetThreadDescription";
     fn set_priority(thread: u64, priority: i32) -> i32 = "SetThreadPriority";
     fn aligned_malloc(bytes: u64, align: u64) -> u64 = "_aligned_malloc";
+
+    fn aligned_alloc(align: u64, bytes: u64) -> u64 = "aligned_alloc";
+    fn pthread_attr_init(attr: u64) -> i32 = "pthread_attr_init";
+    fn pthread_attr_destroy(attr: u64) -> i32 = "pthread_attr_destroy";
+    fn pthread_attr_setstack(attr: u64, stack: u64, bytes: u64) -> i32 = "pthread_attr_setstack";
+    fn pthread_attr_setstacksize(attr: u64, bytes: u64) -> i32 = "pthread_attr_setstacksize";
+    fn pthread_create(mut thread: u64, attr: u64, start: u64, argument: u64) -> i32 = "pthread_create";
+    fn pthread_join(thread: u64, result: u64) -> i32 = "pthread_join";
+    fn pthread_detach(thread: u64) -> i32 = "pthread_detach";
+    fn pthread_self() -> u64 = "pthread_self";
+    fn pthread_setname(thread: u64, name: u64) -> i32 = "pthread_setname_np";
+    fn mprotect(at: u64, bytes: u64, prot: i32) -> i32 = "mprotect";
+    fn syscall(number: i64, op: u64, base: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64 = "syscall";
+
     @c_symbol("bb_kernel_keys_cleanup") fn keys_cleanup() -> std.ffi.CFn<u64>;
     @indirect fn run(fp: u64, entry: u64, argument: u64, frame: u64) -> u64;
+
+    fn native_open() = "bb_thread_native_open";
+    fn native_code_protect(at: u64) -> i32 = "bb_thread_native_code_protect";
+    fn native_alloc(bytes: u64, align: u64) -> u64 = "bb_thread_native_alloc";
+    fn native_set_tcb(tcb: u64) = "bb_thread_native_set_tcb";
+    fn native_name(t: u64) = "bb_thread_native_name";
+    fn native_priority(prio: i32) = "bb_thread_native_priority";
+    fn native_make(out: u64, slot: u64, entry: u64, argument: u64, name: u64) -> u32 = "bb_thread_native_make";
+    fn native_join(t: u64) -> i32 = "bb_thread_native_join";
+    fn native_detach(t: u64) = "bb_thread_native_detach";
 }
 const THIS_THREAD: u64 = 0xffff_ffff_ffff_fffe
 
+priv fn thread_x86() -> bool {
+    match std.os.host_arch_raw() { .Some(arch) => arch is std.os.CpuArch.X86_64, .None => false }
+}
+
+priv fn run_op(mut c: Vec<u8>, bytes: [u8]) { for b in bytes { c.push(b) } }
+priv fn run_d32(mut c: Vec<u8>, value: u64) { for i in 0..4 { c.push(((value >> (i * 8)) & 255).to_u8()) } }
+priv fn run_d64(mut c: Vec<u8>, value: u64) { for i in 0..8 { c.push(((value >> (i * 8)) & 255).to_u8()) } }
+
+/// System V counterpart of bridge.run for guest threads. Blood's C ABI and the PS4 both use SysV, but the
+/// Windows adapter expects RCX/R8 for its entry/frame arguments and cannot be reused on Linux.
+priv fn native_sysv_run(leave: u64) -> bridge.Run {
+    let c: Vec<u8> = []
+    // Keep every SysV callee-saved register. Six pushes leave the host stack at its entry alignment;
+    // 24 bytes save MXCSR/x87 control and align both guest and host calls.
+    run_op(mut c, b"\x55\x53\x41\x54\x41\x55\x41\x56\x41\x57\x48\x83\xec\x18")
+    run_op(mut c, b"\x0f\xae\x1c\x24\xd9\x7c\x24\x04") // stmxcsr [rsp], fnstcw [rsp+4]
+    run_op(mut c, b"\x48\x89\x22\x48\x89\xf8\x48\x89\xf7\xff\xd0") // [rdx]=rsp, rax=rdi, rdi=rsi, call rax
+    let back = c.len()
+    run_op(mut c, b"\x0f\xae\x14\x24\xd9\x6c\x24\x04") // ldmxcsr, fldcw
+    run_op(mut c, b"\x48\x83\xc4\x18\x41\x5f\x41\x5e\x41\x5d\x41\x5c\x5b\x5d\xc3")
+    let leave_guest = c.len()
+    // Guest and host leave functions have the same one-argument SysV ABI. The host leave callback returns
+    // the saved frame; restoring RSP discards guest frames without requiring unwind metadata.
+    run_op(mut c, b"\x48\x83\xec\x08\x48\xb8")
+    run_d64(mut c, leave)
+    run_op(mut c, b"\xff\xd0\x48\x89\xc4\xe9")
+    let displacement = 0x1_0000_0000u64 - (c.len() + 4 - back)
+    run_d32(mut c, displacement)
+    bridge.Run { code: bridge.Code { bytes: move c }, leave_guest: leave_guest, leave_host: leave_guest }
+}
+
 /// Once, before any thread of the guest's or the C side's.
-priv fn thread_open() needs { guest.Sys, ThreadOwn } {
+priv fn thread_open() needs { guest.Sys, ThreadOs, ThreadOwn, LinuxRuntime } {
+    native_linux_atomics()
+    ThreadOs.native_open()
+    guest.w64(TLS_ALIGN, 16)
+    guest.put_bytes(POSIX_NAME, b"posix\0")
+    let off = match guest.env("BB_THREAD_PRIORITY") { .Some(v) => v.starts_with("0"), .None => false }
+    guest.w64(THREAD_PRIORITY, if off { 0 } else { 1 })
+    // The adapters and GS accesses are x86-64-only. aarch64 builds retain the portable attribute code,
+    // but cannot create or execute guest threads.
+    if !thread_x86() { return }
+    let run = if std.os.target() is .Linux { native_sysv_run(ThreadOwn.leave().raw()) } else { bridge.run(ThreadOwn.leave().raw()) }
+    let at = guest.Kernel.alloc(0, 0x1000, 0x3000, 4)
+    guest.put_bytes(at, run.code.bytes)
+    if ThreadOs.native_code_protect(at) == 0 { guest.halt("cannot place the threads' code") }
+    guest.w64(THREAD_RUN, at)
+    guest.w64(THREAD_EXIT, at + run.leave_guest)
+    guest.w64(THREAD_EXIT_HOST, at + run.leave_host)
+}
+
+priv fn thread_open_windows_impl() needs { guest.Sys } {
     for at in [TCB_SLOT, ME_SLOT] {
         let slot = guest.Kernel.tls_new()
         // Slots from 64 on are not in the thread information block.
         if slot >= 64 { guest.halt("no TEB TLS slot below 64 (got $slot)") }
         guest.w64(at, 0x1480 + slot.to_u64() * 8)
     }
-    guest.w64(TLS_ALIGN, 16)
-    guest.put_bytes(POSIX_NAME, b"posix\0")
-    let off = match guest.env("BB_THREAD_PRIORITY") { .Some(v) => v.starts_with("0"), .None => false }
-    guest.w64(THREAD_PRIORITY, if off { 0 } else { 1 })
-    let run = bridge.run(ThreadOwn.leave().raw())
-    let at = guest.Kernel.alloc(0, 0x1000, 0x3000, 4)
-    guest.put_bytes(at, run.code.bytes)
-    let old: u32 = 0
-    if guest.Kernel.protect(at, 0x1000, 0x20, mut old) == 0 { guest.halt("cannot place the threads' code") }
-    guest.w64(THREAD_RUN, at)
-    guest.w64(THREAD_EXIT, at + run.leave_guest)
-    guest.w64(THREAD_EXIT_HOST, at + run.leave_host)
 }
+
+priv fn thread_open_linux_impl() needs { guest.Sys } {
+    let slot = guest.Kernel.tls_new()
+    if slot == 0xffff_ffff { guest.halt("cannot allocate the guest thread pthread key") }
+    // Linux owns GS itself: the loader rewrites the guest load to gs:[0]. The host-side `me` record
+    // uses a pthread key instead of a fake TEB displacement.
+    guest.w64(TCB_SLOT, 0)
+    guest.w64(ME_SLOT, slot.to_u64())
+}
+
+@target(os: "windows") @c_fn("bb_thread_native_open")
+pub fn thread_open_windows() { provide { std.Unsafe } { provide { guest.Os } { thread_open_windows_impl() } } }
+@target(os: "linux") @c_fn("bb_thread_native_open")
+pub fn thread_open_linux() { provide { std.Unsafe } { provide { guest.Os } { thread_open_linux_impl() } } }
+
+priv fn thread_code_protect_windows_impl(at: u64) -> i32 needs { guest.Sys } {
+    let old: u32 = 0
+    guest.Kernel.protect(at, 0x1000, 0x20, mut old)
+}
+priv fn thread_code_protect_linux_impl(at: u64) -> i32 needs { ThreadOs } { if ThreadOs.mprotect(at, 0x1000, 5) == 0 { 1 } else { 0 } }
+
+@target(os: "windows") @c_fn("bb_thread_native_code_protect")
+pub fn thread_code_protect_windows(at: u64) -> i32 { provide { std.Unsafe } { provide { guest.Os } { thread_code_protect_windows_impl(at) } } }
+@target(os: "linux") @c_fn("bb_thread_native_code_protect")
+pub fn thread_code_protect_linux(at: u64) -> i32 { provide { std.Unsafe } { provide { ThreadOs } { thread_code_protect_linux_impl(at) } } }
 
 /// Where the guest's code finds its TCB, from `gs`.
 pub fn tcb_offset() -> u64 needs { std.Unsafe } { guest.r64(TCB_SLOT) }
@@ -116,11 +202,13 @@ pub fn set_main_tls(data: u64, filesz: u64, memsz: u64, align: u64) needs { std.
 
 /// The calling thread's own variables (`M_...`).
 priv fn me() -> u64 needs { guest.Sys } {
-    let at = guest.gs(guest.r64(ME_SLOT))
+    let linux = guest.r64(TCB_SLOT) == 0
+    let slot = guest.r64(ME_SLOT)
+    let at = if linux { guest.Kernel.tls_get(slot.to_u32()) } else { guest.gs(slot) }
     if at != 0 { return at }
     at = guest.Kernel.calloc(1, M_BYTES)
     if at == 0 { guest.halt("cannot allocate a thread's variables") }
-    guest.set_gs(guest.r64(ME_SLOT), at)
+    if linux { let _ = guest.Kernel.tls_set(slot.to_u32(), at) } else { guest.set_gs(slot, at) }
     at
 }
 
@@ -131,7 +219,7 @@ pub fn errno_at() -> u64 needs { guest.Sys } { me() + M_ERRNO }
 priv fn attach(t: u64) needs { guest.Sys, ThreadOs } {
     let align = guest.r64(TLS_ALIGN)
     let below = (guest.r64(TLS_MEMSZ) + align - 1) / align * align
-    let block = ThreadOs.aligned_malloc((below + 256 + 63) / 64 * 64, 64)
+    let block = ThreadOs.native_alloc((below + 256 + 63) / 64 * 64, 64)
     if block == 0 { guest.halt("cannot allocate guest TLS") }
     let _ = guest.Kernel.fill(block, 0, below + 256)
     let _ = guest.Kernel.copy(block, guest.r64(TLS_DATA), guest.r64(TLS_FILESZ))
@@ -141,8 +229,28 @@ priv fn attach(t: u64) needs { guest.Sys, ThreadOs } {
     guest.w64(tcb + 16, t)
     guest.w64(t + T_TCB, tcb)
     guest.w64(me() + M_THREAD, t)
-    guest.set_gs(guest.r64(TCB_SLOT), tcb)
+    ThreadOs.native_set_tcb(tcb)
 }
+
+priv fn thread_alloc_windows_impl(bytes: u64, align: u64) -> u64 needs { ThreadOs } { ThreadOs.aligned_malloc(bytes, align) }
+priv fn thread_alloc_linux_impl(bytes: u64, align: u64) -> u64 needs { ThreadOs } { ThreadOs.aligned_alloc(align, bytes) }
+
+@target(os: "windows") @c_fn("bb_thread_native_alloc")
+pub fn thread_alloc_windows(bytes: u64, align: u64) -> u64 { provide { std.Unsafe } { provide { ThreadOs } { thread_alloc_windows_impl(bytes, align) } } }
+@target(os: "linux") @c_fn("bb_thread_native_alloc")
+pub fn thread_alloc_linux(bytes: u64, align: u64) -> u64 { provide { std.Unsafe } { provide { ThreadOs } { thread_alloc_linux_impl(bytes, align) } } }
+
+priv fn thread_set_tcb_windows_impl(tcb: u64) needs { guest.Sys } { guest.set_gs(guest.r64(TCB_SLOT), tcb) }
+priv fn thread_set_tcb_linux_impl(tcb: u64) needs { guest.Sys, ThreadOs } {
+    if !thread_x86() { guest.halt("guest GS/TLS requires an x86-64 Linux host") }
+    // SYS_arch_prctl, ARCH_SET_GS. FS remains glibc's; GS is exclusively the guest TCB.
+    if ThreadOs.syscall(158, 0x1001, tcb, 0, 0, 0, 0) != 0 { guest.halt("arch_prctl(ARCH_SET_GS) failed") }
+}
+
+@target(os: "windows") @c_fn("bb_thread_native_set_tcb")
+pub fn thread_set_tcb_windows(tcb: u64) { provide { std.Unsafe } { provide { guest.Os } { thread_set_tcb_windows_impl(tcb) } } }
+@target(os: "linux") @c_fn("bb_thread_native_set_tcb")
+pub fn thread_set_tcb_linux(tcb: u64) { provide { std.Unsafe } { provide { guest.Os, ThreadOs } { thread_set_tcb_linux_impl(tcb) } } }
 
 priv fn thread_new() -> u64 needs { guest.Sys } {
     let t = guest.Kernel.calloc(1, T_BYTES)
@@ -184,7 +292,6 @@ priv fn current() -> u64 needs { guest.Sys, ThreadOs } {
 
 pub fn attach_main() needs { guest.Sys, ThreadOs } { guest.put_bytes(current() + T_NAME, b"main\0") }
 
-@target(os: "windows")
 @c_fn("bb_thread_attach_host")
 pub fn thread_attach_host(name: u64) {
     provide { std.Unsafe } { provide { guest.Os, ThreadOs } {
@@ -211,13 +318,11 @@ priv fn attr_of(slot: u64) -> u64 needs { guest.Sys } {
     a
 }
 
-@target(os: "windows")
 @c_fn("bb_thread_self")
 pub fn thread_self() -> u64 {
     provide { std.Unsafe } { provide { guest.Os, ThreadOs } { current() } }
 }
 
-@target(os: "windows")
 @c_fn("bb_errno")
 pub fn thread_errno() -> u64 {
     provide { std.Unsafe } { provide { guest.Os } { errno_at() } }
@@ -241,11 +346,9 @@ priv fn thread_attr_new(out: u64) -> u32 needs { guest.Sys } {
     0
 }
 
-@target(os: "windows")
 @c_fn("bb_attr_init")
 pub fn attr_init(out: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { thread_attr_new(out) } } }
 
-@target(os: "windows")
 @c_fn("bb_posix_attr_init")
 pub fn posix_attr_init(out: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { posix(thread_attr_new(out)) } } }
 
@@ -264,16 +367,13 @@ priv fn attr_free(slot: u64) -> u32 needs { guest.Sys } {
     0
 }
 
-@target(os: "windows")
 @c_fn("bb_attr_destroy")
 pub fn attr_destroy(slot: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { attr_free(slot) } } }
 
-@target(os: "windows")
 @c_fn("bb_posix_attr_destroy")
 pub fn posix_attr_destroy(slot: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { posix(attr_free(slot)) } } }
 
 /// Copies a thread's attributes.
-@target(os: "windows")
 @c_fn("bb_attr_get")
 pub fn attr_get(thread: u64, slot: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -309,103 +409,111 @@ priv fn attr_param(slot: u64, param: u64) -> u32 needs { guest.Sys } {
     attr_put(slot, A_PRIO, if param == 0 { 0 } else { guest.r32(param) }, param != 0)
 }
 
-@target(os: "windows")
 @c_fn("bb_attr_set_stack")
 pub fn attr_set_stack(slot: u64, size: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } { attr_put_wide(slot, A_STACK, size, size >= 16384) } }
 }
 
-@target(os: "windows")
 @c_fn("bb_posix_attr_set_stack")
 pub fn posix_attr_set_stack(slot: u64, size: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } { posix(attr_put_wide(slot, A_STACK, size, size >= 16384)) } }
 }
 
-@target(os: "windows")
 @c_fn("bb_attr_get_stack")
 pub fn attr_get_stack(slot: u64, out: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } { attr_take(slot, A_STACK, out, 8) } }
 }
 
-@target(os: "windows")
 @c_fn("bb_attr_set_detach")
 pub fn attr_set_detach(slot: u64, state: u32) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } { attr_put(slot, A_DETACHED, state, state <= 1) } }
 }
 
-@target(os: "windows")
 @c_fn("bb_posix_attr_set_detach")
 pub fn posix_attr_set_detach(slot: u64, state: u32) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } { posix(attr_put(slot, A_DETACHED, state, state <= 1)) } }
 }
 
-@target(os: "windows")
 @c_fn("bb_attr_get_detach")
 pub fn attr_get_detach(slot: u64, out: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } { attr_take(slot, A_DETACHED, out, 4) } }
 }
 
-@target(os: "windows")
 @c_fn("bb_attr_set_policy")
 pub fn attr_set_policy(slot: u64, policy: u32) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } { attr_put(slot, A_POLICY, policy, policy >= 1 && policy <= 3) } }
 }
 
-@target(os: "windows")
 @c_fn("bb_attr_set_inherit")
 pub fn attr_set_inherit(slot: u64, inherit: u32) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } { attr_put(slot, A_INHERIT, inherit, inherit == 0 || inherit == 4) } }
 }
 
-@target(os: "windows")
 @c_fn("bb_attr_set_param")
 pub fn attr_set_param(slot: u64, param: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } { attr_param(slot, param) } }
 }
 
-@target(os: "windows")
 @c_fn("bb_posix_attr_set_param")
 pub fn posix_attr_set_param(slot: u64, param: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } { posix(attr_param(slot, param)) } }
 }
 
-@target(os: "windows")
 @c_fn("bb_attr_get_param")
 pub fn attr_get_param(slot: u64, param: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } { attr_take(slot, A_PRIO, param, 4) } }
 }
 
-@target(os: "windows")
 @c_fn("bb_attr_set_affinity")
 pub fn attr_set_affinity(slot: u64, mask: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } { attr_put_wide(slot, A_AFFINITY, mask, true) } }
 }
 
-@target(os: "windows")
 @c_fn("bb_attr_get_affinity")
 pub fn attr_get_affinity(slot: u64, mask: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } { attr_take(slot, A_AFFINITY, mask, 8) } }
 }
 
-@target(os: "windows")
 @c_fn("bb_attr_set_guard")
 pub fn attr_set_guard(slot: u64, size: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } { attr_put_wide(slot, A_GUARD, size, true) } }
 }
 
 /// Names this host thread for debuggers and the hang report: the first 15 bytes, as in the original.
-priv fn show_name(t: u64) needs { guest.Sys, ThreadOs } {
+priv fn show_name(t: u64) needs { guest.Sys, ThreadOs } { ThreadOs.native_name(t) }
+
+priv fn show_name_windows_impl(t: u64) needs { guest.Sys, ThreadOs } {
     let n = std.num.min(guest.Kernel.strlen(t + T_NAME), 15)
     let _ = ThreadOs.describe(THIS_THREAD, guest.wide(std.text.from_utf8_lossy(guest.bytes(t + T_NAME, n).view_of())))
 }
 
+priv fn show_name_linux_impl(t: u64) needs { guest.Sys, ThreadOs } {
+    let name = guest.Kernel.calloc(16, 1)
+    if name == 0 { return }
+    let _ = guest.Kernel.copy(name, t + T_NAME, std.num.min(guest.Kernel.strlen(t + T_NAME), 15))
+    let _ = ThreadOs.pthread_setname(ThreadOs.pthread_self(), name)
+    guest.Kernel.free(name)
+}
+
+@target(os: "windows") @c_fn("bb_thread_native_name")
+pub fn show_name_windows(t: u64) { provide { std.Unsafe } { provide { guest.Os, ThreadOs } { show_name_windows_impl(t) } } }
+@target(os: "linux") @c_fn("bb_thread_native_name")
+pub fn show_name_linux(t: u64) { provide { std.Unsafe } { provide { guest.Os, ThreadOs } { show_name_linux_impl(t) } } }
+
 /// Guest priorities run from 256, the highest, to 767. The game's are 700 except FMOD's (256 to 265), whose
 /// mixer and output threads crackle when other threads delay them. BB_THREAD_PRIORITY=0 turns it off.
 priv fn show_priority(prio: i32) needs { guest.Sys, ThreadOs } {
-    if prio < 400 && guest.r64(THREAD_PRIORITY) != 0 { let _ = ThreadOs.set_priority(THIS_THREAD, 2) }
+    if prio < 400 && guest.r64(THREAD_PRIORITY) != 0 { ThreadOs.native_priority(prio) }
 }
 
-@target(os: "windows")
+priv fn show_priority_windows_impl(prio: i32) needs { ThreadOs } { let _ = ThreadOs.set_priority(THIS_THREAD, 2); let _ = prio }
+priv fn show_priority_linux_impl(prio: i32) { let _ = prio }
+
+@target(os: "windows") @c_fn("bb_thread_native_priority")
+pub fn show_priority_windows(prio: i32) { provide { std.Unsafe } { provide { ThreadOs } { show_priority_windows_impl(prio) } } }
+@target(os: "linux") @c_fn("bb_thread_native_priority")
+pub fn show_priority_linux(prio: i32) { show_priority_linux_impl(prio) }
+
 @c_fn("bb_thread_start")
 pub fn thread_start(t: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os, ThreadOs } {
@@ -427,7 +535,6 @@ pub fn thread_start(t: u64) -> u32 {
 }
 
 /// `bridge.run`'s `leave`: notes the thread's result and says where to go.
-@target(os: "windows")
 @c_fn("bb_thread_leave")
 pub fn thread_leave(value: u64) -> u64 {
     provide { std.Unsafe } { provide { guest.Os, ThreadOs } {
@@ -440,6 +547,10 @@ pub fn thread_leave(value: u64) -> u64 {
 }
 
 priv fn thread_make(out: u64, slot: u64, entry: u64, argument: u64, name: u64) -> u32 needs { guest.Sys, ThreadOs, ThreadOwn } {
+    ThreadOs.native_make(out, slot, entry, argument, name)
+}
+
+priv fn thread_make_windows_impl(out: u64, slot: u64, entry: u64, argument: u64, name: u64) -> u32 needs { guest.Sys, ThreadOs, ThreadOwn } {
     if out == 0 || entry == 0 { return kernel_error(22) }
     let a = attr_of(slot)
     if slot != 0 && a == 0 { return kernel_error(22) }
@@ -467,26 +578,73 @@ priv fn thread_make(out: u64, slot: u64, entry: u64, argument: u64, name: u64) -
     0
 }
 
-@target(os: "windows")
+priv fn thread_make_linux_impl(out: u64, slot: u64, entry: u64, argument: u64, name: u64) -> u32 needs { guest.Sys, ThreadOs, ThreadOwn, MemoryOs } {
+    if !thread_x86() { return kernel_error(78) }
+    if out == 0 || entry == 0 { return kernel_error(22) }
+    let a = attr_of(slot)
+    if slot != 0 && a == 0 { return kernel_error(22) }
+    let t = thread_new()
+    if t == 0 { return kernel_error(12) }
+    if a != 0 { let _ = guest.Kernel.copy(t, a, A_NEXT) }
+    guest.w64(t + T_ENTRY, entry)
+    guest.w64(t + T_ARGUMENT, argument)
+    if name != 0 { set_name(t, name) } else { guest.put_bytes(t + T_NAME, b"guest\0") }
+
+    let attrs = guest.Kernel.calloc(1, 128)
+    if attrs == 0 || ThreadOs.pthread_attr_init(attrs) != 0 { return kernel_error(12) }
+    let stack = std.num.max(guest.r64(t + A_STACK), MIN_STACK)
+    let stack_bytes = stack.wrapping_add(STACK_MARGIN)
+    // Guest code may pack stack pointers into 40 bits. Use the runtime's real low mappings; fall back
+    // to a normal pthread stack only if that range is exhausted.
+    let low = MemoryOs.native_low(stack_bytes, 3)
+    let attr_error = if low != 0 { ThreadOs.pthread_attr_setstack(attrs, low, stack_bytes) } else {
+        guest.complain("Runtime: low guest stack range exhausted; using a host-chosen pthread stack")
+        ThreadOs.pthread_attr_setstacksize(attrs, stack_bytes)
+    }
+    if attr_error != 0 { let _ = ThreadOs.pthread_attr_destroy(attrs); return kernel_error(attr_error.to_u32()) }
+
+    // Publish before pthread_create so the new thread can find itself immediately, but keep the
+    // registry locked until the host handle exists: another thread may join or detach it at once.
+    guest.Kernel.lock(THREAD_LOCK)
+    thread_publish(t)
+    guest.w64(out, t)
+    let host: u64 = 0
+    let made = ThreadOs.pthread_create(mut host, attrs, ThreadOwn.start().raw(), t)
+    let _ = ThreadOs.pthread_attr_destroy(attrs)
+    if made != 0 { guest.halt("host pthread_create failed: $made") }
+    guest.w64(t + T_HANDLE, host)
+    let _ = guest.add64(THREAD_CREATED, 1)
+    if guest.r32(t + A_DETACHED) != 0 { let _ = ThreadOs.pthread_detach(host) }
+    guest.Kernel.unlock(THREAD_LOCK)
+    guest.say("Runtime: guest thread '${guest.text(t + T_NAME)}' created (stack=$stack, prio=${guest.ri32(t + A_PRIO)})")
+    0
+}
+
+@target(os: "windows") @c_fn("bb_thread_native_make")
+pub fn thread_make_windows(out: u64, slot: u64, entry: u64, argument: u64, name: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, ThreadOs, ThreadOwn } { thread_make_windows_impl(out, slot, entry, argument, name) } }
+}
+@target(os: "linux") @c_fn("bb_thread_native_make")
+pub fn thread_make_linux(out: u64, slot: u64, entry: u64, argument: u64, name: u64) -> u32 {
+    provide { std.Unsafe } { provide { guest.Os, ThreadOs, ThreadOwn, MemoryOs } { thread_make_linux_impl(out, slot, entry, argument, name) } }
+}
+
 @c_fn("bb_thread_create")
 pub fn thread_create(out: u64, slot: u64, entry: u64, argument: u64, name: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os, ThreadOs, ThreadOwn } { thread_make(out, slot, entry, argument, name) } }
 }
 
-@target(os: "windows")
 @c_fn("bb_posix_thread_create_name")
 pub fn posix_thread_create_name(out: u64, slot: u64, entry: u64, argument: u64, name: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os, ThreadOs, ThreadOwn } { posix(thread_make(out, slot, entry, argument, name)) } }
 }
 
-@target(os: "windows")
 @c_fn("bb_posix_thread_create")
 pub fn posix_thread_create(out: u64, slot: u64, entry: u64, argument: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os, ThreadOs, ThreadOwn } { posix(thread_make(out, slot, entry, argument, POSIX_NAME)) } }
 }
 
 /// Guest threads for host libraries: the network's threads call the game's callbacks.
-@target(os: "windows")
 @c_fn("bb_thread_spawn")
 pub fn thread_spawn(out: u64, entry: u64, argument: u64, stack: u64, name: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os, ThreadOs, ThreadOwn } {
@@ -511,41 +669,63 @@ priv fn thread_claim(t: u64) -> u32 needs { guest.Sys } {
     0
 }
 
-priv fn thread_wait(t: u64, result: u64) -> u32 needs { guest.Sys } {
+priv fn thread_wait(t: u64, result: u64) -> u32 needs { guest.Sys, ThreadOs } {
     let r = thread_claim(t)
     if r != 0 { return r }
-    let handle = guest.r64(t + T_HANDLE)
-    if guest.Kernel.wait(handle, 0xffff_ffff) != 0 { guest.halt("cannot join a thread: error ${guest.Kernel.last_error()}") }
-    let _ = guest.Kernel.close(handle)
+    let joined = ThreadOs.native_join(t)
+    if joined != 0 { guest.halt("cannot join a thread: error $joined") }
     if result != 0 { guest.w64(result, guest.r64(t + T_RESULT)) }
     let _ = guest.add64(THREAD_JOINED, 1)
     0
 }
 
-@target(os: "windows")
+priv fn thread_join_windows_impl(t: u64) -> i32 needs { guest.Sys } {
+    let handle = guest.r64(t + T_HANDLE)
+    if guest.Kernel.wait(handle, 0xffff_ffff) != 0 { return guest.Kernel.last_error().to_i32() }
+    let _ = guest.Kernel.close(handle)
+    0
+}
+
+priv fn thread_join_linux_impl(t: u64) -> i32 needs { guest.Sys, ThreadOs } { ThreadOs.pthread_join(guest.r64(t + T_HANDLE), 0) }
+
+@target(os: "windows") @c_fn("bb_thread_native_join")
+pub fn thread_join_windows(t: u64) -> i32 { provide { std.Unsafe } { provide { guest.Os } { thread_join_windows_impl(t) } } }
+@target(os: "linux") @c_fn("bb_thread_native_join")
+pub fn thread_join_linux(t: u64) -> i32 { provide { std.Unsafe } { provide { guest.Os, ThreadOs } { thread_join_linux_impl(t) } } }
+
 @c_fn("bb_thread_join")
-pub fn thread_join(t: u64, result: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { thread_wait(t, result) } } }
+pub fn thread_join(t: u64, result: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os, ThreadOs } { thread_wait(t, result) } } }
 
-@target(os: "windows")
 @c_fn("bb_posix_thread_join")
-pub fn posix_thread_join(t: u64, result: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { posix(thread_wait(t, result)) } } }
+pub fn posix_thread_join(t: u64, result: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os, ThreadOs } { posix(thread_wait(t, result)) } } }
 
-@target(os: "windows")
+priv fn thread_detach_windows_impl(t: u64) needs { guest.Sys } {
+    // The thread that joins it closes the handle.
+    if guest.r32(t + T_HOST) == 0 && guest.r32(t + T_JOINED) == 0 { let _ = guest.Kernel.close(guest.r64(t + T_HANDLE)) }
+}
+
+priv fn thread_detach_linux_impl(t: u64) needs { guest.Sys, ThreadOs } {
+    if guest.r32(t + T_HOST) == 0 && guest.r32(t + T_JOINED) == 0 { let _ = ThreadOs.pthread_detach(guest.r64(t + T_HANDLE)) }
+}
+
+@target(os: "windows") @c_fn("bb_thread_native_detach")
+pub fn thread_detach_windows(t: u64) { provide { std.Unsafe } { provide { guest.Os } { thread_detach_windows_impl(t) } } }
+@target(os: "linux") @c_fn("bb_thread_native_detach")
+pub fn thread_detach_linux(t: u64) { provide { std.Unsafe } { provide { guest.Os, ThreadOs } { thread_detach_linux_impl(t) } } }
+
 @c_fn("bb_thread_detach")
 pub fn thread_detach(t: u64) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os } {
+    provide { std.Unsafe } { provide { guest.Os, ThreadOs } {
         guest.Kernel.lock(THREAD_LOCK)
         defer guest.Kernel.unlock(THREAD_LOCK)
         if !thread_known(t) { return kernel_error(3) }
         if guest.r32(t + A_DETACHED) != 0 { return kernel_error(22) }
         guest.w32(t + A_DETACHED, 1)
-        // The thread that joins it closes the handle.
-        if guest.r32(t + T_HOST) == 0 && guest.r32(t + T_JOINED) == 0 { let _ = guest.Kernel.close(guest.r64(t + T_HANDLE)) }
+        ThreadOs.native_detach(t)
         0
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_thread_yield")
 pub fn thread_yield() -> u32 {
     provide { std.Unsafe } { provide { guest.Os } { guest.Kernel.sleep(0) } }
@@ -562,15 +742,12 @@ priv fn thread_take(t: u64, field: u64, out: u64, bytes: u64) -> u32 needs { gue
     0
 }
 
-@target(os: "windows")
 @c_fn("bb_thread_get_prio")
 pub fn thread_get_prio(t: u64, prio: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { thread_take(t, A_PRIO, prio, 4) } } }
 
-@target(os: "windows")
 @c_fn("bb_thread_get_affinity")
 pub fn thread_get_affinity(t: u64, mask: u64) -> u32 { provide { std.Unsafe } { provide { guest.Os } { thread_take(t, A_AFFINITY, mask, 8) } } }
 
-@target(os: "windows")
 @c_fn("bb_thread_set_prio")
 pub fn thread_set_prio(t: u64, prio: i32) -> u32 {
     provide { std.Unsafe } { provide { guest.Os, ThreadOs } {
@@ -583,7 +760,6 @@ pub fn thread_set_prio(t: u64, prio: i32) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_thread_set_affinity")
 pub fn thread_set_affinity(t: u64, mask: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -595,7 +771,6 @@ pub fn thread_set_affinity(t: u64, mask: u64) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_thread_rename")
 pub fn thread_rename(t: u64, name: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os, ThreadOs } {
@@ -616,7 +791,6 @@ priv fn thread_report() needs { guest.Sys } {
     guest.say("Runtime: guest threads created=${guest.r64(THREAD_CREATED)}, exited=${guest.r64(THREAD_EXITED)}, joined=${guest.r64(THREAD_JOINED)}")
 }
 
-@target(os: "windows")
 pub shareable extern service ThreadOwn {
     @c_symbol("bb_thread_start") fn start() -> std.ffi.CFn<u64>;
     @c_symbol("bb_thread_leave") fn leave() -> std.ffi.CFn<u64>;

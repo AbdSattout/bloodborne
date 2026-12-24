@@ -103,7 +103,6 @@ const MAP_NO_OVERWRITE: u32 = 0x80
 /// Protection bits no mapping may have.
 const PROT_UNKNOWN: u32 = 0xffff_ffc8
 
-@target(os: "windows")
 pub shareable extern service MemoryOs {
     fn alloc2(process: u64, at: u64, bytes: u64, kind: u32, protect: u32, extra: u64, n: u32) -> u64 = "VirtualAlloc2";
     fn free(at: u64, bytes: u64, kind: u32) -> i32 = "VirtualFree";
@@ -123,6 +122,28 @@ pub shareable extern service MemoryOs {
     fn close(file: u64) -> i32 = "fclose";
     @c_symbol("bb_memory_watch") fn watch() -> std.ffi.CFn<u64>;
     @indirect fn hook(fp: u64, address: u64, size: u64);
+
+    // Native Linux backend; Windows keeps the placeholder/view implementation above.
+    fn mmap(at: u64, bytes: u64, prot: i32, flags: i32, fd: i32, offset: u64) -> u64 = "mmap";
+    fn mprotect(at: u64, bytes: u64, prot: i32) -> i32 = "mprotect";
+    fn munmap(at: u64, bytes: u64) -> i32 = "munmap";
+    fn close_fd(fd: i32) -> i32 = "close";
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create";
+    fn ftruncate(fd: i32, bytes: u64) -> i32 = "ftruncate";
+    fn fallocate(fd: i32, mode: i32, offset: u64, bytes: u64) -> i32 = "fallocate";
+    fn sysconf(which: i32) -> i64 = "sysconf";
+    fn pthread_create(mut thread: u64, attr: u64, start: u64, argument: u64) -> i32 = "pthread_create";
+
+    // Platform operations shared by the PS4 VMA algorithms. Both implementations are Blood; these are
+    // native ABI boundaries, not a C compatibility shim.
+    fn native_open() = "bb_memory_native_open";
+    fn native_pool() -> u32 = "bb_memory_native_pool";
+    fn native_carve(a: u64, b: u64) -> u64 = "bb_memory_native_carve";
+    fn native_view(r: u64, protect: u32) = "bb_memory_native_view";
+    fn native_protect(address: u64, size: u64, access: u32) -> i32 = "bb_memory_native_protect";
+    fn native_discard(phys: u64, size: u64) = "bb_memory_native_discard";
+    fn native_low(size: u64, access: u32) -> u64 = "bb_memory_native_low";
+    fn native_watch(path: u64) -> u64 = "bb_memory_native_watch";
 }
 
 pub bundle MemorySys = { guest.Sys, MemoryOs }
@@ -287,13 +308,14 @@ priv fn report_range_users() needs { MemorySys } {
 }
 
 /// Takes over the PS4 range. `bridge.claim_range` has reserved it, before any DLL was in this process.
-@target(os: "windows")
 @c_fn("bb_memory_reserve")
 pub fn memory_reserve() {
     provide { std.Unsafe } { provide { guest.Os, MemoryOs } { memory_open() } }
 }
 
-priv fn memory_open() needs { MemorySys } {
+priv fn memory_open() needs { MemorySys } { MemoryOs.native_open() }
+
+priv fn memory_open_windows_impl() needs { MemorySys } {
     if guest.r64(MEM_HOST_COUNT) != 0 { return }
     let slot = guest.Kernel.fls_new(MemoryOs.free_at().raw())
     if slot != 0xffff_ffff { guest.w64(MEM_KEPT, slot.to_u64() + 1) }
@@ -329,7 +351,9 @@ priv fn commit_backing(phys: u64, size: u64) needs { guest.Sys } {
 }
 
 /// Puts the view of region `r` in its placeholder.
-priv fn host_view(r: u64, protect: u32) needs { MemorySys } {
+priv fn host_view(r: u64, protect: u32) needs { MemorySys } { MemoryOs.native_view(r, protect) }
+
+priv fn host_view_windows_impl(r: u64, protect: u32) needs { MemorySys } {
     let start = guest.r64(r + HOST_START)
     let size = guest.r64(r + HOST_END) - start
     let phys = guest.r64(r + HOST_PHYS)
@@ -356,8 +380,10 @@ priv fn save_protection(start: u64, end: u64, mut runs: Vec<ProtRun>) needs { Me
 }
 
 /// Makes `[a, b)` exactly one placeholder. Returns its index.
+priv fn host_carve(a: u64, b: u64) -> u64 needs { MemorySys } { MemoryOs.native_carve(a, b) }
+
 @overflow(wrap)
-priv fn host_carve(a: u64, b: u64) -> u64 needs { MemorySys } {
+priv fn host_carve_windows_impl(a: u64, b: u64) -> u64 needs { MemorySys } {
     let count = guest.r64(MEM_HOST_COUNT)
     let first = host_index(a)
     if first == count || guest.r64(host_at(first) + HOST_START) > a { memory_fail("guest range outside the reservation", a, b - a) }
@@ -418,8 +444,10 @@ priv fn host_put(i: u64, phys: u64, protect: u32) needs { MemorySys } {
     host_view(r, protect)
 }
 
+priv fn host_protect(address: u64, size: u64, access: u32) -> bool needs { MemorySys } { MemoryOs.native_protect(address, size, access) != 0 }
+
 @overflow(wrap)
-priv fn host_protect(address: u64, size: u64, access: u32) -> bool needs { guest.Sys } {
+priv fn host_protect_windows_impl(address: u64, size: u64, access: u32) -> i32 needs { guest.Sys } {
     let protect = memory_page(access)
     let end = address + size
     let i = host_index(address)
@@ -430,19 +458,23 @@ priv fn host_protect(address: u64, size: u64, access: u32) -> bool needs { guest
         let a = std.num.max(guest.r64(r + HOST_START), address)
         let b = std.num.min(guest.r64(r + HOST_END), end)
         let old: u32 = 0
-        if guest.Kernel.protect(a, b - a, protect, mut old) == 0 { return false }
+        if guest.Kernel.protect(a, b - a, protect, mut old) == 0 { return 0 }
     }
-    true
+    1
 }
 
 /// Released memory reads as zeros when it is used again.
-priv fn host_discard(phys: u64, size: u64) needs { guest.Sys } {
+priv fn host_discard(phys: u64, size: u64) needs { MemorySys } { MemoryOs.native_discard(phys, size) }
+
+priv fn host_discard_windows_impl(phys: u64, size: u64) needs { guest.Sys } {
     commit_backing(phys, size)
     let _ = guest.Kernel.fill(guest.r64(MEM_BACKING) + phys, 0, size)
 }
 
 /// Makes the section and its second view, once. False when Windows has no memory for it.
-priv fn memory_pool() -> bool needs { MemorySys } {
+priv fn memory_pool() -> bool needs { MemorySys } { MemoryOs.native_pool() != 0 }
+
+priv fn memory_pool_windows_impl() -> bool needs { MemorySys } {
     if guest.r64(MEM_BACKING) != 0 { return true }
     memory_open()
     let bytes = pool_size() + FLEX_SPAN
@@ -470,6 +502,132 @@ priv fn memory_pool() -> bool needs { MemorySys } {
     guest.w64(MEM_BACKING, MemoryOs.map(section, THIS_PROCESS, 0, 0, bytes, 0, 4, 0, 0))
     guest.r64(MEM_BACKING) != 0
 }
+
+// ---- Linux' mappings ----
+// A sparse memfd is the direct/flexible pool. Every guest mapping is a shared view of that file, so aliases
+// see the same bytes. Unlike Windows placeholders, MAP_FIXED may replace a subrange directly.
+
+priv fn memory_native_page(protect: u32) -> i32 {
+    match protect {
+        1 => 0,
+        2 => 1,
+        4 => 3,
+        0x10 => 4,
+        0x20 => 5,
+        0x40 => 7,
+        _ => -1,
+    }
+}
+
+priv fn memory_open_linux_impl() needs { MemorySys, LinuxRuntime } {
+    native_linux_atomics()
+    if guest.r64(MEM_KEPT) == 0 {
+        let slot = guest.Kernel.fls_new(MemoryOs.free_at().raw())
+        if slot != 0xffff_ffff { guest.w64(MEM_KEPT, slot.to_u64() + 1) }
+    }
+}
+
+priv fn memory_pool_linux_impl() -> bool needs { MemorySys } {
+    if guest.r64(MEM_BACKING) != 0 { return true }
+    memory_open()
+    let host_page = MemoryOs.sysconf(30)
+    if host_page <= 0 || host_page.to_u64() > MEM_PAGE || MEM_PAGE % host_page.to_u64() != 0 {
+        guest.complain("Runtime: guest 16 KiB pages are incompatible with this Linux host page size")
+        return false
+    }
+    let bytes = pool_size() + FLEX_SPAN
+    // MFD_CLOEXEC. The file is sparse: sizing it does not reserve the whole multi-GiB guest pool.
+    let fd = MemoryOs.memfd_create(c"bb-guest-memory", 1)
+    if fd < 0 {
+        guest.complain("Runtime: cannot create ${bytes >> 20} MiB of sparse guest memory (error ${guest.Kernel.last_error()})")
+        return false
+    }
+    if MemoryOs.ftruncate(fd, bytes) != 0 {
+        guest.complain("Runtime: cannot size ${bytes >> 20} MiB of sparse guest memory (error ${guest.Kernel.last_error()})")
+        let _ = MemoryOs.close_fd(fd)
+        return false
+    }
+    // MAP_SHARED | MAP_NORESERVE.
+    let backing = MemoryOs.mmap(0, bytes, 3, 1 | 0x4000, fd, 0)
+    if backing == std.u64.MAX {
+        guest.complain("Runtime: cannot map the guest backing view (error ${guest.Kernel.last_error()})")
+        let _ = MemoryOs.close_fd(fd)
+        return false
+    }
+    guest.w64(MEM_SECTION, fd.to_u64())
+    guest.w64(MEM_BACKING, backing)
+    true
+}
+
+priv fn host_carve_linux_impl(a: u64, b: u64) -> u64 needs { MemorySys } {
+    let size = b - a
+    // MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE: reservations are inaccessible, and
+    // replacing an old mapping here also implements unmap and fixed-map overwrite atomically.
+    if MemoryOs.mmap(a, size, 0, 2 | 0x20 | 0x10 | 0x4000, -1, 0) != a {
+        memory_fail("reserving a Linux guest range", a, size)
+    }
+    guest.w64(MEM_HOST_COUNT, 0)
+    host_insert(0, a, b)
+    0
+}
+
+priv fn host_view_linux_impl(r: u64, protect: u32) needs { MemorySys } {
+    let start = guest.r64(r + HOST_START)
+    let size = guest.r64(r + HOST_END) - start
+    let phys = guest.r64(r + HOST_PHYS)
+    let native = memory_native_page(protect)
+    // MAP_SHARED | MAP_FIXED. The offset aliases the same memfd pages in every guest mapping.
+    if native < 0 || MemoryOs.mmap(start, size, native, 1 | 0x10, guest.r64(MEM_SECTION).to_i64().to_i32(), phys) != start {
+        memory_fail("mapping a Linux memfd alias", start, size)
+    }
+}
+
+priv fn host_protect_linux_impl(address: u64, size: u64, access: u32) -> i32 needs { MemorySys } {
+    let native = memory_native_page(memory_page(access))
+    if native >= 0 && MemoryOs.mprotect(address, size, native) == 0 { 1 } else { 0 }
+}
+
+priv fn host_discard_linux_impl(phys: u64, size: u64) needs { MemorySys } {
+    // FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE. Future shared mappings and the backing view read zeros.
+    if MemoryOs.fallocate(guest.r64(MEM_SECTION).to_i64().to_i32(), 1 | 2, phys, size) != 0 {
+        // Some filesystems cannot punch holes; preserve the PS4 zero-on-release guarantee there too.
+        let _ = guest.Kernel.fill(guest.r64(MEM_BACKING) + phys, 0, size)
+    }
+}
+
+@target(os: "windows") @c_fn("bb_memory_native_open")
+pub fn memory_open_windows() { provide { std.Unsafe } { provide { guest.Os, MemoryOs } { memory_open_windows_impl() } } }
+@target(os: "linux") @c_fn("bb_memory_native_open")
+pub fn memory_open_linux() { provide { std.Unsafe } { provide { guest.Os, MemoryOs, LinuxRuntime } { memory_open_linux_impl() } } }
+
+@target(os: "windows") @c_fn("bb_memory_native_pool")
+pub fn memory_pool_windows() -> u32 { provide { std.Unsafe } { provide { guest.Os, MemoryOs } { if memory_pool_windows_impl() { 1 } else { 0 } } } }
+@target(os: "linux") @c_fn("bb_memory_native_pool")
+pub fn memory_pool_linux() -> u32 { provide { std.Unsafe } { provide { guest.Os, MemoryOs } { if memory_pool_linux_impl() { 1 } else { 0 } } } }
+
+@target(os: "windows") @c_fn("bb_memory_native_carve")
+pub fn host_carve_windows(a: u64, b: u64) -> u64 { provide { std.Unsafe } { provide { guest.Os, MemoryOs } { host_carve_windows_impl(a, b) } } }
+@target(os: "linux") @c_fn("bb_memory_native_carve")
+pub fn host_carve_linux(a: u64, b: u64) -> u64 { provide { std.Unsafe } { provide { guest.Os, MemoryOs } { host_carve_linux_impl(a, b) } } }
+
+@target(os: "windows") @c_fn("bb_memory_native_view")
+pub fn host_view_windows(r: u64, protect: u32) { provide { std.Unsafe } { provide { guest.Os, MemoryOs } { host_view_windows_impl(r, protect) } } }
+@target(os: "linux") @c_fn("bb_memory_native_view")
+pub fn host_view_linux(r: u64, protect: u32) { provide { std.Unsafe } { provide { guest.Os, MemoryOs } { host_view_linux_impl(r, protect) } } }
+
+@target(os: "windows") @c_fn("bb_memory_native_protect")
+pub fn host_protect_windows(address: u64, size: u64, access: u32) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os } { host_protect_windows_impl(address, size, access) } }
+}
+@target(os: "linux") @c_fn("bb_memory_native_protect")
+pub fn host_protect_linux(address: u64, size: u64, access: u32) -> i32 {
+    provide { std.Unsafe } { provide { guest.Os, MemoryOs } { host_protect_linux_impl(address, size, access) } }
+}
+
+@target(os: "windows") @c_fn("bb_memory_native_discard")
+pub fn host_discard_windows(phys: u64, size: u64) { provide { std.Unsafe } { provide { guest.Os } { host_discard_windows_impl(phys, size) } } }
+@target(os: "linux") @c_fn("bb_memory_native_discard")
+pub fn host_discard_linux(phys: u64, size: u64) { provide { std.Unsafe } { provide { guest.Os, MemoryOs } { host_discard_linux_impl(phys, size) } } }
 
 // ---- telling the graphics library ----
 
@@ -619,8 +777,11 @@ priv fn vma_drop(start: u64, end: u64) needs { MemorySys } {
 @overflow(wrap)
 priv fn memory_place(mut address: u64, size: u64, prot: u32, flags: u32, alignment: u64, kind: u32, type: i32, phys: u64) -> u32 needs { MemorySys } {
     let at = address
+    if size == 0 { return MEM_INVALID }
     if (flags & MAP_FIXED) != 0 {
-        if at == 0 || at % MEM_PAGE != 0 { return MEM_INVALID }
+        // MAP_FIXED replaces host mappings atomically. Never let a guest-supplied address escape the
+        // range owned by the PS4 runtime, or wrap its end around the address space.
+        if at < bridge.USER_MIN || at > bridge.USER_MAX || size > bridge.USER_MAX - at || at % MEM_PAGE != 0 { return MEM_INVALID }
         if (flags & MAP_NO_OVERWRITE) != 0 && vma_overlaps(at, at + size, true) { return MEM_NONE_LEFT }
     } else {
         at = vma_gap(at, size, alignment)
@@ -690,13 +851,11 @@ priv fn block_set(b: u64, start: u64, size: u64, type: i32) needs { std.Unsafe }
     guest.w32(b + BLOCK_USED, 1)
 }
 
-@target(os: "windows")
 @c_fn("bb_memory_direct_size")
 pub fn direct_size() -> u64 {
     provide { std.Unsafe } { provide { guest.Os, MemoryOs } { pool_size() } }
 }
 
-@target(os: "windows")
 @c_fn("bb_memory_direct_allocate")
 pub fn direct_allocate(low: i64, high: i64, size: u64, alignment: u64, type: i32, out: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os, MemoryOs } {
@@ -753,7 +912,6 @@ priv fn direct_map_locked(mut address: u64, size: u64, prot: u32, flags: u32, ph
     result
 }
 
-@target(os: "windows")
 @c_fn("bb_memory_direct_map")
 pub fn direct_map(inout: u64, size: u64, prot: u32, flags: u32, phys: i64, alignment: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os, MemoryOs } {
@@ -793,7 +951,6 @@ priv fn unmap_locked(start: u64, size: u64) -> u32 needs { MemorySys } {
     0
 }
 
-@target(os: "windows")
 @c_fn("bb_memory_unmap")
 pub fn memory_unmap(address: u64, size: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os, MemoryOs } {
@@ -847,7 +1004,6 @@ priv fn direct_release_locked(start: u64, size: u64) -> u32 needs { MemorySys } 
     0
 }
 
-@target(os: "windows")
 @c_fn("bb_memory_direct_release")
 pub fn direct_release(start: u64, size: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os, MemoryOs } {
@@ -861,7 +1017,6 @@ pub fn direct_release(start: u64, size: u64) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_memory_direct_type")
 pub fn direct_type(phys: u64, type: u64, start: u64, end: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -891,7 +1046,6 @@ priv fn flexible_map_locked(mut address: u64, size: u64, prot: u32, flags: u32) 
     result
 }
 
-@target(os: "windows")
 @c_fn("bb_memory_flexible_map")
 pub fn flexible_map(inout: u64, size: u64, prot: u32, flags: u32) -> u32 {
     provide { std.Unsafe } { provide { guest.Os, MemoryOs } {
@@ -911,7 +1065,6 @@ pub fn flexible_map(inout: u64, size: u64, prot: u32, flags: u32) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_memory_reserve_range")
 @overflow(wrap)
 pub fn reserve_range(inout: u64, size: u64, flags: u32, alignment: u64) -> u32 {
@@ -951,7 +1104,6 @@ priv fn protect_locked(address: u64, size: u64, prot: u32, type: i32) -> u32 nee
     0
 }
 
-@target(os: "windows")
 @c_fn("bb_memory_protect")
 pub fn memory_protect(address: u64, size: u64, prot: u32) -> u32 {
     provide { std.Unsafe } { provide { guest.Os, MemoryOs } {
@@ -963,7 +1115,6 @@ pub fn memory_protect(address: u64, size: u64, prot: u32) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_memory_query_protection")
 pub fn query_protection(address: u64, start: u64, end: u64, prot: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -1000,7 +1151,6 @@ pub fn query_protection(address: u64, start: u64, end: u64, prot: u64) -> u32 {
 
 /// `info`: start, end, offset, then 32 bits each of protection, type and flags (1 flexible, 2 direct, 16
 /// committed), and a name of 32 bytes. Flag 1 also finds the next mapping after a gap.
-@target(os: "windows")
 @c_fn("bb_memory_query")
 pub fn memory_query(address: u64, flags: u32, info: u64, info_size: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -1040,13 +1190,11 @@ const BATCH_TYPE: u64 = 25
 const BATCH_WHAT: u64 = 28
 const BATCH_BYTES: u64 = 32
 
-@target(os: "windows")
 @c_fn("bb_memory_batch2")
 pub fn memory_batch2(entries: u64, count: i32, processed: u64, flags: u32) -> u32 {
     provide { std.Unsafe } { provide { guest.Os, MemoryOs } { memory_batch_run(entries, count, processed, flags) } }
 }
 
-@target(os: "windows")
 @c_fn("bb_memory_batch")
 pub fn memory_batch(entries: u64, count: i32, processed: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os, MemoryOs } { memory_batch_run(entries, count, processed, MAP_FIXED) } }
@@ -1094,26 +1242,47 @@ priv fn memory_batch_run(entries: u64, count: i32, processed: u64, flags: u32) -
 // ---- for the C and C++ side ----
 
 /// Memory of ours that the game sees. `access` is read 1, write 2, execute 4. 0 when there is no room.
-@target(os: "windows")
 @c_fn("bb_memory_low")
 pub fn memory_low(size: u64, access: u32) -> u64 {
-    provide { std.Unsafe } { provide { guest.Os } {
-        let bytes = memory_round(size, MEM_PAGE)
-        memory_lock()
-        defer memory_unlock()
-        let p: u64 = 0
-        while p == 0 && bytes <= bridge.USER_MIN - LOW_MIN && guest.r64(MEM_LOW_USED) <= bridge.USER_MIN - LOW_MIN - bytes {
-            p = guest.Kernel.alloc(LOW_MIN + guest.r64(MEM_LOW_USED), bytes, 0x3000, memory_page(access))
-            // The gap catches overruns.
-            guest.w64(MEM_LOW_USED, guest.r64(MEM_LOW_USED) + bytes + 0x1_0000)
-        }
-        p
-    } }
+    provide { std.Unsafe } { provide { guest.Os, MemoryOs } { MemoryOs.native_low(size, access) } }
 }
+
+priv fn memory_low_windows_impl(size: u64, access: u32) -> u64 needs { MemorySys } {
+    let bytes = memory_round(size, MEM_PAGE)
+    memory_lock()
+    defer memory_unlock()
+    let p: u64 = 0
+    while p == 0 && bytes <= bridge.USER_MIN - LOW_MIN && guest.r64(MEM_LOW_USED) <= bridge.USER_MIN - LOW_MIN - bytes {
+        p = guest.Kernel.alloc(LOW_MIN + guest.r64(MEM_LOW_USED), bytes, 0x3000, memory_page(access))
+        // The gap catches overruns.
+        guest.w64(MEM_LOW_USED, guest.r64(MEM_LOW_USED) + bytes + 0x1_0000)
+    }
+    p
+}
+
+priv fn memory_low_linux_impl(size: u64, access: u32) -> u64 needs { MemorySys } {
+    let bytes = memory_round(size, MEM_PAGE)
+    let prot = memory_native_page(memory_page(access))
+    if prot < 0 { return 0 }
+    memory_lock()
+    defer memory_unlock()
+    let p: u64 = 0
+    while p == 0 && bytes <= bridge.USER_MIN - LOW_MIN && guest.r64(MEM_LOW_USED) <= bridge.USER_MIN - LOW_MIN - bytes {
+        let at = LOW_MIN + guest.r64(MEM_LOW_USED)
+        let mapped = MemoryOs.mmap(at, bytes, prot, 2 | 0x20 | 0x10_0000, -1, 0)
+        if mapped != std.u64.MAX { p = mapped }
+        guest.w64(MEM_LOW_USED, guest.r64(MEM_LOW_USED) + bytes + MEM_PAGE)
+    }
+    p
+}
+
+@target(os: "windows") @c_fn("bb_memory_native_low")
+pub fn memory_low_windows(size: u64, access: u32) -> u64 { provide { std.Unsafe } { provide { guest.Os, MemoryOs } { memory_low_windows_impl(size, access) } } }
+@target(os: "linux") @c_fn("bb_memory_native_low")
+pub fn memory_low_linux(size: u64, access: u32) -> u64 { provide { std.Unsafe } { provide { guest.Os, MemoryOs } { memory_low_linux_impl(size, access) } } }
 
 /// Reads which optimizations are switched off (gpu/shim/bbport_toggles.h has the bits; bit 0 is the kept
 /// regions here) from the file at `path`, four times a second. For diagnosis.
-@target(os: "windows")
 @c_fn("bb_memory_watch")
 pub fn memory_watch(path: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os, MemoryOs } {
@@ -1142,9 +1311,25 @@ pub fn memory_watch(path: u64) -> u32 {
 
 /// The graphics' C functions of (address, bytes): when the game has mapped a range or unmaps it, and before the runtime
 /// writes to one.
+priv fn watch_start(path: u64) -> u64 needs { MemorySys } { MemoryOs.native_watch(path) }
+
+priv fn watch_start_windows_impl(path: u64) -> u64 needs { MemorySys } {
+    MemoryOs.thread(0, 0, MemoryOs.watch(), path, 0, 0)
+}
+
+priv fn watch_start_linux_impl(path: u64) -> u64 needs { MemorySys } {
+    let thread: u64 = 0
+    if MemoryOs.pthread_create(mut thread, 0, MemoryOs.watch().raw(), path) != 0 { 0 } else { thread }
+}
+
+@target(os: "windows") @c_fn("bb_memory_native_watch")
+pub fn watch_start_windows(path: u64) -> u64 { provide { std.Unsafe } { provide { guest.Os, MemoryOs } { watch_start_windows_impl(path) } } }
+@target(os: "linux") @c_fn("bb_memory_native_watch")
+pub fn watch_start_linux(path: u64) -> u64 { provide { std.Unsafe } { provide { guest.Os, MemoryOs } { watch_start_linux_impl(path) } } }
+
 pub fn memory_set_hooks(map: u64, unmap: u64, invalidate: u64) needs { guest.Os, MemoryOs, std.Unsafe } {
     let toggles = memory_env("BB_TOGGLE_FILE")
-    if toggles != 0 && guest.r64(MEM_WATCHER) == 0 { guest.w64(MEM_WATCHER, MemoryOs.thread(0, 0, MemoryOs.watch(), toggles, 0, 0)) }
+    if toggles != 0 && guest.r64(MEM_WATCHER) == 0 { guest.w64(MEM_WATCHER, watch_start(toggles)) }
     memory_lock()
     guest.w64(MEM_HOOKS + HOOK_MAP * 8, map)
     guest.w64(MEM_HOOKS + HOOK_UNMAP * 8, unmap)
@@ -1157,7 +1342,6 @@ pub fn memory_set_hooks(map: u64, unmap: u64, invalidate: u64) needs { guest.Os,
     memory_unlock()
     flush_hooks()
 }
-@target(os: "windows")
 @c_fn("bb_memory_hooks")
 pub fn memory_hooks(map: u64, unmap: u64, invalidate: u64) { provide { std.Unsafe } { provide { guest.Os, MemoryOs } { memory_set_hooks(map, unmap, invalidate) } } }
 
@@ -1180,7 +1364,6 @@ pub fn memory_write_backing(address: u64, data: u64, size: u64) -> i32 needs { g
     }
     1
 }
-@target(os: "windows")
 @c_fn("bb_memory_write_backing")
 pub fn memory_write_backing_c(address: u64, data: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { guest.Os } { memory_write_backing(address, data, size) } } }
 
@@ -1213,7 +1396,6 @@ pub fn memory_read_backing(address: u64, data: u64, size: u64) needs { guest.Sys
         at = next
     }
 }
-@target(os: "windows")
 @c_fn("bb_memory_read_backing")
 pub fn memory_read_backing_c(address: u64, data: u64, size: u64) { provide { std.Unsafe } { provide { guest.Os } { memory_read_backing(address, data, size) } } }
 
@@ -1277,7 +1459,6 @@ pub fn memory_clamp(address: u64, size: u64) -> u64 needs { guest.Sys } {
     memory_unshare()
     std.num.min(length, size)
 }
-@target(os: "windows")
 @c_fn("bb_memory_clamp")
 pub fn memory_clamp_c(address: u64, size: u64) -> u64 { provide { std.Unsafe } { provide { guest.Os } { memory_clamp(address, size) } } }
 
@@ -1300,7 +1481,6 @@ pub fn memory_region(address: u64) -> MemoryRegion needs { guest.Sys } {
     MemoryRegion { start: if i > 0 { guest.r64(vma_at(i - 1) + VMA_END) } else { 0 }, end: from, mapped: false, there: true }
 }
 
-@target(os: "windows")
 @c_fn("bb_memory_region")
 pub fn memory_region_c(address: u64, start: u64, end: u64, mapped: u64) -> i32 {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -1323,14 +1503,13 @@ pub fn memory_is_mapped(address: u64, size: u64) -> i32 needs { guest.Sys } {
     memory_unshare()
     if ok { 1 } else { 0 }
 }
-@target(os: "windows")
 @c_fn("bb_memory_is_mapped")
 pub fn memory_is_mapped_c(address: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { guest.Os } { memory_is_mapped(address, size) } } }
 
 /// The GPU's watch on pages: takes access away, or gives back what the game's own protection allows.
 /// Also called while a fault is handled, on the thread that faulted.
 @overflow(wrap)
-pub fn gpu_protect(address: u64, size: u64, read: bool, write: bool) needs { guest.Sys } {
+pub fn gpu_protect(address: u64, size: u64, read: bool, write: bool) needs { MemorySys } {
     let want: u32 = (if read { 1 } else { 0 }) | (if write { 3 } else { 0 }) | 4
     let end = address + size
     memory_share()
@@ -1346,13 +1525,11 @@ pub fn gpu_protect(address: u64, size: u64, read: bool, write: bool) needs { gue
     memory_unshare()
 }
 
-@target(os: "windows")
 @c_fn("bb_memory_gpu_protect")
 pub fn memory_gpu_protect(address: u64, size: u64, read: i32, write: i32) {
-    provide { std.Unsafe } { provide { guest.Os } { gpu_protect(address, size, read != 0, write != 0) } }
+    provide { std.Unsafe } { provide { guest.Os, MemoryOs } { gpu_protect(address, size, read != 0, write != 0) } }
 }
 
-@target(os: "windows")
 @c_fn("bb_memory_report")
 pub fn memory_report() {
     provide { std.Unsafe } { provide { guest.Os, MemoryOs } {
@@ -1361,7 +1538,6 @@ pub fn memory_report() {
     } }
 }
 
-@target(os: "windows")
 pub shareable extern service MemoryOwn {
     @c_symbol("bb_memory_direct_size") fn direct_size() -> std.ffi.CFn<u64>;
     @c_symbol("bb_memory_direct_allocate") fn direct_allocate() -> std.ffi.CFn<u64>;
