@@ -1,6 +1,7 @@
-/// Machine-code adapters between the PS4's calling convention (System V) and Windows x64. Blood has
-/// no inline assembly and no attribute for a foreign convention, so the adapters are bytes that
-/// Blood writes into executable memory.
+/// Machine-code adapters for the PS4's System V x86-64 calling convention. Windows needs argument
+/// shuffling and callee-saved register preservation. Linux x86-64 already uses System V, so its
+/// fixed-signature guest-to-host adapter is a direct tail jump. Blood has no inline assembly, so the
+/// adapters are bytes that Blood writes into executable memory; none of them execute on aarch64.
 namespace bridge
 
 pub struct Code { pub bytes: Vec<u8> }
@@ -36,6 +37,7 @@ priv fn Code.call_leave(mut c: Code, target: u64) {
 /// integer or pointer, `f` for a `float` or `double`. Results need no work: both conventions
 /// return in `rax` or `xmm0`.
 pub fn guest_to_host(sig: str, target: u64) -> Code {
+    if std.os.target() is .Linux { return sysv_guest_to_host(target) }
     let c = Code { bytes: [] }
     let n = sig.len()
     if n <= 6 && !sig.contains("f") { c.short(n, target); return c }
@@ -70,6 +72,17 @@ pub fn guest_to_host(sig: str, target: u64) -> Code {
     c
 }
 
+/// Linux x86-64 fixed-signature adapter. The guest and Blood's C callbacks already agree on every
+/// integer, floating-point and stack argument, and on the return registers. Preserving the return
+/// address and all argument registers makes `movabs rax, target; jmp rax` the complete adapter.
+pub fn sysv_guest_to_host(target: u64) -> Code {
+    let c = Code { bytes: [] }
+    c.op(b"\x48\xb8")
+    c.d64(target)
+    c.op(b"\xff\xe0")
+    c
+}
+
 /// Up to six integers need no spilling: `rdi`, `rsi`, `rdx`, `rcx` move over, `r8` and `r9` go on the stack.
 priv fn Code.short(mut c: Code, n: u64, target: u64) {
     c.op(b"\x48\x83\xec\x38")
@@ -87,9 +100,20 @@ priv fn Code.short(mut c: Code, n: u64, target: u64) {
 /// For variadic guest calls such as `printf`: `target` gets the frame address, and finds integer
 /// argument `j` at `frame - 8 - 8j`, float `k` at `frame - 56 - 8k`, stack arguments from `frame + 16`.
 pub fn guest_to_host_variadic(target: u64) -> Code {
+    if std.os.target() is .Linux { return sysv_guest_to_host_variadic(target) }
     let c = Code { bytes: [] }
     c.spill(32)
     c.op(b"\x48\x89\xe9")
+    c.call_leave(target)
+    c
+}
+
+/// SysV variadic counterpart: capture the incoming SysV register save area and pass its frame to the
+/// Blood callback in `rdi`. The callback sees the same frame layout as the Windows variadic adapter.
+pub fn sysv_guest_to_host_variadic(target: u64) -> Code {
+    let c = Code { bytes: [] }
+    c.spill(0)
+    c.op(b"\x48\x89\xef")
     c.call_leave(target)
     c
 }
@@ -98,6 +122,7 @@ pub fn guest_to_host_variadic(target: u64) -> Code {
 /// `regs[6..10]` as float arguments. Returns `rax` and leaves `xmm0` in `regs[10]`. Keeps `rdi`, `rsi` and
 /// `xmm6`-`xmm15`, which guest code may destroy and Windows code may not.
 pub fn host_to_guest() -> Code {
+    if std.os.target() is .Linux { return sysv_host_to_guest() }
     let c = Code { bytes: [] }
     c.op(b"\x55\x48\x89\xe5\x57\x56\x48\x81\xec")
     c.d32(176)
@@ -118,6 +143,24 @@ pub fn host_to_guest() -> Code {
     c.op(b"\x48\x81\xc4")
     c.d32(176)
     c.op(b"\x5e\x5f\x5d\xc3")
+    c
+}
+
+/// SysV `enter(fn, regs)`. Only `rbx` is kept across the call to retain `regs`; the other registers
+/// and all vector registers are caller-saved under both the host and guest conventions. One push
+/// also gives the required 16-byte stack alignment at the guest call.
+pub fn sysv_host_to_guest() -> Code {
+    let c = Code { bytes: [] }
+    // push rbx; mov rbx, rdx; mov rax, rsi
+    c.op(b"\x53\x48\x89\xd3\x48\x89\xf0")
+    c.op(b"\x48\x8b\x3b\x48\x8b\x73\x08\x48\x8b\x53\x10\x48\x8b\x4b\x18\x4c\x8b\x43\x20\x4c\x8b\x4b\x28")
+    for k in 0..4 {
+        c.op(b"\xf2\x0f\x10")
+        c.bytes.push((0x43 + k * 8).to_u8())
+        c.bytes.push((48 + k * 8).to_u8())
+    }
+    // call rax; movsd [rbx+80], xmm0; pop rbx; ret
+    c.op(b"\xff\xd0\xf2\x0f\x11\x43\x50\x5b\xc3")
     c
 }
 
@@ -181,8 +224,17 @@ priv fn Code.xmm_saves(mut c: Code, opcode: u8) {
 /// `try_read(at, out) -> failed`: reads 8 bytes that may not be there. The fault handler resumes a
 /// fault on its first instruction at `TRY_READ_FAILED`.
 pub fn try_read() -> Code {
+    if std.os.target() is .Linux { return sysv_try_read() }
     let c = Code { bytes: [] }
     c.op(b"\x48\x8b\x01\x48\x89\x02\x31\xc0\xc3\xb8\x01\x00\x00\x00\xc3")
+    c
+}
+
+/// SysV `try_read(at, out)`: the source is `rdi` and destination `rsi`, rather than Windows'
+/// `rcx` and `rdx`. The signal handler resumes a fault on the first instruction at `TRY_READ_FAILED`.
+pub fn sysv_try_read() -> Code {
+    let c = Code { bytes: [] }
+    c.op(b"\x48\x8b\x07\x48\x89\x06\x31\xc0\xc3\xb8\x01\x00\x00\x00\xc3")
     c
 }
 pub const TRY_READ_FAILED: u64 = 9

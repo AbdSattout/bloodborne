@@ -1,0 +1,302 @@
+/// Native Linux kernel tests. These exercise pthreads and futexes directly and never initialize or execute the
+/// x86-64 machine-code Atom service, so the whole file runs on both x86-64 and aarch64.
+namespace guest
+
+const T_LOCK: u64 = 0
+const T_CONDITION: u64 = 8
+const T_COUNTER: u64 = 16
+const T_STARTED: u64 = 24
+const T_RELEASE: u64 = 28
+const T_DONE: u64 = 32
+const T_ERRORS: u64 = 36
+const T_ADDRESS: u64 = 40
+const T_FLS: u64 = 48
+const T_TLS: u64 = 52
+const T_THREAD: u64 = 56
+const T_DESTRUCTOR: u64 = 60
+const T_BYTES: u64 = 64
+
+@target(os: "linux")
+pub shareable extern service LinuxTestFns {
+    @c_symbol("bb_guest_test_contender") fn contender() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("bb_guest_test_condition_waiter") fn condition_waiter() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("bb_guest_test_fls_destructor") fn fls_destructor() -> std.ffi.CFn<fn(u64)>;
+    @c_symbol("bb_guest_test_tls_thread") fn tls_thread() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+priv fn test32(at: u64) -> u32 needs { LinuxNative } {
+    let value: [u32; 1] = [0u32]
+    let _ = LinuxNative.copy_u32_out(mut value[0..1], at, 4)
+    value[0]
+}
+
+priv fn test64(at: u64) -> u64 needs { LinuxNative } {
+    let value: [u64; 1] = [0u64]
+    let _ = LinuxNative.copy_u64_out(mut value[0..1], at, 8)
+    value[0]
+}
+
+priv fn put32(at: u64, value: u32) needs { LinuxNative } {
+    let values: [u32; 1] = [value]
+    let _ = LinuxNative.copy_u32_in(at, values[0..1], 4)
+}
+
+priv fn put64(at: u64, value: u64) needs { LinuxNative } {
+    let values: [u64; 1] = [value]
+    let _ = LinuxNative.copy_u64_in(at, values[0..1], 8)
+}
+
+priv fn bump32(at: u64) needs { LinuxNative } {
+    let _ = LinuxNative.atomic_add32(at, 1, 5)
+}
+
+/// This suite deliberately tests the real nanosleep wrapper rather than a virtual clock.
+priv fn native_sleep(ms: u32) needs { Kernel } { Kernel.sleep(ms) }
+
+@target(os: "linux")
+@c_fn("bb_guest_test_contender")
+pub fn linux_test_contender(state: u64) -> u64 needs { Kernel, LinuxNative } {
+    for _ in 0..25_000 {
+        Kernel.lock(state + T_LOCK)
+        put64(state + T_COUNTER, test64(state + T_COUNTER) + 1)
+        Kernel.unlock(state + T_LOCK)
+    }
+    0
+}
+
+@target(os: "linux")
+@c_fn("bb_guest_test_condition_waiter")
+pub fn linux_test_condition_waiter(state: u64) -> u64 needs { Kernel, LinuxNative } {
+    Kernel.lock(state + T_LOCK)
+    bump32(state + T_STARTED)
+    Kernel.wake_all_at(state + T_STARTED)
+    while test32(state + T_RELEASE) == 0 {
+        if Kernel.sleep_on(state + T_CONDITION, state + T_LOCK, 5000, 0) == 0 && test32(state + T_RELEASE) == 0 {
+            bump32(state + T_ERRORS)
+            break
+        }
+    }
+    if test32(state + T_RELEASE) != 0 { bump32(state + T_DONE) }
+    Kernel.unlock(state + T_LOCK)
+    Kernel.wake_all_at(state + T_DONE)
+    0
+}
+
+priv fn start_thread(start: u64, state: u64) -> u64 needs { LinuxNative } {
+    let thread: u64 = 0
+    if LinuxNative.pthread_create(mut thread, 0, start, state) != 0 { 0 } else { thread }
+}
+
+priv fn wait_count(at: u64, count: u32) needs { Kernel, LinuxNative } {
+    while test32(at) < count {
+        let seen: [u64; 1] = [test32(at).to_u64()]
+        if Kernel.wait_on(at, seen[0..1], 4, 5000) == 0 { return }
+    }
+}
+
+priv fn condition_round(state: u64, waiters: u64, broadcast: bool) needs { Kernel, LinuxNative, LinuxTestFns } {
+    put32(state + T_STARTED, 0)
+    put32(state + T_RELEASE, 0)
+    put32(state + T_DONE, 0)
+    let threads: [u64; 2] = [0u64; 2]
+    for i in 0..waiters {
+        threads[i] = start_thread(LinuxTestFns.condition_waiter().raw(), state)
+        assert threads[i] != 0
+    }
+    wait_count(state + T_STARTED, waiters.to_u32())
+    assert test32(state + T_STARTED) == waiters.to_u32()
+    Kernel.lock(state + T_LOCK)
+    put32(state + T_RELEASE, 1)
+    if broadcast { Kernel.wake_all(state + T_CONDITION) } else { Kernel.wake(state + T_CONDITION) }
+    Kernel.unlock(state + T_LOCK)
+    for i in 0..waiters { assert LinuxNative.pthread_join(threads[i], 0) == 0 }
+    assert test32(state + T_DONE) == waiters.to_u32()
+}
+
+@target(os: "linux")
+test "native rwlocks exclude contenders and conditions wake waiters" {
+    provide { Kernel, LinuxNative, LinuxTestFns } {
+        let state = Kernel.calloc(1, T_BYTES)
+        assert state != 0
+        // Initialize before the contention phase. libatomic's seq-cst publication is correct but is not
+        // instrumented by TSan, which would otherwise report pthread's post-publication reads as foreign races.
+        Kernel.lock(state + T_LOCK)
+        Kernel.unlock(state + T_LOCK)
+        let threads: [u64; 4] = [0u64; 4]
+        for i in 0..4 {
+            threads[i] = start_thread(LinuxTestFns.contender().raw(), state)
+            assert threads[i] != 0
+        }
+        for thread in threads { assert LinuxNative.pthread_join(thread, 0) == 0 }
+        assert test64(state + T_COUNTER) == 100_000
+        assert test64(state + T_LOCK) != 0
+
+        Kernel.lock(state + T_LOCK)
+        assert Kernel.try_lock(state + T_LOCK) == 0
+        assert Kernel.try_lock_shared(state + T_LOCK) == 0
+        Kernel.unlock(state + T_LOCK)
+        Kernel.lock_shared(state + T_LOCK)
+        assert Kernel.try_lock(state + T_LOCK) == 0
+        assert Kernel.try_lock_shared(state + T_LOCK) == 1
+        Kernel.unlock_shared(state + T_LOCK)
+        Kernel.unlock_shared(state + T_LOCK)
+        assert Kernel.try_lock(state + T_LOCK) == 1
+        Kernel.unlock(state + T_LOCK)
+
+        condition_round(state, 1, false)
+        condition_round(state, 2, true)
+        assert test32(state + T_ERRORS) == 0
+
+        let zero: [u64; 1] = [0u64]
+        let one: [u64; 1] = [1u64]
+        put32(state + T_ADDRESS, 0)
+        assert Kernel.wait_on(state + T_ADDRESS, one[0..1], 4, 0) == 1
+        assert Kernel.wait_on(state + T_ADDRESS, zero[0..1], 4, 1) == 0
+        assert Kernel.last_error() == 1460
+        assert Kernel.wait_on(state + T_ADDRESS, zero[0..1], 1, 0) == 0
+        assert Kernel.wait_on(state + T_ADDRESS, zero[0..1], 8, 0) == 0
+        assert Kernel.last_error() == 87
+        let native = test64(state + T_LOCK)
+        assert LinuxNative.pthread_rwlock_destroy(native) == 0
+        LinuxNative.free(native)
+        put64(state + T_LOCK, 0)
+        Kernel.free(state)
+    }
+}
+
+@target(os: "linux")
+@c_fn("bb_guest_test_fls_destructor")
+pub fn linux_test_fls_destructor(value: u64) needs { LinuxNative } {
+    put32(value + T_DESTRUCTOR, 0x464c_5344)
+}
+
+@target(os: "linux")
+@c_fn("bb_guest_test_tls_thread")
+pub fn linux_test_tls_thread(state: u64) -> u64 needs { Kernel, LinuxNative } {
+    let fls = test32(state + T_FLS)
+    let tls = test32(state + T_TLS)
+    if Kernel.fls_get(fls) != 0 || Kernel.tls_get(tls) != 0 { bump32(state + T_ERRORS) }
+    if Kernel.fls_set(fls, state) == 0 || Kernel.tls_set(tls, 0x1122_3344_5566_7788) == 0 { bump32(state + T_ERRORS) }
+    if Kernel.fls_get(fls) != state || Kernel.tls_get(tls) != 0x1122_3344_5566_7788 { bump32(state + T_ERRORS) }
+    put32(state + T_THREAD, Kernel.thread_id())
+    0
+}
+
+@target(os: "linux")
+test "native TLS and FLS are thread local and FLS destructors run" {
+    provide { Kernel, LinuxNative, LinuxTestFns } {
+        let state = Kernel.calloc(1, T_BYTES)
+        assert state != 0
+        let fls = Kernel.fls_new(LinuxTestFns.fls_destructor().raw())
+        let tls = Kernel.tls_new()
+        assert fls != std.u32.MAX && tls != std.u32.MAX
+        put32(state + T_FLS, fls)
+        put32(state + T_TLS, tls)
+        assert Kernel.fls_get(fls) == 0 && Kernel.tls_get(tls) == 0
+        assert Kernel.fls_set(fls, 1) == 1 && Kernel.tls_set(tls, 2) == 1
+        assert Kernel.fls_get(fls) == 1 && Kernel.tls_get(tls) == 2
+        assert Kernel.fls_set(fls, 0) == 1 && Kernel.tls_set(tls, 0) == 1
+
+        let thread = start_thread(LinuxTestFns.tls_thread().raw(), state)
+        assert thread != 0
+        assert LinuxNative.pthread_join(thread, 0) == 0
+        assert test32(state + T_ERRORS) == 0
+        assert test32(state + T_DESTRUCTOR) == 0x464c_5344
+        assert test32(state + T_THREAD) != 0 && test32(state + T_THREAD) != Kernel.thread_id()
+        assert Kernel.fls_get(fls) == 0 && Kernel.tls_get(tls) == 0
+        Kernel.free(state)
+    }
+}
+
+@target(os: "linux")
+test "native mappings C memory stdio clocks time conversion and environment" {
+    provide { Kernel, LinuxNative, std.Unsafe } {
+        let page = LinuxNative.sysconf(30).to_u64()
+        assert page >= 4096
+        let reserved = Kernel.alloc(0, page * 3, 0x2000, 1)
+        assert reserved != 0 && reserved % page == 0
+        let old: u32 = 0
+        assert Kernel.protect(reserved, 8, 1, mut old) == 1 && old == 1
+        let committed = reserved + page
+        assert Kernel.alloc(committed, page, 0x1000, 4) == committed
+        w64(committed, 0x1122_3344_5566_7788)
+        assert r64(committed) == 0x1122_3344_5566_7788
+        assert Kernel.release(committed, page, 0x4000) == 1
+        assert Kernel.alloc(committed, page, 0x1000, 4) == committed
+        assert r64(committed) == 0
+        assert Kernel.protect(committed, 8, 2, mut old) == 1 && old == 4
+        assert Kernel.protect(committed, page, old, mut old) == 1 && old == 2
+        w64(committed, 7)
+        assert Kernel.release(reserved, 0, 0x8000) == 1
+        assert Kernel.release(reserved, 0, 0x8000) == 0
+
+        let fixed = 0x7000_0000u64
+        assert Kernel.alloc(fixed, page, 0x3000, 4) == fixed
+        assert Kernel.alloc(fixed, page, 0x3000, 4) == 0
+        assert Kernel.release(fixed, 0, 0x8000) == 1
+        assert Kernel.release(fixed, 0, 0x8000) == 0
+
+        let a = Kernel.calloc(1, 32)
+        let b = Kernel.calloc(1, 32)
+        assert a != 0 && b != 0
+        let _ = Kernel.copy_in(a, b"abc\x00", 4)
+        let _ = Kernel.copy_in(b, b"abc\x00", 4)
+        assert Kernel.strlen(a) == 3 && Kernel.strcmp(a, b) == 0
+        assert Kernel.compare(a, b, 4) == 0
+        let _ = Kernel.fill(b, 'x', 3)
+        assert r8(b) == 'x' && r8(b + 1) == 'x' && r8(b + 2) == 'x' && r8(b + 3) == 0
+        assert Kernel.compare(a, b, 4) != 0
+        let _ = Kernel.copy(b, a, 4)
+        assert Kernel.compare(a, b, 4) == 0
+        Kernel.free(a)
+        Kernel.free(b)
+
+        let null = LinuxNative.open(c"/dev/null", 1, 0)
+        assert null >= 0
+        let done: u32 = 0
+        assert Kernel.write_file(null.to_u64(), b"abcdef", 6, mut done, 0) == 1 && done == 6
+        assert Kernel.close(null.to_u64()) == 1
+        assert Kernel.std_handle(0xffff_fff6) == 0
+        assert Kernel.std_handle(0xffff_fff5) == 1
+        assert Kernel.std_handle(0xffff_fff4) == 2
+
+        let frequency: u64 = 0
+        let before: u64 = 0
+        let after: u64 = 0
+        assert Kernel.frequency(mut frequency) == 1 && frequency == 1_000_000_000
+        assert Kernel.counter(mut before) == 1
+        native_sleep(2)
+        assert Kernel.counter(mut after) == 1 && after >= before + 2_000_000
+        assert Kernel.yield() == 1 && Kernel.thread_id() != 0
+        let realtime: u64 = 0
+        Kernel.system_time(mut realtime)
+        assert realtime >= 116_444_736_000_000_000
+
+        let utc: [u16; 8] = [1970, 1, 4, 1, 0, 0, 0, 123]
+        let file: u64 = 0
+        assert Kernel.system_to_file(utc[0..8], mut file) == 1
+        assert file == 116_444_736_000_000_000 + 123 * 10_000
+        let back: [u16; 8] = [0u16; 8]
+        assert Kernel.file_to_system([file], mut back[0..8]) == 1
+        for i in 0..8 { assert back[i] == utc[i] }
+        let epoch_1601: [u16; 8] = [1601, 1, 1, 1, 0, 0, 0, 0]
+        assert Kernel.system_to_file(epoch_1601[0..8], mut file) == 1 && file == 0
+        assert Kernel.file_to_system([file], mut back[0..8]) == 1
+        for i in 0..8 { assert back[i] == epoch_1601[i] }
+        let local: [u16; 8] = [0u16; 8]
+        assert Kernel.utc_to_local(0, utc[0..8], mut local[0..8]) == 1
+        assert Kernel.utc_to_local(1, utc[0..8], mut local[0..8]) == 0
+
+        let path = wide("PATH")
+        let out: Vec<u16> = [0u16 for _ in 0..32_768]
+        Kernel.set_last_error(0)
+        let n = Kernel.get_env(path, mut out, 32_768)
+        assert n > 0 && out[0] != 0 && narrow(out[0..n.to_u64()]).len() == n.to_u64()
+        let tiny: [u16; 1] = [0u16]
+        assert Kernel.get_env(path, mut tiny[0..1], 1) == n + 1
+        assert Kernel.last_error() == 122
+        let missing = wide("BLOODBORNE_GUEST_LINUX_DEFINITELY_MISSING")
+        assert Kernel.get_env(missing, mut out, 32_768) == 0
+        assert Kernel.last_error() == 203
+    }
+}

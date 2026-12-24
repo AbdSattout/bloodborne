@@ -1,5 +1,8 @@
 # blood-borne
 
+> **Native Linux work in progress:** see [LINUX.md](LINUX.md). The new Blood Linux code does not
+> boot the game yet; the installer below is the existing Windows build.
+
 Bloodborne in Blood:
 [Supermedo's Bloodborne port](https://github.com/Supermedo/bloodborne_pc), piece by piece rewritten in
 [Blood](https://blood-lang.org). For fun: to play the game, the original is the better choice.

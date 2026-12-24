@@ -34,25 +34,32 @@ priv fn passing(kind: std.sys.IoKind) -> bool { match kind { .Denied => true, .O
 priv fn again(mut left: u64, kind: std.sys.IoKind, path: str) needs { Disk } fails { Trouble } {
     if left == 0 || !passing(kind) { fail refused(kind, path) }
     left -= 1
-    System.sleep(600)
+    pause(600)
 }
 
 pub fn read_file(path: str) -> Vec<u8> needs { Disk } fails { Trouble } {
     let left: u64 = 3
-    loop { try { return std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, path } => again(mut left, kind, path)? } }
+    loop { try { return fs_read(path)? } catch { std.sys.IoError { kind, path } => again(mut left, kind, path)? } }
 }
 pub fn write_file(path: str, data: [u8]) needs { Disk } fails { Trouble } {
     let left: u64 = 3
-    loop { try { std.sys.Fs.write_atomic(path, data)?; return } catch { std.sys.IoError { kind, path } => again(mut left, kind, path)? } }
+    loop { try { fs_write_atomic(path, data)?; return } catch { std.sys.IoError { kind, path } => again(mut left, kind, path)? } }
 }
 pub fn make_folder(path: str) needs { Disk } fails { Trouble } {
     let left: u64 = 3
-    loop { try { std.sys.Fs.make_dir_all(path)?; return } catch { std.sys.IoError { kind, path } => again(mut left, kind, path)? } }
+    loop { try { fs_make_dir_all(path)?; return } catch { std.sys.IoError { kind, path } => again(mut left, kind, path)? } }
 }
 /// A copy with the file's time and marks.
-pub fn copy_file(from: str, to: str) needs { Disk } fails { Trouble } {
+priv fn windows_copy_file(from: str, to: str) needs { Disk } fails { Trouble } {
     let left: u64 = 3
     while System.copy(win.wide(from).view_of(), win.wide(to).view_of(), 0) == 0 { again(mut left, .Other(System.last_error().to_i32()), to)? }
+}
+priv fn linux_copy_file(from: str, to: str) needs { Disk } fails { Trouble } {
+    let left: u64 = 3
+    loop { try { fs_copy(from, to)?; return } catch { std.sys.IoError { kind, path } => again(mut left, kind, path)? } }
+}
+pub fn copy_file(from: str, to: str) needs { Disk } fails { Trouble } {
+    if std.os.target() is .Windows { windows_copy_file(from, to)? } else { linux_copy_file(from, to)? }
 }
 pub fn write_text(path: str, text: str) needs { Disk } fails { Trouble } { write_file(path, std.bytes.of_str(text).view_of())? }
 
@@ -63,13 +70,13 @@ pub fn exists(path: str) -> bool needs { std.sys.Fs } { kind_of(path).is_some() 
 /// What a path is, links followed.
 /// What a name leads to: links and junctions are followed (players put parts of the game on other drives).
 pub fn look(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
-    let s = std.sys.Fs.stat(path)?
-    if s.kind == .File || s.kind == .Dir { s } else { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? }
+    let s = fs_stat(path)?
+    if s.kind == .File || s.kind == .Dir { s } else { fs_stat(fs_resolve(path)?)? }
 }
 
 /// Where a name leads on the drive, without the mark Windows puts before long paths; the name when it leads nowhere.
 pub fn real_path(path: str) -> str needs { std.sys.Fs } {
-    let p = std.sys.Fs.resolve(path) ?? path.clone()
+    let p = fs_resolve(path) ?? path.clone()
     if p.starts_with("\\\\?\\") && !p.starts_with("\\\\?\\UNC") { p[4..p.len()].clone() } else { p }
 }
 
@@ -81,7 +88,7 @@ pub fn folders(path: str) -> Vec<str> needs { Disk } { names(path, .Dir) }
 pub fn files(path: str) -> Vec<str> needs { Disk } { names(path, .File) }
 
 priv fn names(path: str, kind: std.sys.FileKind) -> Vec<str> needs { Disk } {
-    let all = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => [] }
+    let all = try { fs_list(path)? } catch { std.sys.IoError { .. } => [] }
     let out: Vec<str> = []
     for e in all {
         let k = if e.kind == .Symlink { kind_of("$path\\${e.name}") ?? .Other } else { e.kind }
@@ -92,19 +99,57 @@ priv fn names(path: str, kind: std.sys.FileKind) -> Vec<str> needs { Disk } {
 }
 
 /// Lower case, as names are compared.
-pub fn folded(s: str) -> str needs { System } {
+priv fn windows_folded(s: str) -> str needs { System } {
     let units = std.utf16.utf8_to_utf16(s)
     let n = units.len().to_u32()
     if n > 0 { let _ = System.lower(mut units.view_of_mut(), n) }
     std.utf16.utf16_to_utf8_lossy(units.view_of())
 }
+priv fn linux_folded(s: str) -> str { std.text.ascii_lower_str(s) }
+pub fn folded(s: str) -> str needs { System } { if std.os.target() is .Windows { windows_folded(s) } else { linux_folded(s) } }
+
+priv fn windows_mark_read_only(path: str) -> bool needs { System } { System.set_attributes(win.wide(path).view_of(), 1) != 0 }
+priv fn windows_file_read_only(path: str) -> bool needs { System } {
+    let a = System.attributes(win.wide(path).view_of())
+    a != NOTHING_THERE && a & READ_ONLY != 0
+}
+priv fn change_file_writable(path: str, writable: bool) needs { std.sys.Fs, std.sys.FsSys } fails { std.sys.IoError } {
+    let old = fs_stat(path)?.mode.to_u32()
+    let mode = if writable { old | 0o200 } else { old & 0xffff_ff6d }
+    let fd = std.sys.Fs.open(native_path(path), .Read)?
+    let code = try { let _ = std.sys.FsSys.fchmod(fd.borrow().raw_fd(), mode)?; 0 } catch { std.os.Errno { code } => code }
+    std.sys.Fs.close_quiet(move fd)
+    if code != 0 { fail std.sys.io_of(code, path) }
+}
+priv fn linux_mark_read_only(path: str) -> bool needs { std.sys.Fs, std.sys.FsSys } {
+    try { change_file_writable(path, false)?; true } catch { std.sys.IoError { .. } => false }
+}
+priv fn linux_file_read_only(path: str) -> bool needs { std.sys.Fs } {
+    try { fs_stat(path)?.mode & 0o200 == 0 } catch { std.sys.IoError { .. } => false }
+}
+priv fn mark_read_only(path: str) -> bool needs { System, std.sys.Fs, std.sys.FsSys } {
+    if std.os.target() is .Windows { windows_mark_read_only(path) } else { linux_mark_read_only(path) }
+}
+priv fn file_read_only(path: str) -> bool needs { System, std.sys.Fs } {
+    if std.os.target() is .Windows { windows_file_read_only(path) } else { linux_file_read_only(path) }
+}
+priv fn make_file_writable(path: str) needs { std.sys.Fs, std.sys.FsSys } fails { std.sys.IoError } { change_file_writable(path, true)? }
 
 /// Sorted as Windows' names are.
-pub fn sort_names(mut names: Vec<str>) needs { System } {
+priv fn windows_sort_names(mut names: Vec<str>) needs { System } {
     let keyed: Vec<(str, str)> = []
     for n in names { keyed.push((folded(n), n.clone())) }
     keyed.sort_by { a, b => a.0.cmp(b.0) }
     names = keyed.map { k => k.1.clone() }
+}
+priv fn linux_sort_names(mut names: Vec<str>) needs { System } {
+    let keyed: Vec<(str, str)> = []
+    for n in names { keyed.push((folded(n), n.clone())) }
+    keyed.sort_by { a, b => a.0.cmp(b.0) }
+    names = keyed.map { k => k.1.clone() }
+}
+pub fn sort_names(mut names: Vec<str>) needs { System } {
+    if std.os.target() is .Windows { windows_sort_names(mut names) } else { linux_sort_names(mut names) }
 }
 
 /// The last part of a path.
@@ -133,7 +178,7 @@ pub fn Layer.write(l: Layer, folder: str) needs { Disk } fails { Trouble } {
 /// A copy of a folder with everything in it.
 pub fn copy_tree(from: str, to: str) needs { Disk } fails { Trouble } {
     make_folder(to)?
-    for e in try { std.sys.Fs.list(from)? } catch { std.sys.IoError { kind, path } => fail refused(kind, path) } {
+    for e in try { fs_list(from)? } catch { std.sys.IoError { kind, path } => fail refused(kind, path) } {
         let (a, b) = ("$from\\${e.name}", "$to\\${e.name}")
         if is_folder(a) { copy_tree(a, b)? } else { copy_file(a, b)? }
     }

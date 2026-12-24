@@ -6,7 +6,7 @@ namespace prep
 const KEPT: u64 = 10
 
 /// "20261223-142530"
-pub fn now_text() -> str needs { System } {
+priv fn windows_now_text() -> str needs { System } {
     let t = Vec.filled(8, 0u16)
     System.local_time(mut t.view_of_mut())
     let out = "${t[0]}"
@@ -15,6 +15,12 @@ pub fn now_text() -> str needs { System } {
     for i in [4u64, 5, 6] { if t[i] < 10 { out.push("0") }; out.push("${t[i]}") }
     out
 }
+priv fn linux_now_text() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let local = try { std.time.local(now)? } catch { std.sys.IoError { .. } => std.time.utc(now) }
+    std.time.format_civil(local, "%Y%m%d-%H%M%S")
+}
+pub fn now_text() -> str needs { System, std.sys.Clock } { if std.os.target() is .Windows { windows_now_text() } else { linux_now_text() } }
 
 priv fn has_saves(folder: str) -> bool needs { Disk } {
     for n in files(folder) { if n.starts_with("userdata") { return true } }
@@ -28,7 +34,7 @@ priv fn copy_whole(from: str, to: str) needs { Disk } fails { Trouble } {
     try {
         let _ = remove(part)
         copy_tree(from, part)?
-        try { std.sys.Fs.rename(part, to)? } catch { std.sys.IoError { kind, path } => fail refused(kind, path) }
+        try { fs_rename(part, to)? } catch { std.sys.IoError { kind, path } => fail refused(kind, path) }
     } catch { Trouble { why } => { let _ = remove(part); fail Trouble { why } } }
 }
 
@@ -54,7 +60,7 @@ pub fn writable_saves(user: str, mut notes: Vec<str>) needs { Disk } {
     clear_marks("$user\\savedata", mut n, mut notes)
     if n > 0 { notes.push("Saves: $n read-only save file(s) made writable") }
 }
-priv fn clear_marks(folder: str, mut n: u64, mut notes: Vec<str>) needs { Disk } {
+priv fn windows_clear_marks(folder: str, mut n: u64, mut notes: Vec<str>) needs { Disk } {
     for name in files(folder) {
         let path = win.wide("$folder\\$name")
         let a = System.attributes(path.view_of())
@@ -62,6 +68,18 @@ priv fn clear_marks(folder: str, mut n: u64, mut notes: Vec<str>) needs { Disk }
         if System.set_attributes(path.view_of(), a & 0xffff_fffe) != 0 { n += 1 } else { notes.push("Saves: $folder\\$name stays read-only: ${failed_call(name).why}") }
     }
     for name in folders(folder) { clear_marks("$folder\\$name", mut n, mut notes) }
+}
+priv fn linux_clear_marks(folder: str, mut n: u64, mut notes: Vec<str>) needs { Disk } {
+    for name in files(folder) {
+        let path = "$folder\\$name"
+        if !file_read_only(path) { continue }
+        try { make_file_writable(path)?; n += 1 }
+        catch { std.sys.IoError { kind, path } => notes.push("Saves: $folder\\$name stays read-only: ${refused(kind, path).why}") }
+    }
+    for name in folders(folder) { linux_clear_marks("$folder\\$name", mut n, mut notes) }
+}
+priv fn clear_marks(folder: str, mut n: u64, mut notes: Vec<str>) needs { Disk } {
+    if std.os.target() is .Windows { windows_clear_marks(folder, mut n, mut notes) } else { linux_clear_marks(folder, mut n, mut notes) }
 }
 
 /// BBSC (seamless co-op) takes a character's own bells and gives it its own, which do nothing outside BBSC. Its
@@ -110,7 +128,7 @@ pub fn repair_saves(user: str, mut notes: Vec<str>) needs { Disk } {
 
 test "a copy of the saves, and the bells" {
     let user = "out\\prep\\saves-test"
-    provide { System, std.sys.Host } {
+    provide { System, std.sys.Host, std.sys.FsSys } {
         assert remove(user)
         let folder = "$user\\savedata\\1\\CUSA00207\\SPRJ0005"
         make_folder(folder)?
@@ -121,8 +139,10 @@ test "a copy of the saves, and the bells" {
         d.push_bytes(entry(4016).view_of()); d.push_u32_le(0xb000_0000 | 4016); d.push_bytes(entry(4121).view_of()); d.push_bytes(entry(205).view_of())
         write_file("$folder\\userdata0001", d.view_of())?
         for i in 10..22u64 { make_folder("$user\\save-backups\\200001$i-000000\\savedata")? }
-        assert System.set_attributes(win.wide("$folder\\userdata0001").view_of(), 1) != 0
+        assert mark_read_only("$folder\\userdata0001")
+        assert file_read_only("$folder\\userdata0001")
         writable_saves(user, mut notes)
+        assert !file_read_only("$folder\\userdata0001")
         backup_saves(user, mut notes)
         assert notes.len() == 2 && folders("$user\\save-backups").len() == 10
         repair_saves(user, mut notes)

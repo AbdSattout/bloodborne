@@ -1,0 +1,755 @@
+/// Native Linux implementations of the shared guest kernel surface. The Windows declarations remain in
+/// `kernel.blood`; these wrappers only translate its ABI and return conventions. No C compatibility source is
+/// involved. Opaque pthread rwlocks live in process-lifetime allocations behind the callers' eight-byte slots.
+namespace guest
+
+/// Linux/glibc calls used by the wrappers above. This is public only so native guest tests can create and join
+/// real pthreads; downstream modules should continue to use `Kernel`.
+@target(os: "linux")
+pub shareable extern service LinuxNative {
+    fn mmap(at: u64, bytes: u64, prot: i32, flags: i32, fd: i32, offset: u64) -> u64 = "mmap";
+    fn mprotect(at: u64, bytes: u64, prot: i32) -> i32 = "mprotect";
+    fn munmap(at: u64, bytes: u64) -> i32 = "munmap";
+    fn sysconf(which: i32) -> i64 = "sysconf";
+    fn open(path: std.ffi.CStr, flags: i32, mode: u32) -> i32 = "open";
+    fn read(fd: i32, @ptr mut out: [u8], n: u64) -> i64 = "read";
+    fn write(fd: i32, data: u64, n: u64) -> i64 = "write";
+    fn close_fd(fd: i32) -> i32 = "close";
+    fn errno_location() -> u64 = "__errno_location";
+    fn getenv(@ptr name: [u8]) -> u64 = "getenv";
+    fn strlen(at: u64) -> u64 = "strlen";
+    fn strcmp(a: u64, b: u64) -> i32 = "strcmp";
+    fn compare(a: u64, b: u64, n: u64) -> i32 = "memcmp";
+    fn copy_u16_in(dst: u64, @ptr src: [u16], n: u64) -> u64 = "memmove";
+    fn copy_u16_out(@ptr mut dst: [u16], src: u64, n: u64) -> u64 = "memmove";
+    fn copy_u32_in(dst: u64, @ptr src: [u32], n: u64) -> u64 = "memmove";
+    fn copy_u32_out(@ptr mut dst: [u32], src: u64, n: u64) -> u64 = "memmove";
+    fn copy_u64_in(dst: u64, @ptr src: [u64], n: u64) -> u64 = "memmove";
+    fn copy_u64_out(@ptr mut dst: [u64], src: u64, n: u64) -> u64 = "memmove";
+    fn calloc(n: u64, bytes: u64) -> u64 = "calloc";
+    fn free(at: u64) = "free";
+    fn exit_now(code: i32) = "_exit";
+    fn sched_yield() -> i32 = "sched_yield";
+    fn pause() -> i32 = "pause";
+    fn nanosleep(request: LinuxTimespec, mut remaining: LinuxTimespec) -> i32 = "nanosleep";
+    fn clock_gettime(clock: i32, mut t: LinuxTimespec) -> i32 = "clock_gettime";
+    fn localtime_r(@ptr seconds: [i64], mut out: LinuxTm) -> u64 = "localtime_r";
+    fn gmtime_r(@ptr seconds: [i64], mut out: LinuxTm) -> u64 = "gmtime_r";
+    fn syscall(number: i64, a1: u64, a2: u64, a3: u64, timeout: u64, a5: u64, a6: u64) -> i64 = "syscall";
+    fn syscall_timed(number: i64, a1: u64, a2: u64, a3: u64, timeout: LinuxTimespec, a5: u64, a6: u64) -> i64 = "syscall";
+    fn process_vm_readv(pid: i32, mut local: LinuxIovec, local_count: u64, remote: LinuxIovec, remote_count: u64, flags: u64) -> i64 = "process_vm_readv";
+    fn getpid() -> i32 = "getpid";
+
+    fn pthread_rwlock_init(lock: u64, attr: u64) -> i32 = "pthread_rwlock_init";
+    fn pthread_rwlock_destroy(lock: u64) -> i32 = "pthread_rwlock_destroy";
+    fn pthread_rwlock_wrlock(lock: u64) -> i32 = "pthread_rwlock_wrlock";
+    fn pthread_rwlock_rdlock(lock: u64) -> i32 = "pthread_rwlock_rdlock";
+    fn pthread_rwlock_trywrlock(lock: u64) -> i32 = "pthread_rwlock_trywrlock";
+    fn pthread_rwlock_tryrdlock(lock: u64) -> i32 = "pthread_rwlock_tryrdlock";
+    fn pthread_rwlock_unlock(lock: u64) -> i32 = "pthread_rwlock_unlock";
+    fn pthread_key_create(mut key: u32, destructor: u64) -> i32 = "pthread_key_create";
+    fn pthread_getspecific(key: u32) -> u64 = "pthread_getspecific";
+    fn pthread_setspecific(key: u32, value: u64) -> i32 = "pthread_setspecific";
+    fn pthread_create(mut thread: u64, attr: u64, start: u64, argument: u64) -> i32 = "pthread_create";
+    fn pthread_join(thread: u64, result: u64) -> i32 = "pthread_join";
+
+    fn atomic_load64(at: u64, order: i32) -> u64 = "__atomic_load_8";
+    fn atomic_add32(at: u64, value: u32, order: i32) -> u32 = "__atomic_fetch_add_4";
+    fn atomic_store32(at: u64, value: u32, order: i32) = "__atomic_store_4";
+    fn atomic_cas32(at: u64, @ptr mut expected: [u32], desired: u32, success: i32, failure: i32) -> u8 = "__atomic_compare_exchange_4";
+    fn atomic_cas64(at: u64, @ptr mut expected: [u64], desired: u64, success: i32, failure: i32) -> u8 = "__atomic_compare_exchange_8";
+}
+
+@derive(Copy)
+@repr(C)
+pub struct LinuxTimespec { pub seconds: i64, pub nanoseconds: i64 }
+
+/// glibc's 64-bit `struct tm`, including the two GNU extension fields.
+@derive(Copy)
+@repr(C)
+pub struct LinuxTm {
+    pub second: i32, pub minute: i32, pub hour: i32, pub day: i32, pub month: i32, pub year: i32,
+    pub weekday: i32, pub yearday: i32, pub is_dst: i32, pub utc_offset: i64, pub zone: u64,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct LinuxIovec { pub base: u64, pub len: u64 }
+
+const MAP_PRIVATE: i32 = 2
+const MAP_FIXED: i32 = 0x10
+const MAP_FIXED_NOREPLACE: i32 = 0x10_0000
+const MAP_ANONYMOUS: i32 = 0x20
+const MAP_FAILED: u64 = std.u64.MAX
+const MEM_COMMIT: u32 = 0x1000
+const MEM_RESERVE: u32 = 0x2000
+const MEM_DECOMMIT: u32 = 0x4000
+const MEM_RELEASE: u32 = 0x8000
+const PAGE_NOACCESS: u32 = 1
+const PAGE_READONLY: u32 = 2
+const PAGE_READWRITE: u32 = 4
+const PAGE_EXECUTE: u32 = 0x10
+const PAGE_EXECUTE_READ: u32 = 0x20
+const PAGE_EXECUTE_READWRITE: u32 = 0x40
+const ERROR_INVALID_HANDLE: u32 = 6
+const ERROR_INVALID_PARAMETER: u32 = 87
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122
+const ERROR_ENVVAR_NOT_FOUND: u32 = 203
+const ERROR_TIMEOUT: u32 = 1460
+const WAIT_FAILED: u32 = 0xffff_ffff
+const INFINITE: u32 = 0xffff_ffff
+const ETIMEDOUT: i32 = 110
+const EINTR: i32 = 4
+const EAGAIN: i32 = 11
+const CLOCK_REALTIME: i32 = 0
+const CLOCK_MONOTONIC: i32 = 1
+const FUTEX_WAIT_PRIVATE: u64 = 128
+const FUTEX_WAKE_PRIVATE: u64 = 129
+const ATOMIC_SEQ_CST: i32 = 5
+const MAP_MAGIC: u64 = 0x4242_4755_4553_544d
+const MAP_HEADER_BYTES: u64 = 32
+/// Fixed mappings cannot carry the dynamic allocator's preceding metadata page. This native registry
+/// remembers their sizes for Win32's zero-length MEM_RELEASE without changing the guest-visible layout.
+const MAP_REGISTRY: u64 = 0x6_fff0_0000
+const MAP_REGISTRY_MAGIC: u64 = 0x4242_4746_4958_4544
+const MAP_REGISTRY_BYTES: u64 = 0x10_0000
+const MAP_REGISTRY_RECORDS: u64 = 24
+const MAP_RECORD_BYTES: u64 = 16
+const NATIVE_RWLOCK_BYTES: u64 = 256
+const FILETIME_UNIX_SECONDS: u64 = 116_444_736_000_000_000
+const FILETIME_SECOND: u64 = 10_000_000
+const FILETIME_DAY: u64 = 86400 * FILETIME_SECOND
+
+priv fn error_number() -> u64 needs { LinuxNative } { LinuxNative.errno_location() }
+
+priv fn set_error(code: u32) needs { LinuxNative } {
+    let value: [u32; 1] = [code]
+    let _ = LinuxNative.copy_u32_in(error_number(), value[0..1], 4)
+}
+
+priv fn error() -> u32 needs { LinuxNative } {
+    let value: [u32; 1] = [0u32]
+    let _ = LinuxNative.copy_u32_out(mut value[0..1], error_number(), 4)
+    value[0]
+}
+
+priv fn read_u16(at: u64) -> u16 needs { LinuxNative } {
+    let value: [u16; 1] = [0u16]
+    let _ = LinuxNative.copy_u16_out(mut value[0..1], at, 2)
+    value[0]
+}
+
+priv fn write_u16(at: u64, value: u16) needs { LinuxNative } {
+    let values: [u16; 1] = [value]
+    let _ = LinuxNative.copy_u16_in(at, values[0..1], 2)
+}
+
+@overflow(wrap)
+priv fn round_up(n: u64, page: u64) -> u64 { (n + page - 1) & (0 - page) }
+
+priv fn page_size() -> u64 needs { LinuxNative } {
+    // `_SC_PAGESIZE` is 30 in 64-bit glibc on both supported architectures.
+    let n = LinuxNative.sysconf(30)
+    if n <= 0 { 0 } else { n.to_u64() }
+}
+
+priv fn native_protect(protect: u32) -> i32 {
+    match protect {
+        1 => 0,
+        2 => 1,
+        4 | 8 => 3,
+        0x10 => 4,
+        0x20 => 5,
+        0x40 | 0x80 => 7,
+        _ => -1,
+    }
+}
+
+priv fn page_protect_from_perms(perms: u8) -> u32 {
+    let read = (perms & 1) != 0
+    let write = (perms & 2) != 0
+    let execute = (perms & 4) != 0
+    if execute {
+        if write { PAGE_EXECUTE_READWRITE } else if read { PAGE_EXECUTE_READ } else { PAGE_EXECUTE }
+    } else if write { PAGE_READWRITE } else if read { PAGE_READONLY } else { PAGE_NOACCESS }
+}
+
+priv fn read_header(at: u64, mut out: [u64]) -> bool needs { LinuxNative } {
+    let temporary = LinuxNative.calloc(1, MAP_HEADER_BYTES)
+    if temporary == 0 { return false }
+    defer LinuxNative.free(temporary)
+    let local = LinuxIovec { base: temporary, len: MAP_HEADER_BYTES }
+    let remote = LinuxIovec { base: at, len: MAP_HEADER_BYTES }
+    if LinuxNative.process_vm_readv(LinuxNative.getpid(), mut local, 1, remote, 1, 0) != MAP_HEADER_BYTES.to_i64() { return false }
+    let _ = LinuxNative.copy_u64_out(mut out, temporary, MAP_HEADER_BYTES)
+    true
+}
+
+priv fn read64(at: u64) -> u64 needs { LinuxNative } {
+    let value: [u64; 1] = [0u64]
+    let _ = LinuxNative.copy_u64_out(mut value[0..1], at, 8)
+    value[0]
+}
+
+priv fn write64(at: u64, value: u64) needs { LinuxNative } {
+    let _ = LinuxNative.copy_u64_in(at, [value], 8)
+}
+
+priv fn registry_ready() -> bool needs { LinuxNative } {
+    let mapped = LinuxNative.mmap(MAP_REGISTRY, MAP_REGISTRY_BYTES, 3, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0)
+    if mapped == MAP_REGISTRY {
+        write64(MAP_REGISTRY + 8, MAP_REGISTRY_MAGIC)
+        return true
+    }
+    let header: [u64; 4] = [0u64; 4]
+    read_header(MAP_REGISTRY + 8, mut header[0..4]) && header[0] == MAP_REGISTRY_MAGIC
+}
+
+priv fn registry_lock() needs { LinuxNative } {
+    while true {
+        let expected: [u32; 1] = [0u32]
+        if LinuxNative.atomic_cas32(MAP_REGISTRY, mut expected[0..1], 1, ATOMIC_SEQ_CST, ATOMIC_SEQ_CST) != 0 { return }
+        let _ = LinuxNative.sched_yield()
+    }
+}
+
+priv fn registry_add(at: u64, bytes: u64) -> bool needs { LinuxNative } {
+    if !registry_ready() { return false }
+    registry_lock()
+    let count = read64(MAP_REGISTRY + 16)
+    let capacity = (MAP_REGISTRY_BYTES - MAP_REGISTRY_RECORDS) / MAP_RECORD_BYTES
+    if count >= capacity {
+        LinuxNative.atomic_store32(MAP_REGISTRY, 0, ATOMIC_SEQ_CST)
+        return false
+    }
+    let record = MAP_REGISTRY + MAP_REGISTRY_RECORDS + count * MAP_RECORD_BYTES
+    write64(record, at)
+    write64(record + 8, bytes)
+    write64(MAP_REGISTRY + 16, count + 1)
+    LinuxNative.atomic_store32(MAP_REGISTRY, 0, ATOMIC_SEQ_CST)
+    true
+}
+
+/// Removes and returns a fixed mapping's size, or zero when it came from the dynamic allocator.
+priv fn registry_take(at: u64) -> u64 needs { LinuxNative } {
+    if !registry_ready() { return 0 }
+    registry_lock()
+    let count = read64(MAP_REGISTRY + 16)
+    let found: u64 = 0
+    for i in 0..count {
+        let record = MAP_REGISTRY + MAP_REGISTRY_RECORDS + i * MAP_RECORD_BYTES
+        if read64(record) != at { continue }
+        found = read64(record + 8)
+        let last = count - 1
+        let tail = MAP_REGISTRY + MAP_REGISTRY_RECORDS + last * MAP_RECORD_BYTES
+        if i != last {
+            write64(record, read64(tail))
+            write64(record + 8, read64(tail + 8))
+        }
+        write64(MAP_REGISTRY + 16, last)
+        break
+    }
+    LinuxNative.atomic_store32(MAP_REGISTRY, 0, ATOMIC_SEQ_CST)
+    found
+}
+
+@target(os: "linux")
+@c_fn("bb_guest_alloc")
+pub fn linux_alloc(at: u64, bytes: u64, kind: u32, protect: u32) -> u64 needs { LinuxNative } {
+    if bytes == 0 || (kind & ~(MEM_RESERVE | MEM_COMMIT)) != 0 || (kind & MEM_RESERVE) == 0 && at == 0 {
+        set_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let prot = native_protect(protect)
+    let page = page_size()
+    if prot < 0 || page == 0 { set_error(ERROR_INVALID_PARAMETER); return 0 }
+    let size = round_up(bytes, page)
+    if size < bytes { set_error(ERROR_NOT_ENOUGH_MEMORY); return 0 }
+    if (kind & MEM_RESERVE) == 0 {
+        let start = at & ~(page - 1)
+        let end = round_up(at + bytes, page)
+        if end < at || LinuxNative.mprotect(start, end - start, prot) != 0 { return 0 }
+        return at
+    }
+    if at != 0 {
+        let initial = if (kind & MEM_COMMIT) != 0 { prot } else { 0 }
+        let p = LinuxNative.mmap(at, size, initial, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0)
+        if p == MAP_FAILED { return 0 }
+        if !registry_add(p, size) {
+            let _ = LinuxNative.munmap(p, size)
+            set_error(ERROR_NOT_ENOUGH_MEMORY)
+            return 0
+        }
+        return p
+    }
+    // Dynamic reservations carry one private, read-only metadata page so MEM_RELEASE's required zero size
+    // can be honored. The returned address and all commit addresses remain page aligned.
+    let total = size + page
+    if total < size { set_error(ERROR_NOT_ENOUGH_MEMORY); return 0 }
+    let base = LinuxNative.mmap(0, total, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+    if base == MAP_FAILED { return 0 }
+    if LinuxNative.mprotect(base, page, 3) != 0 {
+        let _ = LinuxNative.munmap(base, total)
+        return 0
+    }
+    let user = base + page
+    let header: [u64; 4] = [MAP_MAGIC, base, total, user]
+    let _ = LinuxNative.copy_u64_in(base, header[0..4], MAP_HEADER_BYTES)
+    if (kind & MEM_COMMIT) != 0 && LinuxNative.mprotect(user, size, prot) != 0 {
+        let _ = LinuxNative.munmap(base, total)
+        return 0
+    }
+    let _ = LinuxNative.mprotect(base, page, 1)
+    user
+}
+
+@target(os: "linux")
+@c_fn("bb_guest_release")
+pub fn linux_release(at: u64, bytes: u64, kind: u32) -> i32 needs { LinuxNative } {
+    if kind == MEM_DECOMMIT {
+        if at == 0 || bytes == 0 { set_error(ERROR_INVALID_PARAMETER); return 0 }
+        let page = page_size()
+        if page == 0 { return 0 }
+        let start = at & ~(page - 1)
+        let end = round_up(at + bytes, page)
+        if end < at { set_error(ERROR_INVALID_PARAMETER); return 0 }
+        let discarded = LinuxNative.mmap(start, end - start, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)
+        if discarded == MAP_FAILED { return 0 }
+        return 1
+    }
+    if kind != MEM_RELEASE || bytes != 0 || at < page_size() { set_error(ERROR_INVALID_PARAMETER); return 0 }
+    let page = page_size()
+    let fixed = registry_take(at)
+    if fixed != 0 { return if LinuxNative.munmap(at, fixed) == 0 { 1 } else { 0 } }
+    let header: [u64; 4] = [0u64; 4]
+    if !read_header(at - page, mut header[0..4]) || header[0] != MAP_MAGIC || header[3] != at {
+        set_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if LinuxNative.munmap(header[1], header[2]) != 0 { 0 } else { 1 }
+}
+
+priv fn hex_digit(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { (b - '0').to_u64() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 }
+    else if b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 }
+    else { 16 }
+}
+
+/// 0 means not this mapping; otherwise the low byte is a Windows PAGE_* value and bit 8 marks a match.
+priv fn parse_mapping(line: [u8], at: u64) -> u32 {
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < line.len() && line[i] != '-' {
+        let d = hex_digit(line[i])
+        if d == 16 || i >= 16 { return 0 }
+        start = start * 16 + d
+        i += 1
+    }
+    if i == 0 || i >= line.len() { return 0 }
+    i += 1
+    let end: u64 = 0
+    while i < line.len() && line[i] != ' ' {
+        let d = hex_digit(line[i])
+        if d == 16 || i >= 32 { return 0 }
+        end = end * 16 + d
+        i += 1
+    }
+    if at < start || at >= end || i + 5 >= line.len() { return 0 }
+    i += 1
+    let perms = (if line[i] == 'r' { 1u8 } else { 0u8 }) | (if line[i + 1] == 'w' { 2u8 } else { 0u8 }) | (if line[i + 2] == 'x' { 4u8 } else { 0u8 })
+    page_protect_from_perms(perms) | 0x100
+}
+
+priv fn mapping_protect(at: u64) -> u32 needs { LinuxNative } {
+    let fd = LinuxNative.open(c"/proc/self/maps", 0, 0)
+    if fd < 0 { return 0 }
+    defer { let _ = LinuxNative.close_fd(fd) }
+    let buffer: [u8; 4096] = [0u8; 4096]
+    let line: Vec<u8> = []
+    loop {
+        let n = LinuxNative.read(fd, mut buffer[0..4096], 4096)
+        if n < 0 { if error() == EINTR.to_u32() { continue } else { return 0 } }
+        if n == 0 { return parse_mapping(line.view_of(), at) >> 8 }
+        for b in buffer[0..n.to_u64()] {
+            if b == '\n' {
+                let found = parse_mapping(line.view_of(), at)
+                if found != 0 { return found & 0xff }
+                line.clear()
+            } else { line.push(b) }
+        }
+    }
+}
+
+@target(os: "linux")
+@c_fn("bb_guest_protect")
+pub fn linux_protect(at: u64, bytes: u64, protect: u32, mut old: u32) -> i32 needs { LinuxNative } {
+    if bytes == 0 { set_error(ERROR_INVALID_PARAMETER); return 0 }
+    let prot = native_protect(protect)
+    let page = page_size()
+    if prot < 0 || page == 0 { set_error(ERROR_INVALID_PARAMETER); return 0 }
+    let was = mapping_protect(at)
+    if was == 0 { return 0 }
+    let start = at & ~(page - 1)
+    let end = round_up(at + bytes, page)
+    if end < at || LinuxNative.mprotect(start, end - start, prot) != 0 { return 0 }
+    old = was
+    1
+}
+
+@target(os: "linux")
+@c_fn("bb_guest_strlen")
+pub fn linux_strlen(at: u64) -> u64 needs { LinuxNative } { LinuxNative.strlen(at) }
+
+@target(os: "linux")
+@c_fn("bb_guest_strcmp")
+pub fn linux_strcmp(a: u64, b: u64) -> i32 needs { LinuxNative } { LinuxNative.strcmp(a, b) }
+
+@target(os: "linux")
+@c_fn("bb_guest_compare")
+pub fn linux_compare(a: u64, b: u64, n: u64) -> i32 needs { LinuxNative } { LinuxNative.compare(a, b, n) }
+
+@target(os: "linux")
+@c_fn("bb_guest_std_handle")
+pub fn linux_std_handle(which: u32) -> u64 {
+    match which { 0xffff_fff6 => 0, 0xffff_fff5 => 1, 0xffff_fff4 => 2, _ => std.u64.MAX }
+}
+
+@target(os: "linux")
+@c_fn("bb_guest_write_file")
+pub fn linux_write_file(file: u64, data: u64, n: u32, mut done: u32, overlapped: u64) -> i32 needs { LinuxNative } {
+    done = 0
+    if overlapped != 0 || file > 0x7fff_ffff { set_error(ERROR_INVALID_HANDLE); return 0 }
+    while done < n {
+        let wrote = LinuxNative.write(file.to_i64().to_i32(), data + done.to_u64(), (n - done).to_u64())
+        if wrote < 0 {
+            if error() == EINTR.to_u32() { continue }
+            return 0
+        }
+        if wrote == 0 { return 0 }
+        done += wrote.to_u32()
+    }
+    1
+}
+
+@target(os: "linux")
+@c_fn("bb_guest_close")
+pub fn linux_close(handle: u64) -> i32 needs { LinuxNative } {
+    if handle > 0x7fff_ffff { set_error(ERROR_INVALID_HANDLE); return 0 }
+    if LinuxNative.close_fd(handle.to_i64().to_i32()) == 0 { 1 } else { 0 }
+}
+
+@target(os: "linux")
+@c_fn("bb_guest_wait")
+pub fn linux_wait(handle: u64, ms: u32) -> u32 needs { LinuxNative } {
+    // Generic Win32 thread/timer/event handles do not exist on Linux. Fail explicitly rather than claiming one
+    // was signaled; native fd I/O uses `close`, and guest synchronization uses the futex operations below.
+    let _ = handle
+    let _ = ms
+    set_error(ERROR_INVALID_HANDLE)
+    WAIT_FAILED
+}
+
+@target(os: "linux")
+@c_fn("bb_guest_last_error")
+pub fn linux_last_error() -> u32 needs { LinuxNative } { error() }
+
+@target(os: "linux")
+@c_fn("bb_guest_set_last_error")
+pub fn linux_set_last_error(code: u32) needs { LinuxNative } { set_error(code) }
+
+@target(os: "linux")
+@c_fn("bb_guest_get_env")
+pub fn linux_get_env(name: u64, out: u64, n: u32) -> u32 needs { LinuxNative, Kernel } {
+    let units: Vec<u16> = []
+    while read_u16(name + units.len() * 2) != 0 { units.push(read_u16(name + units.len() * 2)) }
+    let text = std.utf16.utf16_to_utf8_lossy(units.view_of())
+    let c_name = std.bytes.of_str(text)
+    c_name.push(0)
+    let value = LinuxNative.getenv(c_name.view_of())
+    if value == 0 { set_error(ERROR_ENVVAR_NOT_FOUND); return 0 }
+    let len = LinuxNative.strlen(value)
+    let bytes: Vec<u8> = Vec.zeroed_u8(len)
+    let _ = Kernel.copy_out(mut bytes, value, len)
+    let value_units = std.utf16.utf8_to_utf16(std.text.from_utf8_lossy(bytes.view_of()))
+    if n.to_u64() <= value_units.len() { set_error(ERROR_INSUFFICIENT_BUFFER); return (value_units.len() + 1).to_u32() }
+    for i in 0..value_units.len() { write_u16(out + i * 2, value_units[i]) }
+    write_u16(out + value_units.len() * 2, 0)
+    set_error(0)
+    value_units.len().to_u32()
+}
+
+priv fn syscall_number(x86: i64, aarch64: i64) -> i64 {
+    match std.os.host_arch_raw() {
+        .Some(arch) => if arch is std.os.CpuArch.X86_64 { x86 } else { aarch64 },
+        .None => 0,
+    }
+}
+
+priv fn futex(at: u64, op: u64, expected: u32) -> i64 needs { LinuxNative } {
+    LinuxNative.syscall(syscall_number(202, 98), at, op, expected.to_u64(), 0, 0, 0)
+}
+
+priv fn futex_timed(at: u64, op: u64, expected: u32, timeout: LinuxTimespec) -> i64 needs { LinuxNative } {
+    LinuxNative.syscall_timed(syscall_number(202, 98), at, op, expected.to_u64(), timeout, 0, 0)
+}
+
+priv fn monotonic_ns() -> u64 needs { LinuxNative } {
+    let t = LinuxTimespec { seconds: 0, nanoseconds: 0 }
+    if LinuxNative.clock_gettime(CLOCK_MONOTONIC, mut t) != 0 { 0 } else { (t.seconds * 1_000_000_000 + t.nanoseconds).to_u64() }
+}
+
+priv fn wait_32(at: u64, expected: u32, ms: u32) -> i32 needs { LinuxNative } {
+    if ms == INFINITE {
+        loop {
+            if futex(at, FUTEX_WAIT_PRIVATE, expected) == 0 { return 1 }
+            let e = error()
+            if e == EAGAIN.to_u32() { return 1 }
+            if e != EINTR.to_u32() { return 0 }
+        }
+    }
+    let started = monotonic_ns()
+    let total = ms.to_u64() * 1_000_000
+    loop {
+        let elapsed = monotonic_ns().saturating_sub(started)
+        let left = total.saturating_sub(elapsed)
+        let timeout = LinuxTimespec { seconds: (left / 1_000_000_000).to_i64(), nanoseconds: (left % 1_000_000_000).to_i64() }
+        if futex_timed(at, FUTEX_WAIT_PRIVATE, expected, timeout) == 0 { return 1 }
+        let e = error()
+        if e == EAGAIN.to_u32() { return 1 }
+        if e == ETIMEDOUT.to_u32() { set_error(ERROR_TIMEOUT); return 0 }
+        if e != EINTR.to_u32() { return 0 }
+    }
+}
+
+priv fn futex_wake(at: u64, count: u32) needs { LinuxNative } {
+    let _ = futex(at, FUTEX_WAKE_PRIVATE, count)
+}
+
+@target(os: "linux")
+@c_fn("bb_guest_thread_id")
+pub fn linux_thread_id() -> u32 needs { LinuxNative } {
+    LinuxNative.syscall(syscall_number(186, 178), 0, 0, 0, 0, 0, 0).to_u32()
+}
+
+@target(os: "linux")
+@c_fn("bb_guest_sleep")
+pub fn linux_sleep(ms: u32) needs { LinuxNative } {
+    if ms == INFINITE { while true { let _ = LinuxNative.pause() } }
+    if ms == 0 { let _ = LinuxNative.sched_yield(); return }
+    let request = LinuxTimespec { seconds: (ms / 1000).to_i64(), nanoseconds: ((ms % 1000) * 1_000_000).to_i64() }
+    let remaining = LinuxTimespec { seconds: 0, nanoseconds: 0 }
+    loop {
+        if LinuxNative.nanosleep(request, mut remaining) == 0 { return }
+        if error() != EINTR.to_u32() { return }
+        request = remaining
+    }
+}
+
+@target(os: "linux")
+@c_fn("bb_guest_yield")
+pub fn linux_yield() -> i32 needs { LinuxNative } { if LinuxNative.sched_yield() == 0 { 1 } else { 0 } }
+
+@target(os: "linux")
+@c_fn("bb_guest_counter")
+pub fn linux_counter(mut ticks: u64) -> i32 needs { LinuxNative } {
+    let t = LinuxTimespec { seconds: 0, nanoseconds: 0 }
+    if LinuxNative.clock_gettime(CLOCK_MONOTONIC, mut t) != 0 { return 0 }
+    ticks = (t.seconds * 1_000_000_000 + t.nanoseconds).to_u64()
+    1
+}
+
+@target(os: "linux")
+@c_fn("bb_guest_frequency")
+pub fn linux_frequency(mut ticks: u64) -> i32 { ticks = 1_000_000_000; 1 }
+
+@target(os: "linux")
+@c_fn("bb_guest_system_time")
+pub fn linux_system_time(mut out: u64) needs { LinuxNative } {
+    let t = LinuxTimespec { seconds: 0, nanoseconds: 0 }
+    if LinuxNative.clock_gettime(CLOCK_REALTIME, mut t) != 0 { out = 0; return }
+    out = FILETIME_UNIX_SECONDS + t.seconds.to_u64() * FILETIME_SECOND + (t.nanoseconds / 100).to_u64()
+}
+
+priv fn leap(year: i64) -> bool { (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 }
+
+priv fn month_days(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap(year) { 29 } else { 28 },
+        _ => 0,
+    }
+}
+
+/// Days since 0001-01-01, matching the proleptic Gregorian conversion in src/runtime_rtc.c.
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 306
+}
+
+priv fn valid_system_time(t: [u16]) -> bool {
+    let year = t[0].to_i64()
+    let month = t[1].to_i64()
+    year >= 1601 && year <= 9999 && month >= 1 && month <= 12 && t[3] >= 1 && t[3].to_i64() <= month_days(year, month)
+        && t[4] <= 23 && t[5] <= 59 && t[6] <= 59 && t[7] <= 999
+}
+
+priv fn tm_to_system(t: LinuxTm, milliseconds: u64, mut out: [u16]) {
+    out[0] = (t.year + 1900).to_u16()
+    out[1] = (t.month + 1).to_u16()
+    out[2] = t.weekday.to_u16()
+    out[3] = t.day.to_u16()
+    out[4] = t.hour.to_u16()
+    out[5] = t.minute.to_u16()
+    out[6] = t.second.to_u16()
+    out[7] = milliseconds.to_u16()
+}
+
+@target(os: "linux")
+@c_fn("bb_guest_system_to_file")
+pub fn linux_system_to_file(t_address: u64, mut file: u64) -> i32 needs { LinuxNative } {
+    let t: [u16; 8] = [0u16; 8]
+    let _ = LinuxNative.copy_u16_out(mut t[0..8], t_address, 16)
+    if !valid_system_time(t[0..8]) { return 0 }
+    let days = days_from_civil(t[0].to_i64(), t[1].to_i64(), t[3].to_i64()) - days_from_civil(1601, 1, 1)
+    let seconds = t[4].to_u64() * 3600 + t[5].to_u64() * 60 + t[6].to_u64()
+    file = (days.to_u64() * 86400 + seconds) * FILETIME_SECOND + t[7].to_u64() * 10_000
+    1
+}
+
+@target(os: "linux")
+@c_fn("bb_guest_file_to_system")
+pub fn linux_file_to_system(file_address: u64, out_address: u64) -> i32 needs { LinuxNative } {
+    let file: [u64; 1] = [0u64]
+    let _ = LinuxNative.copy_u64_out(mut file[0..1], file_address, 8)
+    let ticks = file[0]
+    let seconds = ticks / FILETIME_SECOND
+    let unix = seconds.to_i64() - (FILETIME_UNIX_SECONDS / FILETIME_SECOND).to_i64()
+    let t = LinuxTm { second: 0, minute: 0, hour: 0, day: 0, month: 0, year: 0, weekday: 0, yearday: 0, is_dst: 0, utc_offset: 0, zone: 0 }
+    if LinuxNative.gmtime_r([unix], mut t) == 0 { return 0 }
+    let out: [u16; 8] = [0u16; 8]
+    tm_to_system(t, ticks % FILETIME_SECOND / 10_000, mut out[0..8])
+    let _ = LinuxNative.copy_u16_in(out_address, out[0..8], 16)
+    1
+}
+
+@target(os: "linux")
+@c_fn("bb_guest_utc_to_local")
+pub fn linux_utc_to_local(zone: u64, utc_address: u64, local_address: u64) -> i32 needs { LinuxNative } {
+    let utc: [u16; 8] = [0u16; 8]
+    let _ = LinuxNative.copy_u16_out(mut utc[0..8], utc_address, 16)
+    if zone != 0 || !valid_system_time(utc[0..8]) { return 0 }
+    let days = days_from_civil(utc[0].to_i64(), utc[1].to_i64(), utc[3].to_i64()) - days_from_civil(1970, 1, 1)
+    let seconds = days * 86400 + utc[4].to_i64() * 3600 + utc[5].to_i64() * 60 + utc[6].to_i64()
+    let t = LinuxTm { second: 0, minute: 0, hour: 0, day: 0, month: 0, year: 0, weekday: 0, yearday: 0, is_dst: 0, utc_offset: 0, zone: 0 }
+    if LinuxNative.localtime_r([seconds], mut t) == 0 { return 0 }
+    let local: [u16; 8] = [0u16; 8]
+    tm_to_system(t, utc[7].to_u64(), mut local[0..8])
+    let _ = LinuxNative.copy_u16_in(local_address, local[0..8], 16)
+    1
+}
+
+/// Returns a process-lifetime native rwlock. Only this cold initialization path allocates; contenders that lose
+/// the installation race destroy their unused candidate. All later lock/unlock calls are allocation-free.
+priv fn native_lock(at: u64) -> u64 needs { LinuxNative } {
+    let found = LinuxNative.atomic_load64(at, ATOMIC_SEQ_CST)
+    if found != 0 { return found }
+    let made = LinuxNative.calloc(1, NATIVE_RWLOCK_BYTES)
+    if made == 0 { return 0 }
+    if LinuxNative.pthread_rwlock_init(made, 0) != 0 { LinuxNative.free(made); return 0 }
+    let expected: [u64; 1] = [0u64]
+    if LinuxNative.atomic_cas64(at, mut expected[0..1], made, ATOMIC_SEQ_CST, ATOMIC_SEQ_CST) != 0 { return made }
+    let _ = LinuxNative.pthread_rwlock_destroy(made)
+    LinuxNative.free(made)
+    expected[0]
+}
+
+priv fn lock_result(at: u64, shared: bool, attempt: bool) -> i32 needs { LinuxNative } {
+    let lock = native_lock(at)
+    if lock == 0 { return -1 }
+    if attempt {
+        if shared { LinuxNative.pthread_rwlock_tryrdlock(lock) } else { LinuxNative.pthread_rwlock_trywrlock(lock) }
+    } else if shared { LinuxNative.pthread_rwlock_rdlock(lock) } else { LinuxNative.pthread_rwlock_wrlock(lock) }
+}
+
+priv fn lock_or_exit(at: u64, shared: bool) needs { LinuxNative } {
+    if lock_result(at, shared, false) != 0 { LinuxNative.exit_now(21) }
+}
+
+priv fn unlock_or_exit(at: u64) needs { LinuxNative } {
+    let lock = LinuxNative.atomic_load64(at, ATOMIC_SEQ_CST)
+    if lock == 0 || LinuxNative.pthread_rwlock_unlock(lock) != 0 { LinuxNative.exit_now(21) }
+}
+
+@target(os: "linux") @c_fn("bb_guest_lock")
+pub fn linux_lock(at: u64) needs { LinuxNative } { lock_or_exit(at, false) }
+@target(os: "linux") @c_fn("bb_guest_unlock")
+pub fn linux_unlock(at: u64) needs { LinuxNative } { unlock_or_exit(at) }
+@target(os: "linux") @c_fn("bb_guest_lock_shared")
+pub fn linux_lock_shared(at: u64) needs { LinuxNative } { lock_or_exit(at, true) }
+@target(os: "linux") @c_fn("bb_guest_unlock_shared")
+pub fn linux_unlock_shared(at: u64) needs { LinuxNative } { unlock_or_exit(at) }
+@target(os: "linux") @c_fn("bb_guest_try_lock")
+pub fn linux_try_lock(at: u64) -> u8 needs { LinuxNative } { if lock_result(at, false, true) == 0 { 1 } else { 0 } }
+@target(os: "linux") @c_fn("bb_guest_try_lock_shared")
+pub fn linux_try_lock_shared(at: u64) -> u8 needs { LinuxNative } { if lock_result(at, true, true) == 0 { 1 } else { 0} }
+
+@target(os: "linux")
+@c_fn("bb_guest_sleep_on")
+pub fn linux_sleep_on(condition: u64, lock: u64, ms: u32, flags: u32) -> i32 needs { LinuxNative } {
+    if flags > 1 { set_error(ERROR_INVALID_PARAMETER); return 0 }
+    if LinuxNative.atomic_load64(lock, ATOMIC_SEQ_CST) == 0 { return 0 }
+    let sequence = LinuxNative.atomic_add32(condition, 0, ATOMIC_SEQ_CST)
+    unlock_or_exit(lock)
+    let result = wait_32(condition, sequence, ms)
+    lock_or_exit(lock, flags == 1)
+    result
+}
+
+priv fn wake_condition(condition: u64, count: u32) needs { LinuxNative } {
+    let _ = LinuxNative.atomic_add32(condition, 1, ATOMIC_SEQ_CST)
+    futex_wake(condition, count)
+}
+
+@target(os: "linux") @c_fn("bb_guest_wake")
+pub fn linux_wake(condition: u64) needs { LinuxNative } { wake_condition(condition, 1) }
+@target(os: "linux") @c_fn("bb_guest_wake_all")
+pub fn linux_wake_all(condition: u64) needs { LinuxNative } { wake_condition(condition, 0x7fff_ffff) }
+
+@target(os: "linux")
+@c_fn("bb_guest_wait_on")
+pub fn linux_wait_on(address: u64, compare_address: u64, bytes: u64, ms: u32) -> i32 needs { LinuxNative } {
+    if bytes != 4 { set_error(ERROR_INVALID_PARAMETER); return 0 }
+    let compare: [u32; 1] = [0u32]
+    let _ = LinuxNative.copy_u32_out(mut compare[0..1], compare_address, 4)
+    wait_32(address, compare[0], ms)
+}
+
+@target(os: "linux") @c_fn("bb_guest_wake_one_at")
+pub fn linux_wake_one_at(address: u64) needs { LinuxNative } { futex_wake(address, 1) }
+@target(os: "linux") @c_fn("bb_guest_wake_all_at")
+pub fn linux_wake_all_at(address: u64) needs { LinuxNative } { futex_wake(address, 0x7fff_ffff) }
+
+priv fn key_new(destructor: u64) -> u32 needs { LinuxNative } {
+    let key: u32 = 0
+    if LinuxNative.pthread_key_create(mut key, destructor) != 0 { std.u32.MAX } else { key }
+}
+
+@target(os: "linux") @c_fn("bb_guest_fls_new")
+pub fn linux_fls_new(end: u64) -> u32 needs { LinuxNative } { key_new(end) }
+@target(os: "linux") @c_fn("bb_guest_fls_get")
+pub fn linux_fls_get(slot: u32) -> u64 needs { LinuxNative } { LinuxNative.pthread_getspecific(slot) }
+@target(os: "linux") @c_fn("bb_guest_fls_set")
+pub fn linux_fls_set(slot: u32, value: u64) -> i32 needs { LinuxNative } { if LinuxNative.pthread_setspecific(slot, value) == 0 { 1 } else { 0 } }
+@target(os: "linux") @c_fn("bb_guest_tls_new")
+pub fn linux_tls_new() -> u32 needs { LinuxNative } { key_new(0) }
+@target(os: "linux") @c_fn("bb_guest_tls_get")
+pub fn linux_tls_get(slot: u32) -> u64 needs { LinuxNative } { LinuxNative.pthread_getspecific(slot) }
+@target(os: "linux") @c_fn("bb_guest_tls_set")
+pub fn linux_tls_set(slot: u32, value: u64) -> i32 needs { LinuxNative } { if LinuxNative.pthread_setspecific(slot, value) == 0 { 1 } else { 0 } }

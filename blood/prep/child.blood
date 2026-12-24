@@ -1,15 +1,33 @@
 /// The programs this one starts, and the environment it hands on to them.
 namespace prep
 
-/// The variables this program reads and sets: BB_… and a few of the graphics driver's.
+/// The variables this program reads and sets: BB_… and a few of the graphics driver's. Linux also retains the
+/// inherited variables so its explicit child environment does not lose PATH, HOME, or the driver's other settings.
 pub struct Env { all: Map<str, str> = Map.new<str, str>() }
 
-pub fn read_env() -> Env needs { std.sys.Env } { let e = Env {}; for (k, v) in std.sys.Env.vars() { if k.starts_with("BB_") || k.starts_with("VK_") { e.all.insert(k.clone(), v.clone()) } }; e }
+priv fn windows_read_env() -> Env needs { std.sys.Env } { let e = Env {}; for (k, v) in std.sys.Env.vars() { if k.starts_with("BB_") || k.starts_with("VK_") { e.all.insert(k.clone(), v.clone()) } }; e }
+priv fn linux_read_env() -> Env needs { std.sys.Env } { let e = Env {}; for (k, v) in std.sys.Env.vars() { e.all.insert(k.clone(), v.clone()) }; e }
+pub fn read_env() -> Env needs { std.sys.Env } { if std.os.target() is .Windows { windows_read_env() } else { linux_read_env() } }
 /// Empty when it is not set.
 pub fn Env.of(e: Env, key: str) -> str { e.all.lookup_str(key) ?? "" }
 pub fn Env.has(e: Env, key: str) -> bool { e.all.lookup_str(key).is_some() }
-pub fn Env.set(mut e: Env, key: str, value: str) needs { win.Os } { e.all.insert(key.clone(), value.clone()); win.set_env(key, value) }
-pub fn Env.unset(mut e: Env, key: str) needs { System } { e.all.remove(key.clone()); let _ = System.unset_variable(win.wide(key).view_of(), 0) }
+priv fn windows_env_set(mut e: Env, key: str, value: str) needs { win.Os } { e.all.insert(key.clone(), value.clone()); win.set_env(key, value) }
+priv fn path_environment(key: str) -> bool {
+    for name in ["BB_CONFIG", "BB_GPU_USER_DIR", "BB_USER_DIR", "BB_GAME_DIR", "BB_PROBE", "BB_FSR4VK_DIR", "BB_FSR411_DIR", "BB_FSR412_DIR",
+        "BB_REBIRTH_WEAPONS", "BB_LOCAL_CHALICE_CATALOG", "BB_TROPHY_TEXT", "BB_TROPHY_ICONS", "BB_MODS_DIR", "BB_MODS_CONFIG", "BB_PATCHES_DIR", "BB_PATCHES_CONFIG", "BB_DATA_DIR"] {
+        if key == name { return true }
+    }
+    false
+}
+priv fn linux_env_set(mut e: Env, key: str, value: str) { e.all.insert(key.clone(), if path_environment(key) { native_path(value) } else { value.clone() }) }
+pub fn Env.set(mut e: Env, key: str, value: str) needs { win.Os } {
+    if std.os.target() is .Windows { windows_env_set(mut e, key, value) } else { linux_env_set(mut e, key, value) }
+}
+priv fn windows_env_unset(mut e: Env, key: str) needs { System } { e.all.remove(key.clone()); let _ = System.unset_variable(win.wide(key).view_of(), 0) }
+priv fn linux_env_unset(mut e: Env, key: str) { e.all.remove(key.clone()); () }
+pub fn Env.unset(mut e: Env, key: str) needs { System } {
+    if std.os.target() is .Windows { windows_env_unset(mut e, key) } else { linux_env_unset(mut e, key) }
+}
 pub fn Env.start_as(mut e: Env, key: str, value: str) needs { win.Os } { if !e.has(key) { e.set(key, value) } }
 
 /// An argument as programs take their command line apart.
@@ -31,7 +49,8 @@ pub fn command_line(all: Vec<str>) -> str { let out = ""; for i in 0..all.len() 
 
 /// Starts a program with nothing to read; its output goes to `to`, or where this one's goes; its errors always there. Without a console here
 /// it gets none of its own either. Returns its handle.
-priv fn launch(line: str, dir: str, to: u64) -> u64 needs { win.Os, System, std.Unsafe } fails { Trouble } {
+priv fn launch(all: Vec<str>, dir: str, to: u64) -> u64 needs { win.Os, System, std.Unsafe } fails { Trouble } {
+    let line = command_line(all)
     // SECURITY_ATTRIBUTES with inheritance on; STARTUPINFOW with its three handles; PROCESS_INFORMATION.
     let (sec, startup, info) = (win.Api.calloc(1, 24), win.Api.calloc(1, 104), win.Api.calloc(1, 24))
     win.wr32(sec, 0, 24)
@@ -58,8 +77,8 @@ priv fn launch(line: str, dir: str, to: u64) -> u64 needs { win.Os, System, std.
 }
 
 /// Runs a program to its end and returns its exit code.
-pub fn play(line: str, dir: str) -> u32 needs { win.Os, System, std.Unsafe } fails { Trouble } {
-    let process = launch(line, dir, 0)?
+priv fn windows_play(all: Vec<str>, dir: str) -> u32 needs { win.Os, System, std.Unsafe } fails { Trouble } {
+    let process = launch(all, dir, 0)?
     let _ = win.Api.wait(process, 0xffff_ffff)
     let code: u32 = 1
     let _ = win.Api.exit_code(process, mut code)
@@ -67,11 +86,37 @@ pub fn play(line: str, dir: str) -> u32 needs { win.Os, System, std.Unsafe } fai
     code
 }
 
+priv fn native_command(all: Vec<str>, dir: str, env: Env, capture: bool) -> std.sys.Command fails { std.sys.IoError } {
+    if all.len() == 0 { fail std.sys.io(.Invalid, "empty child command") }
+    let cmd = std.sys.command(native_path(all[0]))
+    cmd.cwd = native_path(dir)
+    for i in 1..all.len() { cmd.args.push(all[i].clone()) }
+    let entries: Vec<str> = []
+    for (k, v) in env.all.entries() { entries.push("$k=$v") }
+    cmd.env = .Some(entries)
+    cmd.stdout = if capture { .Capture } else { .Inherit }
+    cmd.stderr = if capture { .MergeStdout } else { .Inherit }
+    cmd
+}
+
+priv fn exit_code(status: std.sys.Exit) -> u32 {
+    match status { .Code { code } => code.to_u32(), .Signal { number } => 128 + number.to_u32(), .Unknown => 1 }
+}
+
+priv fn linux_play(all: Vec<str>, dir: str, env: Env) -> u32 needs { std.sys.Process } fails { Trouble } {
+    let out = try { std.sys.Process.run_status(native_command(all, dir, env, false)?)? }
+    catch { std.sys.IoError { kind, path } => fail refused(kind, if path == "" { command_line(all) } else { path }) }
+    exit_code(out.status)
+}
+pub fn play(all: Vec<str>, dir: str, env: Env) -> u32 needs { win.Os, System, std.Unsafe, std.sys.Process } fails { Trouble } {
+    if std.os.target() is .Windows { windows_play(all, dir)? } else { linux_play(all, dir, env)? }
+}
+
 /// What a small program prints, when it ends well within twenty seconds.
-pub fn answer(line: str, dir: str) -> str needs { win.Os, System, std.Unsafe } {
+priv fn windows_answer(all: Vec<str>, dir: str) -> str needs { win.Os, System, std.Unsafe } {
     let (from, to) = (0u64, 0u64)
     if System.pipe(mut from, mut to, 0, 65536) == 0 { return "" }
-    let process = launch(line, dir, to) catch { Trouble { .. } => 0 }
+    let process = launch(all, dir, to) catch { Trouble { .. } => 0 }
     let _ = System.close(to)
     let out = ""
     if process != 0 {
@@ -86,11 +131,32 @@ pub fn answer(line: str, dir: str) -> str needs { win.Os, System, std.Unsafe } {
     out
 }
 
+priv fn linux_answer(all: Vec<str>, dir: str, env: Env) -> str needs { std.sys.Process } {
+    let cmd = try { native_command(all, dir, env, true)? } catch { std.sys.IoError { .. } => return "" }
+    cmd.timeout_ns = 20_000_000_000
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return "" }
+    if out.status == (std.sys.Exit.Code { code: 0 }) { out.stdout.trim() } else { "" }
+}
+pub fn answer(all: Vec<str>, dir: str, env: Env) -> str needs { win.Os, System, std.Unsafe, std.sys.Process } {
+    if std.os.target() is .Windows { windows_answer(all, dir) } else { linux_answer(all, dir, env) }
+}
+
 /// Waits up to half a minute for a program to end: the game that asked for this start.
-pub fn wait_for(id: u32) needs { win.Os, System } { let h = System.open_process(0x10_0000, 0, id); if h != 0 { let _ = win.Api.wait(h, 30000); let _ = System.close(h) } }
+priv fn windows_wait_for(id: u32) needs { win.Os, System } { let h = System.open_process(0x10_0000, 0, id); if h != 0 { let _ = win.Api.wait(h, 30000); let _ = System.close(h) } }
+priv fn linux_wait_for(id: u32) needs { std.sys.Process, std.sys.Clock } {
+    if id == 0 { return }
+    for _ in 0..300u64 {
+        let alive = try { std.sys.Process.kill(id.to_u64(), 0)?; true } catch { std.os.Errno { .. } => false }
+        if !alive { return }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+pub fn wait_for(id: u32) needs { win.Os, System, std.sys.Process, std.sys.Clock } {
+    if std.os.target() is .Windows { windows_wait_for(id) } else { linux_wait_for(id) }
+}
 
 /// The processor's cores, not its threads.
-pub fn cores() -> u64 needs { System } {
+priv fn windows_cores() -> u64 needs { System } {
     let n: u32 = 65536
     let d = Vec.filled(n.to_u64(), 0u8)
     if System.cores(mut d.view_of_mut(), mut n) == 0 { return 8 }
@@ -99,7 +165,48 @@ pub fn cores() -> u64 needs { System } {
     count
 }
 
+priv fn linux_cores() -> u64 needs { std.sys.Fs } {
+    // Linux exposes one directory per logical CPU. Count unique physical package/core pairs and omit offline CPUs.
+    let seen: Vec<(str, str)> = []
+    for e in try { fs_list("/sys/devices/system/cpu")? } catch { std.sys.IoError { .. } => [] } {
+        if e.name.len() <= 3 || !e.name.starts_with("cpu") || !is_digits(e.name[3..e.name.len()]) { continue }
+        let online = try { std.text.from_utf8_lossy(fs_read("/sys/devices/system/cpu/${e.name}/online")?.view_of()).trim() } catch { std.sys.IoError { .. } => "1" }
+        if online == "0" { continue }
+        let package = try { std.text.from_utf8_lossy(fs_read("/sys/devices/system/cpu/${e.name}/topology/physical_package_id")?.view_of()).trim() } catch { std.sys.IoError { .. } => continue }
+        let core = try { std.text.from_utf8_lossy(fs_read("/sys/devices/system/cpu/${e.name}/topology/core_id")?.view_of()).trim() } catch { std.sys.IoError { .. } => continue }
+        let known = false
+        for p in seen { if p.0 == package && p.1 == core { known = true } }
+        if !known { seen.push((package, core)) }
+    }
+    if seen.len() > 0 { return seen.len() }
+    // A restricted container may hide sysfs topology. Counting logical processors is a safer fallback than a fixed guess.
+    let text = try { std.text.from_utf8_lossy(fs_read("/proc/cpuinfo")?.view_of()) } catch { std.sys.IoError { .. } => return 1 }
+    let count: u64 = 0
+    for line in text.lines() { if line.starts_with("processor") && line.contains(":") { count += 1 } }
+    if count == 0 { 1 } else { count }
+}
+pub fn cores() -> u64 needs { System, std.sys.Fs } { if std.os.target() is .Windows { windows_cores() } else { linux_cores() } }
+
+priv fn windows_hello_command() -> Vec<str> { ["cmd.exe", "/c", "echo", "hello"] }
+priv fn linux_hello_command() -> Vec<str> { ["/bin/echo", "hello"] }
+priv fn hello_command() -> Vec<str> { if std.os.target() is .Windows { windows_hello_command() } else { linux_hello_command() } }
+priv fn windows_hello_dir() -> str { "C:\\" }
+priv fn linux_hello_dir() -> str { "." }
+priv fn hello_dir() -> str { if std.os.target() is .Windows { windows_hello_dir() } else { linux_hello_dir() } }
+
 test "arguments with spaces and quotes" {
     assert command_line(["a.exe", "C:\\a b\\", "x\"y", "", "z"]) == "a.exe \"C:\\a b\\\\\" \"x\\\"y\" \"\" z"
-    provide { std.Unsafe } { provide { win.Api, win.Call, System } { assert cores() > 0; assert answer("cmd.exe /c echo hello", "C:\\") == "hello" } }
+    provide { std.Unsafe } { provide { win.Api, win.Call, System, std.sys.Host } { assert cores() > 0; assert answer(hello_command(), hello_dir(), read_env()) == "hello" } }
+}
+
+test "Linux child arguments and environment" {
+    if std.os.target() is .Windows { return }
+    provide { std.Unsafe } { provide { win.Api, win.Call, System, std.sys.Host } {
+        let env = read_env()
+        env.set("BB_PREP_CHILD_TEST", "hello space")
+        env.set("BB_CONFIG", "some\\path")
+        assert env.of("BB_CONFIG") == "some/path"
+        assert answer(["/bin/sh", "-c", "printf %s \"$$BB_PREP_CHILD_TEST\""], ".", env) == "hello space"
+        assert answer(["/bin/echo", "a\\b"], ".", env) == "a\\b"
+    } }
 }

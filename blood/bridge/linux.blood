@@ -1,0 +1,127 @@
+/// Native Linux calls used by the PS4 bridge. Pointers are plain `u64` addresses; there is no C
+/// compatibility shim. The mapping helpers use the host's page size and never turn a failed `mmap`
+/// into a successful-looking mapping.
+namespace bridge
+
+/// First host-owned address visible to the guest. The range below `USER_MIN` is low enough for the
+/// PS4 code's 40-bit pointers, matching `runtime_low_map` in src/runtime_memory.c.
+pub const LOW_MIN: u64 = 0x8_0000_0000
+
+pub const PROT_NONE: i32 = 0
+pub const PROT_READ: i32 = 1
+pub const PROT_WRITE: i32 = 2
+pub const PROT_EXEC: i32 = 4
+pub const MAP_PRIVATE: i32 = 2
+pub const MAP_FIXED: i32 = 0x10
+pub const MAP_ANONYMOUS: i32 = 0x20
+/// Linux 4.17: fail rather than replacing an existing mapping.
+pub const MAP_FIXED_NOREPLACE: i32 = 0x10_0000
+pub const MAP_FAILED: u64 = std.u64.MAX
+
+/// Linux `struct iovec` on 64-bit targets.
+@derive(Copy)
+@repr(C)
+pub struct Iovec { pub base: u64, pub len: u64 }
+
+@target(os: "linux")
+pub shareable extern service Linux {
+    fn mmap(at: u64, bytes: u64, prot: i32, flags: i32, fd: i32, offset: u64) -> u64 = "mmap";
+    fn mprotect(at: u64, bytes: u64, prot: i32) -> i32 = "mprotect";
+    fn munmap(at: u64, bytes: u64) -> i32 = "munmap";
+    fn sysconf(which: i32) -> i64 = "sysconf";
+    fn getpid() -> i32 = "getpid";
+    fn process_vm_readv(pid: i32, mut local: Iovec, local_count: u64, remote: Iovec, remote_count: u64, flags: u64) -> i64 = "process_vm_readv";
+    fn signal(sig: i32, action: std.os.LinuxSigaction, old: u64) -> i32 = "sigaction";
+    fn copy_in(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy";
+    fn peek(@ptr mut dst: [u64], src: u64, n: u64) -> u64 = "memmove";
+    fn poke(dst: u64, @ptr src: [u64], n: u64) -> u64 = "memmove";
+    fn copy_out(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memmove";
+    fn exit_now(code: i32) = "_exit";
+}
+
+/// The host page size, or zero if Linux could not provide it.
+pub fn page_size() -> u64 needs { Linux } {
+    // `_SC_PAGESIZE`; this is 30 for both x86-64 and aarch64 glibc.
+    let n = Linux.sysconf(30)
+    if n <= 0 { 0 } else { n.to_u64() }
+}
+
+@overflow(wrap)
+priv fn round_up(n: u64, page: u64) -> u64 { (n + page - 1) & (0 - page) }
+
+/// Map anonymous memory exactly at `at`, refusing to displace anything already there. Returns zero
+/// on failure; the raw `Linux.mmap` result is available to callers that need `errno` handling.
+pub fn map_fixed(at: u64, bytes: u64, prot: i32) -> u64 needs { Linux } {
+    let p = Linux.mmap(at, bytes, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0)
+    if p == MAP_FAILED { 0 } else { p }
+}
+
+/// Replace any mapping at `at` with anonymous memory. This is the explicit counterpart to
+/// `map_fixed`; callers must already own the address range, as with `MAP_FIXED` in C.
+pub fn map_fixed_replace(at: u64, bytes: u64, prot: i32) -> u64 needs { Linux } {
+    let p = Linux.mmap(at, bytes, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)
+    if p == MAP_FAILED { 0 } else { p }
+}
+
+/// Map anonymous memory wherever Linux chooses. Returns zero on failure.
+pub fn map_any(bytes: u64, prot: i32) -> u64 needs { Linux } {
+    let p = Linux.mmap(0, bytes, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+    if p == MAP_FAILED { 0 } else { p }
+}
+
+pub fn protect(at: u64, bytes: u64, prot: i32) -> bool needs { Linux } {
+    Linux.mprotect(at, bytes, prot) == 0
+}
+
+pub fn unmap(at: u64, bytes: u64) -> bool needs { Linux } {
+    Linux.munmap(at, bytes) == 0
+}
+
+/// A caller-owned low-address cursor. Keep it behind the caller's thread synchronization when low
+/// allocations can come from several threads. A page is left unused after every allocation.
+pub struct Low { priv next: u64 }
+
+pub fn Low.new() -> Low { Low { next: LOW_MIN } }
+
+/// Allocate low memory with `MAP_FIXED_NOREPLACE`, advancing past occupied regions just as the C
+/// runtime does. Returns zero when `bytes` is zero, rounding overflows, or the low range is exhausted.
+@overflow(wrap)
+pub fn Low.map(mut low: Low, bytes: u64, prot: i32) -> u64 needs { Linux } {
+    if bytes == 0 { return 0 }
+    let page = page_size()
+    if page == 0 { return 0 }
+    let size = round_up(bytes, page)
+    if size < bytes { return 0 }
+    loop {
+        let at = low.next
+        if at < LOW_MIN || at > USER_MIN || size > USER_MIN - at { return 0 }
+        let p = Linux.mmap(at, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0)
+        low.next = at + size + page
+        if p != MAP_FAILED { return p }
+        if low.next <= at { return 0 }
+    }
+}
+
+/// Read from this process without dereferencing a potentially invalid guest pointer. Returns the
+/// number of bytes transferred, including a short transfer at an inaccessible page boundary.
+pub fn guarded_read(to: u64, from: u64, bytes: u64) -> u64 needs { Linux } {
+    if bytes == 0 { return 0 }
+    let local = Iovec { base: to, len: bytes }
+    let remote = Iovec { base: from, len: bytes }
+    let n = Linux.process_vm_readv(Linux.getpid(), mut local, 1, remote, 1, 0)
+    if n <= 0 { 0 } else { n.to_u64() }
+}
+
+/// Native, allocation-free guarded eight-byte read: zero on success, one on failure. `out` is the
+/// address of an eight-byte destination, matching the machine-code `try_read` adapter's interface.
+pub fn try_read_native(at: u64, out: u64) -> u32 needs { Linux } {
+    if guarded_read(out, at, 8) == 8 { 0 } else { 1 }
+}
+
+/// Writes generated code and advances `at` to a 16-byte boundary. Returns where the code was put.
+pub fn put_linux(mut at: u64, code: Code) -> u64 needs { Linux } {
+    let here = at
+    let _ = Linux.copy_in(here, code.bytes.view_of(), code.bytes.len())
+    at = (at + code.bytes.len() + 15) & 0xffff_ffff_ffff_fff0u64
+    here
+}

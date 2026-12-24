@@ -1,0 +1,146 @@
+/// Linux ABI probe. Mapping and process-vm guarded-read checks run on every 64-bit Linux host.
+/// Executing the generated guest adapters is deliberately restricted to x86-64 Linux.
+namespace abi_probe
+
+priv fn linux_run_guest(table: u64, seed: u64, x: f64) -> u64 needs { bridge.Linux, Jump } {
+    let words: [u64; 2] = [0u64; 2]
+    let _ = bridge.Linux.peek(mut words[0..2], VIEW, 16)
+    let regs: [u64; 11] = [0u64; 11]
+    regs[0] = table
+    regs[1] = seed
+    regs[6] = std.f64.to_bits(x)
+    Jump.enter(words[0], words[1], mut regs[0..11])
+}
+
+/// x86-64 glibc `ucontext_t`: `uc_mcontext` starts at byte 40 and `REG_RIP` is greg 16.
+const UC_RIP: u64 = 40 + 16 * 8
+
+/// Open the guarded page, or resume the SysV `try_read` failure instruction. No heap work is done.
+/// An unexpected fault exits instead of returning to the same instruction forever.
+@target(os: "linux")
+@c_fn("probe_fault_linux", signal_safe: true)
+pub fn fault_linux(sig: i32, info: u64, context: u64) needs { bridge.Linux } {
+    if (sig != 11 && sig != 7) || info == 0 || context == 0 { bridge.Linux.exit_now(128 + sig) }
+    let address: [u64; 1] = [0u64; 1]
+    let _ = bridge.Linux.peek(mut address[0..1], info + 16, 8)
+    let words: [u64; 5] = [0u64; 5]
+    let _ = bridge.Linux.peek(mut words[0..5], VIEW, 40)
+    if address[0] >= GUARDED && address[0] < GUARDED + 4096 {
+        if !bridge.protect(GUARDED, 4096, bridge.PROT_READ | bridge.PROT_WRITE) {
+            bridge.Linux.exit_now(128 + sig)
+        }
+        words[3] += 1
+        let _ = bridge.Linux.poke(VIEW, words[0..5], 40)
+        return
+    }
+    let rip: [u64; 1] = [0u64; 1]
+    let _ = bridge.Linux.peek(mut rip[0..1], context + UC_RIP, 8)
+    if rip[0] == words[2] {
+        rip[0] += bridge.TRY_READ_FAILED
+        let _ = bridge.Linux.poke(context + UC_RIP, rip[0..1], 8)
+        words[4] += 1
+        let _ = bridge.Linux.poke(VIEW, words[0..5], 40)
+        return
+    }
+    bridge.Linux.exit_now(128 + sig)
+}
+
+priv fn linux_main() -> u8 needs { std.sys.Host, bridge.Linux, Own, Jump } {
+    let failed: u8 = 0
+    let args = std.os.args()
+    let guest: Vec<u8> = if args.len() > 0 {
+        std.sys.Fs.read(args[0]) catch { std.sys.IoError { .. } => [] }
+    } else { [] }
+
+    // These tests execute native aarch64 code on this host; no x86 machine code is involved.
+    let page = bridge.page_size()
+    report(mut failed, page >= 4096 && (page & (page - 1)) == 0, "Linux host page size ($page)")
+    let view = bridge.map_fixed(VIEW, VIEW_BYTES, bridge.PROT_READ | bridge.PROT_WRITE)
+    report(mut failed, view == VIEW, "anonymous mmap at a fixed PS4 address")
+    report(mut failed, bridge.map_fixed(VIEW, page, bridge.PROT_READ) == 0, "MAP_FIXED_NOREPLACE refuses an occupied address")
+    if failed != 0 { return failed }
+    let initial: [u64; 5] = [0x1122_3344_5566_7788u64, 0, 0, 0, 0]
+    let _ = bridge.Linux.poke(VIEW, initial[0..5], 40)
+    report(mut failed, bridge.protect(VIEW, page, bridge.PROT_READ), "mprotect to read-only")
+    report(mut failed, bridge.protect(VIEW, page, bridge.PROT_READ | bridge.PROT_WRITE), "mprotect back to read-write")
+    let out = VIEW + 128
+    report(mut failed, bridge.try_read_native(VIEW, out) == 0, "native guarded read of mapped memory")
+    let seen: [u64; 1] = [0u64]
+    let _ = bridge.Linux.peek(mut seen[0..1], out, 8)
+    report(mut failed, seen[0] == initial[0], "native guarded read copied all eight bytes")
+    report(mut failed, bridge.try_read_native(NOWHERE, out) == 1, "native guarded read of unmapped memory fails softly")
+
+    let low = bridge.Low.new()
+    let low_at = low.map(1, bridge.PROT_READ | bridge.PROT_WRITE)
+    let low_next = low.map(page, bridge.PROT_READ | bridge.PROT_WRITE)
+    report(mut failed, low_at >= bridge.LOW_MIN && low_at < bridge.USER_MIN && low_at % page == 0 && low_next >= low_at + page * 2,
+        "low allocations stay below the PS4 user range and leave a gap")
+    report(mut failed, bridge.unmap(low_at, page) && bridge.unmap(low_next, page), "low allocations unmapped")
+
+    let x86 = match std.os.host_arch() {
+        .Some(arch) => arch is std.os.CpuArch.X86_64,
+        .None => false,
+    }
+    if !x86 {
+        std.sys.Stdio.eprintln("SKIP x86-64 SysV guest calls, machine-code try_read, and signal recovery (host is not x86-64)")
+        std.sys.Stdio.eprintln("SKIP x86-64 foreign-thread stress (not run on this host)")
+        let _ = bridge.unmap(VIEW, VIEW_BYTES)
+        return failed
+    }
+
+    // Everything below executes x86-64 code and is reachable only on an x86-64 Linux host.
+    report(mut failed, guest.len() > 0, "x86-64 guest file read (${guest.len()} bytes)")
+    if failed != 0 { return failed }
+    let code = bridge.map_any(0x10000, bridge.PROT_READ | bridge.PROT_WRITE)
+    report(mut failed, code != 0, "executable adapter allocation")
+    if failed != 0 { return failed }
+    let at = code
+    let enter = bridge.put_linux(mut at, bridge.host_to_guest())
+    let reader = bridge.put_linux(mut at, bridge.try_read())
+    let table: [u64; 5] = [0u64; 5]
+    table[0] = bridge.put_linux(mut at, bridge.guest_to_host("iiiiiiiiii", Own.ints10().raw()))
+    table[1] = bridge.put_linux(mut at, bridge.guest_to_host("ififfifiiiif", Own.mixed().raw()))
+    table[2] = bridge.put_linux(mut at, bridge.guest_to_host("ffffffffff", Own.floats10().raw()))
+    table[3] = bridge.put_linux(mut at, bridge.guest_to_host_variadic(Own.log().raw()))
+    let entry = bridge.put_linux(mut at, bridge.Code { bytes: guest })
+    report(mut failed, bridge.protect(code, 0x10000, bridge.PROT_READ | bridge.PROT_EXEC), "adapter and guest pages made executable")
+    let _ = bridge.Linux.poke(VIEW, [enter, entry, reader, 0, 0], 40)
+    let _ = bridge.Linux.poke(VIEW + 256, table[0..5], 40)
+    table[4] = GUARDED
+    let _ = bridge.Linux.poke(VIEW + 512, table[0..5], 40)
+
+    let action = std.os.LinuxSigaction {
+        handler: Own.fault_linux().raw(), mask: [0u64; 16], flags: 4, pad: 0, restorer: 0,
+    }
+    report(mut failed, bridge.Linux.signal(11, action, 0) == 0 && bridge.Linux.signal(7, action, 0) == 0,
+        "Blood SA_SIGINFO fault handler installed")
+    if failed != 0 { return failed }
+    report(mut failed, bridge.protect(GUARDED, 4096, bridge.PROT_NONE), "page guarded")
+    let r = linux_run_guest(VIEW + 512, 7, 0.25)
+    report(mut failed, r == 0, "x86-64 guest ran: direct SysV calls, variadic spill, guarded write (result $r)")
+    let seen_enter: u64 = 0
+    report(mut failed, Jump.try_read(reader, VIEW, mut seen_enter) == 0 && seen_enter == enter,
+        "SysV machine-code read of mapped memory")
+    report(mut failed, Jump.try_read(reader, NOWHERE, mut seen_enter) == 1,
+        "SysV machine-code read of unmapped memory recovered by Blood")
+    let words: [u64; 5] = [0u64; 5]
+    let _ = bridge.Linux.peek(mut words[0..5], VIEW, 40)
+    report(mut failed, words[3] == 1 && words[4] == 1,
+        "x86-64 faults handled in Blood: ${words[3]} page opened, ${words[4]} read recovered")
+
+    let a: f64 = 1.5
+    let b: f64 = 2.5
+    let bad: u64 = 0
+    let t0 = std.sys.Clock.now()
+    for i in 0..200_000 {
+        if linux_run_guest(VIEW + 256, i, 0.25) != 0 { bad += 1 }
+        a += 1.0
+        b += a
+    }
+    let ns = std.sys.Clock.now() - t0
+    report(mut failed, bad == 0 && a == 200001.5 && b == 20000400002.5,
+        "200,000 x86-64 guest runs, host state intact ($bad bad, a=$a b=$b, ${ns / 2_600_000} ns per crossing)")
+    std.sys.Stdio.eprintln("SKIP Linux foreign-thread stress (outside this P0 main-thread probe)")
+    report(mut failed, bridge.unmap(code, 0x10000) && bridge.unmap(VIEW, VIEW_BYTES), "probe mappings released")
+    failed
+}

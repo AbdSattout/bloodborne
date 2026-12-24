@@ -2,14 +2,14 @@
 namespace abi_probe
 
 /// Addresses of this program's own callbacks.
-@target(os: "windows")
 pub shareable extern service Own {
     @c_symbol("probe_ints10") fn ints10() -> std.ffi.CFn<u64>;
     @c_symbol("probe_mixed") fn mixed() -> std.ffi.CFn<u64>;
     @c_symbol("probe_floats10") fn floats10() -> std.ffi.CFn<u64>;
     @c_symbol("probe_log") fn log() -> std.ffi.CFn<u64>;
-    @c_symbol("probe_fault") fn fault() -> std.ffi.CFn<u64>;
-    @c_symbol("probe_thread") fn thread() -> std.ffi.CFn<u64>;
+    @target(os: "windows") @c_symbol("probe_fault") fn fault() -> std.ffi.CFn<u64>;
+    @target(os: "linux") @c_symbol("probe_fault_linux") fn fault_linux() -> std.ffi.CFn<u64>;
+    @target(os: "windows") @c_symbol("probe_thread") fn thread() -> std.ffi.CFn<u64>;
 }
 
 pub shareable extern service Jump {
@@ -130,72 +130,83 @@ priv fn report(mut failed: u8, ok: bool, what: str) needs { std.sys.Stdio } {
     if !ok { failed += 1 }
 }
 
+priv fn windows_main() -> u8 needs { std.Unsafe, std.sys.Host, bridge.Win, Own, Jump, bridge.Spawn } {
+    let failed: u8 = 0
+    let guest = std.sys.Fs.read(std.os.args()[0]) catch { std.sys.IoError { .. } => [] }
+    report(mut failed, guest.len() > 0, "guest file read (${guest.len()} bytes)")
+
+    // Memory: the whole PS4 range as one placeholder, and a section view inside it.
+    let me = bridge.Win.this_process()
+    report(mut failed, bridge.claim_range(), "PS4 range 64 GiB - 1 TiB reserved")
+    let section = bridge.Win.section(std.u64.MAX, 0, 4, 0, VIEW_BYTES.to_u32(), 0)
+    let split = bridge.Win.free(VIEW, VIEW_BYTES, 0x8002)
+    let view = bridge.Win.map3(section, me, VIEW, 0, VIEW_BYTES, 0x4000, 4, 0, 0)
+    report(mut failed, split != 0 && view == VIEW, "section view mapped at a fixed PS4 address")
+    if failed != 0 { return failed }
+
+    // Adapters and guest code.
+    let code = bridge.Win.alloc(0, 0x10000, 0x3000, 0x40)
+    let at = code
+    let enter = bridge.put(mut at, bridge.host_to_guest())
+    let reader = bridge.put(mut at, bridge.try_read())
+    let table: [u64; 5] = [0u64; 5]
+    table[0] = bridge.put(mut at, bridge.guest_to_host("iiiiiiiiii", Own.ints10().raw()))
+    table[1] = bridge.put(mut at, bridge.guest_to_host("ififfifiiiif", Own.mixed().raw()))
+    table[2] = bridge.put(mut at, bridge.guest_to_host("ffffffffff", Own.floats10().raw()))
+    table[3] = bridge.put(mut at, bridge.guest_to_host_variadic(Own.log().raw()))
+    let entry = bridge.put(mut at, bridge.Code { bytes: guest })
+    let _ = bridge.Win.poke(VIEW, [enter, entry, reader, 0, 0], 40)
+    let _ = bridge.Win.poke(VIEW + 256, table[0..5], 40)
+    table[4] = GUARDED
+    let _ = bridge.Win.poke(VIEW + 512, table[0..5], 40)
+
+    // Faults.
+    report(mut failed, bridge.Win.on_fault(1, Own.fault()) != 0, "fault handler installed")
+    let old: u32 = 0
+    report(mut failed, bridge.Win.protect(GUARDED, 4096, 1, mut old) != 0, "page guarded")
+    let r = run_guest(VIEW + 512, 7, 0.25)
+    report(mut failed, r == 0, "guest ran on this thread: calls, printf, guarded write (result $r)")
+    let seen: u64 = 0
+    report(mut failed, Jump.try_read(reader, VIEW, mut seen) == 0 && seen == enter, "speculative read of mapped memory")
+    report(mut failed, Jump.try_read(reader, NOWHERE, mut seen) == 1, "speculative read of unmapped memory fails softly")
+    let words: [u64; 5] = [0u64; 5]
+    let _ = bridge.Win.peek(mut words[0..5], VIEW, 40)
+    report(mut failed, words[3] == 1 && words[4] == 1, "faults handled in Blood: ${words[3]} page opened, ${words[4]} read recovered")
+
+    // Values this function holds in registers across guest calls.
+    let a: f64 = 1.5
+    let b: f64 = 2.5
+    let bad: u64 = 0
+    let t0 = std.sys.Clock.now()
+    for i in 0..200_000 {
+        if run_guest(VIEW + 256, i, 0.25) != 0 { bad += 1 }
+        a += 1.0
+        b += a
+    }
+    let ns = std.sys.Clock.now() - t0
+    report(mut failed, bad == 0 && a == 200001.5 && b == 20000400002.5, "200,000 guest runs, host registers intact ($bad bad, a=$a b=$b, ${ns / 2_600_000} ns per crossing)")
+
+    // Foreign threads.
+    let handles: Vec<u64> = []
+    for i in 0..8 { handles.push(bridge.Win.thread(0, 0x100000, Own.thread(), i, 0, 0)) }
+    let wrong: u64 = 0
+    for h in handles {
+        let exit: u32 = 99
+        if bridge.Win.wait(h, 120_000) != 0 || bridge.Win.exit_code(h, mut exit) == 0 || exit != 0 { wrong += 1 }
+    }
+    report(mut failed, wrong == 0, "8 Windows threads x $THREAD_ROUNDS guest runs, calling Blood ($wrong failed)")
+    failed
+}
+
 pub fn main() -> u8 {
-    provide { std.Unsafe } { provide { bridge.Win, Own, Jump, bridge.Spawn, std.sys.Host } {
-        let failed: u8 = 0
-        let guest = std.sys.Fs.read(std.os.args()[0]) catch { std.sys.IoError { .. } => [] }
-        report(mut failed, guest.len() > 0, "guest file read (${guest.len()} bytes)")
-
-        // Memory: the whole PS4 range as one placeholder, and a section view inside it.
-        let me = bridge.Win.this_process()
-        report(mut failed, bridge.claim_range(), "PS4 range 64 GiB - 1 TiB reserved")
-        let section = bridge.Win.section(std.u64.MAX, 0, 4, 0, VIEW_BYTES.to_u32(), 0)
-        let split = bridge.Win.free(VIEW, VIEW_BYTES, 0x8002)
-        let view = bridge.Win.map3(section, me, VIEW, 0, VIEW_BYTES, 0x4000, 4, 0, 0)
-        report(mut failed, split != 0 && view == VIEW, "section view mapped at a fixed PS4 address")
-        if failed != 0 { return failed }
-
-        // Adapters and guest code.
-        let code = bridge.Win.alloc(0, 0x10000, 0x3000, 0x40)
-        let at = code
-        let enter = bridge.put(mut at, bridge.host_to_guest())
-        let reader = bridge.put(mut at, bridge.try_read())
-        let table: [u64; 5] = [0u64; 5]
-        table[0] = bridge.put(mut at, bridge.guest_to_host("iiiiiiiiii", Own.ints10().raw()))
-        table[1] = bridge.put(mut at, bridge.guest_to_host("ififfifiiiif", Own.mixed().raw()))
-        table[2] = bridge.put(mut at, bridge.guest_to_host("ffffffffff", Own.floats10().raw()))
-        table[3] = bridge.put(mut at, bridge.guest_to_host_variadic(Own.log().raw()))
-        let entry = bridge.put(mut at, bridge.Code { bytes: guest })
-        let _ = bridge.Win.poke(VIEW, [enter, entry, reader, 0, 0], 40)
-        let _ = bridge.Win.poke(VIEW + 256, table[0..5], 40)
-        table[4] = GUARDED
-        let _ = bridge.Win.poke(VIEW + 512, table[0..5], 40)
-
-        // Faults.
-        report(mut failed, bridge.Win.on_fault(1, Own.fault()) != 0, "fault handler installed")
-        let old: u32 = 0
-        report(mut failed, bridge.Win.protect(GUARDED, 4096, 1, mut old) != 0, "page guarded")
-        let r = run_guest(VIEW + 512, 7, 0.25)
-        report(mut failed, r == 0, "guest ran on this thread: calls, printf, guarded write (result $r)")
-        let seen: u64 = 0
-        report(mut failed, Jump.try_read(reader, VIEW, mut seen) == 0 && seen == enter, "speculative read of mapped memory")
-        report(mut failed, Jump.try_read(reader, NOWHERE, mut seen) == 1, "speculative read of unmapped memory fails softly")
-        let words: [u64; 5] = [0u64; 5]
-        let _ = bridge.Win.peek(mut words[0..5], VIEW, 40)
-        report(mut failed, words[3] == 1 && words[4] == 1, "faults handled in Blood: ${words[3]} page opened, ${words[4]} read recovered")
-
-        // Values this function holds in registers across guest calls.
-        let a: f64 = 1.5
-        let b: f64 = 2.5
-        let bad: u64 = 0
-        let t0 = std.sys.Clock.now()
-        for i in 0..200_000 {
-            if run_guest(VIEW + 256, i, 0.25) != 0 { bad += 1 }
-            a += 1.0
-            b += a
+    provide { std.Unsafe } { provide { std.sys.Host } {
+        match std.os.target() {
+            .Windows => provide { bridge.Win, Own, Jump, bridge.Spawn } { windows_main() },
+            .Linux => provide { bridge.Linux, Own, Jump } { linux_main() },
+            _ => {
+                std.sys.Stdio.eprintln("FAIL abi_probe supports only Windows and Linux")
+                1
+            },
         }
-        let ns = std.sys.Clock.now() - t0
-        report(mut failed, bad == 0 && a == 200001.5 && b == 20000400002.5, "200,000 guest runs, host registers intact ($bad bad, a=$a b=$b, ${ns / 2_600_000} ns per crossing)")
-
-        // Foreign threads.
-        let handles: Vec<u64> = []
-        for i in 0..8 { handles.push(bridge.Win.thread(0, 0x100000, Own.thread(), i, 0, 0)) }
-        let wrong: u64 = 0
-        for h in handles {
-            let exit: u32 = 99
-            if bridge.Win.wait(h, 120_000) != 0 || bridge.Win.exit_code(h, mut exit) == 0 || exit != 0 { wrong += 1 }
-        }
-        report(mut failed, wrong == 0, "8 Windows threads x $THREAD_ROUNDS guest runs, calling Blood ($wrong failed)")
-        failed
     } }
 }

@@ -10,11 +10,13 @@ const NOTHING_THERE: u32 = 0xffff_ffff
 /// Windows' own reason for the call that just failed.
 pub fn failed_call(path: str) -> Trouble needs { System } { refused(.Other(System.last_error().to_i32()), path) }
 
-pub fn is_link(path: str) -> bool needs { System } { let a = System.attributes(win.wide(path).view_of()); a != NOTHING_THERE && a & LINK != 0 }
+priv fn windows_is_link(path: str) -> bool needs { System } { let a = System.attributes(win.wide(path).view_of()); a != NOTHING_THERE && a & LINK != 0 }
+priv fn linux_is_link(path: str) -> bool needs { std.sys.Fs } { try { fs_stat(path)?.kind == .Symlink } catch { std.sys.IoError { .. } => false } }
+pub fn is_link(path: str) -> bool needs { System, std.sys.Fs } { if std.os.target() is .Windows { windows_is_link(path) } else { linux_is_link(path) } }
 
 /// Deletes a file's name. A read-only file is deleted as well without that mark being taken off: the name may be a
 /// hard link, and the mark is then the game's own file's too.
-pub fn delete_file(path: str) -> bool needs { System } {
+priv fn windows_delete_file(path: str) -> bool needs { System } {
     let name = win.wide(path)
     if System.delete(name.view_of()) != 0 { return true }
     // DELETE; all sharing; an existing file; the link itself, folders too.
@@ -30,24 +32,40 @@ pub fn delete_file(path: str) -> bool needs { System } {
     let _ = System.set_attributes(name.view_of(), a & 0xffff_fffe)
     System.delete(name.view_of()) != 0
 }
+priv fn linux_delete_file(path: str) -> bool needs { std.sys.Fs } {
+    try { fs_remove(path)?; true } catch { std.sys.IoError { kind, .. } => kind == .NotFound }
+}
+pub fn delete_file(path: str) -> bool needs { System, std.sys.Fs } {
+    if std.os.target() is .Windows { windows_delete_file(path) } else { linux_delete_file(path) }
+}
 
 /// Removes a folder with everything in it, or a file. False when something stayed.
-pub fn remove(path: str) -> bool needs { Disk } {
+priv fn windows_remove(path: str) -> bool needs { Disk } {
     let name = win.wide(path)
     let a = System.attributes(name.view_of())
     if a == NOTHING_THERE { return true }
     if a & FOLDER == 0 { return delete_file(path) }
     let whole = true
-    if a & LINK == 0 { for e in try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => [] } { if !remove("$path\\${e.name}") { whole = false } } }
+    if a & LINK == 0 { for e in try { fs_list(path)? } catch { std.sys.IoError { .. } => [] } { if !remove("$path\\${e.name}") { whole = false } } }
     if System.remove_folder(name.view_of()) != 0 { return whole }
     if a & READ_ONLY != 0 { let _ = System.set_attributes(name.view_of(), a & 0xffff_fffe); return System.remove_folder(name.view_of()) != 0 && whole }
     false
 }
+priv fn linux_remove(path: str) -> bool needs { Disk } {
+    try { fs_remove_tree(path)?; true } catch { std.sys.IoError { kind, .. } => kind == .NotFound }
+}
+pub fn remove(path: str) -> bool needs { Disk } { if std.os.target() is .Windows { windows_remove(path) } else { linux_remove(path) } }
 
 /// A link to a folder: a symbolic one, or a junction without the right to make those.
-pub fn link_folder(link: str, to: str) needs { Disk } fails { Trouble } {
+priv fn windows_link_folder(link: str, to: str) needs { Disk } fails { Trouble } {
     if System.soft_link(win.wide(link).view_of(), win.wide(to).view_of(), 3) != 0 { return }
     make_junction(link, to)?
+}
+priv fn linux_link_folder(link: str, to: str) needs { Disk } fails { Trouble } {
+    try { fs_symlink(to, link)? } catch { std.sys.IoError { kind, path } => fail refused(kind, path) }
+}
+pub fn link_folder(link: str, to: str) needs { Disk } fails { Trouble } {
+    if std.os.target() is .Windows { windows_link_folder(link, to)? } else { linux_link_folder(link, to)? }
 }
 
 pub fn make_junction(link: str, to: str) needs { Disk } fails { Trouble } {
@@ -77,10 +95,16 @@ pub fn make_junction(link: str, to: str) needs { Disk } fails { Trouble } {
 /// What `make_junction` fails with on a drive that has no links (exFAT, FAT32).
 pub const NO_LINKS: str = "links are not supported on this drive"
 
-pub fn link_file(link: str, to: str) -> bool needs { System } { System.hard_link(win.wide(link).view_of(), win.wide(to).view_of(), 0) != 0 }
+priv fn windows_link_file(link: str, to: str) -> bool needs { System } { System.hard_link(win.wide(link).view_of(), win.wide(to).view_of(), 0) != 0 }
+priv fn linux_link_file(link: str, to: str) -> bool needs { std.sys.Fs } {
+    try { fs_link(to, link)?; true } catch { std.sys.IoError { .. } => false }
+}
+pub fn link_file(link: str, to: str) -> bool needs { System, std.sys.Fs } {
+    if std.os.target() is .Windows { windows_link_file(link, to) } else { linux_link_file(link, to) }
+}
 
 /// Whether one of these programs runs.
-pub fn running(names: [str]) -> bool needs { System } {
+priv fn windows_running(names: [str]) -> bool needs { System } {
     let list = System.processes(2, 0)
     if list == std.u64.MAX { return true }
     let entry = Vec.filled(568, 0u8)
@@ -97,28 +121,55 @@ pub fn running(names: [str]) -> bool needs { System } {
     let _ = System.close(list)
     found
 }
+priv fn linux_running(names: [str]) -> bool needs { std.sys.Fs } {
+    for e in try { fs_list("/proc")? } catch { std.sys.IoError { .. } => return true } {
+        if !is_digits(e.name) { continue }
+        let comm = try { std.text.from_utf8_lossy(fs_read("/proc/${e.name}/comm")?.view_of()).trim() } catch { std.sys.IoError { .. } => continue }
+        for n in names {
+            if n == comm { return true }
+            // Callers retain the Windows executable names; native Linux builds have no .exe suffix.
+            if n.ends_with(".exe") && n[0..n.len() - 4] == comm { return true }
+        }
+    }
+    false
+}
+pub fn running(names: [str]) -> bool needs { System, std.sys.Fs } {
+    if std.os.target() is .Windows { windows_running(names) } else { linux_running(names) }
+}
+
+priv fn windows_test_junction(link: str, to: str) needs { Disk } fails { Trouble } { make_junction(link, to)? }
+priv fn linux_test_junction(link: str, to: str) needs { Disk } fails { Trouble } { link_folder(link, to)? }
+priv fn make_test_junction(link: str, to: str) needs { Disk } fails { Trouble } {
+    if std.os.target() is .Windows { windows_test_junction(link, to)? } else { linux_test_junction(link, to)? }
+}
+
+priv fn windows_process_name() -> str { "blood.exe" }
+priv fn linux_process_name() -> str needs { std.sys.Fs } {
+    try { std.text.from_utf8_lossy(fs_read("/proc/self/comm")?.view_of()).trim() } catch { std.sys.IoError { .. } => "blood" }
+}
+priv fn own_process_name() -> str needs { std.sys.Fs } { if std.os.target() is .Windows { windows_process_name() } else { linux_process_name() } }
 
 test "a link's folder is not gone into" {
     let here = "out\\prep\\links-test"
-    provide { System, std.sys.Host } {
+    provide { System, std.sys.Host, std.sys.FsSys } {
         assert remove(here)
         make_folder("$here\\game\\sub")?
         write_text("$here\\game\\sub\\a.txt", "a")?
         make_folder("$here\\view")?
-        let full = std.sys.Fs.resolve(here) ?? ""
-        make_junction("$here\\view\\j", "$full\\game\\sub")?
+        let full = fs_resolve(here) ?? ""
+        make_test_junction("$here\\view\\j", "$full\\game\\sub")?
         link_folder("$here\\view\\s", "$full\\game\\sub")?
         assert is_link("$here\\view\\j")
         assert is_file("$here\\view\\j\\a.txt")
         assert is_file("$here\\view\\s\\a.txt")
         assert link_file("$here\\view\\h.txt", "$here\\game\\sub\\a.txt")
-        assert System.set_attributes(win.wide("$here\\view\\h.txt").view_of(), 1) != 0
+        assert mark_read_only("$here\\view\\h.txt")
         assert remove("$here\\view")
         assert !exists("$here\\view")
         assert is_file("$here\\game\\sub\\a.txt")
-        assert System.attributes(win.wide("$here\\game\\sub\\a.txt").view_of()) & 1 != 0
+        assert file_read_only("$here\\game\\sub\\a.txt")
         assert remove(here)
-        assert running(["blood.exe"]) || running(["explorer.exe"])
+        assert running([own_process_name()])
         assert !running(["no such program.exe"])
     }
 }

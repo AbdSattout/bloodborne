@@ -20,6 +20,45 @@ priv fn say(notes: Vec<str>) needs { std.sys.Stdio } { for n in notes { try { st
 /// drive), and its system folder.
 priv struct Places { port: str, data: str, out: str, config: str, game: str, system: str, probe: str }
 
+priv linear struct StartLock { file: Option<std.os.Fd> }
+
+priv fn windows_start_lock(mutex: str, again: bool) -> Option<StartLock> needs { win.Os } {
+    let _ = win.Api.create_mutex(0, 0, win.wide(mutex).view_of())
+    if win.Api.last_error() == 183 && !again { .None } else { .Some(StartLock { file: .None }) }
+}
+
+priv fn linux_start_lock(mutex: str, again: bool) -> Option<StartLock> needs { Disk, std.sys.Env } {
+    let name = sha256(std.bytes.of_str(mutex).view_of())
+    let path = "${temporary()}\\bbport-game-${name[0..32]}.lock"
+    let fd = try { std.sys.Fs.open(native_path(path), .ReadWriteCreate)? } catch { std.sys.IoError { .. } => return .None }
+    let acquired = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { kind, .. } => {
+        if kind != .WouldBlock { std.sys.Fs.close_quiet(move fd); return .None }
+        false
+    } }
+    if !acquired {
+        std.sys.Fs.close_quiet(move fd)
+        return if again { .Some(StartLock { file: .None }) } else { .None }
+    }
+    .Some(StartLock { file: .Some(move fd) })
+}
+
+priv fn acquire_start_lock(mutex: str, again: bool) -> Option<StartLock> needs { Disk, win.Os, std.sys.Env } {
+    if std.os.target() is .Windows { windows_start_lock(mutex, again) } else { linux_start_lock(mutex, again) }
+}
+
+priv fn release_start_lock(move lock: StartLock) needs { std.sys.Fs } {
+    let StartLock { file } = move lock
+    match move file { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
+}
+
+priv fn current_program_path() -> str needs { win.Os, std.sys.Process } {
+    if std.os.target() is .Windows { win.program_path() } else { std.sys.Process.self_path() ?? "" }
+}
+priv fn current_process_id() -> u32 needs { System, std.sys.Process } {
+    if std.os.target() is .Windows { System.process_id() } else { std.sys.Process.pid() }
+}
+priv fn executable_named(base: str) -> str { if std.os.target() is .Windows { "$base.exe" } else { base.clone() } }
+
 /// The program's exit code: the game's own, 1 when it could not be started.
 pub fn start(args: Vec<str>) -> u32 needs { All } {
     let rest = args.clone()
@@ -31,8 +70,7 @@ pub fn start(args: Vec<str>) -> u32 needs { All } {
     }
     let env = read_env()
     let mutex = if env.of("BB_GAME_MUTEX") == "" { GAME_MUTEX.clone() } else { env.of("BB_GAME_MUTEX") }
-    let _ = win.Api.create_mutex(0, 0, win.wide(mutex).view_of())
-    if win.Api.last_error() == 183 && !again {
+    let .Some(lock) = acquire_start_lock(mutex, again) else {
         say(["Start: another start of the game is being prepared or runs; this one ends"])
         return 0
     }
@@ -40,19 +78,25 @@ pub fn start(args: Vec<str>) -> u32 needs { All } {
     let code = try {
         let p = find_places(mut env)?
         // All that is made for it is freed before the game runs.
-        let line = prepare(p, mut env, again, rest, mut view)?
-        play(line, p.port)?
+        let command = prepare(p, mut env, again, rest, mut view)?
+        play(command, p.port, env)?
     } catch { Trouble { why } => { std.sys.Stdio.eprintln(why); 1 } }
     if view is .Some(v) { let _ = remove(v) }
+    release_start_lock(move lock)
     code
 }
 
-priv fn whole(path: str, base: str) -> str { if path.contains(":") || path.starts_with("\\\\") { path.replace("/", "\\") } else { "$base\\${path.replace("/", "\\")}" } }
+priv fn windows_whole(path: str, base: str) -> str { if path.contains(":") || path.starts_with("\\\\") { path.replace("/", "\\") } else { "$base\\${path.replace("/", "\\")}" } }
+priv fn linux_whole(path: str, base: str) -> str {
+    let converted = path.replace("/", "\\")
+    if path.starts_with("/") || path.starts_with("\\") { converted } else { "$base\\$converted" }
+}
+priv fn whole(path: str, base: str) -> str { if std.os.target() is .Windows { windows_whole(path, base) } else { linux_whole(path, base) } }
 
 /// Finds the folders, and says what is missing.
 priv fn find_places(mut env: Env) -> Places needs { All } fails { Trouble } {
     // This program is in the port's bin folder; while it is worked on, the port is where it is started.
-    let port = folder_of(folder_of(win.program_path()))
+    let port = folder_of(folder_of(current_program_path()))
     if !is_file("$port\\patches\\Bloodborne.xml") { port = real_path(".") }
     let limits: Vec<str> = []
     for name in ["VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_ADD_DRIVER_FILES", "VK_LOADER_DRIVERS_SELECT", "VK_LOADER_DRIVERS_DISABLE"] { if env.of(name) != "" { limits.push("$name=${env.of(name)}") } }
@@ -63,7 +107,7 @@ priv fn find_places(mut env: Env) -> Places needs { All } fails { Trouble } {
     env.start_as("BB_CONFIG", "$data\\bbport.ini")
     env.start_as("BB_FSR4VK_DIR", "$data\\fsr4vk")
     for version in ["411", "412"] { if !env.has("BB_FSR${version}_DIR") && !is_folder("$port\\fsr4_$version") && is_folder("$data\\fsr4_$version") { env.set("BB_FSR${version}_DIR", "$data\\fsr4_$version") } }
-    let probe = if env.of("BB_PROBE") == "" { "$port\\bin\\bb-blood.exe" } else { whole(env.of("BB_PROBE"), port) }
+    let probe = if env.of("BB_PROBE") == "" { "$port\\bin\\${executable_named("bb-blood")}" } else { whole(env.of("BB_PROBE"), port) }
     if !is_file(probe) { fail Trouble { why: "${last_part(probe)} is missing from ${folder_of(probe)}: an antivirus has probably moved it to its quarantine. Restore it there and add that folder to the antivirus's exclusions, or install this program again." } }
     if !is_file("$port\\patches\\Bloodborne.xml") { fail Trouble { why: "The original port's files are missing from $port (patches\\Bloodborne.xml): delete that folder, and the launcher downloads it again." } }
     let game = env.of("BB_GAME_DIR")
@@ -117,8 +161,8 @@ priv fn read_main(game: str) -> Main needs { Disk, std.tasks.Tasks } fails { Tro
 /// What a step did: its lines for the log, and whether it could.
 priv struct Did { notes: Vec<str> = [], done: bool = true }
 
-/// Makes everything and returns the command line that starts the game. `view`: the folder to remove afterwards.
-priv fn prepare(p: Places, mut env: Env, again: bool, args: Vec<str>, mut view: Option<str>) -> str needs { All } fails { Trouble } {
+/// Makes everything and returns the arguments that start the game. `view`: the folder to remove afterwards.
+priv fn prepare(p: Places, mut env: Env, again: bool, args: Vec<str>, mut view: Option<str>) -> Vec<str> needs { All } fails { Trouble } {
     let s = read_settings(p.config)
     share_settings(mut env, s)
     let force = env.of("BB_FORCE_PATCHES") != ""
@@ -164,7 +208,7 @@ priv fn prepare(p: Places, mut env: Env, again: bool, args: Vec<str>, mut view: 
         make_layers(p, s, known, g.resolution)
         link_game(p, main, modules, sfo, old_cpu, zones, trial)
         try { let notes: Vec<str> = []; write_icons("${p.out}\\trophy_icons", p.system, mut notes)?; Did { notes } } catch { Trouble { why } => Did { notes: ["Trophy pictures for the pop-up: $why"], done: false } }
-        if env.of("BB_LOW_VRAM") == "0" { "" } else { answer(command_line([capabilities(p), "--vram"]), p.port) }
+        if env.of("BB_LOW_VRAM") == "0" { "" } else { answer([capabilities(p), "--vram"], p.port, env) }
     }
     say(layers.notes)
     let (quit, rebirth) = (layers.quit, layers.rebirth)
@@ -232,15 +276,16 @@ priv fn prepare(p: Places, mut env: Env, again: bool, args: Vec<str>, mut view: 
     if env.of("BB_SAVE_BACKUPS") == "1" && !again { backup_saves(user, mut notes) }
     repair_saves(user, mut notes)
     say(notes)
-    let restart: Vec<str> = [win.program_path(), "--after", "${System.process_id()}"]
+    let restart: Vec<str> = [current_program_path(), "--after", "${current_process_id()}"]
     for a in args { restart.push(a.clone()) }
     env.set("BB_RESTART_COMMAND", command_line(restart))
     let command: Vec<str> = [
-        p.probe.clone(), "${p.out}\\boot-linked.bin", "--content-profile", "${p.out}\\content.bin", "--patches", "${p.out}\\patches.bin", "--app0", shown, "--user", user
+        p.probe.clone(), native_path("${p.out}\\boot-linked.bin"), "--content-profile", native_path("${p.out}\\content.bin"), "--patches", native_path("${p.out}\\patches.bin"),
+        "--app0", native_path(shown), "--user", native_path(user)
         "--timeout", if env.of("BB_TIMEOUT") == "" { "0" } else { env.of("BB_TIMEOUT") }
     ]
     for a in args { command.push(a.clone()) }
-    command_line(command)
+    command
 }
 
 /// The saves' folder. The player's own is never made anew: on a drive that is not connected an empty one would show
@@ -409,7 +454,7 @@ priv fn link_game(p: Places, main: Main, modules: str, sfo: Vec<(str, Setting)>,
 const SMALL_CARD: u64 = 6656
 
 /// Asks the graphics driver: "--vram" gives the card's memory in MiB and 1 for a card of its own.
-priv fn capabilities(p: Places) -> str { "${folder_of(p.probe)}\\bb-gpu-capabilities.exe" }
+priv fn capabilities(p: Places) -> str { "${folder_of(p.probe)}\\${executable_named("bb-gpu-capabilities")}" }
 
 /// The scene's and the output's size for the patches, or that the game changes sizes while it runs.
 priv fn choose_sizes(p: Places, s: Settings, patched: bool, card: str, mut env: Env, mut notes: Vec<str>) needs { All } {
@@ -424,7 +469,7 @@ priv fn choose_sizes(p: Places, s: Settings, patched: bool, card: str, mut env: 
             wish = "0"
             notes.push("Output ${out.text()}: live resolution auto: startup patch (depth of field blurs live scenes above 1080p; live_resolution=1 forces live changes)")
         }
-        if wish == "auto" { wish = answer(command_line([capabilities(p), "--live-resolution"]), p.port) }
+        if wish == "auto" { wish = answer([capabilities(p), "--live-resolution"], p.port, env) }
         live = wish == "1" || !patched
         // A wide or sharp interface needs the patch.
         let ui = s.interface(out)
@@ -469,4 +514,20 @@ priv fn small_card(wish: str, card: str) -> u64 {
     let memory = if said.len() == 2 { std.num.parse_u64(said[0]) ?? 0 } else { 0 }
     if wish == "1" { return if memory == 0 { 4096 } else { memory } }
     if said.len() == 2 && said[1] == "1" && memory <= SMALL_CARD { memory } else { 0 }
+}
+
+test "Linux start lock excludes a second start" {
+    if std.os.target() is .Windows { return }
+    provide { std.Unsafe } { provide { win.Api, win.Call, System, std.sys.Host, std.sys.FsSys } {
+        let name = "prep-lock-test-${std.sys.Process.pid()}"
+        let .Some(first) = acquire_start_lock(name, false) else { assert false; return }
+        let second = acquire_start_lock(name, false)
+        assert second.is_none()
+        match move second { .Some(lock) => release_start_lock(move lock), .None => {} }
+        release_start_lock(move first)
+        let .Some(third) = acquire_start_lock(name, false) else { assert false; return }
+        release_start_lock(move third)
+        let hash = sha256(std.bytes.of_str(name).view_of())
+        assert delete_file("${temporary()}\\bbport-game-${hash[0..32]}.lock")
+    } }
 }
