@@ -34,7 +34,7 @@ const FILE_MAX_PATH: u64 = 1024
 
 // An open file.
 const F_USED: u64 = 0
-/// The C library's descriptor, or -1 for a folder, and Windows' handle behind it.
+/// The C library's descriptor (or -1 for a Windows folder), and Windows' handle behind it.
 const F_HOST: u64 = 4
 const F_HANDLE: u64 = 8
 /// Where the next read or write goes. In a folder: which entry comes next. Every read and write names its
@@ -57,7 +57,9 @@ const F_FAILED: u64 = 64
 const F_PREADING: u64 = 68
 /// Held by reads, writes and seeks at `F_OFFSET`. Not cleared when a file is closed.
 const F_LOCK: u64 = 72
-const F_BYTES: u64 = 80
+/// Linux sequential streams use read/write and reject lseek; regular files keep independent offsets.
+const F_SEEKABLE: u64 = 80
+const F_BYTES: u64 = 88
 
 @target(os: "windows")
 pub shareable extern service FileC {
@@ -75,6 +77,7 @@ pub shareable extern service FileC {
     fn make_dir(@ptr path: [u16]) -> i32 = "_wmkdir";
     fn remove_dir(@ptr path: [u16]) -> i32 = "_wrmdir";
     fn unlink(@ptr path: [u16]) -> i32 = "_wunlink";
+    fn access(@ptr path: [u16], mode: i32) -> i32 = "_waccess";
     fn full_path(@ptr mut out: [u16], @ptr path: [u16], n: u64) -> u64 = "_wfullpath";
     fn why() -> u64 = "_errno";
     fn getenv(@ptr name: [u8]) -> u64 = "getenv";
@@ -89,8 +92,96 @@ pub shareable extern service FileC {
     fn set_attributes(@ptr path: [u16], attributes: u32) -> i32 = "SetFileAttributesW";
 }
 
-pub bundle FileOs = { KernelOs, Calls, FileC, FileOwn }
+pub bundle FileOs = { KernelOs, Calls, FileC, FileLinux, FileOwn }
 pub bundle FileSys = { FileOs, std.Unsafe }
+
+priv fn file_host_string(path: str) -> Vec<u8> {
+    let out = std.bytes.of_str(path)
+    out.push(0)
+    out
+}
+
+priv fn file_host_errno() -> i32 needs { FileSys } {
+    if std.os.target() is .Linux { guest.ri32(FileLinux.errno_location()) } else { guest.ri32(FileC.why()) }
+}
+
+priv fn file_getenv(name: [u8]) -> u64 needs { FileSys } {
+    if std.os.target() is .Linux { FileLinux.getenv(name) } else { FileC.getenv(name) }
+}
+
+priv fn file_close_host(fd: i32) -> i32 needs { FileSys } {
+    if std.os.target() is .Linux { FileLinux.close(fd) } else { FileC.close(fd) }
+}
+
+priv fn file_handle(fd: i32) -> u64 needs { FileSys } {
+    if std.os.target() is .Linux { fd.to_u64() } else { FileC.handle(fd) }
+}
+
+/// Convert Linux x86-64 glibc's stat to the platform-independent eleven-word form used below.
+priv fn file_linux_stat(raw: [u64], mut out: [u64]) {
+    out[0] = (raw[0] & 0xffff_ffff) | ((raw[1] & 0xffff) << 32) | ((raw[3] & 0xffff) << 48)
+    out[1] = (raw[2] & 0xffff) | (raw[7] << 32)
+    out[2] = raw[8]
+    out[3] = raw[6]
+    out[4] = raw[9]
+    out[5] = raw[11]
+    out[6] = raw[13]
+    out[7] = raw[10]
+    out[8] = raw[12]
+    out[9] = raw[14]
+    out[10] = raw[1]
+}
+
+priv fn file_stat_path(path: str, mut out: [u64], follow: bool) -> i32 needs { FileSys } {
+    if std.os.target() is .Linux {
+        let raw: [u64; 18] = [0u64; 18]
+        let at = file_host_string(path)
+        let result = if follow { FileLinux.stat(at, mut raw[0..18]) } else { FileLinux.lstat(at, mut raw[0..18]) }
+        if result == 0 { file_linux_stat(raw[0..18], mut out) }
+        return result
+    }
+    FileC.stat(guest.wide(path), mut out)
+}
+
+priv fn file_stat_fd(fd: i32, mut out: [u64]) -> i32 needs { FileSys } {
+    if std.os.target() is .Linux {
+        let raw: [u64; 18] = [0u64; 18]
+        let result = FileLinux.fstat(fd, mut raw[0..18])
+        if result == 0 { file_linux_stat(raw[0..18], mut out) }
+        return result
+    }
+    FileC.stat_file(fd, mut out)
+}
+
+priv fn file_seekable_host(fd: i32) -> bool needs { FileSys } {
+    if std.os.target() is .Windows { return true }
+    FileLinux.lseek(fd, 0, 1) >= 0
+}
+
+priv fn file_length(fd: i32) -> i64 needs { FileSys } {
+    if std.os.target() is .Linux {
+        let st: [u64; 11] = [0u64; 11]
+        if file_stat_fd(fd, mut st[0..11]) != 0 { -1 } else { st[3].to_i64() }
+    } else { FileC.length(fd) }
+}
+
+priv fn file_commit(fd: i32) -> i32 needs { FileSys } {
+    if std.os.target() is .Linux { FileLinux.fsync(fd) } else { FileC.commit(fd) }
+}
+
+priv fn file_make_dir_mode(path: str, mode: u32) -> i32 needs { FileSys } {
+    if std.os.target() is .Linux { FileLinux.mkdir(file_host_string(path), mode & 0o7777) } else { FileC.make_dir(guest.wide(path)) }
+}
+
+priv fn file_make_dir(path: str) -> i32 needs { FileSys } { file_make_dir_mode(path, 0o755) }
+
+priv fn file_remove_dir(path: str) -> i32 needs { FileSys } {
+    if std.os.target() is .Linux { FileLinux.rmdir(file_host_string(path)) } else { FileC.remove_dir(guest.wide(path)) }
+}
+
+priv fn file_unlink_host(path: str) -> i32 needs { FileSys } {
+    if std.os.target() is .Linux { FileLinux.unlink(file_host_string(path)) } else { FileC.unlink(guest.wide(path)) }
+}
 
 const FILE_EBADF: i64 = -9
 const FILE_EFAULT: i64 = -14
@@ -98,7 +189,7 @@ const FILE_EINVAL: i64 = -22
 const FILE_EROFS: i64 = -30
 
 /// FreeBSD's number for the C library's last error.
-pub fn file_errno() -> i64 needs { FileSys } { 0 - guest_errno(guest.ri32(FileC.why())).to_i64() }
+pub fn file_errno() -> i64 needs { FileSys } { 0 - guest_errno(file_host_errno()).to_i64() }
 
 /// FreeBSD's number for an error of Windows.
 pub fn win32_errno(e: u32) -> u32 {
@@ -123,7 +214,7 @@ pub fn win32_errno(e: u32) -> u32 {
 /// Whether a switch in the environment is "1". Asked once.
 priv fn file_switch(at: u64, name: [u8]) -> bool needs { FileSys } {
     if guest.r32(at) == 0 {
-        let v = FileC.getenv(name)
+        let v = file_getenv(name)
         guest.w32(at, if v != 0 && guest.r8(v) == '1' { 2 } else { 1 })
     }
     guest.r32(at) == 2
@@ -135,17 +226,25 @@ priv fn file_save_trace() -> bool needs { FileSys } { file_switch(FILE_SAVE_TRAC
 
 pub const FILE_DIR: u64 = 0x4000
 pub const FILE_REGULAR: u64 = 0x8000
+pub const FILE_LINK: u64 = 0xa000
 
 /// The type in the C library's `struct _stat64`: device, inode and mode; links; device; size; three times.
 priv fn file_type(st: [u64]) -> u64 { (st[0] >> 48) & 0xf000 }
 
 /// What is at a host path: `FILE_DIR`, `FILE_REGULAR`, another type, or 0 for nothing.
 pub fn file_kind(path: str) -> u64 needs { FileSys } {
-    let st: [u64; 7] = [0u64; 7]
-    if FileC.stat(guest.wide(path), mut st[0..7]) == 0 { file_type(st[0..7]) } else { 0 }
+    let st: [u64; 11] = [0u64; 11]
+    if file_stat_path(path, mut st[0..11], true) == 0 { file_type(st[0..11]) } else { 0 }
 }
 
 priv fn file_full(path: str) -> str needs { FileSys } {
+    if std.os.target() is .Linux {
+        let out = guest.Kernel.calloc(1, 4096)
+        if out == 0 { return "" }
+        defer guest.Kernel.free(out)
+        if FileLinux.realpath(file_host_string(path), out) == 0 { return "" }
+        return guest.text(out)
+    }
     let out: Vec<u16> = [0u16 for _ in 0..4096]
     if FileC.full_path(mut out, guest.wide(path), 4096) == 0 { return "" }
     let n: u64 = 0
@@ -153,10 +252,29 @@ priv fn file_full(path: str) -> str needs { FileSys } {
     guest.narrow(out[0..n])
 }
 
-pub struct FileEntry { pub name: str, pub dir: bool, pub regular: bool }
+pub struct FileEntry { pub name: str, pub dir: bool, pub regular: bool, pub link: bool }
 
 /// The entries of a host folder, "." and ".." too. Nothing when it cannot be read.
 pub fn file_list(dir: str) -> Option<Vec<FileEntry>> needs { FileSys } {
+    if std.os.target() is .Linux {
+        let find = FileLinux.opendir(file_host_string(dir))
+        if find == 0 { return .None }
+        defer { let _ = FileLinux.closedir(find) }
+        let all: Vec<FileEntry> = []
+        while true {
+            let entry = FileLinux.readdir(find)
+            if entry == 0 { break }
+            // Linux glibc dirent64: d_name follows the 19-byte header. lstat preserves broken/special
+            // links; stat then classifies their targets just like the Windows implementation.
+            let name = guest.text(entry + 19)
+            let path = "$dir/$name"
+            let st: [u64; 11] = [0u64; 11]
+            let link = file_stat_path(path, mut st[0..11], false) == 0 && file_type(st[0..11]) == FILE_LINK
+            let kind = file_kind(path)
+            all.push(FileEntry { name: move name, dir: kind == FILE_DIR, regular: kind == FILE_REGULAR, link })
+        }
+        return .Some(move all)
+    }
     // WIN32_FIND_DATAW: attributes first, the name after 44 bytes.
     let found: [u16; 296] = [0u16; 296]
     let find = FileC.find_first(guest.wide("${file_full(dir)}/*"), 1, mut found[0..296], 0, 0, 2)
@@ -167,8 +285,9 @@ pub fn file_list(dir: str) -> Option<Vec<FileEntry>> needs { FileSys } {
         while n < 296 && found[n] != 0 { n += 1 }
         let name = guest.narrow(found[22..n])
         // A link is what it leads to.
-        let kind = if (found[0] & 0x400) != 0 { file_kind("$dir/$name") } else if (found[0] & 0x10) != 0 { FILE_DIR } else { FILE_REGULAR }
-        all.push(FileEntry { name: move name, dir: kind == FILE_DIR, regular: kind == FILE_REGULAR })
+        let link = (found[0] & 0x400) != 0
+        let kind = if link { file_kind("$dir/$name") } else if (found[0] & 0x10) != 0 { FILE_DIR } else { FILE_REGULAR }
+        all.push(FileEntry { name: move name, dir: kind == FILE_DIR, regular: kind == FILE_REGULAR, link })
         if FileC.find_next(find, mut found[0..296]) == 0 { break }
     }
     let _ = FileC.find_close(find)
@@ -177,6 +296,16 @@ pub fn file_list(dir: str) -> Option<Vec<FileEntry>> needs { FileSys } {
 
 /// Removes a host file or folder with all that is in it. What a link leads to stays.
 pub fn file_remove_tree(path: str) needs { FileSys } {
+    if std.os.target() is .Linux {
+        let st: [u64; 11] = [0u64; 11]
+        if file_stat_path(path, mut st[0..11], false) != 0 { return }
+        let dir = file_type(st[0..11]) == FILE_DIR
+        if dir && file_list(path) is .Some(all) {
+            for e in all { if e.name != "." && e.name != ".." { file_remove_tree("$path/${e.name}") } }
+        }
+        let _ = if dir { file_remove_dir(path) } else { file_unlink_host(path) }
+        return
+    }
     let units = guest.wide(path)
     let a = FileC.attributes(units)
     if a == 0xffff_ffff { return }
@@ -230,7 +359,7 @@ priv fn file_remove_stale(dir: str, depth: u64) needs { FileSys } {
                 let f = file_at(i)
                 if f != 0 && guest.r64(f + F_TEMP) != 0 && file_same(guest.r64(f + F_TEMP), path) { open_now = true }
             }
-            if !open_now && FileC.unlink(guest.wide(path)) == 0 {
+            if !open_now && file_unlink_host(path) == 0 {
                 guest.say("Runtime: removed $path (a save interrupted earlier; the file it would have replaced is intact)")
             }
         } else if depth < 4 && e.dir { file_remove_stale(path, depth + 1) }
@@ -287,7 +416,7 @@ const FILE_VOICES: [str; 8] = ["eng", "ptb", "ded", "esa", "ese", "frf", "iti", 
 /// Files of another language than the game asks for: Brazilian Portuguese texts, and the language of the
 /// voices by itself. The game's own choice stays where there is no such file.
 priv fn file_language(mut path: str) needs { FileSys } {
-    let language = FileC.getenv(b"BB_LANGUAGE\0")
+    let language = file_getenv(b"BB_LANGUAGE\0")
     if language != 0 && file_same(language, "17") {
         // Some of the game's paths have the folder of its Portuguese or English.
         for folder in ["/msg/porpt/", "/menu/porpt/", "/msg/engus/", "/menu/engus/"] {
@@ -298,7 +427,7 @@ priv fn file_language(mut path: str) needs { FileSys } {
             break
         }
     }
-    let set = FileC.getenv(b"BB_VOICE_LANGUAGE\0")
+    let set = file_getenv(b"BB_VOICE_LANGUAGE\0")
     if set == 0 || !path.contains("/dvdroot_ps4/sound/") { return }
     let voice = guest.text(set)
     if !file_is_voice(voice) { return }
@@ -353,7 +482,7 @@ pub fn file_translate(path: u64, mut out: str) -> u32 needs { FileSys } {
 }
 
 /// Takes a place in the table. Returns the guest's descriptor, or -1 when there is none.
-priv fn file_add(host: i32, entries: u64, path: u64, commit: u64, temp: u64, append: bool) -> i64 needs { FileSys } {
+priv fn file_add(host: i32, entries: u64, path: u64, commit: u64, temp: u64, append: bool, seekable: bool) -> i64 needs { FileSys } {
     guest.Kernel.lock(FILE_LOCK)
     defer guest.Kernel.unlock(FILE_LOCK)
     if guest.r64(FILE_TABLE) == 0 { guest.store64(FILE_TABLE, guest.Kernel.calloc(FILE_MAX_OPEN, F_BYTES)) }
@@ -363,12 +492,13 @@ priv fn file_add(host: i32, entries: u64, path: u64, commit: u64, temp: u64, app
         let f = table + i * F_BYTES
         if guest.r32(f + F_USED) != 0 { continue }
         guest.wi32(f + F_HOST, host)
-        guest.w64(f + F_HANDLE, if host >= 0 { FileC.handle(host) } else { 0 })
+        guest.w64(f + F_HANDLE, if host >= 0 { file_handle(host) } else { 0 })
         guest.w64(f + F_ENTRIES, entries)
         guest.w64(f + F_PATH, path)
         guest.w64(f + F_COMMIT, commit)
         guest.w64(f + F_TEMP, temp)
         guest.w32(f + F_APPEND, if append { 1 } else { 0 })
+        guest.w32(f + F_SEEKABLE, if seekable { 1 } else { 0 })
         guest.store32(f + F_USED, 1)
         guest.w64(FILE_OPENS, guest.r64(FILE_OPENS) + 1)
         return i.to_i64()
@@ -415,6 +545,9 @@ const CRT_APPEND: i32 = 8
 const CRT_CREAT: i32 = 0x100
 const CRT_TRUNC: i32 = 0x200
 const CRT_EXCL: i32 = 0x400
+/// Internal bits outside the CRT flag set, used to carry FreeBSD nonblock/sync to POSIX hosts.
+const CRT_NONBLOCK: i32 = 0x1_0000
+const CRT_SYNC: i32 = 0x2_0000
 /// Bytes as they are, and not for child processes.
 const CRT_PLAIN: i32 = 0x8080
 /// Mode of a new file: not read-only.
@@ -423,7 +556,9 @@ const CRT_READ_WRITE: i32 = 0x180
 /// The C library's flags for FreeBSD's.
 priv fn file_flags(flags: u32) -> i32 {
     let r = match flags & 3 { 0 => 0i32, 1 => CRT_WRONLY, _ => CRT_RDWR }
+    if (flags & 0x4) != 0 { r = r | CRT_NONBLOCK }
     if (flags & 0x8) != 0 { r = r | CRT_APPEND }
+    if (flags & 0x80) != 0 { r = r | CRT_SYNC }
     if (flags & 0x200) != 0 { r = r | CRT_CREAT }
     if (flags & 0x400) != 0 { r = r | CRT_TRUNC }
     if (flags & 0x800) != 0 { r = r | CRT_EXCL }
@@ -431,9 +566,37 @@ priv fn file_flags(flags: u32) -> i32 {
 }
 
 /// Opens a host file. Returns the C library's descriptor, or a negative error number.
-pub fn file_open_host(path: str, flags: i32) -> i64 needs { FileSys } {
-    let h = FileC.open(guest.wide(path), flags | CRT_PLAIN, CRT_READ_WRITE)
+priv fn file_linux_flags(flags: i32) -> i32 {
+    let r = flags & 3
+    // Append is tracked in F_APPEND and resolved under the descriptor lock. Linux pwrite would otherwise
+    // ignore its explicit offset when O_APPEND is set.
+    if (flags & CRT_NONBLOCK) != 0 { r = r | 0x800 }
+    if (flags & CRT_SYNC) != 0 { r = r | 0x10_1000 }
+    if (flags & CRT_CREAT) != 0 { r = r | 0x40 }
+    if (flags & CRT_TRUNC) != 0 { r = r | 0x200 }
+    if (flags & CRT_EXCL) != 0 { r = r | 0x80 }
+    r | 0x8_0000 // O_CLOEXEC
+}
+
+pub fn file_open_host_mode(path: str, flags: i32, mode: u32) -> i64 needs { FileSys } {
+    if std.os.target() is .Linux {
+        let h = FileLinux.open(file_host_string(path), file_linux_flags(flags), mode & 0o7777)
+        return if h < 0 { file_errno() } else { h.to_i64() }
+    }
+    let h = FileC.open(guest.wide(path), (flags & ~(CRT_NONBLOCK | CRT_SYNC)) | CRT_PLAIN, CRT_READ_WRITE)
     if h < 0 { file_errno() } else { h.to_i64() }
+}
+
+pub fn file_open_host(path: str, flags: i32) -> i64 needs { FileSys } { file_open_host_mode(path, flags, 0o666) }
+
+priv fn file_mode(path: str) -> u32 needs { FileSys } {
+    let st: [u64; 11] = [0u64; 11]
+    if file_stat_path(path, mut st[0..11], true) != 0 { return 0o666 }
+    ((st[0] >> 48) & 0o7777).to_u32()
+}
+
+priv fn file_replacement_mode(path: str) -> u32 needs { FileSys } {
+    if file_kind(path) == 0 { 0o666 } else { file_mode(path) }
 }
 
 /// Copies all of the file `from` to `to`. Returns 0 or a negative error number.
@@ -443,9 +606,9 @@ priv fn file_copy(from: i32, to: i32) -> i64 needs { FileSys } {
     defer guest.Kernel.free(room)
     let at: i64 = 0
     while true {
-        let n = file_io(FileC.handle(from), room, 0x1_0000, at, false)
+        let n = file_io(file_handle(from), room, 0x1_0000, at, false)
         if n <= 0 { return n }
-        let w = file_io(FileC.handle(to), room, n.to_u64(), at, true)
+        let w = file_io(file_handle(to), room, n.to_u64(), at, true)
         if w != n { return if w < 0 { w } else { -28 } }
         at += n
     }
@@ -454,57 +617,65 @@ priv fn file_copy(from: i32, to: i32) -> i64 needs { FileSys } {
 
 /// Opens a save for writing: its copy, which starts as the file at `source` unless the open empties it.
 /// Returns the C library's descriptor, or a negative error number.
-priv fn file_open_copy(path: str, source: str, flags: i32, mut commit: u64, mut temp: u64) -> i64 needs { FileSys } {
+priv fn file_open_copy(path: str, source: str, flags: i32, mode: u32, mut commit: u64, mut temp: u64) -> i64 needs { FileSys } {
     let kind = file_kind(source)
-    if kind != 0 && kind != FILE_REGULAR { return file_open_host(path, flags) }
+    if kind != 0 && kind != FILE_REGULAR { return file_open_host_mode(path, flags, mode) }
     if kind != 0 && (flags & CRT_CREAT) != 0 && (flags & CRT_EXCL) != 0 { return -17 }
     if kind == 0 && (flags & CRT_CREAT) == 0 { return -2 }
     let name = "$path.${guest.add64(FILE_COPIES, 1) + 1}.bbtmp"
-    let copy = file_open_host(name, CRT_WRONLY | CRT_CREAT | CRT_TRUNC)
+    let copy = file_open_host_mode(name, CRT_WRONLY | CRT_CREAT | CRT_TRUNC, if kind == 0 { mode } else { file_mode(source) })
     if copy >= 0 {
         let e: i64 = 0
         if kind != 0 && (flags & CRT_TRUNC) == 0 {
             let from = file_open_host(source, 0)
             e = if from < 0 { from } else { file_copy(from.to_i32(), copy.to_i32()) }
-            if from >= 0 { let _ = FileC.close(from.to_i32()) }
+            if from >= 0 { let _ = file_close_host(from.to_i32()) }
         }
-        let _ = FileC.close(copy.to_i32())
+        let _ = file_close_host(copy.to_i32())
         copy = if e < 0 { e } else { file_open_host(name, flags & ~(CRT_CREAT | CRT_EXCL | CRT_TRUNC)) }
     }
-    if copy < 0 { let _ = FileC.unlink(guest.wide(name)); return copy }
+    if copy < 0 { let _ = file_unlink_host(name); return copy }
     commit = guest.cstr(path)
     temp = guest.cstr(name)
     copy
 }
 
 /// Opens the guest's C string at `path` with FreeBSD's `flags`. Returns the guest's descriptor.
-pub fn file_open(path: u64, flags: u32) -> i64 needs { FileSys } {
+pub fn file_open(path: u64, flags: u32, mode: u32) -> i64 needs { FileSys } {
     // "Quit to Desktop" watches for the files of the intro.
-    Calls.quit_on_open(path)
+    if std.os.target() is .Windows { Calls.quit_on_open(path) }
     if file_is_game(path) && (flags & 0xe0b) != 0 { return FILE_EROFS }
     let host_path = ""
     let e = file_translate(path, mut host_path)
     if e != 0 { return 0 - e.to_i64() }
     let save = file_is_save(path)
+    let mode = if mode == 0 { 0o644 } else { mode & 0o7777 }
     let commit: u64 = 0
     let temp: u64 = 0
     let entries: u64 = 0
     let host: i64 = -1
     let kind = file_kind(host_path)
     if kind == FILE_DIR {
-        // The C library opens no folders: they are only lists.
         if (flags & 3) != 0 { return -21 }
+        if std.os.target() is .Linux {
+            let opened = FileLinux.open(file_host_string(host_path), 0x9_0000, 0) // O_DIRECTORY | O_CLOEXEC
+            host = if opened < 0 { file_errno() } else { opened.to_i64() }
+            if host < 0 { return host }
+        }
         entries = file_entries(host_path)
-        if entries == 0 { return -13 }
+        if entries == 0 {
+            if host >= 0 { let _ = file_close_host(host.to_i32()) }
+            return -13
+        }
     } else {
         if (flags & 0x2_0000) != 0 { host = if kind == 0 { -2 } else { -20 } }
         else if save && (flags & 3) != 0 {
             let source = host_path.clone()
             file_current_copy(mut source, false)
-            host = file_open_copy(host_path, source, file_flags(flags), mut commit, mut temp)
+            host = file_open_copy(host_path, source, file_flags(flags), mode, mut commit, mut temp)
         } else {
             if save { file_current_copy(mut host_path, false) }
-            host = file_open_host(host_path, file_flags(flags))
+            host = file_open_host_mode(host_path, file_flags(flags), mode)
         }
         if save && file_save_trace() {
             let copy = if temp != 0 { ", copy ${guest.text(temp)}" } else { "" }
@@ -517,15 +688,16 @@ pub fn file_open(path: u64, flags: u32) -> i64 needs { FileSys } {
         if host < 0 { return host }
     }
     let kept = guest.cstr(guest.text(path))
-    let fd = file_add(host.to_i32(), entries, kept, commit, temp, (flags & 0x8) != 0)
+    let seekable = entries != 0 || host < 0 || file_seekable_host(host.to_i32())
+    let fd = file_add(host.to_i32(), entries, kept, commit, temp, (flags & 0x8) != 0, seekable)
     if fd < 0 {
-        if host >= 0 { let _ = FileC.close(host.to_i32()) }
-        if temp != 0 { let _ = FileC.unlink(guest.wide(guest.text(temp))) }
+        if host >= 0 { let _ = file_close_host(host.to_i32()) }
+        if temp != 0 { let _ = file_unlink_host(guest.text(temp)) }
         for at in [kept, entries, commit, temp] { guest.Kernel.free(at) }
         return -24
     }
     if file_audio_trace() && guest.text(path).contains("sound/") {
-        guest.say("Audio trace: open(${guest.text(path)}) -> fd $fd, ${if host >= 0 { FileC.length(host.to_i32()) } else { 0 }} bytes")
+        guest.say("Audio trace: open(${guest.text(path)}) -> fd $fd, ${if host >= 0 { file_length(host.to_i32()) } else { 0 }} bytes")
     }
     file_trace_mod(path, host_path)
     fd
@@ -533,9 +705,9 @@ pub fn file_open(path: u64, flags: u32) -> i64 needs { FileSys } {
 
 /// BB_MOD_TRACE=1: names the first 32 files that come from the mods' folder.
 priv fn file_trace_mod(path: u64, host_path: str) needs { FileSys } {
-    let on = FileC.getenv(b"BB_MOD_TRACE\0")
+    let on = file_getenv(b"BB_MOD_TRACE\0")
     if on == 0 || guest.r8(on) != '1' { return }
-    let mods = FileC.getenv(b"BB_MODS_DIR\0")
+    let mods = file_getenv(b"BB_MODS_DIR\0")
     if mods == 0 { return }
     let actual = file_full(host_path)
     let root = file_full(guest.text(mods))
@@ -556,7 +728,7 @@ priv fn file_entries(dir: str) -> u64 needs { FileSys } {
     next += at
     for i in 0..all.len() {
         guest.w64(at + 8 + i * 8, next)
-        guest.w8(next, if all[i].dir { 4 } else if all[i].regular { 8 } else { 0 })
+        guest.w8(next, if all[i].link { 10 } else if all[i].dir { 4 } else if all[i].regular { 8 } else { 0 })
         guest.put_bytes(next + 1, std.bytes.of_str(all[i].name))
         next += all[i].name.len() + 2
     }
@@ -579,7 +751,7 @@ pub fn file_close(fd: u32) -> i64 needs { FileSys } {
     guest.Kernel.unlock(FILE_LOCK)
     let result: i64 = 0
     if temp != 0 { result = file_replace(host, path, temp, commit, dirty, failed) }
-    else if host >= 0 { let _ = FileC.close(host) }
+    else if host >= 0 { let _ = file_close_host(host) }
     if file_save_trace() && file_is_save(path) {
         let what = if temp == 0 { "" } else if dirty { " commit" } else { " unwritten" }
         guest.say("Save trace: close(fd $fd, ${guest.text(path)})$what -> $result")
@@ -591,21 +763,43 @@ pub fn file_close(fd: u32) -> i64 needs { FileSys } {
 /// Closes the copy of a save and puts it in the file's place, if it was written and all of it arrived.
 /// `path`, `temp` and `commit` are C strings.
 priv fn file_replace(host: i32, path: u64, temp: u64, commit: u64, dirty: bool, failed: u32) -> i64 needs { FileSys } {
-    let copy = guest.wide(guest.text(temp))
+    let from = guest.text(temp)
+    let to = guest.text(commit)
     if !dirty {
-        let _ = FileC.close(host)
-        let _ = FileC.unlink(copy)
+        let _ = file_close_host(host)
+        let _ = file_unlink_host(from)
         return 0
     }
     let e: i64 = 0 - failed.to_i64()
-    if e == 0 && FileC.commit(host) != 0 { e = file_errno() }
-    let _ = FileC.close(host)
-    if e == 0 { e = file_put_in_place(copy, guest.wide(guest.text(commit))) }
+    if e == 0 && file_commit(host) != 0 { e = file_errno() }
+    let _ = file_close_host(host)
+    if e == 0 {
+        e = if std.os.target() is .Linux { file_put_in_place_linux(from, to) }
+            else { file_put_in_place(guest.wide(from), guest.wide(to)) }
+    }
     if e != 0 {
         guest.complain("Runtime: save file ${guest.text(path)} not replaced (error ${0 - e}); the old one is kept")
-        let _ = FileC.unlink(copy)
+        let _ = file_unlink_host(from)
     }
     e
+}
+
+priv fn file_put_in_place_linux(from: str, to: str) -> i64 needs { FileSys } {
+    let slash = to.rfind("/") catch { std.NotFound {} => std.u64.MAX }
+    let parent = if slash == std.u64.MAX { "." } else if slash == 0 { "/" } else { to[0..slash] }
+    let dir = FileLinux.open(file_host_string(parent), 0x9_0000, 0) // O_DIRECTORY | O_CLOEXEC
+    if dir < 0 { return file_errno() }
+    if FileLinux.rename(file_host_string(from), file_host_string(to)) != 0 {
+        let e = file_errno()
+        let _ = FileLinux.close(dir)
+        return e
+    }
+    if FileLinux.fsync(dir) != 0 {
+        let e = 0 - file_errno()
+        guest.complain("Runtime: save file $to was replaced, but syncing its directory failed (error $e); durability is not guaranteed")
+    }
+    let _ = FileLinux.close(dir)
+    0
 }
 
 /// Renames a file over another and returns when the disk has it: 0, or a negative error number.
@@ -622,11 +816,44 @@ priv fn file_put_in_place(from: [u16], to: [u16]) -> i64 needs { FileSys } {
 
 // Reading and writing.
 
+@overflow(wrap)
+priv fn file_io_linux(handle: u64, at: u64, size: u64, offset: i64, write: bool) -> i64 needs { FileSys } {
+    let done: u64 = 0
+    while done < size {
+        let chunk = std.num.min(size - done, 0x4000_0000)
+        let n = if write { FileLinux.pwrite(handle.to_i32(), at + done, chunk, offset + done.to_i64()) }
+            else { FileLinux.pread(handle.to_i32(), at + done, chunk, offset + done.to_i64()) }
+        if n > 0 { done += n.to_u64(); continue }
+        if n == 0 { break }
+        if guest.ri32(FileLinux.errno_location()) == 4 { continue }
+        if done == 0 { return file_errno() }
+        break
+    }
+    done.to_i64()
+}
+
+@overflow(wrap)
+priv fn file_io_stream_linux(handle: u64, at: u64, size: u64, write: bool) -> i64 needs { FileSys } {
+    let done: u64 = 0
+    while done < size {
+        let chunk = std.num.min(size - done, 0x4000_0000)
+        let n = if write { FileLinux.write(handle.to_i32(), at + done, chunk) }
+            else { FileLinux.read(handle.to_i32(), at + done, chunk) }
+        if n > 0 { done += n.to_u64(); continue }
+        if n == 0 { break }
+        if guest.ri32(FileLinux.errno_location()) == 4 { continue }
+        if done == 0 { return file_errno() }
+        break
+    }
+    done.to_i64()
+}
+
 /// Reads or writes `size` bytes at a place in the file. Returns how many, or a negative error number.
 @overflow(wrap)
 priv fn file_io(handle: u64, at: u64, size: u64, offset: i64, write: bool) -> i64 needs { FileSys } {
-    if handle == 0 || handle == 0xffff_ffff_ffff_ffff { return FILE_EBADF }
+    if handle == 0xffff_ffff_ffff_ffff || std.os.target() is .Windows && handle == 0 { return FILE_EBADF }
     if offset < 0 { return FILE_EINVAL }
+    if std.os.target() is .Linux { return file_io_linux(handle, at, size, offset, write) }
     let done: u64 = 0
     let place: [u64; 4] = [0u64; 4]
     while done < size {
@@ -650,7 +877,7 @@ priv fn file_io(handle: u64, at: u64, size: u64, offset: i64, write: bool) -> i6
 /// writes there.
 @overflow(wrap)
 priv fn file_touch(at: u64, size: u64) needs { FileSys } {
-    if size == 0 { return }
+    if std.os.target() is .Linux || size == 0 { return }
     let end = at + size
     let p = at & 0xffff_ffff_ffff_fffcu64
     while p < end {
@@ -688,6 +915,10 @@ priv fn file_after_write(fd: u32, n: i64, size: u64) -> i64 needs { FileSys } {
 /// The standard streams take less than 2 GiB at once.
 priv fn file_stream(fd: u32, at: u64, size: u64, write: bool) -> i64 needs { FileSys } {
     let n = std.num.min(size, 0x7fff_f000).to_u32()
+    if std.os.target() is .Linux {
+        let r = if write { FileLinux.write(fd.to_i32(), at, n.to_u64()) } else { FileLinux.read(fd.to_i32(), at, n.to_u64()) }
+        return if r < 0 { file_errno() } else { r }
+    }
     let r = if write { FileC.write_stream(fd.to_i32(), at, n) } else { FileC.read_stream(fd.to_i32(), at, n) }
     if r < 0 { file_errno() } else { r.to_i64() }
 }
@@ -700,7 +931,9 @@ pub fn file_read(fd: u32, at: u64, size: u64) -> i64 needs { FileSys } {
     guest.Kernel.lock(f + F_LOCK)
     file_note_race(f)
     let offset = guest.ri64(f + F_OFFSET)
-    let n = file_io(guest.r64(f + F_HANDLE), at, size, offset, false)
+    let n = if std.os.target() is .Linux && guest.r32(f + F_SEEKABLE) == 0 {
+        file_io_stream_linux(guest.r64(f + F_HANDLE), at, size, false)
+    } else { file_io(guest.r64(f + F_HANDLE), at, size, offset, false) }
     if n > 0 { guest.wi64(f + F_OFFSET, offset.wrapping_add(n)) }
     guest.Kernel.unlock(f + F_LOCK)
     file_after_read(fd, n, size)
@@ -710,7 +943,7 @@ pub fn file_pread(fd: u32, at: u64, size: u64, offset: i64) -> i64 needs { FileS
     let host = file_host(fd)
     if host < 0 { return FILE_EBADF }
     file_touch(at, size)
-    if fd < 3 { return file_after_read(fd, file_io(FileC.handle(host), at, size, offset, false), size) }
+    if fd < 3 { return file_after_read(fd, file_io(file_handle(host), at, size, offset, false), size) }
     let f = guest.r64(FILE_TABLE) + fd.to_u64() * F_BYTES
     let _ = guest.add32(f + F_PREADING, 1)
     let n = file_io(guest.r64(f + F_HANDLE), at, size, offset, false)
@@ -726,9 +959,14 @@ pub fn file_write(fd: u32, at: u64, size: u64) -> i64 needs { FileSys } {
     else {
         let f = guest.r64(FILE_TABLE) + fd.to_u64() * F_BYTES
         guest.Kernel.lock(f + F_LOCK)
-        let offset = if guest.r32(f + F_APPEND) != 0 { FileC.length(host) } else { guest.ri64(f + F_OFFSET) }
-        n = if offset < 0 { file_errno() } else { file_io(guest.r64(f + F_HANDLE), at, size, offset, true) }
-        if n > 0 { guest.wi64(f + F_OFFSET, offset.wrapping_add(n)) }
+        if std.os.target() is .Linux && guest.r32(f + F_SEEKABLE) == 0 {
+            n = file_io_stream_linux(guest.r64(f + F_HANDLE), at, size, true)
+            if n > 0 { guest.wi64(f + F_OFFSET, guest.ri64(f + F_OFFSET).wrapping_add(n)) }
+        } else {
+            let offset = if guest.r32(f + F_APPEND) != 0 { file_length(host) } else { guest.ri64(f + F_OFFSET) }
+            n = if offset < 0 { file_errno() } else { file_io(guest.r64(f + F_HANDLE), at, size, offset, true) }
+            if n > 0 { guest.wi64(f + F_OFFSET, offset.wrapping_add(n)) }
+        }
         guest.Kernel.unlock(f + F_LOCK)
     }
     if n >= 0 { let _ = guest.add64(FILE_WRITES, 1) }
@@ -738,7 +976,7 @@ pub fn file_write(fd: u32, at: u64, size: u64) -> i64 needs { FileSys } {
 pub fn file_pwrite(fd: u32, at: u64, size: u64, offset: i64) -> i64 needs { FileSys } {
     let host = file_host_changed(fd)
     if host < 0 { return FILE_EBADF }
-    file_after_write(fd, file_io(FileC.handle(host), at, size, offset, true), size)
+    file_after_write(fd, file_io(file_handle(host), at, size, offset, true), size)
 }
 
 pub fn file_seek(fd: u32, offset: i64, whence: u32) -> i64 needs { FileSys } {
@@ -750,10 +988,11 @@ pub fn file_seek(fd: u32, offset: i64, whence: u32) -> i64 needs { FileSys } {
         guest.wi64(f + F_OFFSET, offset)
         return offset
     }
+    if std.os.target() is .Linux && guest.r32(f + F_SEEKABLE) == 0 { return -29 }
     guest.Kernel.lock(f + F_LOCK)
     defer guest.Kernel.unlock(f + F_LOCK)
     file_note_race(f)
-    let base = match whence { 0 => 0i64, 1 => guest.ri64(f + F_OFFSET), _ => FileC.length(guest.ri32(f + F_HOST)) }
+    let base = match whence { 0 => 0i64, 1 => guest.ri64(f + F_OFFSET), _ => file_length(guest.ri32(f + F_HOST)) }
     if base < 0 { return file_errno() }
     let to = base.wrapping_add(offset)
     if to < 0 { return FILE_EINVAL }
@@ -763,7 +1002,9 @@ pub fn file_seek(fd: u32, offset: i64, whence: u32) -> i64 needs { FileSys } {
 
 /// The C library ends the program when it is asked for a negative length.
 priv fn file_set_length(host: i32, length: i64) -> i64 needs { FileSys } {
-    if length < 0 { FILE_EINVAL } else if FileC.set_length(host, length) != 0 { file_errno() } else { 0 }
+    if length < 0 { return FILE_EINVAL }
+    let result = if std.os.target() is .Linux { FileLinux.ftruncate(host, length) } else { FileC.set_length(host, length) }
+    if result != 0 { file_errno() } else { 0 }
 }
 
 pub fn file_ftruncate(fd: u32, length: i64) -> i64 needs { FileSys } {
@@ -774,7 +1015,7 @@ pub fn file_ftruncate(fd: u32, length: i64) -> i64 needs { FileSys } {
 
 pub fn file_fsync(fd: u32) -> i64 needs { FileSys } {
     let host = file_host(fd)
-    if host < 0 { FILE_EBADF } else if FileC.commit(host) != 0 { file_errno() } else { 0 }
+    if host < 0 { FILE_EBADF } else if file_commit(host) != 0 { file_errno() } else { 0 }
 }
 
 // What is known about a file.
@@ -783,32 +1024,37 @@ pub fn file_fsync(fd: u32) -> i64 needs { FileSys } {
 priv fn file_put_stat(st: [u64], out: u64) needs { FileSys } {
     let _ = guest.Kernel.fill(out, 0, 120)
     guest.w32(out, (st[0] & 0xffff_ffff).to_u32())
-    guest.w32(out + 4, ((st[0] >> 32) & 0xffff).to_u32())
+    guest.w32(out + 4, if std.os.target() is .Linux { st[10].to_u32() } else { ((st[0] >> 32) & 0xffff).to_u32() })
     // rwxr-xr-x for a folder, rw-r--r-- for the rest.
-    guest.w16(out + 8, if file_type(st) == FILE_DIR { 0x41ed } else { 0x81a4 })
+    guest.w16(out + 8, if std.os.target() is .Linux { ((st[0] >> 48) & 0xffff).to_u16() }
+        else if file_type(st) == FILE_DIR { 0x41ed } else { 0x81a4 })
     guest.w16(out + 10, (st[1] & 0xffff).to_u16())
-    for i in 0..3 { guest.w64(out + 24 + i * 16, st[4 + i]) }
+    for i in 0..3 {
+        guest.w64(out + 24 + i * 16, st[4 + i])
+        if std.os.target() is .Linux { guest.w64(out + 32 + i * 16, st[7 + i]) }
+    }
     guest.w64(out + 72, st[3])
-    guest.w64(out + 80, (st[3] + 511) / 512)
-    guest.w32(out + 88, 4096)
+    guest.w64(out + 80, if std.os.target() is .Linux { st[2] } else { (st[3] + 511) / 512 })
+    guest.w32(out + 88, if std.os.target() is .Linux { (st[1] >> 32).to_u32() } else { 4096 })
     guest.w64(out + 104, st[6])
+    if std.os.target() is .Linux { guest.w64(out + 112, st[9]) }
 }
 
 pub fn file_fstat(fd: u32, out: u64) -> i64 needs { FileSys } {
     let host = file_host(fd)
-    let st: [u64; 7] = [0u64; 7]
+    let st: [u64; 11] = [0u64; 11]
     if host < 0 {
         // A folder is only a list: its path knows more.
         let f = file_at(fd.to_u64())
         if f == 0 || guest.r64(f + F_ENTRIES) == 0 { return FILE_EBADF }
         if out == 0 { return FILE_EFAULT }
         let path = ""
-        if file_translate(guest.r64(f + F_PATH), mut path) != 0 || FileC.stat(guest.wide(path), mut st[0..7]) != 0 { return FILE_EBADF }
+        if file_translate(guest.r64(f + F_PATH), mut path) != 0 || file_stat_path(path, mut st[0..11], true) != 0 { return FILE_EBADF }
     } else {
         if out == 0 { return FILE_EFAULT }
-        if FileC.stat_file(host, mut st[0..7]) != 0 { return file_errno() }
+        if file_stat_fd(host, mut st[0..11]) != 0 { return file_errno() }
     }
-    file_put_stat(st[0..7], out)
+    file_put_stat(st[0..11], out)
     0
 }
 
@@ -818,9 +1064,9 @@ pub fn file_stat(path: u64, out: u64) -> i64 needs { FileSys } {
     if e != 0 { return 0 - e.to_i64() }
     if file_is_save(path) { file_current_copy(mut host, false) }
     if out == 0 { return FILE_EFAULT }
-    let st: [u64; 7] = [0u64; 7]
-    if FileC.stat(guest.wide(host), mut st[0..7]) != 0 { return file_errno() }
-    file_put_stat(st[0..7], out)
+    let st: [u64; 11] = [0u64; 11]
+    if file_stat_path(host, mut st[0..11], true) != 0 { return file_errno() }
+    file_put_stat(st[0..11], out)
     0
 }
 
@@ -857,6 +1103,16 @@ pub fn file_getdents(fd: u32, buffer: u64, size: u64, base: u64) -> i64 needs { 
     written.to_i64()
 }
 
+pub fn file_access(path: u64, mode: i32) -> i64 needs { FileSys } {
+    let host = ""
+    let e = file_translate(path, mut host)
+    if e != 0 { return 0 - e.to_i64() }
+    if file_is_save(path) { file_current_copy(mut host, false) }
+    let result = if std.os.target() is .Linux { FileLinux.access(file_host_string(host), mode & 7) }
+        else { FileC.access(guest.wide(host), mode & 6) }
+    if result == 0 { 0 } else { file_errno() }
+}
+
 // Changes by path.
 
 /// The host path of a file the game may change. Returns 0 or a negative error number.
@@ -864,22 +1120,22 @@ priv fn file_translate_mine(path: u64, mut out: str) -> i64 needs { FileSys } {
     if file_is_game(path) { FILE_EROFS } else { 0 - file_translate(path, mut out).to_i64() }
 }
 
-pub fn file_mkdir(path: u64) -> i64 needs { FileSys } {
+pub fn file_mkdir(path: u64, mode: u32) -> i64 needs { FileSys } {
     let host = ""
     let e = file_translate_mine(path, mut host)
-    if e != 0 { e } else if FileC.make_dir(guest.wide(host)) != 0 { file_errno() } else { 0 }
+    if e != 0 { e } else if file_make_dir_mode(host, mode) != 0 { file_errno() } else { 0 }
 }
 
 pub fn file_rmdir(path: u64) -> i64 needs { FileSys } {
     let host = ""
     let e = file_translate_mine(path, mut host)
-    if e != 0 { e } else if FileC.remove_dir(guest.wide(host)) != 0 { file_errno() } else { 0 }
+    if e != 0 { e } else if file_remove_dir(host) != 0 { file_errno() } else { 0 }
 }
 
 pub fn file_unlink(path: u64) -> i64 needs { FileSys } {
     let host = ""
     let e = file_translate_mine(path, mut host)
-    if e != 0 { e } else if FileC.unlink(guest.wide(host)) != 0 { file_errno() } else { 0 }
+    if e != 0 { e } else if file_unlink_host(host) != 0 { file_errno() } else { 0 }
 }
 
 /// Replaces a file that is there, as FreeBSD's `rename` does.
@@ -889,7 +1145,8 @@ pub fn file_rename(from: u64, to: u64) -> i64 needs { FileSys } {
     let b = ""
     let e = file_translate(from, mut a)
     if e == 0 { e = file_translate(to, mut b) }
-    if e == 0 && FileC.move_file(guest.wide(a), guest.wide(b), 1) == 0 { e = win32_errno(guest.Kernel.last_error()) }
+    if e == 0 && std.os.target() is .Linux && FileLinux.rename(file_host_string(a), file_host_string(b)) != 0 { e = guest_errno(file_host_errno()) }
+    if e == 0 && std.os.target() is .Windows && FileC.move_file(guest.wide(a), guest.wide(b), 1) == 0 { e = win32_errno(guest.Kernel.last_error()) }
     0 - e.to_i64()
 }
 
@@ -898,10 +1155,14 @@ pub fn file_truncate(path: u64, length: i64) -> i64 needs { FileSys } {
     let e = file_translate_mine(path, mut host)
     if e != 0 { return e }
     if file_is_save(path) { file_current_copy(mut host, true) }
+    if std.os.target() is .Linux {
+        if length < 0 { return FILE_EINVAL }
+        return if FileLinux.truncate(file_host_string(host), length) == 0 { 0 } else { file_errno() }
+    }
     let h = file_open_host(host, CRT_RDWR)
     if h < 0 { return h }
     let r = file_set_length(h.to_i32(), length)
-    let _ = FileC.close(h.to_i32())
+    let _ = file_close_host(h.to_i32())
     r
 }
 
@@ -914,61 +1175,93 @@ priv fn file_posix(r: i64) -> i64 needs { FileSys } {
     -1
 }
 
-@target(os: "windows") @c_fn("bb_file_sce_open")
-pub fn file_sce_open(path: u64, flags: u32, _mode: u32) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_sce(file_open(path, flags)) } } }
-@target(os: "windows") @c_fn("bb_file_sce_close")
+@c_fn("bb_file_sce_open")
+pub fn file_sce_open(path: u64, flags: u32, mode: u32) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_sce(file_open(path, flags, mode)) } } }
+@c_fn("bb_file_sce_close")
 pub fn file_sce_close(fd: u32) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_sce(file_close(fd)) } } }
-@target(os: "windows") @c_fn("bb_file_sce_read")
+@c_fn("bb_file_sce_read")
 pub fn file_sce_read(fd: u32, at: u64, size: u64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_sce(file_read(fd, at, size)) } } }
-@target(os: "windows") @c_fn("bb_file_posix_read")
+@c_fn("bb_file_posix_read")
 pub fn file_posix_read(fd: u32, at: u64, size: u64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_posix(file_read(fd, at, size)) } } }
-@target(os: "windows") @c_fn("bb_file_sce_pread")
+@c_fn("bb_file_sce_pread")
 pub fn file_sce_pread(fd: u32, at: u64, size: u64, offset: i64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_sce(file_pread(fd, at, size, offset)) } } }
-@target(os: "windows") @c_fn("bb_file_sce_write")
+@c_fn("bb_file_sce_write")
 pub fn file_sce_write(fd: u32, at: u64, size: u64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_sce(file_write(fd, at, size)) } } }
-@target(os: "windows") @c_fn("bb_file_posix_write")
+@c_fn("bb_file_posix_write")
 pub fn file_posix_write(fd: u32, at: u64, size: u64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_posix(file_write(fd, at, size)) } } }
-@target(os: "windows") @c_fn("bb_file_sce_pwrite")
+@c_fn("bb_file_sce_pwrite")
 pub fn file_sce_pwrite(fd: u32, at: u64, size: u64, offset: i64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_sce(file_pwrite(fd, at, size, offset)) } } }
-@target(os: "windows") @c_fn("bb_file_sce_lseek")
+@c_fn("bb_file_sce_lseek")
 pub fn file_sce_lseek(fd: u32, offset: i64, whence: u32) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_sce(file_seek(fd, offset, whence)) } } }
-@target(os: "windows") @c_fn("bb_file_sce_fstat")
+@c_fn("bb_file_sce_fstat")
 pub fn file_sce_fstat(fd: u32, out: u64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_sce(file_fstat(fd, out)) } } }
-@target(os: "windows") @c_fn("bb_file_posix_fstat")
+@c_fn("bb_file_posix_fstat")
 pub fn file_posix_fstat(fd: u32, out: u64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_posix(file_fstat(fd, out)) } } }
-@target(os: "windows") @c_fn("bb_file_sce_stat")
+@c_fn("bb_file_sce_stat")
 pub fn file_sce_stat(path: u64, out: u64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_sce(file_stat(path, out)) } } }
-@target(os: "windows") @c_fn("bb_file_posix_stat")
+@c_fn("bb_file_posix_stat")
 pub fn file_posix_stat(path: u64, out: u64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_posix(file_stat(path, out)) } } }
-@target(os: "windows") @c_fn("bb_file_sce_getdents")
+@c_fn("bb_file_sce_getdents")
 pub fn file_sce_getdents(fd: u32, buffer: u64, size: u64, base: u64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_sce(file_getdents(fd, buffer, size, base)) } } }
-@target(os: "windows") @c_fn("bb_file_sce_rename")
+@c_fn("bb_file_sce_rename")
 pub fn file_sce_rename(from: u64, to: u64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_sce(file_rename(from, to)) } } }
-@target(os: "windows") @c_fn("bb_file_posix_rename")
+@c_fn("bb_file_posix_rename")
 pub fn file_posix_rename(from: u64, to: u64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_posix(file_rename(from, to)) } } }
-@target(os: "windows") @c_fn("bb_file_sce_ftruncate")
+@c_fn("bb_file_sce_ftruncate")
 pub fn file_sce_ftruncate(fd: u32, length: i64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_sce(file_ftruncate(fd, length)) } } }
-@target(os: "windows") @c_fn("bb_file_sce_truncate")
+@c_fn("bb_file_sce_truncate")
 pub fn file_sce_truncate(path: u64, length: i64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_sce(file_truncate(path, length)) } } }
-@target(os: "windows") @c_fn("bb_file_sce_fsync")
+@c_fn("bb_file_sce_fsync")
 pub fn file_sce_fsync(fd: u32) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_sce(file_fsync(fd)) } } }
-@target(os: "windows") @c_fn("bb_file_sce_mkdir")
-pub fn file_sce_mkdir(path: u64, _mode: u32) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_sce(file_mkdir(path)) } } }
-@target(os: "windows") @c_fn("bb_file_posix_mkdir")
-pub fn file_posix_mkdir(path: u64, _mode: u32) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_posix(file_mkdir(path)) } } }
-@target(os: "windows") @c_fn("bb_file_sce_rmdir")
+@c_fn("bb_file_sce_mkdir")
+pub fn file_sce_mkdir(path: u64, mode: u32) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_sce(file_mkdir(path, mode)) } } }
+@c_fn("bb_file_posix_mkdir")
+pub fn file_posix_mkdir(path: u64, mode: u32) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_posix(file_mkdir(path, mode)) } } }
+@c_fn("bb_file_sce_rmdir")
 pub fn file_sce_rmdir(path: u64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_sce(file_rmdir(path)) } } }
-@target(os: "windows") @c_fn("bb_file_posix_rmdir")
+@c_fn("bb_file_posix_rmdir")
 pub fn file_posix_rmdir(path: u64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_posix(file_rmdir(path)) } } }
-@target(os: "windows") @c_fn("bb_file_sce_unlink")
+@c_fn("bb_file_sce_unlink")
 pub fn file_sce_unlink(path: u64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_sce(file_unlink(path)) } } }
+
+@c_fn("bb_file_posix_open")
+pub fn file_posix_open(path: u64, flags: u32, mode: u32) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_posix(file_open(path, flags, mode)) } } }
+@c_fn("bb_file_posix_close")
+pub fn file_posix_close(fd: u32) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_posix(file_close(fd)) } } }
+@c_fn("bb_file_posix_pread")
+pub fn file_posix_pread(fd: u32, at: u64, size: u64, offset: i64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_posix(file_pread(fd, at, size, offset)) } } }
+@c_fn("bb_file_posix_pwrite")
+pub fn file_posix_pwrite(fd: u32, at: u64, size: u64, offset: i64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_posix(file_pwrite(fd, at, size, offset)) } } }
+@c_fn("bb_file_posix_lseek")
+pub fn file_posix_lseek(fd: u32, offset: i64, whence: u32) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_posix(file_seek(fd, offset, whence)) } } }
+@c_fn("bb_file_posix_getdents")
+pub fn file_posix_getdents(fd: u32, buffer: u64, size: u64, base: u64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_posix(file_getdents(fd, buffer, size, base)) } } }
+@c_fn("bb_file_posix_ftruncate")
+pub fn file_posix_ftruncate(fd: u32, length: i64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_posix(file_ftruncate(fd, length)) } } }
+@c_fn("bb_file_posix_truncate")
+pub fn file_posix_truncate(path: u64, length: i64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_posix(file_truncate(path, length)) } } }
+@c_fn("bb_file_posix_fsync")
+pub fn file_posix_fsync(fd: u32) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_posix(file_fsync(fd)) } } }
+@c_fn("bb_file_posix_unlink")
+pub fn file_posix_unlink(path: u64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_posix(file_unlink(path)) } } }
+@c_fn("bb_file_posix_access")
+pub fn file_posix_access(path: u64, mode: i32) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_posix(file_access(path, mode)) } } }
+@c_fn("bb_file_sce_reachability")
+pub fn file_sce_reachability(path: u64) -> u32 {
+    provide { std.Unsafe } { provide { FileOs } {
+        let out = guest.Kernel.malloc(120)
+        if out == 0 { return file_sce(-12).to_u32() }
+        defer guest.Kernel.free(out)
+        file_sce(file_stat(path, out)).to_u32()
+    } }
+}
 
 // For C and the loader.
 
-@target(os: "windows") @c_fn("bb_file_user_dir")
+@c_fn("bb_file_user_dir")
 pub fn file_user_dir() -> u64 { provide { std.Unsafe } { provide { FileOs } { file_user_at() } } }
 
-@target(os: "windows") @c_fn("bb_file_configure")
+@c_fn("bb_file_configure")
 pub fn file_configure(app0: u64, user: u64) {
     provide { std.Unsafe } { provide { FileOs } {
         let n = guest.Kernel.strlen(user)
@@ -978,16 +1271,16 @@ pub fn file_configure(app0: u64, user: u64) {
         let _ = file_mount("/app0", game)
         let _ = file_mount("/hostapp", game)
         let mine = file_user()
-        let _ = FileC.make_dir(guest.wide(mine))
+        let _ = file_make_dir(mine)
         for name in ["temp0", "download0", "data"] {
-            let _ = FileC.make_dir(guest.wide("$mine/$name"))
+            let _ = file_make_dir("$mine/$name")
             let _ = file_mount("/$name", "$mine/$name")
         }
     } }
 }
 
 /// Writes the host path to `out`, which has `size` bytes.
-@target(os: "windows") @c_fn("bb_file_host_path")
+@c_fn("bb_file_host_path")
 pub fn file_host_path(path: u64, out: u64, size: u64) -> u32 {
     provide { std.Unsafe } { provide { FileOs } {
         let host = ""
@@ -1000,18 +1293,18 @@ pub fn file_host_path(path: u64, out: u64, size: u64) -> u32 {
     } }
 }
 
-@target(os: "windows") @c_fn("bb_file_host_open")
-pub fn file_host_open(path: u64, flags: u32, _mode: u32) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_open(path, flags) } } }
-@target(os: "windows") @c_fn("bb_file_host_close")
+@c_fn("bb_file_host_open")
+pub fn file_host_open(path: u64, flags: u32, mode: u32) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_open(path, flags, mode) } } }
+@c_fn("bb_file_host_close")
 pub fn file_host_close(fd: u32) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_close(fd) } } }
-@target(os: "windows") @c_fn("bb_file_host_read")
+@c_fn("bb_file_host_read")
 pub fn file_host_read(fd: u32, at: u64, size: u64) -> i64 { provide { std.Unsafe } { provide { FileOs } { file_read(fd, at, size) } } }
-@target(os: "windows") @c_fn("bb_file_host_mount")
+@c_fn("bb_file_host_mount")
 pub fn file_host_mount(at: u64, host: u64) -> i32 { provide { std.Unsafe } { provide { FileOs } { if file_mount(guest.text(at), guest.text(host)) { 0 } else { -1 } } } }
-@target(os: "windows") @c_fn("bb_file_host_unmount")
+@c_fn("bb_file_host_unmount")
 pub fn file_host_unmount(at: u64) { provide { std.Unsafe } { provide { FileOs } { file_unmount(guest.text(at)) } } }
 
-@target(os: "windows") @c_fn("bb_file_report")
+@c_fn("bb_file_report")
 pub fn file_report() {
     provide { std.Unsafe } { provide { FileOs } {
         guest.say("Runtime: files opened=${guest.r64(FILE_OPENS)}, reads=${guest.r64(FILE_READS)} (${guest.r64(FILE_BYTES_READ)} bytes), writes=${guest.r64(FILE_WRITES)}, not found=${guest.r64(FILE_MISSING)}")
@@ -1019,7 +1312,6 @@ pub fn file_report() {
     } }
 }
 
-@target(os: "windows")
 pub shareable extern service FileOwn {
     @c_symbol("bb_file_sce_open") fn sce_open() -> std.ffi.CFn<u64>;
     @c_symbol("bb_file_sce_close") fn sce_close() -> std.ffi.CFn<u64>;
@@ -1045,6 +1337,18 @@ pub shareable extern service FileOwn {
     @c_symbol("bb_file_sce_rmdir") fn sce_rmdir() -> std.ffi.CFn<u64>;
     @c_symbol("bb_file_posix_rmdir") fn posix_rmdir() -> std.ffi.CFn<u64>;
     @c_symbol("bb_file_sce_unlink") fn sce_unlink() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_file_posix_open") fn posix_open() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_file_posix_close") fn posix_close() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_file_posix_pread") fn posix_pread() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_file_posix_pwrite") fn posix_pwrite() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_file_posix_lseek") fn posix_lseek() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_file_posix_getdents") fn posix_getdents() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_file_posix_ftruncate") fn posix_ftruncate() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_file_posix_truncate") fn posix_truncate() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_file_posix_fsync") fn posix_fsync() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_file_posix_unlink") fn posix_unlink() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_file_posix_access") fn posix_access() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_file_sce_reachability") fn sce_reachability() -> std.ffi.CFn<u64>;
     @c_symbol("bb_file_user_dir") fn user_dir() -> std.ffi.CFn<u64>;
     @c_symbol("bb_file_configure") fn configure() -> std.ffi.CFn<u64>;
     @c_symbol("bb_file_host_path") fn host_path() -> std.ffi.CFn<u64>;
@@ -1059,28 +1363,44 @@ pub shareable extern service FileOwn {
 pub fn file_imports() -> Vec<guest.Import> needs { FileOwn } {
     [
         guest.Import { name: "sceKernelOpen", sig: "iii", at: FileOwn.sce_open().raw() }
+        guest.Import { name: "open", sig: "iii", at: FileOwn.posix_open().raw() }
+        guest.Import { name: "_open", sig: "iii", at: FileOwn.posix_open().raw() }
         guest.Import { name: "sceKernelClose", sig: "i", at: FileOwn.sce_close().raw() }
+        guest.Import { name: "close", sig: "i", at: FileOwn.posix_close().raw() }
+        guest.Import { name: "_close", sig: "i", at: FileOwn.posix_close().raw() }
         guest.Import { name: "sceKernelRead", sig: "iii", at: FileOwn.sce_read().raw() }
+        guest.Import { name: "read", sig: "iii", at: FileOwn.posix_read().raw() }
         guest.Import { name: "_read", sig: "iii", at: FileOwn.posix_read().raw() }
         guest.Import { name: "sceKernelPread", sig: "iiii", at: FileOwn.sce_pread().raw() }
+        guest.Import { name: "pread", sig: "iiii", at: FileOwn.posix_pread().raw() }
         guest.Import { name: "sceKernelWrite", sig: "iii", at: FileOwn.sce_write().raw() }
+        guest.Import { name: "write", sig: "iii", at: FileOwn.posix_write().raw() }
         guest.Import { name: "_write", sig: "iii", at: FileOwn.posix_write().raw() }
         guest.Import { name: "sceKernelPwrite", sig: "iiii", at: FileOwn.sce_pwrite().raw() }
+        guest.Import { name: "pwrite", sig: "iiii", at: FileOwn.posix_pwrite().raw() }
         guest.Import { name: "sceKernelLseek", sig: "iii", at: FileOwn.sce_lseek().raw() }
+        guest.Import { name: "lseek", sig: "iii", at: FileOwn.posix_lseek().raw() }
         guest.Import { name: "sceKernelFstat", sig: "ii", at: FileOwn.sce_fstat().raw() }
         guest.Import { name: "fstat", sig: "ii", at: FileOwn.posix_fstat().raw() }
         guest.Import { name: "sceKernelStat", sig: "ii", at: FileOwn.sce_stat().raw() }
         guest.Import { name: "stat", sig: "ii", at: FileOwn.posix_stat().raw() }
         guest.Import { name: "sceKernelGetdirentries", sig: "iiii", at: FileOwn.sce_getdents().raw() }
+        guest.Import { name: "getdirentries", sig: "iiii", at: FileOwn.posix_getdents().raw() }
         guest.Import { name: "sceKernelRename", sig: "ii", at: FileOwn.sce_rename().raw() }
         guest.Import { name: "rename", sig: "ii", at: FileOwn.posix_rename().raw() }
         guest.Import { name: "sceKernelFtruncate", sig: "ii", at: FileOwn.sce_ftruncate().raw() }
+        guest.Import { name: "ftruncate", sig: "ii", at: FileOwn.posix_ftruncate().raw() }
         guest.Import { name: "sceKernelTruncate", sig: "ii", at: FileOwn.sce_truncate().raw() }
+        guest.Import { name: "truncate", sig: "ii", at: FileOwn.posix_truncate().raw() }
         guest.Import { name: "sceKernelFsync", sig: "i", at: FileOwn.sce_fsync().raw() }
+        guest.Import { name: "fsync", sig: "i", at: FileOwn.posix_fsync().raw() }
+        guest.Import { name: "access", sig: "ii", at: FileOwn.posix_access().raw() }
+        guest.Import { name: "sceKernelCheckReachability", sig: "i", at: FileOwn.sce_reachability().raw() }
         guest.Import { name: "sceKernelMkdir", sig: "ii", at: FileOwn.sce_mkdir().raw() }
         guest.Import { name: "mkdir", sig: "ii", at: FileOwn.posix_mkdir().raw() }
         guest.Import { name: "sceKernelRmdir", sig: "i", at: FileOwn.sce_rmdir().raw() }
         guest.Import { name: "rmdir", sig: "i", at: FileOwn.posix_rmdir().raw() }
         guest.Import { name: "sceKernelUnlink", sig: "i", at: FileOwn.sce_unlink().raw() }
+        guest.Import { name: "unlink", sig: "i", at: FileOwn.posix_unlink().raw() }
     ]
 }

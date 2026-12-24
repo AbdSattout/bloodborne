@@ -38,11 +38,25 @@ pub shareable extern service KernelC {
     fn make_time(@ptr mut tm: [i32]) -> i64 = "_mktime64";
 }
 
-pub bundle KernelOs = { guest.Os, KernelC, KernelOwn }
+pub bundle KernelOs = { guest.Os, guest.LinuxNative, KernelC, KernelLinux, KernelOwn }
 pub bundle KernelSys = { KernelOs, std.Unsafe }
 
 /// FreeBSD's number for an `errno` of the C library.
 pub fn guest_errno(e: i32) -> u32 {
+    if std.os.target() is .Linux {
+        return match e {
+            11 => 35,   // EAGAIN
+            35 => 11,   // EDEADLK
+            36 => 63,   // ENAMETOOLONG
+            38 => 78,   // ENOSYS
+            39 => 66,   // ENOTEMPTY
+            40 => 62,   // ELOOP
+            75 => 84,   // EOVERFLOW
+            110 => 60,  // ETIMEDOUT
+            125 => 85,  // ECANCELED
+            _ => if e >= 0 && e <= 34 { e.to_u32() } else { 5 },
+        }
+    }
     match e {
         11 => 35,   // EAGAIN
         36 => 11,   // EDEADLK
@@ -94,7 +108,7 @@ priv fn kernel_new_thread() -> u64 needs { KernelSys } {
 pub fn kernel_thread_end(at: u64) {
     provide { std.Unsafe } { provide { KernelOs } {
         if at == 0 { return }
-        if guest.r64(at + KT_TIMER) != 0 { let _ = guest.Kernel.close(guest.r64(at + KT_TIMER)) }
+        if std.os.target() is .Windows && guest.r64(at + KT_TIMER) != 0 { let _ = guest.Kernel.close(guest.r64(at + KT_TIMER)) }
         let _ = guest.Kernel.tls_set(((guest.r64(KERNEL_SLOT) - 0x1480) / 8).to_u32(), 0)
         guest.Kernel.free(at)
     } }
@@ -103,7 +117,13 @@ pub fn kernel_thread_end(at: u64) {
 // Clocks and sleeping.
 
 /// CPU time in ns: of the calling thread, or of the process.
-priv fn kernel_cpu_ns(thread: bool, mut user: u64) -> u64 needs { KernelC } {
+priv fn kernel_cpu_ns(thread: bool, mut user: u64) -> u64 needs { KernelC, guest.LinuxNative } {
+    if std.os.target() is .Linux {
+        let t = guest.LinuxTimespec { seconds: 0, nanoseconds: 0 }
+        if guest.LinuxNative.clock_gettime(if thread { 3 } else { 2 }, mut t) != 0 { return 0 }
+        user = 0
+        return (t.seconds * 1_000_000_000 + t.nanoseconds).to_u64()
+    }
     let created: u64 = 0
     let ended: u64 = 0
     let kernel: u64 = 0
@@ -116,6 +136,21 @@ priv fn kernel_cpu_ns(thread: bool, mut user: u64) -> u64 needs { KernelC } {
 /// Writes the FreeBSD clock `id` as seconds and ns, and returns 0 or the error number.
 priv fn kernel_clock(id: u32, out: u64) -> u32 needs { KernelSys } {
     if out == 0 { return 22 }
+    if std.os.target() is .Linux {
+        let host = match id {
+            0 | 9 | 10 => 0,
+            13 => 6, // CLOCK_REALTIME_COARSE; nanoseconds are cleared below for CLOCK_SECOND.
+            4 | 5 | 7 | 8 | 11 | 12 | 16 | 17 | 18 | 19 => 1,
+            2 | 15 => 2,
+            14 => 3,
+            _ => return 22,
+        }
+        let t = guest.LinuxTimespec { seconds: 0, nanoseconds: 0 }
+        if guest.LinuxNative.clock_gettime(host, mut t) != 0 { return guest_errno(guest.ri32(guest.LinuxNative.errno_location())) }
+        guest.wi64(out, t.seconds)
+        guest.wi64(out + 8, if id == 13 { 0 } else { t.nanoseconds })
+        return 0
+    }
     let ns: u64 = 0
     match id {
         // Real time: normal, precise and fast; 13 has whole seconds.
@@ -134,7 +169,6 @@ priv fn kernel_clock(id: u32, out: u64) -> u32 needs { KernelSys } {
     0
 }
 
-@target(os: "windows")
 @c_fn("bb_kernel_clock_gettime")
 pub fn kernel_clock_gettime(id: u32, out: u64) -> u32 {
     provide { std.Unsafe } { provide { KernelOs } {
@@ -143,7 +177,6 @@ pub fn kernel_clock_gettime(id: u32, out: u64) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_kernel_posix_clock_gettime")
 pub fn kernel_posix_clock_gettime(id: u32, out: u64) -> u32 {
     provide { std.Unsafe } { provide { KernelOs } {
@@ -152,11 +185,46 @@ pub fn kernel_posix_clock_gettime(id: u32, out: u64) -> u32 {
     } }
 }
 
+@target(os: "linux")
+@c_fn("bb_kernel_clock_getres")
+pub fn kernel_clock_getres(id: u32, out: u64) -> u32 {
+    provide { std.Unsafe } { provide { KernelOs } {
+        let host = match id {
+            0 | 9 | 10 => 0,
+            13 => 6,
+            4 | 5 | 7 | 8 | 11 | 12 | 16 | 17 | 18 | 19 => 1,
+            2 | 15 => 2,
+            14 => 3,
+            _ => return kernel_posix_fail(22),
+        }
+        let t = guest.LinuxTimespec { seconds: 0, nanoseconds: 0 }
+        if KernelLinux.clock_getres(host, mut t) != 0 { return kernel_posix_fail(guest_errno(guest.ri32(guest.LinuxNative.errno_location()))) }
+        if out != 0 { guest.wi64(out, t.seconds); guest.wi64(out + 8, t.nanoseconds) }
+        0
+    } }
+}
+
+@c_fn("bb_kernel_open")
+pub fn kernel_open() {
+    provide { std.Unsafe } { provide { KernelOs } {
+        if std.os.target() is .Linux && guest.load64(KERNEL_START) == 0 {
+            let start = std.num.max(now_ns(), 1)
+            let _ = guest.cas64(KERNEL_START, 0, start)
+        }
+    } }
+}
+
 /// ns since this process started.
 pub fn kernel_process_ns() -> u64 needs { KernelSys } {
     let start = guest.load64(KERNEL_START)
     let now = now_ns()
     if start == 0 {
+        if std.os.target() is .Linux {
+            start = std.num.max(now, 1)
+            let first = guest.cas64(KERNEL_START, 0, start)
+            if first != 0 { start = first }
+            return now - std.num.min(start, now)
+        }
         let utc: u64 = 0
         let created: u64 = 0
         let none: u64 = 0
@@ -172,25 +240,24 @@ pub fn kernel_process_ns() -> u64 needs { KernelSys } {
     now - std.num.min(start, now)
 }
 
-@target(os: "windows")
 @c_fn("bb_kernel_process_time")
 pub fn kernel_process_time() -> u64 {
     provide { std.Unsafe } { provide { KernelOs } { kernel_process_ns() / 1000 } }
 }
 
-@target(os: "windows")
 @c_fn("bb_kernel_process_counter")
 pub fn kernel_process_counter() -> u64 {
     provide { std.Unsafe } { provide { KernelOs } { kernel_process_ns() } }
 }
 
-@target(os: "windows")
 @c_fn("bb_kernel_tsc")
 pub fn kernel_tsc() -> u64 { provide { std.Unsafe } { provide { KernelOs } { guest.tsc() } } }
 
-@target(os: "windows")
 @c_fn("bb_kernel_tsc_frequency")
 pub fn kernel_tsc_frequency() -> u64 { provide { std.Unsafe } { provide { KernelOs } { tsc_hz() } } }
+
+@c_fn("bb_kernel_process_frequency")
+pub fn kernel_process_frequency() -> u64 { 1_000_000_000 }
 /// Measured the first time.
 pub fn tsc_hz() -> u64 needs { KernelSys } {
     let hz = guest.load64(KERNEL_TSC_HZ)
@@ -208,6 +275,15 @@ pub fn tsc_hz() -> u64 needs { KernelSys } {
 @overflow(wrap)
 pub fn kernel_sleep(ns: u64) needs { KernelSys } {
     if ns == 0 { let _ = guest.Kernel.yield(); return }
+    if std.os.target() is .Linux {
+        let request = guest.LinuxTimespec { seconds: (ns / 1_000_000_000).to_i64(), nanoseconds: (ns % 1_000_000_000).to_i64() }
+        let remaining = guest.LinuxTimespec { seconds: 0, nanoseconds: 0 }
+        while guest.LinuxNative.nanosleep(request, mut remaining) != 0 {
+            if guest.ri32(guest.LinuxNative.errno_location()) != 4 { return }
+            request = remaining
+        }
+        return
+    }
     let me = kernel_thread(true)
     let timer = guest.r64(me + KT_TIMER)
     if timer == 0 {
@@ -222,21 +298,18 @@ pub fn kernel_sleep(ns: u64) needs { KernelSys } {
     else { guest.Kernel.sleep(((ns + 999_999) / 1_000_000 & 0xffff_ffff).to_u32()) }
 }
 
-@target(os: "windows")
 @c_fn("bb_kernel_usleep")
 pub fn kernel_usleep(us: u32) -> u32 {
     provide { std.Unsafe } { provide { KernelOs } { kernel_sleep(us.to_u64() * 1000) } }
     0
 }
 
-@target(os: "windows")
 @c_fn("bb_kernel_sleep_seconds")
 pub fn kernel_sleep_seconds(seconds: u32) -> u32 {
     provide { std.Unsafe } { provide { KernelOs } { kernel_sleep(seconds.to_u64() * 1_000_000_000) } }
     0
 }
 
-@target(os: "windows")
 @c_fn("bb_kernel_nanosleep")
 pub fn kernel_nanosleep(want: u64, left: u64) -> u32 {
     provide { std.Unsafe } { provide { KernelOs } {
@@ -247,24 +320,21 @@ pub fn kernel_nanosleep(want: u64, left: u64) -> u32 {
     } }
 }
 
+@c_fn("bb_kernel_sce_nanosleep")
+pub fn kernel_sce_nanosleep(want: u64, left: u64) -> u32 {
+    provide { std.Unsafe } { provide { KernelOs } {
+        let result = kernel_nanosleep(want, left)
+        if result == 0 { 0 } else { kernel_error(guest.r32(errno_at())) }
+    } }
+}
+
 /// Minutes west of UTC with daylight saving in it, as the C library sees it, then 0.
 priv fn kernel_zone(out: u64) needs { KernelSys } {
-    let t: [i64; 1] = [0i64; 1]
-    let local: [i32; 9] = [0i32; 9]
-    let utc: [i32; 9] = [0i32; 9]
-    t[0] = KernelC.time(0)
-    let offset: i64 = 0
-    if KernelC.local_time(mut local[0..9], t[0..1]) == 0 && KernelC.utc_time(mut utc[0..9], t[0..1]) == 0 {
-        // UTC read as local time is off by the offset.
-        utc[8] = local[8]
-        let read = KernelC.make_time(mut utc[0..9])
-        if read != -1 { offset = t[0] - read }
-    }
+    let offset = time_utc_offset(unix_us() / 1_000_000)
     guest.wi32(out, (0 - offset / 60).to_i32())
     guest.w32(out + 4, 0)
 }
 
-@target(os: "windows")
 @c_fn("bb_kernel_gettimezone")
 pub fn kernel_gettimezone(out: u64) -> u32 {
     provide { std.Unsafe } { provide { KernelOs } {
@@ -274,7 +344,6 @@ pub fn kernel_gettimezone(out: u64) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_kernel_posix_gettimeofday")
 pub fn kernel_posix_gettimeofday(out: u64, zone: u64) -> u32 {
     provide { std.Unsafe } { provide { KernelOs } {
@@ -285,17 +354,15 @@ pub fn kernel_posix_gettimeofday(out: u64, zone: u64) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_kernel_gettimeofday")
 pub fn kernel_gettimeofday(out: u64) -> u32 {
     if out == 0 { kernel_error(22) } else { kernel_posix_gettimeofday(out, 0) }
 }
 
-@target(os: "windows")
 @c_fn("bb_kernel_time")
 pub fn kernel_time(out: u64) -> i64 {
-    provide { std.Unsafe } { provide { KernelC } {
-        let t = KernelC.time(0)
+    provide { std.Unsafe } { provide { guest.Kernel } {
+        let t = (unix_us() / 1_000_000).to_i64()
         if out != 0 { guest.wi64(out, t) }
         t
     } }
@@ -307,16 +374,17 @@ pub fn kernel_time(out: u64) -> i64 {
 pub fn kernel_getpagesize() -> u32 { 16384 }
 
 @c_fn("bb_kernel_getpid")
-pub fn kernel_getpid() -> u32 { 1000 }
+pub fn kernel_getpid() -> u32 {
+    if std.os.target() is .Linux { provide { KernelLinux } { return KernelLinux.getpid().to_u32() } }
+    1000
+}
 
-@target(os: "windows")
 @c_fn("bb_kernel_yield")
 pub fn kernel_yield() -> u32 {
     provide { guest.Kernel } { let _ = guest.Kernel.yield() }
     0
 }
 
-@target(os: "windows")
 @c_fn("bb_kernel_exit")
 pub fn kernel_exit(status: i32) {
     provide { std.Unsafe } { provide { KernelOs, RuntimeOs } {
@@ -327,7 +395,6 @@ pub fn kernel_exit(status: i32) {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_kernel_raise")
 pub fn kernel_raise(code: u32, argument: u64) {
     provide { std.Unsafe } { provide { KernelOs, RuntimeOs } {
@@ -338,14 +405,12 @@ pub fn kernel_raise(code: u32, argument: u64) {
 }
 priv fn kernel_hex(v: u64) -> str { std.text.fmt_hex_u64(v, 1) }
 
-@target(os: "windows")
 @c_fn("bb_kernel_backtrace")
 pub fn kernel_backtrace() -> u32 {
     provide { std.Unsafe } { provide { KernelOs } { guest.complain("Runtime: guest requested a backtrace (not available)") } }
     0
 }
 
-@target(os: "windows")
 @c_fn("bb_kernel_signal")
 pub fn kernel_signal(signal: i32, handler: u64) -> u64 {
     provide { std.Unsafe } { provide { KernelOs } {
@@ -356,7 +421,6 @@ pub fn kernel_signal(signal: i32, handler: u64) -> u64 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_kernel_sigprocmask")
 pub fn kernel_sigprocmask(how: i32, set: u64, old: u64) -> u32 {
     provide { std.Unsafe } { provide { KernelOs } {
@@ -377,7 +441,6 @@ pub fn kernel_sigprocmask(how: i32, set: u64, old: u64) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_kernel_sigfillset")
 pub fn kernel_sigfillset(set: u64) -> u32 {
     provide { std.Unsafe } { provide { KernelOs } {
@@ -387,13 +450,27 @@ pub fn kernel_sigfillset(set: u64) -> u32 {
     } }
 }
 
+@c_fn("bb_kernel_sigemptyset")
+pub fn kernel_sigemptyset(set: u64) -> u32 {
+    provide { std.Unsafe } { provide { KernelOs } {
+        if set == 0 { return kernel_posix_fail(22) }
+        let _ = guest.Kernel.fill(set, 0, 16)
+        0
+    } }
+}
+
 /// CPU time of the process (0) or the calling thread (1): user, kernel, then 14 numbers that stay 0.
-@target(os: "windows")
 @c_fn("bb_kernel_getrusage")
 pub fn kernel_getrusage(who: i32, out: u64) -> u32 {
     provide { std.Unsafe } { provide { KernelOs } {
         if out == 0 || (who != 0 && who != 1) { return kernel_posix_fail(22) }
         let _ = guest.Kernel.fill(out, 0, 144)
+        if std.os.target() is .Linux {
+            let usage: [u64; 18] = [0u64; 18]
+            if KernelLinux.getrusage(who, mut usage[0..18]) != 0 { return kernel_posix_fail(guest_errno(guest.ri32(guest.LinuxNative.errno_location()))) }
+            for i in 0..4 { guest.w64(out + i * 8, usage[i]) }
+            return 0
+        }
         let user: u64 = 0
         let system = kernel_cpu_ns(who == 1, mut user) / 1000
         user /= 1000
@@ -405,7 +482,28 @@ pub fn kernel_getrusage(who: i32, out: u64) -> u32 {
     } }
 }
 
-@target(os: "windows")
+priv fn kernel_random(at: u64, bytes: u64) -> u32 needs { KernelSys } {
+    if std.os.target() is .Linux {
+        let done: u64 = 0
+        while done < bytes {
+            let n = KernelLinux.random(at + done, bytes - done, 0)
+            if n > 0 { done += n.to_u64(); continue }
+            if n < 0 && guest.ri32(guest.LinuxNative.errno_location()) == 4 { continue }
+            return guest_errno(if n < 0 { guest.ri32(guest.LinuxNative.errno_location()) } else { 5 })
+        }
+        return 0
+    }
+    let left = bytes
+    let current = at
+    while left != 0 {
+        let n = std.num.min(left, 0x1000_0000)
+        if KernelC.random(0, current, n.to_u32(), 2) != 0 { return 5 }
+        current += n
+        left -= n
+    }
+    0
+}
+
 @c_fn("bb_kernel_sysctl")
 pub fn kernel_sysctl(name: u64, count: u32, old: u64, length: u64, value: u64, _bytes: u64) -> u32 {
     provide { std.Unsafe } { provide { KernelOs } {
@@ -415,14 +513,8 @@ pub fn kernel_sysctl(name: u64, count: u32, old: u64, length: u64, value: u64, _
         // kern.arandom
         if a == 1 && b == 37 {
             if old == 0 || length == 0 { return kernel_posix_fail(22) }
-            let left = guest.r64(length)
-            let at = old
-            while left != 0 {
-                let n = std.num.min(left, 0x1000_0000)
-                if KernelC.random(0, at, n.to_u32(), 2) != 0 { return kernel_posix_fail(5) }
-                at += n
-                left -= n
-            }
+            let e = kernel_random(old, guest.r64(length))
+            if e != 0 { return kernel_posix_fail(e) }
             return 0
         }
         // hw.pagesize and hw.ncpu
@@ -430,7 +522,12 @@ pub fn kernel_sysctl(name: u64, count: u32, old: u64, length: u64, value: u64, _
             if length == 0 { return kernel_posix_fail(22) }
             if old != 0 {
                 if guest.r64(length) < 4 { return kernel_posix_fail(12) }
-                guest.w32(old, if b == 7 { 16384 } else { 7 })
+                if b == 7 { guest.w32(old, 16384) }
+                else if std.os.target() is .Linux {
+                    let cpus = KernelLinux.sysconf(84) // _SC_NPROCESSORS_ONLN
+                    if cpus <= 0 { return kernel_posix_fail(5) }
+                    guest.w32(old, cpus.to_u32())
+                } else { guest.w32(old, 7) }
             }
             guest.w64(length, 4)
             return 0
@@ -445,7 +542,6 @@ pub fn kernel_sysctl(name: u64, count: u32, old: u64, length: u64, value: u64, _
 // pthread_once and thread-specific data.
 
 /// `once`: 0 new, 2 running, 1 done.
-@target(os: "windows")
 @c_fn("bb_kernel_once")
 pub fn kernel_once(once: u64, routine: u64) -> u32 {
     provide { std.Unsafe } { provide { KernelOs } {
@@ -465,7 +561,11 @@ pub fn kernel_once(once: u64, routine: u64) -> u32 {
     } }
 }
 
-@target(os: "windows")
+@c_fn("bb_kernel_posix_once")
+pub fn kernel_posix_once(once: u64, routine: u64) -> u32 {
+    if kernel_once(once, routine) == 0 { 0 } else { 22 }
+}
+
 @c_fn("bb_kernel_key_create")
 pub fn kernel_key_create(out: u64, destructor: u64) -> u32 {
     provide { std.Unsafe } { provide { KernelOs } {
@@ -484,7 +584,6 @@ pub fn kernel_key_create(out: u64, destructor: u64) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_kernel_key_delete")
 pub fn kernel_key_delete(key: u32) -> u32 {
     provide { std.Unsafe } { provide { KernelOs } {
@@ -499,7 +598,6 @@ pub fn kernel_key_delete(key: u32) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_kernel_key_set")
 pub fn kernel_key_set(key: u32, value: u64) -> u32 {
     provide { std.Unsafe } { provide { KernelOs } {
@@ -509,7 +607,6 @@ pub fn kernel_key_set(key: u32, value: u64) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_kernel_key_get")
 pub fn kernel_key_get(key: u32) -> u64 {
     provide { std.Unsafe } { provide { KernelOs } {
@@ -517,6 +614,13 @@ pub fn kernel_key_get(key: u32) -> u64 {
         if me == 0 { 0 } else { guest.r64(me + key.to_u64() * 8) }
     } }
 }
+
+@c_fn("bb_kernel_posix_key_create")
+pub fn kernel_posix_key_create(out: u64, destructor: u64) -> u32 { kernel_key_create(out, destructor) & 0xffff }
+@c_fn("bb_kernel_posix_key_delete")
+pub fn kernel_posix_key_delete(key: u32) -> u32 { kernel_key_delete(key) & 0xffff }
+@c_fn("bb_kernel_posix_key_set")
+pub fn kernel_posix_key_set(key: u32, value: u64) -> u32 { kernel_key_set(key, value) & 0xffff }
 
 /// Runs the destructors of an ending guest thread's values, which may set new ones.
 @c_fn("bb_kernel_keys_cleanup")
@@ -545,13 +649,16 @@ pub shareable extern service KernelOwn {
     @c_symbol("bb_kernel_thread_end") fn thread_end() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_clock_gettime") fn clock_gettime() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_posix_clock_gettime") fn posix_clock_gettime() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_kernel_clock_getres") fn clock_getres() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_process_time") fn process_time() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_process_counter") fn process_counter() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_kernel_process_frequency") fn process_frequency() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_tsc") fn tsc() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_tsc_frequency") fn tsc_frequency() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_usleep") fn usleep() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_sleep_seconds") fn sleep_seconds() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_nanosleep") fn nanosleep() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_kernel_sce_nanosleep") fn sce_nanosleep() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_gettimezone") fn gettimezone() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_posix_gettimeofday") fn posix_gettimeofday() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_gettimeofday") fn gettimeofday() -> std.ffi.CFn<u64>;
@@ -565,26 +672,35 @@ pub shareable extern service KernelOwn {
     @c_symbol("bb_kernel_signal") fn signal() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_sigprocmask") fn sigprocmask() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_sigfillset") fn sigfillset() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_kernel_sigemptyset") fn sigemptyset() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_getrusage") fn getrusage() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_sysctl") fn sysctl() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_once") fn once() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_kernel_posix_once") fn posix_once() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_key_create") fn key_create() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_key_delete") fn key_delete() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_key_set") fn key_set() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_kernel_posix_key_create") fn posix_key_create() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_kernel_posix_key_delete") fn posix_key_delete() -> std.ffi.CFn<u64>;
+    @c_symbol("bb_kernel_posix_key_set") fn posix_key_set() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_key_get") fn key_get() -> std.ffi.CFn<u64>;
     @c_symbol("bb_kernel_keys_cleanup") fn keys_cleanup() -> std.ffi.CFn<u64>;
 }
 
 pub fn kernel_imports() -> Vec<guest.Import> needs { KernelOwn } {
-    [
+    let all: Vec<guest.Import> = [
         guest.Import { name: "sceKernelClockGettime", sig: "ii", at: KernelOwn.clock_gettime().raw() }
         guest.Import { name: "clock_gettime", sig: "ii", at: KernelOwn.posix_clock_gettime().raw() }
         guest.Import { name: "sceKernelGetProcessTime", sig: "", at: KernelOwn.process_time().raw() }
+        guest.Import { name: "sceKernelGetProcessTimeCounter", sig: "", at: KernelOwn.process_counter().raw() }
+        guest.Import { name: "sceKernelGetProcessTimeCounterFrequency", sig: "", at: KernelOwn.process_frequency().raw() }
         guest.Import { name: "sceKernelReadTsc", sig: "", at: KernelOwn.tsc().raw() }
+        guest.Import { name: "sceKernelGetTscFrequency", sig: "", at: KernelOwn.tsc_frequency().raw() }
         guest.Import { name: "sceKernelUsleep", sig: "i", at: KernelOwn.usleep().raw() }
         guest.Import { name: "usleep", sig: "i", at: KernelOwn.usleep().raw() }
         guest.Import { name: "sleep", sig: "i", at: KernelOwn.sleep_seconds().raw() }
         guest.Import { name: "nanosleep", sig: "ii", at: KernelOwn.nanosleep().raw() }
+        guest.Import { name: "sceKernelNanosleep", sig: "ii", at: KernelOwn.sce_nanosleep().raw() }
         guest.Import { name: "sceKernelGettimezone", sig: "i", at: KernelOwn.gettimezone().raw() }
         guest.Import { name: "gettimeofday", sig: "ii", at: KernelOwn.posix_gettimeofday().raw() }
         guest.Import { name: "sceKernelGettimeofday", sig: "i", at: KernelOwn.gettimeofday().raw() }
@@ -600,12 +716,22 @@ pub fn kernel_imports() -> Vec<guest.Import> needs { KernelOwn } {
         guest.Import { name: "sigprocmask", sig: "iii", at: KernelOwn.sigprocmask().raw() }
         guest.Import { name: "_sigprocmask", sig: "iii", at: KernelOwn.sigprocmask().raw() }
         guest.Import { name: "sigfillset", sig: "i", at: KernelOwn.sigfillset().raw() }
+        guest.Import { name: "sigemptyset", sig: "i", at: KernelOwn.sigemptyset().raw() }
         guest.Import { name: "getrusage", sig: "ii", at: KernelOwn.getrusage().raw() }
         guest.Import { name: "sysctl", sig: "iiiiii", at: KernelOwn.sysctl().raw() }
         guest.Import { name: "scePthreadOnce", sig: "ii", at: KernelOwn.once().raw() }
+        guest.Import { name: "pthread_once", sig: "ii", at: KernelOwn.posix_once().raw() }
         guest.Import { name: "scePthreadKeyCreate", sig: "ii", at: KernelOwn.key_create().raw() }
         guest.Import { name: "scePthreadKeyDelete", sig: "i", at: KernelOwn.key_delete().raw() }
         guest.Import { name: "scePthreadSetspecific", sig: "ii", at: KernelOwn.key_set().raw() }
         guest.Import { name: "scePthreadGetspecific", sig: "i", at: KernelOwn.key_get().raw() }
+        guest.Import { name: "pthread_key_create", sig: "ii", at: KernelOwn.posix_key_create().raw() }
+        guest.Import { name: "pthread_key_delete", sig: "i", at: KernelOwn.posix_key_delete().raw() }
+        guest.Import { name: "pthread_setspecific", sig: "ii", at: KernelOwn.posix_key_set().raw() }
+        guest.Import { name: "pthread_getspecific", sig: "i", at: KernelOwn.key_get().raw() }
     ]
+    if std.os.target() is .Linux {
+        all.push(guest.Import { name: "clock_getres", sig: "ii", at: KernelOwn.clock_getres().raw() })
+    }
+    all
 }
