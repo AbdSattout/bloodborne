@@ -12,9 +12,8 @@ No game files are included or downloaded by the build.
 
 - Blood 0.0.21 dependency pins and the small source migration required by that compiler.
 - Native Linux `mmap`, fixed/low mappings, protection, unmapping, and guarded reads.
-- x86-64 System V guest/host adapters and a Linux ABI probe. The probe builds for x86-64 and runs
-  its architecture-independent checks on ARM64; guest execution and signal recovery require an
-  x86-64 Linux runner.
+- x86-64 System V guest/host adapters and a Linux ABI probe. Native x86-64 CI verifies fixed and
+  variadic guest calls, guarded writes, Blood signal recovery, and 200,000 guest round trips.
 - Native Linux preparation (`bb-prep`): filesystem paths, mod views, links, saves, permissions,
   environment, child processes, process locking, and CPU topology.
 - Native Linux guest-kernel operations: C memory and strings, mapping ownership, zero-on-decommit,
@@ -31,7 +30,8 @@ Current local verification on aarch64 Linux:
 - Native `bb-prep` and ABI-probe builds
 - x86-64 ABI-probe and guest-payload cross-builds
 
-The x86-64 guest execution lane is not considered verified until it runs on x86-64 Linux.
+Native x86-64 verification also runs in [Linux CI](https://github.com/AbdSattout/bloodborne/actions/workflows/linux.yml):
+all package tests and the complete main-thread ABI probe pass. Foreign-thread stress is still skipped.
 
 ## Build the current milestones
 
@@ -65,8 +65,7 @@ not currently a clean gate.
 
 1. Finish the Linux runtime host backends, beginning with direct/flexible memory, threads, GS-based
    guest TLS, and synchronization. Preserve the shared PS4 semantics already written in Blood.
-2. Complete SysV non-unwinding entry/exit and guarded calls, then validate the complete ABI probe on
-   x86-64 hardware.
+2. Complete SysV non-unwinding entry/exit, guarded calls, and foreign-thread probe coverage.
 3. Add the Linux loader: low main stack, `memfd` aliases, `sigaction`/`ucontext_t` fault recovery,
    and a core-only startup path that does not require GPU/network initialization.
 4. Port the remaining POSIX file, audio, input, networking, and service backends and run their
