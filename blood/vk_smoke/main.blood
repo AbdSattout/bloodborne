@@ -2,24 +2,40 @@ namespace vk_smoke
 
 const COUNT: u32 = 65_536
 
-pub bundle Os = { vk.Os, vk.Library }
+pub bundle Os = { vk.Os, vk.Library, vk.LinuxLibrary }
 
 pub fn main() -> u8 {
     provide { std.Unsafe } { provide { Os } {
-        if !guest.open() || !vk.open(vk.loader()) { guest.halt("no Vulkan") }
+        // The smoke test uses the native guest allocation/stdio surface, not the x86-64 guest-entry adapters.
+        let get_instance_proc_addr = vk.loader()
+        if get_instance_proc_addr == 0 {
+            guest.say("SKIP: Vulkan loader unavailable (libvulkan.so.1 on Linux; vulkan-1.dll on Windows)")
+            return 0
+        }
+        if !vk.open(get_instance_proc_addr) { guest.halt("cannot place the Vulkan function table") }
         let s = vk.Scratch.new(0x1_0000)
         let out: [u64; 1] = [0u64]
 
         let app = s.put(vk.ApplicationInfo { api_version: 0x40_3000 })
         let instance = s.room(8)
-        vk.check(vk.create_instance(s.put(vk.InstanceCreateInfo { p_application_info: app }), 0, instance), "instance")
+        let made = vk.create_instance(s.put(vk.InstanceCreateInfo { p_application_info: app }), 0, instance)
+        if made == vk.ERROR_INCOMPATIBLE_DRIVER {
+            guest.say("SKIP: the Vulkan loader found no compatible ICD/driver")
+            return 0
+        }
+        vk.check(made, "instance")
         instance = guest.r64(instance)
         vk.with_instance(instance)
 
         let n = s.put(8u32)
         let gpus = s.room(64)
-        let _ = vk.enumerate_physical_devices(instance, n, gpus)
-        if guest.r32(n) == 0 { guest.halt("no Vulkan device") }
+        let enumerated = vk.enumerate_physical_devices(instance, n, gpus)
+        if enumerated != vk.SUCCESS && enumerated != vk.INCOMPLETE { vk.check(enumerated, "enumerate devices") }
+        if guest.r32(n) == 0 {
+            vk.destroy_instance(instance, 0)
+            guest.say("SKIP: the Vulkan loader reports no physical device")
+            return 0
+        }
         let gpu = guest.r64(gpus)
         let properties = s.room(std.mem.size_of<vk.PhysicalDeviceProperties>())
         vk.get_physical_device_properties(gpu, properties)
@@ -31,7 +47,13 @@ pub fn main() -> u8 {
         let families = s.room(16 * std.mem.size_of<vk.QueueFamilyProperties>())
         vk.get_physical_device_queue_family_properties(gpu, n, families)
         let family: u32 = 0
-        while vk.get<vk.QueueFamilyProperties>(families + family.to_u64() * std.mem.size_of<vk.QueueFamilyProperties>()).queue_flags & vk.QUEUE_COMPUTE_BIT == 0 { family += 1 }
+        let family_count = guest.r32(n)
+        while family < family_count && vk.get<vk.QueueFamilyProperties>(families + family.to_u64() * std.mem.size_of<vk.QueueFamilyProperties>()).queue_flags & vk.QUEUE_COMPUTE_BIT == 0 { family += 1 }
+        if family == family_count {
+            vk.destroy_instance(instance, 0)
+            guest.say("SKIP: the selected Vulkan device has no compute queue among its first 16 families")
+            return 0
+        }
 
         let queues = s.put(vk.DeviceQueueCreateInfo { queue_family_index: family, queue_count: 1, p_queue_priorities: s.put(1.0f32) })
         let features = s.put(vk.PhysicalDeviceVulkan13Features { synchronization2: 1 })
@@ -114,7 +136,7 @@ pub fn main() -> u8 {
         vk.destroy_device(device, 0)
         vk.destroy_instance(instance, 0)
         guest.say(if wrong == 0 { "PASS" } else { "FAIL" })
-        // The process ends without C's exit handlers: bbhost.dll was never started.
+        // Match the original smoke: end without running C's exit handlers.
         guest.Kernel.exit_now(if wrong == 0 { 0 } else { 1 })
         0
     } }
@@ -142,13 +164,17 @@ priv fn measure(cb: u64, begin: u64, layout: u64) needs { Os, std.Unsafe } {
     say("vkCmdPushConstants", t1 - t0, calls)
     say("vkCmdPipelineBarrier2, structures included", t2 - t1, calls)
 
-    let empty = guest.Kernel.alloc(0, 4096, 0x3000, 0x40)
-    guest.w8(empty, 0xc3)
-    guest.w64(vk.TABLE + vk.AT_CMD_DISPATCH * 8, empty)
-    let many: u32 = 100_000_000
-    let t3 = std.perf.now_ns()
-    for i in 0..many { vk.cmd_dispatch(cb, i, 1, 1) }
-    say("an empty function through the table", std.perf.now_ns() - t3, many)
+    // The final baseline is a raw x86-64 `ret`; do not execute those bytes on another host architecture.
+    let native_x86 = match std.os.host_arch_raw() { .Some(arch) => arch is std.os.CpuArch.X86_64, .None => false }
+    if native_x86 {
+        let empty = guest.Kernel.alloc(0, 4096, 0x3000, 0x40)
+        guest.w8(empty, 0xc3)
+        guest.w64(vk.TABLE + vk.AT_CMD_DISPATCH * 8, empty)
+        let many: u32 = 100_000_000
+        let t3 = std.perf.now_ns()
+        for i in 0..many { vk.cmd_dispatch(cb, i, 1, 1) }
+        say("an empty function through the table", std.perf.now_ns() - t3, many)
+    }
 }
 
 priv fn say(what: str, ns: u64, n: u32) needs { Os, std.Unsafe } {

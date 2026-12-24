@@ -5,6 +5,22 @@ project(bbhost LANGUAGES C CXX)
 option(BB_REFS "Also the original program's libraries, which only the tests need" OFF)
 get_filename_component(PORT ${CMAKE_CURRENT_SOURCE_DIR}/../.. ABSOLUTE)
 set(THIRD_PARTY ${PORT}/gpu/third_party)
+
+# The native Linux milestone needs only VMA. Vulkan is loaded with dlopen by Blood, so this library
+# deliberately has no loader, window-system, renderer, FSR, media, or networking dependency.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if (BB_REFS)
+        message(FATAL_ERROR "BB_REFS is still a Windows-only host build; use the root gpu/CMakeLists.txt for Linux references")
+    endif()
+    find_path(VMA_INCLUDE_DIR vk_mem_alloc.h PATH_SUFFIXES vma REQUIRED)
+    find_path(VULKAN_INCLUDE_DIR vulkan/vulkan.h REQUIRED)
+    add_library(bbhost SHARED libs/vma.cpp)
+    set_target_properties(bbhost PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+    target_include_directories(bbhost PRIVATE ${VMA_INCLUDE_DIR} ${VULKAN_INCLUDE_DIR})
+    target_compile_options(bbhost PRIVATE -fno-omit-frame-pointer)
+    return()
+endif()
+
 find_path(MINIUPNPC_INCLUDE miniupnpc.h PATH_SUFFIXES miniupnpc REQUIRED)
 find_library(MINIUPNPC_LIBRARY NAMES libminiupnpc.a REQUIRED)
 find_path(VMA_INCLUDE_DIR vk_mem_alloc.h PATH_SUFFIXES vma REQUIRED)

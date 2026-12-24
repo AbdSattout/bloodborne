@@ -5,6 +5,9 @@
 # once.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ $(uname -s) == Linux ]]; then
+    exec bash host/build-linux.sh "$@"
+fi
 root=$(cd .. && pwd); fsr="$root/gpu/third_party/fsr-vulkan"
 for patch in "$root"/gpu/patches/fsr-vulkan/*.patch; do
     git -C "$fsr" apply --reverse --check "$patch" 2>/dev/null || git -C "$fsr" apply "$patch"

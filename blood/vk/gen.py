@@ -172,7 +172,7 @@ out.append("")
 out.append("/// The functions' places in the table at `TABLE` (`open` in vk.blood fills it).")
 for i, (c, _, _) in enumerate(functions): out.append(f"pub const AT_{snake(short(c)).upper()}: u64 = {i}")
 out.append(f"pub const COUNT: u64 = {len(functions)}\n")
-out.append("@target(os: \"windows\")\npub shareable extern service Api {")
+out.append("pub shareable extern service Api {")
 for c, ps, r in functions:
     sig = ", ".join(["fp: u64"] + [f"{n}: {t}" for n, t in ps])
     out.append(f"    @indirect fn i_{snake(short(c))}({sig}){'' if r == '()' else ' -> ' + r};")
