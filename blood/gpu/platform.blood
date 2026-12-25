@@ -1,9 +1,17 @@
 /// The Vulkan instance and the window's surface. The C++ original: vk_platform.cpp.
 namespace gpu
 
-const PLATFORM_API: u32 = 0x40_3000 // Vulkan 1.3, the least this needs
+pub const PLATFORM_API: u32 = 0x40_3000 // Vulkan 1.3, the least this needs
 const PLATFORM_VALIDATION: str = "VK_LAYER_KHRONOS_validation"
 const PLATFORM_CRASHES: str = "VK_LAYER_LUNARG_crash_diagnostic"
+
+/// Optional renderer integrations can add Vulkan extensions without coupling the platform layer to them.
+/// Native Linux passes 0 for `fp`; Windows passes the DLSS bridge's extension query.
+pub shareable extern service PlatformExtra {
+    @indirect fn extensions(fp: u64, instance: u64, physical: u64, names: u64, n: u32, room: u32) -> u32;
+}
+pub bundle PlatformOs = { guest.Os, vk.Os, vk.Library, vk.LinuxLibrary, PlatformExtra }
+pub bundle PlatformSys = { PlatformOs, std.Unsafe }
 
 /// A C string in scratch memory.
 priv fn device_text(mut s: vk.Scratch, text: str) -> u64 needs { guest.Sys } {
@@ -56,7 +64,7 @@ priv fn device_has_name(a: DeviceAnswer, each: u64, name: u64) -> bool needs { g
     false
 }
 
-priv fn platform_extensions(mut s: vk.Scratch, window: u32) -> Vec<u64> needs { DeviceSys } {
+priv fn platform_extensions(mut s: vk.Scratch, window: u32) -> Vec<u64> needs { PlatformSys } {
     let names: Vec<u64> = []
     let known = device_ask(mut s, ASK_INSTANCE_EXTENSIONS, 0)
     if known.result != vk.SUCCESS || known.n == 0 {
@@ -66,6 +74,8 @@ priv fn platform_extensions(mut s: vk.Scratch, window: u32) -> Vec<u64> needs { 
     match window {
         0 => {},
         1 => names.push(device_text(mut s, "VK_KHR_win32_surface")),
+        2 => names.push(device_text(mut s, "VK_KHR_xlib_surface")),
+        3 => names.push(device_text(mut s, "VK_KHR_wayland_surface")),
         _ => log_error("Render.Vulkan", "vk_platform.cpp:192 GetInstanceExtensions", "Presentation not supported on this platform"),
     }
     if window != 0 { names.push(device_text(mut s, "VK_KHR_surface")) }
@@ -79,7 +89,7 @@ priv fn platform_extensions(mut s: vk.Scratch, window: u32) -> Vec<u64> needs { 
     found
 }
 
-priv fn platform_layers(mut s: vk.Scratch, validation: bool, crash_diagnostic: bool) -> Vec<u64> needs { DeviceSys } {
+priv fn platform_layers(mut s: vk.Scratch, validation: bool, crash_diagnostic: bool) -> Vec<u64> needs { PlatformSys } {
     let found: Vec<u64> = []
     let known = device_ask(mut s, ASK_LAYERS, 0)
     if known.result != vk.SUCCESS || known.n == 0 {
@@ -97,7 +107,7 @@ priv fn platform_layers(mut s: vk.Scratch, validation: bool, crash_diagnostic: b
 }
 
 /// The layers' settings need an extension that one of the layers must have.
-priv fn platform_layer_settings(mut s: vk.Scratch, mut extensions: Vec<u64>, layers: [u64]) needs { DeviceSys } {
+priv fn platform_layer_settings(mut s: vk.Scratch, mut extensions: Vec<u64>, layers: [u64]) needs { PlatformSys } {
     let name = device_text(mut s, "VK_EXT_layer_settings")
     let any = false
     for layer in layers {
@@ -121,11 +131,11 @@ priv fn platform_setting(mut s: vk.Scratch, layer: u64, name: str, value: u64) -
     vk.LayerSettingEXT { p_layer_name: layer, p_setting_name: device_text(mut s, name), r#type: vk.LAYER_SETTING_TYPE_BOOL32_EXT, value_count: 1, p_values: value }
 }
 
-/// Finds Vulkan and makes the instance. `window`: 0 none, 1 Windows.
-pub fn platform_instance(window: u32, validation: bool, crash_diagnostic: bool) -> u64 needs { DeviceSys } {
+/// Finds Vulkan and makes the instance. `window`: 0 none, 1 Windows, 2 X11, 3 Wayland.
+/// `extra` is the optional platform integration's extension query, or 0 for the core renderer.
+pub fn platform_make(window: u32, validation: bool, crash_diagnostic: bool, extra: u64) -> u64 needs { PlatformSys } {
     log(LOG_INFO, "Render.Vulkan", "vk_platform.cpp:260 CreateInstance", "Creating vulkan instance")
-    let vulkan = DeviceC.load(guest.wide("vulkan-1.dll"))
-    device_table(if vulkan == 0 { 0 } else { DeviceC.proc(vulkan, b"vkGetInstanceProcAddr\0") })
+    device_table(vk.loader())
     let s = device_scratch(0x40_0000)
     let version = s.put(0x40_0000u32)
     if vk.has(vk.AT_ENUMERATE_INSTANCE_VERSION) {
@@ -143,7 +153,7 @@ pub fn platform_instance(window: u32, validation: bool, crash_diagnostic: bool) 
     let names = s.room(256 * 8)
     let count = extensions.len().to_u32()
     for i in 0..extensions.len() { guest.w64(names + i * 8, extensions[i]) }
-    count = dlss_extensions(0, 0, names, count, 256)
+    count = if extra == 0 { count } else { PlatformExtra.extensions(extra, 0, 0, names, count, 256) }
     extensions.clear()
     for i in 0u64..count.to_u64() { extensions.push(guest.r64(names + i * 8)) }
 
@@ -161,7 +171,8 @@ pub fn platform_instance(window: u32, validation: bool, crash_diagnostic: bool) 
     let barriers = s.put(1u32)
     let v = device_text(mut s, PLATFORM_VALIDATION)
     let c = device_text(mut s, "lunarg_crash_diagnostic")
-    let path = s.put(device_text(mut s, guest.narrow(files_at(files_user(FILES_LOGS)))))
+    let log_directory = files_user(FILES_LOGS)
+    let path = s.put(device_text(mut s, if log_directory == 0 { "." } else { guest.narrow(files_at(log_directory)) }))
     let settings = [
         platform_setting(mut s, v, "validate_core", core)
         platform_setting(mut s, v, "validate_sync", sync)
@@ -193,19 +204,33 @@ pub fn platform_instance(window: u32, validation: bool, crash_diagnostic: bool) 
     instance
 }
 
-pub fn platform_surface(instance: u64, window: u32, hwnd: u64) -> u64 needs { DeviceSys } {
-    let surface: u64 = 0
+/// The full Windows renderer also asks its optional DLSS bridge for instance extensions.
+pub fn platform_instance(window: u32, validation: bool, crash_diagnostic: bool) -> u64 needs { DeviceSys } {
+    platform_make(window, validation, crash_diagnostic, DeviceOwn.platform_extra().raw())
+}
+
+@target(os: "windows")
+@c_fn("bb_gpu_platform_extra")
+pub fn platform_extra_c(instance: u64, physical: u64, names: u64, n: u32, room: u32) -> u32 {
+    provide { std.Unsafe } { provide { DeviceOs } { dlss_extensions(instance, physical, names, n, room) } }
+}
+
+pub fn platform_surface(instance: u64, window: u32, display: u64, handle: u64) -> u64 needs { PlatformSys } {
+    let s = device_scratch(128)
+    let made = s.room(8)
+    let result = vk.SUCCESS
     if window == 1 {
-        let s = device_scratch(128)
-        let info = s.put(vk.Win32SurfaceCreateInfoKHR { hwnd: hwnd })
-        let made = s.room(8)
-        let result = vk.create_win32_surface_khr(instance, info, 0, made)
-        surface = guest.r64(made)
-        device_done(mut s)
-        if result != vk.SUCCESS {
-            log(LOG_CRITICAL, "Render.Vulkan", "vk_platform.cpp:75 CreateSurface", "Failed to initialize Win32 surface")
-            unreachable("vk_platform.cpp:76 CreateSurface", "")
-        }
+        result = vk.create_win32_surface_khr(instance, s.put(vk.Win32SurfaceCreateInfoKHR { hwnd: handle }), 0, made)
+    } else if window == 2 {
+        result = vk.create_xlib_surface_khr(instance, s.put(vk.XlibSurfaceCreateInfoKHR { dpy: display, window: handle }), 0, made)
+    } else if window == 3 {
+        result = vk.create_wayland_surface_khr(instance, s.put(vk.WaylandSurfaceCreateInfoKHR { display: display, surface: handle }), 0, made)
+    }
+    let surface = guest.r64(made)
+    device_done(mut s)
+    if result != vk.SUCCESS {
+        log(LOG_CRITICAL, "Render.Vulkan", "vk_platform.cpp:121 CreateSurface", "Failed to initialize window surface: ${device_result(result)}")
+        unreachable("vk_platform.cpp:122 CreateSurface", "")
     }
     if surface == 0 {
         log(LOG_CRITICAL, "Render.Vulkan", "vk_platform.cpp:121 CreateSurface", "Presentation not supported on this platform")
@@ -257,7 +282,7 @@ pub fn platform_instance_c(window: u32, validation: u32, crash_diagnostic: u32) 
 }
 @target(os: "windows")
 @c_fn("bb_gpu_platform_surface")
-pub fn platform_surface_c(instance: u64, window: u32, hwnd: u64) -> u64 { provide { std.Unsafe } { provide { DeviceOs } { platform_surface(instance, window, hwnd) } } }
+pub fn platform_surface_c(instance: u64, window: u32, hwnd: u64) -> u64 { provide { std.Unsafe } { provide { DeviceOs } { platform_surface(instance, window, 0, hwnd) } } }
 @target(os: "windows")
 @c_fn("bb_gpu_platform_messenger")
 pub fn platform_messenger_c(instance: u64) -> u64 { provide { std.Unsafe } { provide { DeviceOs } { platform_messenger(instance) } } }

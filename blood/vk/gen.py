@@ -11,9 +11,10 @@ HERE = pathlib.Path(__file__).resolve().parent
 GPU = HERE.parent.parent / "gpu"
 MORE_COMMANDS = """vkGetInstanceProcAddr vkGetDeviceProcAddr vkCreateInstance vkEnumerateInstanceVersion
 vkDestroyInstance vkDestroyDevice vkCreateFence vkDestroyFence vkWaitForFences vkResetFences vkFreeMemory
-vkGetBufferDeviceAddress vkCmdUpdateBuffer vkFlushMappedMemoryRanges vkInvalidateMappedMemoryRanges""".split()
+vkGetBufferDeviceAddress vkCmdUpdateBuffer vkFlushMappedMemoryRanges vkInvalidateMappedMemoryRanges
+vkGetPhysicalDeviceSurfaceSupportKHR""".split()
 MORE_STRUCTS = """VkFenceCreateInfo VkMappedMemoryRange VkSubmitInfo2 VkCommandBufferSubmitInfo VkSemaphoreSubmitInfo
-VkImportSemaphoreWin32HandleInfoKHR VkMemoryWin32HandlePropertiesKHR""".split()
+VkImportSemaphoreWin32HandleInfoKHR VkMemoryWin32HandlePropertiesKHR VkSurfaceCapabilitiesKHR""".split()
 BASIC = {"uint8_t": "u8", "uint16_t": "u16", "uint32_t": "u32", "uint64_t": "u64", "int32_t": "i32", "int64_t": "i64",
          "float": "f32", "double": "f64", "size_t": "u64", "char": "u8", "int": "i32", "void": "()", "VkBool32": "u32",
          "VkDeviceSize": "u64", "VkDeviceAddress": "u64", "VkSampleMask": "u32", "VkFlags": "u32", "VkFlags64": "u64",
@@ -52,7 +53,7 @@ for name in re.findall(r"(?:\.|->|vk::)([a-z]\w+)\(", text):
     calls |= {"vk" + cap, "vkCmd" + cap, "vkQueue" + cap, "vk" + cap + "CommandBuffer"}
     calls |= {"vk" + cap + "s", "vkGetPhysicalDevice" + cap[3:], "vkGetDevice" + cap[3:]} if name.startswith(("get", "create")) else set()
     if name.startswith("create"): calls.add("vkDestroy" + cap[6:])
-used = sorted(c for c in calls if (c in commands or alias.get(c) in commands) and not re.search("Metal|Xlib|Wayland", c))
+used = sorted(c for c in calls if (c in commands or alias.get(c) in commands) and not re.search("Metal", c))
 used = sorted({alias.get(c, c) if alias.get(c, c) in commands else c for c in used})
 # A function that exists only with an extension keeps the extension's name; an alias resolves to the core one.
 
@@ -149,7 +150,7 @@ for c in used:
         params = [(field(p.findtext("name")), one(p)) for p in e.findall("param") if vulkan(p)]
         functions.append((c, params, resolve(e.findtext("proto/type"))))
     except (KeyError, ValueError) as x: skipped.append(f"{c}: {x}")
-for name in sorted(n for n in wanted if not re.search("Metal|Xlib|Wayland", n)):
+for name in sorted(n for n in wanted if not re.search("Metal", n)):
     if name in types and types[name].get("category") == "struct":
         try: struct(name)
         except (KeyError, ValueError) as x: skipped.append(f"{name}: {x}")
@@ -193,10 +194,21 @@ test = ["/// Written by vk/gen.py: the sizes the C compiler gives (vk/gen.py --c
 test += [f"    assert std.mem.size_of<{short(n)}>() == {layouts[n][0]}" for n in order] + ["}"]
 (HERE / "decl_tests.blood").write_text("\n".join(test) + "\n", "utf8", newline="\n")
 if "--check" in sys.argv:
-    c = ["#define VK_NO_PROTOTYPES", "#define VK_ENABLE_BETA_EXTENSIONS", "#define VK_USE_PLATFORM_WIN32_KHR", "#include <windows.h>", "#include <vulkan/vulkan.h>", "#include <stddef.h>"]
+    c = ["#define VK_NO_PROTOTYPES", "#define VK_ENABLE_BETA_EXTENSIONS", "#if defined(_WIN32)",
+         "#define VK_USE_PLATFORM_WIN32_KHR", "#include <windows.h>", "#else",
+         "#define VK_USE_PLATFORM_XLIB_KHR", "#define VK_USE_PLATFORM_WAYLAND_KHR",
+         "#include <X11/Xlib.h>", "#include <wayland-client.h>", "#endif",
+         "#include <vulkan/vulkan.h>", "#include <stddef.h>"]
+    def assertion(line, name):
+        if re.search("Win32", name, re.I): c.extend(["#if defined(_WIN32)", line, "#endif"])
+        elif re.search("Xlib|Wayland", name, re.I): c.extend(["#if !defined(_WIN32)", line, "#endif"])
+        else: c.append(line)
     for n in order:
-        c.append(f"_Static_assert(sizeof({n}) == {layouts[n][0]}, \"{n}\");")
-        c += [f"_Static_assert(offsetof({n}, {m}) == {at}, \"{n}.{m}\");" for m, _, _, _, at in layouts[n][2]]
-    c += [f"_Static_assert({n} == {v}{'ull' if v > 0x7fffffff else ''}, \"{n}\");" for en in sorted(enums_used) for n, v in values.get(en, {}).items() if "_2_" not in n]
+        assertion(f"_Static_assert(sizeof({n}) == {layouts[n][0]}, \"{n}\");", n)
+        for m, _, _, _, at in layouts[n][2]:
+            assertion(f"_Static_assert(offsetof({n}, {m}) == {at}, \"{n}.{m}\");", n)
+    for en in sorted(enums_used):
+        for n, v in values.get(en, {}).items():
+            if "_2_" not in n: assertion(f"_Static_assert({n} == {v}{'ull' if v > 0x7fffffff else ''}, \"{n}\");", n)
     pathlib.Path(sys.argv[sys.argv.index("--check") + 1]).write_text("\n".join(c) + "\nint main(void){return 0;}\n")
 print(len(order), "structures,", len(functions), "functions,", len(seen), "constants" + "".join("\n  skipped " + s for s in skipped))

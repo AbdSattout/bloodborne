@@ -1,0 +1,258 @@
+/// Real native Linux presentation, without game files: X11 window, Vulkan instance and surface,
+/// graphics/present queue, swapchain, and three cleared images submitted and presented on the GPU.
+namespace vk_smoke
+
+const PRESENT_FRAMES: u32 = 3
+const PRESENT_MAX_IMAGES: u32 = 32
+
+pub fn present_extent(cap: vk.SurfaceCapabilitiesKHR, width: u32, height: u32) -> vk.Extent2D {
+    if cap.current_extent.width != 0xffff_ffff { return cap.current_extent }
+    vk.Extent2D {
+        width: std.num.max(cap.min_image_extent.width, std.num.min(cap.max_image_extent.width, width))
+        height: std.num.max(cap.min_image_extent.height, std.num.min(cap.max_image_extent.height, height))
+    }
+}
+
+pub fn present_image_count(minimum: u32, maximum: u32) -> u32 {
+    let wanted = minimum + 1
+    if maximum == 0 { wanted } else { std.num.min(wanted, maximum) }
+}
+
+pub fn present_alpha(supported: u32) -> u32 {
+    if supported & vk.COMPOSITE_ALPHA_OPAQUE_BIT_KHR != 0 { vk.COMPOSITE_ALPHA_OPAQUE_BIT_KHR } else { vk.COMPOSITE_ALPHA_INHERIT_BIT_KHR }
+}
+
+priv fn present_choose_format(at: u64, n: u64) -> vk.SurfaceFormatKHR needs { std.Unsafe } {
+    let fallback = vk.SurfaceFormatKHR { format: vk.FORMAT_B8G8R8A8_UNORM, color_space: vk.COLOR_SPACE_SRGB_NONLINEAR_KHR }
+    let found = false
+    for i in 0..n {
+        let format = guest.r32(at + i * 8)
+        let space = guest.r32(at + i * 8 + 4)
+        if i == 0 { fallback = vk.SurfaceFormatKHR { format: format, color_space: space } }
+        if (format == vk.FORMAT_B8G8R8A8_UNORM || format == vk.FORMAT_R8G8B8A8_UNORM) && space == vk.COLOR_SPACE_SRGB_NONLINEAR_KHR {
+            return vk.SurfaceFormatKHR { format: format, color_space: space }
+        }
+        if format != vk.FORMAT_UNDEFINED { found = true }
+    }
+    if !found && n != 0 { fallback.format = vk.FORMAT_B8G8R8A8_UNORM }
+    fallback
+}
+
+priv fn present_device_name(at: u64) -> str needs { guest.Sys } {
+    let n: u64 = 0
+    while n < 256 && guest.r8(at + n) != 0 { n += 1 }
+    std.text.from_utf8_lossy(guest.bytes(at, n))
+}
+
+fn present_main() -> u8 needs { gpu.PlatformSys, gpu.LinuxWindowSys } {
+    if !gpu.open() {
+        guest.say("FAIL: cannot place the GPU platform state")
+        return 1
+    }
+    if vk.loader() == 0 {
+        guest.say("SKIP: Vulkan loader unavailable (libvulkan.so.1)")
+        return 0
+    }
+    let w = gpu.linux_window_open("Blood native Vulkan", 640, 360)
+    if w.status == 1 {
+        guest.say("SKIP: X11 client library unavailable (libX11.so.6)")
+        return 0
+    }
+    if w.status == 2 {
+        guest.say("SKIP: no X11 display; set DISPLAY to run the real window/swapchain test")
+        return 0
+    }
+    if w.status != 0 {
+        guest.say("FAIL: X11 window creation failed")
+        return 1
+    }
+    guest.say("window: X11 ${w.width}x${w.height}, XID ${w.window}")
+
+    // This is the renderer's own platform path, with no Windows/DLSS extension hook.
+    let instance = gpu.platform_make(2, false, false, 0)
+    let surface = gpu.platform_surface(instance, 2, w.display, w.window)
+    let s = vk.Scratch.new(0x1_0000)
+    let count = s.room(4)
+    guest.w32(count, 0)
+    vk.check(vk.enumerate_physical_devices(instance, count, 0), "enumerate physical devices")
+    let gpu_count = guest.r32(count)
+    if gpu_count == 0 {
+        vk.destroy_surface_khr(instance, surface, 0)
+        vk.destroy_instance(instance, 0)
+        gpu.linux_window_close(mut w)
+        guest.say("SKIP: the Vulkan loader reports no physical device")
+        return 0
+    }
+    let physical_all = s.room(gpu_count.to_u64() * 8)
+    vk.check(vk.enumerate_physical_devices(instance, count, physical_all), "enumerate physical device handles")
+
+    let physical: u64 = 0
+    let family: u32 = 0
+    for i in 0u32..gpu_count {
+        let candidate = guest.r64(physical_all + i.to_u64() * 8)
+        let properties = s.room(std.mem.size_of<vk.PhysicalDeviceProperties>())
+        vk.get_physical_device_properties(candidate, properties)
+        if guest.r32(properties) < gpu.PLATFORM_API { continue }
+        guest.w32(count, 0)
+        vk.get_physical_device_queue_family_properties(candidate, count, 0)
+        let families = s.room(guest.r32(count).to_u64() * std.mem.size_of<vk.QueueFamilyProperties>())
+        vk.get_physical_device_queue_family_properties(candidate, count, families)
+        for f in 0u32..guest.r32(count) {
+            if guest.r32(families + f.to_u64() * std.mem.size_of<vk.QueueFamilyProperties>()) & vk.QUEUE_GRAPHICS_BIT == 0 { continue }
+            let supported = s.room(4)
+            vk.check(vk.get_physical_device_surface_support_khr(candidate, f, surface, supported), "query present support")
+            if guest.r32(supported) != 0 {
+                physical = candidate
+                family = f
+                guest.say("device: ${present_device_name(properties + 20)}, graphics/present queue family $f")
+                break
+            }
+        }
+        if physical != 0 { break }
+    }
+    if physical == 0 {
+        vk.destroy_surface_khr(instance, surface, 0)
+        vk.destroy_instance(instance, 0)
+        gpu.linux_window_close(mut w)
+        guest.say("SKIP: no Vulkan 1.3 device with a graphics and X11-present queue")
+        return 0
+    }
+
+    let priorities = s.put(1.0f32)
+    let queue_info = s.put(vk.DeviceQueueCreateInfo { queue_family_index: family, queue_count: 1, p_queue_priorities: priorities })
+    let extensions = s.put(guest.cstr("VK_KHR_swapchain"))
+    let features = s.put(vk.PhysicalDeviceVulkan13Features { synchronization2: 1 })
+    let device_out = s.room(8)
+    vk.check(vk.create_device(physical, s.put(vk.DeviceCreateInfo {
+        p_next: features, queue_create_info_count: 1, p_queue_create_infos: queue_info,
+        enabled_extension_count: 1, pp_enabled_extension_names: extensions,
+    }), 0, device_out), "create presentation device")
+    let device = guest.r64(device_out)
+    vk.with_device(device)
+    let queue_out = s.room(8)
+    vk.get_device_queue(device, family, 0, queue_out)
+    let queue = guest.r64(queue_out)
+
+    let capabilities_at = s.put(vk.SurfaceCapabilitiesKHR {})
+    vk.check(vk.get_physical_device_surface_capabilities_khr(physical, surface, capabilities_at), "surface capabilities")
+    let capabilities = vk.get<vk.SurfaceCapabilitiesKHR>(capabilities_at)
+    let extent = present_extent(capabilities, w.width, w.height)
+    guest.w32(count, 0)
+    vk.check(vk.get_physical_device_surface_formats_khr(physical, surface, count, 0), "surface format count")
+    let formats = s.room(guest.r32(count).to_u64() * 8)
+    vk.check(vk.get_physical_device_surface_formats_khr(physical, surface, count, formats), "surface formats")
+    let format = present_choose_format(formats, guest.r32(count).to_u64())
+    let swapchain_out = s.room(8)
+    vk.check(vk.create_swapchain_khr(device, s.put(vk.SwapchainCreateInfoKHR {
+        surface: surface, min_image_count: present_image_count(capabilities.min_image_count, capabilities.max_image_count),
+        image_format: format.format, image_color_space: format.color_space, image_extent: extent, image_array_layers: 1,
+        image_usage: vk.IMAGE_USAGE_TRANSFER_DST_BIT, image_sharing_mode: vk.SHARING_MODE_EXCLUSIVE,
+        pre_transform: capabilities.current_transform, composite_alpha: present_alpha(capabilities.supported_composite_alpha),
+        present_mode: vk.PRESENT_MODE_FIFO_KHR, clipped: 1,
+    }), 0, swapchain_out), "create swapchain")
+    let swapchain = guest.r64(swapchain_out)
+    guest.w32(count, 0)
+    vk.check(vk.get_swapchain_images_khr(device, swapchain, count, 0), "swapchain image count")
+    let image_count = guest.r32(count)
+    if image_count == 0 || image_count > PRESENT_MAX_IMAGES { guest.halt("invalid swapchain image count $image_count") }
+    let images = s.room(image_count.to_u64() * 8)
+    vk.check(vk.get_swapchain_images_khr(device, swapchain, count, images), "swapchain images")
+    guest.say("swapchain: ${extent.width}x${extent.height}, ${vk.format_name(format.format)}, $image_count images")
+
+    let pool_out = s.room(8)
+    vk.check(vk.create_command_pool(device, s.put(vk.CommandPoolCreateInfo { flags: 2, queue_family_index: family }), 0, pool_out), "command pool")
+    let pool = guest.r64(pool_out)
+    let cb_out = s.room(8)
+    vk.check(vk.allocate_command_buffers(device, s.put(vk.CommandBufferAllocateInfo { command_pool: pool, command_buffer_count: 1 }), cb_out), "command buffer")
+    let cb = guest.r64(cb_out)
+    let acquired = s.room(8)
+    let ready = s.room(8)
+    let fence = s.room(8)
+    vk.check(vk.create_semaphore(device, s.put(vk.SemaphoreCreateInfo {}), 0, acquired), "acquire semaphore")
+    vk.check(vk.create_semaphore(device, s.put(vk.SemaphoreCreateInfo {}), 0, ready), "present semaphore")
+    vk.check(vk.create_fence(device, s.put(vk.FenceCreateInfo {}), 0, fence), "frame fence")
+
+    let presented: u32 = 0
+    for frame in 0u32..PRESENT_FRAMES {
+        if !gpu.linux_window_poll(mut w) { guest.halt("window closed during the presentation proof") }
+        let image_index = s.room(4)
+        let acquired_result = vk.acquire_next_image_khr(device, swapchain, 5_000_000_000, guest.r64(acquired), 0, image_index)
+        if acquired_result != vk.SUCCESS && acquired_result != vk.SUBOPTIMAL_KHR { vk.check(acquired_result, "acquire swapchain image") }
+        let index = guest.r32(image_index).to_u64()
+        if index >= image_count.to_u64() { guest.halt("driver returned an invalid swapchain image index $index") }
+        let image = guest.r64(images + index * 8)
+        vk.check(vk.reset_command_buffer(cb, 0), "reset command buffer")
+        let c = vk.Scratch.new(4096)
+        vk.check(vk.begin_command_buffer(cb, c.put(vk.CommandBufferBeginInfo { flags: 1 })), "begin frame")
+        let range = vk.ImageSubresourceRange { aspect_mask: vk.IMAGE_ASPECT_COLOR_BIT, level_count: 1, layer_count: 1 }
+        let to_clear = c.put(vk.ImageMemoryBarrier2 {
+            dst_stage_mask: vk.PIPELINE_STAGE_2_CLEAR_BIT, dst_access_mask: vk.ACCESS_2_TRANSFER_WRITE_BIT,
+            old_layout: vk.IMAGE_LAYOUT_UNDEFINED, new_layout: vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            src_queue_family_index: 0xffff_ffff, dst_queue_family_index: 0xffff_ffff, image: image, subresource_range: range,
+        })
+        vk.cmd_pipeline_barrier2(cb, c.put(vk.DependencyInfo { image_memory_barrier_count: 1, p_image_memory_barriers: to_clear }))
+        let shade = (frame + 1).to_f32() / PRESENT_FRAMES.to_f32()
+        let color = c.put_all([0.04f32 * shade, 0.12f32 * shade, 0.30f32 * shade, 1.0f32])
+        vk.cmd_clear_color_image(cb, image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, color, 1, c.put(range))
+        let to_present = c.put(vk.ImageMemoryBarrier2 {
+            src_stage_mask: vk.PIPELINE_STAGE_2_CLEAR_BIT, src_access_mask: vk.ACCESS_2_TRANSFER_WRITE_BIT,
+            dst_stage_mask: vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            old_layout: vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, new_layout: vk.IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            src_queue_family_index: 0xffff_ffff, dst_queue_family_index: 0xffff_ffff, image: image, subresource_range: range,
+        })
+        vk.cmd_pipeline_barrier2(cb, c.put(vk.DependencyInfo { image_memory_barrier_count: 1, p_image_memory_barriers: to_present }))
+        vk.check(vk.end_command_buffer(cb), "end frame")
+
+        let wait_stage = c.put(vk.PIPELINE_STAGE_TRANSFER_BIT)
+        let submit = c.put(vk.SubmitInfo {
+            wait_semaphore_count: 1, p_wait_semaphores: acquired, p_wait_dst_stage_mask: wait_stage,
+            command_buffer_count: 1, p_command_buffers: c.put(cb), signal_semaphore_count: 1, p_signal_semaphores: ready,
+        })
+        vk.check(vk.queue_submit(queue, 1, submit, guest.r64(fence)), "submit clear")
+        let present_result = vk.queue_present_khr(queue, c.put(vk.PresentInfoKHR {
+            wait_semaphore_count: 1, p_wait_semaphores: ready, swapchain_count: 1,
+            p_swapchains: c.put(swapchain), p_image_indices: image_index,
+        }))
+        if present_result != vk.SUCCESS && present_result != vk.SUBOPTIMAL_KHR { vk.check(present_result, "present swapchain image") }
+        vk.check(vk.wait_for_fences(device, 1, fence, 1, 5_000_000_000), "wait for clear")
+        vk.check(vk.reset_fences(device, 1, fence), "reset frame fence")
+        presented += 1
+    }
+
+    vk.check(vk.device_wait_idle(device), "idle after presentation")
+    vk.destroy_fence(device, guest.r64(fence), 0)
+    vk.destroy_semaphore(device, guest.r64(ready), 0)
+    vk.destroy_semaphore(device, guest.r64(acquired), 0)
+    vk.destroy_command_pool(device, pool, 0)
+    vk.destroy_swapchain_khr(device, swapchain, 0)
+    vk.destroy_device(device, 0)
+    vk.destroy_surface_khr(instance, surface, 0)
+    vk.destroy_instance(instance, 0)
+    gpu.linux_window_close(mut w)
+    if presented != PRESENT_FRAMES {
+        guest.say("FAIL: presented $presented of $PRESENT_FRAMES frames")
+        return 1
+    }
+    guest.say("PASS: real X11 window, Vulkan surface and swapchain; $presented GPU-cleared frames presented")
+    0
+}
+
+pub fn present() -> u8 needs { gpu.PlatformSys, gpu.LinuxWindowSys } {
+    provide { std.Unsafe } { provide { gpu.PlatformOs, gpu.X11 } { present_main() } }
+}
+
+test "presentation extent and image count follow surface limits" {
+    let variable = vk.SurfaceCapabilitiesKHR {
+        current_extent: vk.Extent2D { width: 0xffff_ffff, height: 0xffff_ffff }
+        min_image_extent: vk.Extent2D { width: 320, height: 180 }
+        max_image_extent: vk.Extent2D { width: 1920, height: 1080 }
+    }
+    assert present_extent(variable, 640, 360).width == 640
+    assert present_extent(variable, 100, 5000).height == 1080
+    let fixed = vk.SurfaceCapabilitiesKHR { current_extent: vk.Extent2D { width: 1280, height: 720 } }
+    assert present_extent(fixed, 640, 360).width == 1280
+    assert present_image_count(2, 0) == 3
+    assert present_image_count(3, 3) == 3
+    assert present_alpha(vk.COMPOSITE_ALPHA_OPAQUE_BIT_KHR) == vk.COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+    assert present_alpha(0) == vk.COMPOSITE_ALPHA_INHERIT_BIT_KHR
+}

@@ -1,0 +1,132 @@
+/// Native Linux window ownership for the Vulkan platform layer. This is the direct X11 counterpart of
+/// shim/window.cpp's SDL_PROP_WINDOW_X11_* path: the Display and XID are passed to VK_KHR_xlib_surface.
+/// Xlib is loaded at run time, so headless build machines need neither SDL3 nor X11 development files.
+namespace gpu
+
+@target(os: "linux")
+pub shareable extern service X11 {
+    @indirect fn open_display(fp: u64, name: u64) -> u64;
+    @indirect fn close_display(fp: u64, display: u64) -> i32;
+    @indirect fn default_root_window(fp: u64, display: u64) -> u64;
+    @indirect fn create_simple_window(fp: u64, display: u64, parent: u64, x: i32, y: i32, width: u32, height: u32, border_width: u32, border: u64, background: u64) -> u64;
+    @indirect fn destroy_window(fp: u64, display: u64, window: u64) -> i32;
+    @indirect fn select_input(fp: u64, display: u64, window: u64, mask: i64) -> i32;
+    @indirect fn store_name(fp: u64, display: u64, window: u64, name: u64) -> i32;
+    @indirect fn map_window(fp: u64, display: u64, window: u64) -> i32;
+    @indirect fn flush(fp: u64, display: u64) -> i32;
+    @indirect fn pending(fp: u64, display: u64) -> i32;
+    @indirect fn next_event(fp: u64, display: u64, event: u64) -> i32;
+    @indirect fn intern_atom(fp: u64, display: u64, name: u64, only_if_exists: i32) -> u64;
+    @indirect fn set_wm_protocols(fp: u64, display: u64, window: u64, protocols: u64, count: i32) -> i32;
+}
+
+@derive(Copy)
+priv struct X11Api {
+    module: u64 = 0
+    open_display: u64 = 0
+    close_display: u64 = 0
+    default_root_window: u64 = 0
+    create_simple_window: u64 = 0
+    destroy_window: u64 = 0
+    select_input: u64 = 0
+    store_name: u64 = 0
+    map_window: u64 = 0
+    flush: u64 = 0
+    pending: u64 = 0
+    next_event: u64 = 0
+    intern_atom: u64 = 0
+    set_wm_protocols: u64 = 0
+}
+
+/// status: 0 ready, 1 X11 unavailable, 2 no display, 3 window creation failed.
+@derive(Copy)
+pub struct LinuxWindow {
+    api: X11Api
+    pub display: u64 = 0
+    pub window: u64 = 0
+    pub width: u32
+    pub height: u32
+    pub delete_atom: u64 = 0
+    pub status: u32
+}
+
+pub bundle LinuxWindowSys = { guest.Sys, vk.LinuxLibrary, X11 }
+
+priv fn linux_x11() -> X11Api needs { vk.LinuxLibrary } {
+    let module = vk.LinuxLibrary.load(b"libX11.so.6\0", 2) // RTLD_NOW
+    if module == 0 { return X11Api {} }
+    X11Api {
+        module: module
+        open_display: vk.LinuxLibrary.proc(module, b"XOpenDisplay\0")
+        close_display: vk.LinuxLibrary.proc(module, b"XCloseDisplay\0")
+        default_root_window: vk.LinuxLibrary.proc(module, b"XDefaultRootWindow\0")
+        create_simple_window: vk.LinuxLibrary.proc(module, b"XCreateSimpleWindow\0")
+        destroy_window: vk.LinuxLibrary.proc(module, b"XDestroyWindow\0")
+        select_input: vk.LinuxLibrary.proc(module, b"XSelectInput\0")
+        store_name: vk.LinuxLibrary.proc(module, b"XStoreName\0")
+        map_window: vk.LinuxLibrary.proc(module, b"XMapWindow\0")
+        flush: vk.LinuxLibrary.proc(module, b"XFlush\0")
+        pending: vk.LinuxLibrary.proc(module, b"XPending\0")
+        next_event: vk.LinuxLibrary.proc(module, b"XNextEvent\0")
+        intern_atom: vk.LinuxLibrary.proc(module, b"XInternAtom\0")
+        set_wm_protocols: vk.LinuxLibrary.proc(module, b"XSetWMProtocols\0")
+    }
+}
+
+pub fn linux_window_open(title: str, width: u32, height: u32) -> LinuxWindow needs { LinuxWindowSys } {
+    let api = linux_x11()
+    let w = LinuxWindow { api: api, width: width, height: height, status: 1 }
+    for fp in [api.open_display, api.close_display, api.default_root_window, api.create_simple_window, api.destroy_window,
+        api.select_input, api.store_name, api.map_window, api.flush, api.pending, api.next_event, api.intern_atom, api.set_wm_protocols] {
+        if fp == 0 { return w }
+    }
+    w.display = X11.open_display(api.open_display, 0)
+    if w.display == 0 { w.status = 2; return w }
+    let root = X11.default_root_window(api.default_root_window, w.display)
+    w.window = X11.create_simple_window(api.create_simple_window, w.display, root, 0, 0, width, height, 0, 0, 0)
+    if w.window == 0 {
+        let _ = X11.close_display(api.close_display, w.display)
+        w.display = 0
+        w.status = 3
+        return w
+    }
+    // StructureNotifyMask | ExposureMask. XEvent is 24 longs on x86-64 and aarch64.
+    let _ = X11.select_input(api.select_input, w.display, w.window, (1i64 << 17) | (1i64 << 15))
+    let name = guest.cstr(title)
+    let _ = X11.store_name(api.store_name, w.display, w.window, name)
+    w.delete_atom = X11.intern_atom(api.intern_atom, w.display, guest.cstr("WM_DELETE_WINDOW"), 0)
+    let protocol = guest.Kernel.calloc(1, 8)
+    guest.w64(protocol, w.delete_atom)
+    let _ = X11.set_wm_protocols(api.set_wm_protocols, w.display, w.window, protocol, 1)
+    guest.Kernel.free(protocol)
+    let _ = X11.map_window(api.map_window, w.display, w.window)
+    let _ = X11.flush(api.flush, w.display)
+    w.status = 0
+    w
+}
+
+/// Processes ConfigureNotify and WM_DELETE_WINDOW. False means the user closed the window.
+pub fn linux_window_poll(mut w: LinuxWindow) -> bool needs { LinuxWindowSys } {
+    if w.status != 0 { return false }
+    let event = guest.Kernel.calloc(24, 8)
+    defer guest.Kernel.free(event)
+    while X11.pending(w.api.pending, w.display) != 0 {
+        let _ = X11.next_event(w.api.next_event, w.display, event)
+        let kind = guest.r32(event)
+        if kind == 22 { // ConfigureNotify
+            w.width = guest.r32(event + 56)
+            w.height = guest.r32(event + 60)
+        } else if kind == 33 && guest.r64(event + 56) == w.delete_atom { // ClientMessage
+            return false
+        }
+    }
+    true
+}
+
+pub fn linux_window_close(mut w: LinuxWindow) needs { LinuxWindowSys } {
+    if w.window != 0 { let _ = X11.destroy_window(w.api.destroy_window, w.display, w.window) }
+    if w.display != 0 { let _ = X11.close_display(w.api.close_display, w.display) }
+    w.window = 0
+    w.display = 0
+    w.status = 3
+}
