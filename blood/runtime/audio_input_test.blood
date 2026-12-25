@@ -1,0 +1,152 @@
+/// Native Linux audio/input tests that do not open devices or read game data. SDL and ATRAC9 hardware/codec
+/// integration remains dynamic; these cover the import surface, pure configuration/batch paths and lifecycle errors.
+namespace runtime
+
+@target(os: "linux")
+pub shareable extern service AudioInputTestOs {
+    fn set_env(@ptr name: [u8], @ptr value: [u8], replace: i32) -> i32 = "setenv";
+    fn unset_env(@ptr name: [u8]) -> i32 = "unsetenv";
+}
+
+priv fn test_has_import(all: [guest.Import], name: str) -> bool {
+    for i in all { if i.name == name { break true } } else { false }
+}
+
+priv fn test_imports(all: [guest.Import], expected: [str]) {
+    assert all.len() == expected.len()
+    for name in expected { assert test_has_import(all, name) }
+}
+
+@target(os: "linux")
+test "native audio AJM and pad import surfaces" {
+    provide { AjmOwn, AudioOwn, PadOwn } {
+        test_imports(audio_imports(), [
+            "sceAudioOutInit", "sceAudioOutOpen", "sceAudioOutClose", "sceAudioOutOutput", "sceAudioOutOutputs",
+            "sceAudioOutSetVolume", "sceAudioOutGetPortState", "sceAudioOutGetLastOutputTime",
+        ])
+        test_imports(ajm_imports(), [
+            "sceAjmInitialize", "sceAjmFinalize", "sceAjmModuleRegister", "sceAjmModuleUnregister",
+            "sceAjmInstanceCreate", "sceAjmInstanceDestroy", "sceAjmInstanceCodecType",
+            "sceAjmBatchJobControlBufferRa", "sceAjmBatchJobRunBufferRa", "sceAjmBatchJobRunSplitBufferRa",
+            "sceAjmBatchJobInlineBuffer", "sceAjmBatchStartBuffer", "sceAjmBatchWait", "sceAjmBatchCancel",
+            "sceAjmBatchErrorDump", "sceAjmMemoryRegister",
+        ])
+        test_imports(pad_imports(), [
+            "scePadInit", "scePadOpen", "scePadClose", "scePadReadState", "scePadRead",
+            "scePadGetControllerInformation", "scePadSetVibration", "scePadResetOrientation",
+            "scePadSetAngularVelocityDeadbandState", "scePadSetTiltCorrectionState", "scePadSetMotionSensorState",
+        ])
+    }
+}
+
+priv fn test_chunk(p: u64, kind: u32, value: u64, size: u64) needs { std.Unsafe } {
+    guest.w32(p, kind | ((value.to_u32() & 0xf_ffff) << 6))
+    guest.w32(p + 4, size.to_u32())
+}
+priv fn test_buffer(p: u64, kind: u32, at: u64, size: u64) needs { std.Unsafe } {
+    test_chunk(p, kind, 0, size)
+    guest.w64(p + 8, at)
+}
+
+priv fn test_input_configuration() needs { InputSys } {
+    let cfg = guest.Kernel.calloc(1, CFG_BYTES)
+    assert cfg != 0
+    defer guest.Kernel.free(cfg)
+    input_config_parse(cfg, std.bytes.of_str(r#"cross = cross
+l2 = l2
+axis_left_x = axis_left_x
+r1 = leftbutton
+mouse_to_joystick = right
+mouse_movement_params = 0.5, 2, 0.25
+analog_deadzone = leftjoystick, 4, 120
+stick_release_delay_ms = 25
+"#))
+    assert binding_count(cfg, OUT_CROSS) == 1
+    let cross = binding_read(binding_at(cfg, OUT_CROSS, 0))
+    assert cross.kind == IN_CBUTTON && cross.value == 0
+    assert binding_read(binding_at(cfg, OUT_L2, 0)).value == AXIS_LEFT_TRIGGER
+    assert binding_read(binding_at(cfg, OUT_R1, 0)).kind == IN_MOUSE_BUTTON
+    assert guest.ri32(cfg + CFG_MOUSE_STICK) == 2
+    assert guest.rf32(cfg + CFG_MOUSE_SPEED) == 2.0
+    assert guest.rf32(cfg + CFG_MOUSE_OFFSET) == 0.25
+    assert guest.ri32(cfg + CFG_DEADZONES) == 4 && guest.ri32(cfg + CFG_DEADZONES + 4) == 120
+    assert guest.ri32(cfg + CFG_RELEASE_MS) == 25
+    assert guest.r32(cfg + CFG_WARNINGS) == 0
+
+    input_config_parse(cfg, b"analog_deadzone = leftjoystick, 120, 4\n")
+    assert guest.r32(cfg + CFG_WARNINGS) == 1
+    // Defaults are not replaced by a rejected setting.
+    assert guest.ri32(cfg + CFG_DEADZONES) == 1 && guest.ri32(cfg + CFG_DEADZONES + 4) == 127
+}
+
+@target(os: "linux")
+test "native audio input configuration AJM and lifecycle without devices" {
+    let x86 = match std.os.host_arch_raw() { .Some(arch) => arch is std.os.CpuArch.X86_64, .None => false }
+    if !x86 { return }
+    provide { std.Unsafe } {
+        provide { guest.Os, LinuxRuntime, InputOs, Sound, SoundLinux, AudioGraphics, At9, At9Linux, PadOs, PadLinux, PadGraphics, AudioInputTestOs } {
+            assert guest.open()
+            native_linux_atomics()
+            test_input_configuration()
+
+            // Lifecycle validation returns before opening an audio device or polling a pad.
+            assert audio_init() == 0
+            assert audio_init() == AUDIO_ALREADY_INITIALIZED
+            assert audio_open(1, 0, 0, 0, 48_000, 1) == AUDIO_INVALID_SIZE
+            assert audio_open(1, 0, 0, 256, 44_100, 1) == AUDIO_INVALID_FREQUENCY
+            assert audio_close(0) == AUDIO_INVALID_PORT
+            assert AudioInputTestOs.set_env(b"BB_AUDIO\0", b"none\0", 1) == 0
+            let audio = audio_open(1, 0, 0, 256, 48_000, 1)
+            assert audio == 0x2000_0000
+            let audio_state_bytes = guest.Kernel.calloc(1, 32)
+            assert audio_state_bytes != 0
+            assert audio_state(audio, audio_state_bytes) == 0
+            assert guest.r16(audio_state_bytes) == 1 && guest.r8(audio_state_bytes + 2) == 2
+            assert audio_last_time(audio, audio_state_bytes + 16) == 0 && guest.r64(audio_state_bytes + 16) == 0
+            assert audio_close(audio) == 0
+            guest.Kernel.free(audio_state_bytes)
+            let _ = AudioInputTestOs.unset_env(b"BB_AUDIO\0")
+            assert pad_init() == 0
+            assert pad_open(2, 0, 0, 0) == ERR_PAD_ARG
+            assert pad_open(1, 0, 0, 0) == PAD_HANDLE
+            assert pad_open(1, 0, 0, 0) == ERR_PAD_OPENED
+            assert pad_close(PAD_HANDLE) == 0
+            assert pad_close(PAD_HANDLE) == ERR_PAD_HANDLE
+
+            // A synthetic initialization job reports NOT_INITIALIZED when LibAtrac9 cannot load, never
+            // fabricated PCM or codec success.
+            let room = guest.Kernel.calloc(1, 8192)
+            assert room != 0
+            defer guest.Kernel.free(room)
+            let context = room + 5120
+            let instance = room + 5128
+            let batch = room + 5136
+            let error = room + 5144
+            let config = room + 128
+            let encoded = room + 160
+            let output = room + 256
+            let sideband = room + 4608
+            assert AudioInputTestOs.set_env(b"BB_ATRAC9_LIBRARY\0", b"/tmp/bb-no-libatrac9-for-native-test.so\0", 1) == 0
+            defer { let _ = AudioInputTestOs.unset_env(b"BB_ATRAC9_LIBRARY\0") }
+            assert ajm_initialize(0, context) == 0
+            let id = guest.r32(context)
+            assert ajm_module_register(id, AJM_ATRAC9, 0) == 0
+            assert ajm_instance_create(id, AJM_ATRAC9, 1, instance) == 0
+            let instance_id = guest.r32(instance)
+            test_chunk(room, CHUNK_JOB, instance_id.to_u64(), 72)
+            test_buffer(room + 8, CHUNK_INPUT_CONTROL, config, 8)
+            test_buffer(room + 24, CHUNK_INPUT, encoded, 8)
+            test_chunk(room + 40, CHUNK_RUN_FLAGS, CONTROL_INITIALIZE >> 32, CONTROL_INITIALIZE)
+            test_buffer(room + 48, CHUNK_OUTPUT, output, 4096)
+            test_buffer(room + 64, CHUNK_OUTPUT_CONTROL, sideband, 8)
+            assert ajm_batch_start(id, room, 80, 0, error, batch) == 0
+            assert guest.r32(sideband) == JOB_NOT_INITIALIZED
+            assert guest.r32(sideband + 4) == 0
+            assert guest.r64(AJM_FRAMES) == 0
+            assert ajm_batch_wait(id, guest.r32(batch), 0, error) == 0
+            assert ajm_batch_wait(id, guest.r32(batch), 0, error) == AJM_INVALID_BATCH
+            assert ajm_instance_destroy(id, instance_id) == 0
+            assert ajm_finalize(id) == 0
+        }
+    }
+}

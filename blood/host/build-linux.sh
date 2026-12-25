@@ -55,6 +55,9 @@ fi
 if [[ -n ${VMA_INCLUDE_DIR:-} ]]; then
     args+=(-DVMA_INCLUDE_DIR="$VMA_INCLUDE_DIR")
 fi
+if [[ -n ${VULKAN_INCLUDE_DIR:-} ]]; then
+    args+=(-DVULKAN_INCLUDE_DIR="$VULKAN_INCLUDE_DIR")
+fi
 if [[ -n ${BB_GCC_TOOLCHAIN:-} ]]; then
     args+=(
         -DCMAKE_C_FLAGS="--gcc-toolchain=$BB_GCC_TOOLCHAIN"
@@ -64,7 +67,9 @@ fi
 
 cmake "${args[@]}"
 cmake --build "$build" ${BB_JOBS:+--parallel "$BB_JOBS"} --target bbhost
-mkdir -p out/bin vk_smoke/lib
+mkdir -p out/bin vk_smoke/lib loader/lib gpu/lib
 cp "$build/libbbhost.so" out/bin/libbbhost.so
 cp "$build/libbbhost.so" vk_smoke/lib/libbbhost.so
+cp "$build/libbbhost.so" loader/lib/libbbhost.so
+cp "$build/libbbhost.so" gpu/lib/libbbhost.so
 printf 'Built out/bin/libbbhost.so%s\n' "${target:+ for $target}"

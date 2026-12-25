@@ -119,19 +119,98 @@ const SCANCODE_F8: i32 = 65
 const SCANCODE_F9: i32 = 66
 const SCANCODE_INSERT: i32 = 73
 
-@target(os: "windows")
 pub shareable extern service InputOs {
-    fn scancode_of(key: u32, modifiers: u64) -> i32 = "SDL_GetScancodeFromKey";
-    fn scancode_named(@ptr name: [u8]) -> i32 = "SDL_GetScancodeFromName";
-    fn open(@ptr path: [u16], @ptr mode: [u16]) -> u64 = "_wfopen";
-    fn read(@ptr mut out: [u8], size: u64, n: u64, file: u64) -> u64 = "fread";
-    fn write(@ptr data: [u8], size: u64, n: u64, file: u64) -> u64 = "fwrite";
-    fn flush(file: u64) -> i32 = "fflush";
-    fn close(file: u64) -> i32 = "fclose";
-    fn strtod(text: u64, mut end: u64) -> f64 = "strtod";
-    fn strtol(text: u64, mut end: u64, base: i32) -> i32 = "strtol";
+    @target(os: "windows") fn scancode_of(key: u32, modifiers: u64) -> i32 = "SDL_GetScancodeFromKey";
+    @target(os: "windows") fn scancode_named(@ptr name: [u8]) -> i32 = "SDL_GetScancodeFromName";
+    @target(os: "windows") fn open(@ptr path: [u16], @ptr mode: [u16]) -> u64 = "_wfopen";
+    @target(os: "windows") fn read(@ptr mut out: [u8], size: u64, n: u64, file: u64) -> u64 = "fread";
+    @target(os: "windows") fn write(@ptr data: [u8], size: u64, n: u64, file: u64) -> u64 = "fwrite";
+    @target(os: "windows") fn flush(file: u64) -> i32 = "fflush";
+    @target(os: "windows") fn close(file: u64) -> i32 = "fclose";
+    @target(os: "windows") fn strtod(text: u64, mut end: u64) -> f64 = "strtod";
+    @target(os: "windows") fn strtol(text: u64, mut end: u64, base: i32) -> i32 = "strtol";
+
+    // Linux resolves SDL3 at run time, so the cdylib needs no SDL3 development files at link time.
+    @target(os: "linux") fn library_open(@ptr path: [u8], flags: i32) -> u64 = "dlopen";
+    @target(os: "linux") fn library_symbol(module: u64, @ptr name: [u8]) -> u64 = "dlsym";
+    @target(os: "linux") @indirect fn linux_scancode_of(fp: u64, key: u32, modifiers: u64) -> i32;
+    @target(os: "linux") @indirect fn linux_scancode_named(fp: u64, @ptr name: [u8]) -> i32;
+    @target(os: "linux") fn linux_open(@ptr path: [u8], @ptr mode: [u8]) -> u64 = "fopen";
+    @target(os: "linux") fn linux_read(@ptr mut out: [u8], size: u64, n: u64, file: u64) -> u64 = "fread";
+    @target(os: "linux") fn linux_write(@ptr data: [u8], size: u64, n: u64, file: u64) -> u64 = "fwrite";
+    @target(os: "linux") fn linux_flush(file: u64) -> i32 = "fflush";
+    @target(os: "linux") fn linux_close(file: u64) -> i32 = "fclose";
+    @target(os: "linux") fn linux_strtod(text: u64, mut end: u64) -> f64 = "strtod";
+    @target(os: "linux") fn linux_strtol(text: u64, mut end: u64, base: i32) -> i64 = "strtol";
 }
 pub bundle InputSys = { guest.Sys, InputOs }
+
+const INPUT_SDL_LIBRARY: u64 = INPUT + 16
+const INPUT_SDL_ATTEMPTED: u64 = INPUT + 24
+const INPUT_SDL_SCANCODE_OF: u64 = INPUT + 32
+const INPUT_SDL_SCANCODE_NAMED: u64 = INPUT + 40
+
+/// The host's SDL3 handle, or 0 after every candidate failed. BB_SDL3_LIBRARY is an explicit override.
+fn input_sdl_library() -> u64 needs { InputSys } {
+    if guest.r64(INPUT_SDL_ATTEMPTED) != 0 { return guest.r64(INPUT_SDL_LIBRARY) }
+    guest.w64(INPUT_SDL_ATTEMPTED, 1)
+    let module: u64 = 0
+    if guest.env("BB_SDL3_LIBRARY") is .Some(path) && path.len() > 0 {
+        let name = std.bytes.of_str(path)
+        name.push(0)
+        module = InputOs.library_open(name, 2) // RTLD_NOW
+    } else {
+        module = InputOs.library_open(b"libSDL3.so.0\0", 2)
+        if module == 0 { module = InputOs.library_open(b"libSDL3.so\0", 2) }
+    }
+    guest.w64(INPUT_SDL_LIBRARY, module)
+    module
+}
+
+fn input_sdl_symbol(slot: u64, name: [u8]) -> u64 needs { InputSys } {
+    if guest.r64(slot) == 0 {
+        let module = input_sdl_library()
+        guest.w64(slot, if module == 0 { 1 } else { InputOs.library_symbol(module, name) })
+    }
+    let symbol = guest.r64(slot)
+    if symbol == 1 { 0 } else { symbol }
+}
+
+fn input_scancode_of(key: u32, modifiers: u64) -> i32 needs { InputSys } {
+    if std.os.target() is .Linux {
+        let f = input_sdl_symbol(INPUT_SDL_SCANCODE_OF, b"SDL_GetScancodeFromKey\0")
+        if f == 0 { 0 } else { InputOs.linux_scancode_of(f, key, modifiers) }
+    } else { InputOs.scancode_of(key, modifiers) }
+}
+
+fn input_scancode_named(name: [u8]) -> i32 needs { InputSys } {
+    if std.os.target() is .Linux {
+        let f = input_sdl_symbol(INPUT_SDL_SCANCODE_NAMED, b"SDL_GetScancodeFromName\0")
+        if f == 0 { 0 } else { InputOs.linux_scancode_named(f, name) }
+    } else { InputOs.scancode_named(name) }
+}
+
+fn input_open(path: str, mode: str) -> u64 needs { InputSys } {
+    if std.os.target() is .Linux {
+        let p = std.bytes.of_str(path)
+        let m = std.bytes.of_str(mode)
+        p.push(0)
+        m.push(0)
+        InputOs.linux_open(p, m)
+    } else { InputOs.open(guest.wide(path), guest.wide(mode)) }
+}
+fn input_read(mut out: [u8], size: u64, n: u64, file: u64) -> u64 needs { InputSys } {
+    if std.os.target() is .Linux { InputOs.linux_read(mut out, size, n, file) } else { InputOs.read(mut out, size, n, file) }
+}
+fn input_write(data: [u8], size: u64, n: u64, file: u64) -> u64 needs { InputSys } {
+    if std.os.target() is .Linux { InputOs.linux_write(data, size, n, file) } else { InputOs.write(data, size, n, file) }
+}
+fn input_flush(file: u64) -> i32 needs { InputSys } { if std.os.target() is .Linux { InputOs.linux_flush(file) } else { InputOs.flush(file) } }
+fn input_close(file: u64) -> i32 needs { InputSys } { if std.os.target() is .Linux { InputOs.linux_close(file) } else { InputOs.close(file) } }
+fn input_strtod(text: u64, mut end: u64) -> f64 needs { InputSys } { if std.os.target() is .Linux { InputOs.linux_strtod(text, mut end) } else { InputOs.strtod(text, mut end) } }
+fn input_strtol(text: u64, mut end: u64, base: i32) -> i32 needs { InputSys } {
+    if std.os.target() is .Linux { InputOs.linux_strtol(text, mut end, base).to_i32() } else { InputOs.strtol(text, mut end, base) }
+}
 
 /// SDL key codes: a key is named by what it shows, so its place follows the keyboard's layout.
 const KEY_NAMES: [(str, i32); 106] = [
@@ -216,7 +295,7 @@ priv fn find_byte(text: [u8], b: u8) -> Option<u64> {
 
 priv fn keyboard_name(kind: i32, value: i32) -> Option<str> needs { InputSys } {
     if kind == IN_KEY {
-        for e in KEY_NAMES { if InputOs.scancode_of(e.1.to_u32(), 0) == value { return .Some(e.0.clone()) } }
+        for e in KEY_NAMES { if input_scancode_of(e.1.to_u32(), 0) == value { return .Some(e.0.clone()) } }
         return .None
     }
     if kind == IN_MOUSE_BUTTON { return name_of(MOUSE_BUTTON_NAMES[0..5], value) }
@@ -247,7 +326,7 @@ fn binding_controller_name(b: Binding) -> Option<str> {
 priv fn resolve_input(word: [u8]) -> Option<Binding> needs { InputSys } {
     if is_name(word, "unmapped") { return .Some(Binding { kind: IN_NONE, value: 0 }) }
     if look_up(KEY_NAMES[0..106], word) is .Some(key) {
-        let code = InputOs.scancode_of(key.to_u32(), 0)
+        let code = input_scancode_of(key.to_u32(), 0)
         return if code == 0 { .None } else { .Some(Binding { kind: IN_KEY, value: code }) }
     }
     if look_up(MOUSE_BUTTON_NAMES[0..5], word) is .Some(v) { return .Some(Binding { kind: IN_MOUSE_BUTTON, value: v }) }
@@ -268,7 +347,7 @@ priv fn menu_scancode() -> i32 needs { InputSys } {
         if is_name(name, "none") { code = 0 }
         else if name.len() > 0 {
             name.push(0)
-            let found = InputOs.scancode_named(name)
+            let found = input_scancode_named(name)
             if found != 0 { code = found }
         }
         guest.wi32(INPUT_MENU, code)
@@ -314,7 +393,7 @@ priv fn put_word(word: [u8]) -> u64 needs { InputSys } {
 priv fn number(word: [u8]) -> Option<f32> needs { InputSys } {
     let last = put_word(word)
     let end: u64 = 0
-    let v = InputOs.strtod(INPUT_WORD, mut end)
+    let v = input_strtod(INPUT_WORD, mut end)
     if end == INPUT_WORD || end != last { .None } else { .Some(v.to_f32()) }
 }
 
@@ -322,7 +401,7 @@ priv fn number(word: [u8]) -> Option<f32> needs { InputSys } {
 priv fn whole(word: [u8]) -> Option<i32> needs { InputSys } {
     let last = put_word(word)
     let end: u64 = 0
-    let v = InputOs.strtol(INPUT_WORD, mut end, 10)
+    let v = input_strtol(INPUT_WORD, mut end, 10)
     if end != last { .None } else { .Some(v) }
 }
 
@@ -376,7 +455,7 @@ priv fn set_deadzone(cfg: u64, value: [u8]) needs { InputSys } {
 
 priv fn set_hotkey(cfg: u64, field: u64, value: [u8]) needs { InputSys } {
     let .Some(key) = look_up(KEY_NAMES[0..106], value) else { warn(cfg); return }
-    let code = InputOs.scancode_of(key.to_u32(), 0)
+    let code = input_scancode_of(key.to_u32(), 0)
     if code == 0 || always_reserved(code) { warn(cfg) } else { guest.wi32(cfg + field, code) }
 }
 
@@ -634,25 +713,25 @@ priv fn has_binding(cfg: u64, first: i32, last: i32) -> bool needs { std.Unsafe 
 
 /// A whole file, or nothing when it cannot be opened. `mode` is C's.
 pub fn read_whole(path: str, mode: str) -> Option<Vec<u8>> needs { InputSys } {
-    let f = InputOs.open(guest.wide(path), guest.wide(mode))
+    let f = input_open(path, mode)
     if f == 0 { return .None }
     let all: Vec<u8> = []
     let n: u64 = 1
     while n > 0 {
         let part: Vec<u8> = Vec.zeroed_u8(4096)
-        n = InputOs.read(mut part, 1, 4096, f)
+        n = input_read(mut part, 1, 4096, f)
         part.truncate(n)
         all.append_copy(part)
     }
-    let _ = InputOs.close(f)
+    let _ = input_close(f)
     .Some(all)
 }
 
 priv fn write_whole(path: str, mode: str, text: [u8]) needs { InputSys } {
-    let f = InputOs.open(guest.wide(path), guest.wide(mode))
+    let f = input_open(path, mode)
     if f == 0 { return }
-    let _ = InputOs.write(text, 1, text.len(), f)
-    let _ = InputOs.close(f)
+    let _ = input_write(text, 1, text.len(), f)
+    let _ = input_close(f)
 }
 
 /// Reads `path`, and makes it when it is missing. False, with the defaults, when neither works.

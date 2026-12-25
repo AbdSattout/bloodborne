@@ -111,7 +111,150 @@ pub shareable extern service Sound {
     fn thread_priority(thread: u64, priority: i32) -> i32 = "SetThreadPriority";
 }
 
-priv bundle AudioOs = { guest.Sys, Sound }
+/// Native Linux audio uses the same SDL3 ABI as Windows, resolved at run time so a cdylib can be built
+/// without SDL3 development files. Every stream is a real SDL playback stream when SDL3 and a device exist;
+/// the documented timer sink is used only when initialization or opening the device fails.
+@target(os: "linux")
+pub shareable extern service SoundLinux {
+    fn library_open(@ptr path: [u8], flags: i32) -> u64 = "dlopen";
+    fn library_symbol(module: u64, @ptr name: [u8]) -> u64 = "dlsym";
+    @indirect fn sdl_init(fp: u64, what: u32) -> u8;
+    @indirect fn sdl_error(fp: u64) -> u64;
+    @indirect fn driver(fp: u64) -> u64;
+    @indirect fn device_format(fp: u64, device: u32, @ptr mut spec: [u32], mut frames: i32) -> u8;
+    @indirect fn open(fp: u64, device: u32, @ptr spec: [u32], callback: u64, user: u64) -> u64;
+    @indirect fn resume(fp: u64, stream: u64) -> u8;
+    @indirect fn close(fp: u64, stream: u64);
+    @indirect fn queued(fp: u64, stream: u64) -> i32;
+    @indirect fn put(fp: u64, stream: u64, data: u64, bytes: i32) -> u8;
+    fn parse_float(text: u64, mut end: u64) -> f32 = "strtof";
+    fn file_open(@ptr path: [u8], @ptr mode: [u8]) -> u64 = "fopen";
+    fn file_write(data: u64, size: u64, n: u64, file: u64) -> u64 = "fwrite";
+    fn file_close(file: u64) -> i32 = "fclose";
+    fn sleep_abs(clock: i32, flags: i32, @ptr request: [i64], remaining: u64) -> i32 = "clock_nanosleep";
+}
+
+/// The graphics callbacks are supplied by the native host independently of the SDL service provider.
+pub shareable extern service AudioGraphics {
+    @indirect fn muted(fp: u64) -> i32;
+}
+
+priv bundle AudioOs = { guest.Sys, Sound, SoundLinux, AudioGraphics }
+
+const AUDIO_SDL_LIBRARY: u64 = AUDIO + 72
+const AUDIO_SDL_ATTEMPTED: u64 = AUDIO + 80
+const AUDIO_SDL_FUNCTIONS: u64 = AUDIO + 0x100
+const SOUND_INIT: u64 = 0
+const SOUND_ERROR: u64 = 1
+const SOUND_DRIVER: u64 = 2
+const SOUND_DEVICE_FORMAT: u64 = 3
+const SOUND_OPEN: u64 = 4
+const SOUND_RESUME: u64 = 5
+const SOUND_CLOSE: u64 = 6
+const SOUND_QUEUED: u64 = 7
+const SOUND_PUT: u64 = 8
+
+priv fn sound_sdl_library() -> u64 needs { AudioOs } {
+    if guest.r64(AUDIO_SDL_ATTEMPTED) != 0 { return guest.r64(AUDIO_SDL_LIBRARY) }
+    guest.w64(AUDIO_SDL_ATTEMPTED, 1)
+    let module: u64 = 0
+    if guest.env("BB_SDL3_LIBRARY") is .Some(path) && path.len() > 0 {
+        let name = std.bytes.of_str(path)
+        name.push(0)
+        module = SoundLinux.library_open(name, 2) // RTLD_NOW
+    } else {
+        module = SoundLinux.library_open(b"libSDL3.so.0\0", 2)
+        if module == 0 { module = SoundLinux.library_open(b"libSDL3.so\0", 2) }
+    }
+    guest.w64(AUDIO_SDL_LIBRARY, module)
+    module
+}
+
+priv fn sound_sdl_symbol(which: u64, name: [u8]) -> u64 needs { AudioOs } {
+    let slot = AUDIO_SDL_FUNCTIONS + which * 8
+    if guest.r64(slot) == 0 {
+        let module = sound_sdl_library()
+        guest.w64(slot, if module == 0 { 1 } else { SoundLinux.library_symbol(module, name) })
+    }
+    let symbol = guest.r64(slot)
+    if symbol == 1 { 0 } else { symbol }
+}
+
+priv fn sound_init(what: u32) -> u8 needs { AudioOs } {
+    if std.os.target() is .Linux {
+        let f = sound_sdl_symbol(SOUND_INIT, b"SDL_InitSubSystem\0")
+        if f == 0 { 0 } else { SoundLinux.sdl_init(f, what) }
+    } else { Sound.sdl_init(what) }
+}
+priv fn sound_error() -> u64 needs { AudioOs } {
+    if std.os.target() is .Linux {
+        let f = sound_sdl_symbol(SOUND_ERROR, b"SDL_GetError\0")
+        if f == 0 { guest.cstr("SDL3 is unavailable") } else { SoundLinux.sdl_error(f) }
+    } else { Sound.sdl_error() }
+}
+priv fn sound_driver() -> u64 needs { AudioOs } {
+    if std.os.target() is .Linux {
+        let f = sound_sdl_symbol(SOUND_DRIVER, b"SDL_GetCurrentAudioDriver\0")
+        if f == 0 { guest.cstr("unavailable") } else { SoundLinux.driver(f) }
+    } else { Sound.driver() }
+}
+priv fn sound_device_format(device: u32, mut spec: [u32], mut frames: i32) -> u8 needs { AudioOs } {
+    if std.os.target() is .Linux {
+        let f = sound_sdl_symbol(SOUND_DEVICE_FORMAT, b"SDL_GetAudioDeviceFormat\0")
+        if f == 0 { 0 } else { SoundLinux.device_format(f, device, mut spec, mut frames) }
+    } else { Sound.device_format(device, mut spec, mut frames) }
+}
+priv fn sound_open(device: u32, spec: [u32], callback: u64, user: u64) -> u64 needs { AudioOs } {
+    if std.os.target() is .Linux {
+        let f = sound_sdl_symbol(SOUND_OPEN, b"SDL_OpenAudioDeviceStream\0")
+        if f == 0 { 0 } else { SoundLinux.open(f, device, spec, callback, user) }
+    } else { Sound.open(device, spec, callback, user) }
+}
+priv fn sound_resume(stream: u64) -> u8 needs { AudioOs } {
+    if std.os.target() is .Linux {
+        let f = sound_sdl_symbol(SOUND_RESUME, b"SDL_ResumeAudioStreamDevice\0")
+        if f == 0 { 0 } else { SoundLinux.resume(f, stream) }
+    } else { Sound.resume(stream) }
+}
+priv fn sound_close(stream: u64) needs { AudioOs } {
+    if std.os.target() is .Linux {
+        let f = sound_sdl_symbol(SOUND_CLOSE, b"SDL_DestroyAudioStream\0")
+        if f != 0 { SoundLinux.close(f, stream) }
+    } else { Sound.close(stream) }
+}
+priv fn sound_queued(stream: u64) -> i32 needs { AudioOs } {
+    if std.os.target() is .Linux {
+        let f = sound_sdl_symbol(SOUND_QUEUED, b"SDL_GetAudioStreamQueued\0")
+        if f == 0 { -1 } else { SoundLinux.queued(f, stream) }
+    } else { Sound.queued(stream) }
+}
+priv fn sound_put(stream: u64, data: u64, bytes: i32) -> u8 needs { AudioOs } {
+    if std.os.target() is .Linux {
+        let f = sound_sdl_symbol(SOUND_PUT, b"SDL_PutAudioStreamData\0")
+        if f == 0 { 0 } else { SoundLinux.put(f, stream, data, bytes) }
+    } else { Sound.put(stream, data, bytes) }
+}
+priv fn sound_parse_float(text: u64, mut end: u64) -> f32 needs { AudioOs } {
+    if std.os.target() is .Linux { SoundLinux.parse_float(text, mut end) } else { Sound.parse_float(text, mut end) }
+}
+priv fn sound_file_open(path: str, mode: str) -> u64 needs { AudioOs } {
+    if std.os.target() is .Linux {
+        let p = std.bytes.of_str(path)
+        let m = std.bytes.of_str(mode)
+        p.push(0)
+        m.push(0)
+        SoundLinux.file_open(p, m)
+    } else { Sound.file_open(guest.wide(path), guest.wide(mode)) }
+}
+priv fn sound_file_write(data: u64, size: u64, n: u64, file: u64) -> u64 needs { AudioOs } {
+    if std.os.target() is .Linux { SoundLinux.file_write(data, size, n, file) } else { Sound.file_write(data, size, n, file) }
+}
+priv fn sound_file_close(file: u64) -> i32 needs { AudioOs } {
+    if std.os.target() is .Linux { SoundLinux.file_close(file) } else { Sound.file_close(file) }
+}
+priv fn sound_muted() -> i32 needs { AudioOs } {
+    if std.os.target() is .Linux { AudioGraphics.muted(graphics(ASK_MUTED)) } else { Sound.muted(graphics(ASK_MUTED)) }
+}
 
 /// The device's channels and period, and the player's gain. Once.
 priv fn audio_levels() needs { AudioOs } {
@@ -119,13 +262,13 @@ priv fn audio_levels() needs { AudioOs } {
     if guest.env("BB_AUDIO_GAIN") is .Some(v) {
         let text = guest.cstr(v)
         let end: u64 = 0
-        let g = Sound.parse_float(text, mut end)
+        let g = sound_parse_float(text, mut end)
         if end != text && g > 0.0 && g <= 8.0 { guest.wf32(AUDIO_GAIN, g) }
         guest.Kernel.free(text)
     }
     let spec: [u32; 3] = [0u32; 3]
     let frames: i32 = 0
-    let known = Sound.device_format(SDL_DEFAULT_PLAYBACK, mut spec[0..3], mut frames) != 0 && spec[1] >= 1 && spec[1] <= 8
+    let known = sound_device_format(SDL_DEFAULT_PLAYBACK, mut spec[0..3], mut frames) != 0 && spec[1] >= 1 && spec[1] <= 8
     let period: u64 = 0
     if known && frames > 0 && frames <= 16_384 && spec[2].to_i32() > 0 { period = frames.to_u64() * 48_000 / spec[2].to_u64() }
     guest.w32(AUDIO_CHANNELS, if known { spec[1] } else { 0xffff_ffff })
@@ -137,9 +280,9 @@ priv fn audio_levels() needs { AudioOs } {
 
 priv fn sdl_audio() -> bool needs { AudioOs } {
     if guest.r64(AUDIO_SDL) == 0 {
-        let ready = (guest.env("BB_AUDIO") ?? "") != "none" && Sound.sdl_init(SDL_INIT_AUDIO) != 0
+        let ready = (guest.env("BB_AUDIO") ?? "") != "none" && sound_init(SDL_INIT_AUDIO) != 0
         guest.w64(AUDIO_SDL, if ready { 2 } else { 1 })
-        guest.say("Runtime: audio backend ${if ready { guest.text(Sound.driver()) } else { "timer (silent)" }}")
+        guest.say("Runtime: audio backend ${if ready { guest.text(sound_driver()) } else { "timer (silent)" }}")
     }
     guest.r64(AUDIO_SDL) == 2
 }
@@ -297,20 +440,26 @@ priv fn queue_low(p: u64) -> i64 needs { std.Unsafe } {
 }
 priv fn frame_size(p: u64) -> i64 needs { std.Unsafe } { (guest.r32(p + P_OUT_CHANNELS).to_u64() * port_sample_bytes(p)).to_i64() }
 
-priv fn queued(p: u64) -> i64 needs { std.Unsafe, Sound } { std.num.max(Sound.queued(guest.r64(p + P_STREAM)), 0).to_i64() }
+priv fn queued(p: u64) -> i64 needs { AudioOs } { std.num.max(sound_queued(guest.r64(p + P_STREAM)), 0).to_i64() }
 
 /// Whole frames of silence.
-priv fn put_silence(p: u64, bytes: i64) needs { std.Unsafe, Sound } {
+priv fn put_silence(p: u64, bytes: i64) needs { AudioOs } {
     let left = bytes - bytes % frame_size(p)
     while left > 0 {
         let n = std.num.min(left, SILENCE_BYTES)
-        if Sound.put(guest.r64(p + P_STREAM), AUDIO_SILENCE, n.to_i32()) == 0 { break }
+        if sound_put(guest.r64(p + P_STREAM), AUDIO_SILENCE, n.to_i32()) == 0 { break }
         left -= n
     }
 }
 
-/// Waits on a high-resolution timer (Windows 10 1803 and later), or a plain one.
+/// Waits on a high-resolution timer (Windows 10 1803 and later), a plain one, or Linux's monotonic clock.
 priv fn sleep_until(p: u64, deadline: u64) needs { AudioOs } {
+    if std.os.target() is .Linux {
+        let request: [i64; 2] = [(deadline / 1_000_000_000).to_i64(), (deadline % 1_000_000_000).to_i64()]
+        // CLOCK_MONOTONIC, TIMER_ABSTIME. An interrupted wait resumes against the same absolute deadline.
+        while SoundLinux.sleep_abs(1, 1, request[0..2], 0) != 0 {}
+        return
+    }
     loop {
         let now = now_ns()
         if now >= deadline { return }
@@ -328,6 +477,7 @@ priv fn sleep_until(p: u64, deadline: u64) needs { AudioOs } {
 /// The mix runs on this thread before it calls in. On a loaded 6-core CPU a thread of normal priority
 /// wakes late, the queue empties, and that is the crackle. It sleeps for most of each period.
 priv fn raise_audio_thread() needs { AudioOs } {
+    if std.os.target() is .Linux { return } // The native Linux reference does not alter thread priority.
     let slot = (guest.r64(AUDIO_RAISED) - 1).to_u32()
     if guest.Kernel.tls_get(slot) != 0 { return }
     let _ = guest.Kernel.tls_set(slot, 1)
@@ -387,7 +537,7 @@ priv fn queue_buffer(p: u64, bytes: i64, period: u64) needs { AudioOs } {
         return
     }
     if q < low { guest.w32(p + P_WARNED, 0) }
-    let _ = Sound.put(guest.r64(p + P_STREAM), guest.r64(p + P_CONVERTED), bytes.to_i32())
+    let _ = sound_put(guest.r64(p + P_STREAM), guest.r64(p + P_CONVERTED), bytes.to_i32())
 }
 
 /// Plays one buffer. `pace`: wait for this port's next period. Returns the samples, or an error.
@@ -402,10 +552,10 @@ priv fn output_port(handle: u32, data: u64, pace: bool) -> u32 needs { AudioOs }
     let frames = guest.r32(p + P_FRAMES)
     let bytes = frames.to_i64() * frame_size(p)
     // While muted, the port keeps its pace, so that the game's threads run on as before.
-    let all: f32 = if Sound.muted(graphics(ASK_MUTED)) != 0 { 0.0 } else { guest.rf32(AUDIO_GAIN) }
+    let all: f32 = if sound_muted() != 0 { 0.0 } else { guest.rf32(AUDIO_GAIN) }
     let converted = guest.r64(p + P_CONVERTED)
     if guest.r32(p + P_OUT_CHANNELS) != guest.r32(p + P_CHANNELS) { mix_fold(p, data, converted, all) } else { mix_same(p, data, converted, all) }
-    if guest.r64(p + P_DUMP) != 0 { let _ = Sound.file_write(converted, 1, bytes.to_u64(), guest.r64(p + P_DUMP)) }
+    if guest.r64(p + P_DUMP) != 0 { let _ = sound_file_write(converted, 1, bytes.to_u64(), guest.r64(p + P_DUMP)) }
     if guest.r64(p + P_STATS) != 0 { port_stats(p) }
     let period = frames.to_u64() * 1_000_000_000 / 48_000
     if pace {
@@ -423,7 +573,6 @@ priv fn output_port(handle: u32, data: u64, pace: bool) -> u32 needs { AudioOs }
 
 // The calls.
 
-@target(os: "windows")
 @c_fn("bb_audio_init")
 pub fn audio_init() -> u32 {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -435,10 +584,9 @@ pub fn audio_init() -> u32 {
 
 /// `param`'s low byte is the format: 16-bit mono, stereo and 8 channels, the same as floats, and 8 channels
 /// in the standard's order as 16 bits and as floats.
-@target(os: "windows")
 @c_fn("bb_audio_open")
 pub fn audio_open(_user: i32, kind: i32, _index: i32, length: u32, frequency: u32, param: u32) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os, Sound } {
+    provide { std.Unsafe } { provide { guest.Os, Sound, SoundLinux, AudioGraphics } {
         if guest.r64(AUDIO_INITIALIZED) == 0 { return AUDIO_NOT_INITIALIZED }
         if length == 0 || length > 2048 || (length & 0xff) != 0 { return AUDIO_INVALID_SIZE }
         if frequency != 48_000 { return AUDIO_INVALID_FREQUENCY }
@@ -468,16 +616,16 @@ pub fn audio_open(_user: i32, kind: i32, _index: i32, length: u32, frequency: u3
             audio_levels()
             let device = guest.ri32(AUDIO_CHANNELS)
             let fewer = if device > 0 { std.num.min(device.to_u32(), channels) } else { channels }
-            let stream = Sound.open(SDL_DEFAULT_PLAYBACK, [if float { SDL_AUDIO_F32 } else { SDL_AUDIO_S16 }, fewer, 48_000], 0, 0)
+            let stream = sound_open(SDL_DEFAULT_PLAYBACK, [if float { SDL_AUDIO_F32 } else { SDL_AUDIO_S16 }, fewer, 48_000], 0, 0)
             guest.w64(p + P_STREAM, stream)
-            if stream != 0 { out = fewer; let _ = Sound.resume(stream) }
-            else { guest.complain("Runtime: SDL audio stream failed (${guest.text(Sound.sdl_error())}); port $id uses the timer sink") }
+            if stream != 0 { out = fewer; let _ = sound_resume(stream) }
+            else { guest.complain("Runtime: SDL audio stream failed (${guest.text(sound_error())}); port $id uses the timer sink") }
         }
         guest.w32(p + P_OUT_CHANNELS, out)
         guest.w64(p + P_CONVERTED, guest.Kernel.calloc(length.to_u64() * channels.to_u64(), 4))
         guest.w64(p + P_STATS, if guest.env("BB_AUDIO_STATS").is_some() { 1 } else { 0 })
         if guest.env("BB_AUDIO_DUMP") is .Some(dump) {
-            guest.w64(p + P_DUMP, Sound.file_open(guest.wide("$dump.port$id.${out}ch.${if float { "f32" } else { "s16" }}"), guest.wide("wb")))
+            guest.w64(p + P_DUMP, sound_file_open("$dump.port$id.${out}ch.${if float { "f32" } else { "s16" }}", "wb"))
         }
         guest.w32(p + P_USED, 1)
         guest.w64(AUDIO_OPENED, guest.r64(AUDIO_OPENED) + 1)
@@ -486,36 +634,33 @@ pub fn audio_open(_user: i32, kind: i32, _index: i32, length: u32, frequency: u3
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_audio_close")
 pub fn audio_close(handle: u32) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os, Sound } {
+    provide { std.Unsafe } { provide { guest.Os, Sound, SoundLinux, AudioGraphics } {
         guest.Kernel.lock(AUDIO_LOCK)
         defer guest.Kernel.unlock(AUDIO_LOCK)
         let p = port_of(handle)
         if is_error(p) { return p.to_u32() }
         guest.Kernel.lock(p + P_LOCK)
         defer guest.Kernel.unlock(p + P_LOCK)
-        if guest.r64(p + P_STREAM) != 0 { Sound.close(guest.r64(p + P_STREAM)) }
-        if guest.r64(p + P_DUMP) != 0 { let _ = Sound.file_close(guest.r64(p + P_DUMP)) }
+        if guest.r64(p + P_STREAM) != 0 { sound_close(guest.r64(p + P_STREAM)) }
+        if guest.r64(p + P_DUMP) != 0 { let _ = sound_file_close(guest.r64(p + P_DUMP)) }
         guest.Kernel.free(guest.r64(p + P_CONVERTED))
         guest.w32(p + P_USED, 0)
         0
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_audio_output")
 pub fn audio_output(handle: u32, data: u64) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os, Sound } { output_port(handle, data, true) } }
+    provide { std.Unsafe } { provide { guest.Os, Sound, SoundLinux, AudioGraphics } { output_port(handle, data, true) } }
 }
 
 /// `params` is an array of a handle and a buffer. All ports share one period: FMOD feeds the main port and
 /// the music's together, and waiting for each would halve the rate of both.
-@target(os: "windows")
 @c_fn("bb_audio_outputs")
 pub fn audio_outputs(params: u64, count: u32) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os, Sound } {
+    provide { std.Unsafe } { provide { guest.Os, Sound, SoundLinux, AudioGraphics } {
         if params == 0 { return AUDIO_INVALID_POINTER }
         if count == 0 || count.to_u64() > PORTS { return AUDIO_PORT_FULL }
         let result: u32 = 0
@@ -528,7 +673,6 @@ pub fn audio_outputs(params: u64, count: u32) -> u32 {
 }
 
 /// `flags` has a bit for each channel whose volume is set.
-@target(os: "windows")
 @c_fn("bb_audio_volume")
 pub fn audio_volume(handle: u32, flags: u32, volume: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -548,7 +692,6 @@ pub fn audio_volume(handle: u32, flags: u32, volume: u64) -> u32 {
 }
 
 /// The state: where it plays (16 bits), the channels there (8 bits), and at 4 the volume.
-@target(os: "windows")
 @c_fn("bb_audio_state")
 pub fn audio_state(handle: u32, state: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -565,7 +708,6 @@ pub fn audio_state(handle: u32, state: u64) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_audio_last_time")
 pub fn audio_last_time(handle: u32, time: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -577,7 +719,6 @@ pub fn audio_last_time(handle: u32, time: u64) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_audio_report")
 pub fn audio_report() {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -585,7 +726,6 @@ pub fn audio_report() {
     } }
 }
 
-@target(os: "windows")
 pub shareable extern service AudioOwn {
     @c_symbol("bb_audio_init") fn init() -> std.ffi.CFn<u64>;
     @c_symbol("bb_audio_open") fn open() -> std.ffi.CFn<u64>;

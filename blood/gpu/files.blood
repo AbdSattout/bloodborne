@@ -13,7 +13,6 @@ const FILES_SLEEPER: u64 = FILES + 16
 /// The user's folders: addresses of their paths, by `PathType` (path_util.h).
 const FILES_USER: u64 = FILES + 0x100
 
-@target(os: "windows")
 pub shareable extern service FilesWin {
     fn create(@ptr path: [u16], access: u32, share: u32, sec: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
     fn create_at(path: u64, access: u32, share: u32, sec: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
@@ -48,6 +47,28 @@ pub shareable extern service FilesWin {
     fn error_text(error: i32) -> u64 = "strerror";
     fn number(@ptr text: [u8], end: u64, base: i32) -> i32 = "strtol";
     fn float(@ptr text: [u8]) -> f64 = "atof";
+
+    // Native POSIX file and pthread services, used by the Linux implementations below.
+    fn mkdir_posix(path: u64, mode: u32) -> i32 = "mkdir";
+    fn open_fd(path: u64, flags: i32, mode: u32) -> i32 = "open";
+    fn close_fd(fd: i32) -> i32 = "close";
+    fn read_fd(fd: i32, at: u64, n: u64) -> i64 = "read";
+    fn write_fd(fd: i32, at: u64, n: u64) -> i64 = "write";
+    fn seek_fd(fd: i32, offset: i64, whence: i32) -> i64 = "lseek";
+    fn truncate_fd(fd: i32, bytes: i64) -> i32 = "ftruncate";
+    fn unlink_posix(path: u64) -> i32 = "unlink";
+    fn rename_posix(from: u64, to: u64) -> i32 = "rename";
+    fn cwd_posix(out: u64, bytes: u64) -> u64 = "getcwd";
+    fn open_dir(path: u64) -> u64 = "opendir";
+    fn close_dir(dir: u64) -> i32 = "closedir";
+    fn errno_posix() -> u64 = "__errno_location";
+    fn error_text_posix(error: i32) -> u64 = "strerror";
+    fn pthread(mut thread: u64, attr: u64, start: u64, argument: u64) -> i32 = "pthread_create";
+    fn detach_thread(thread: u64) -> i32 = "pthread_detach";
+    fn join_thread(thread: u64, result: u64) -> i32 = "pthread_join";
+    fn name_thread_native(thread: u64, @ptr name: [u8]) -> i32 = "pthread_setname_np";
+    fn self_thread() -> u64 = "pthread_self";
+    fn sysconf(which: i32) -> i64 = "sysconf";
 }
 
 pub bundle FilesSys = { guest.Sys, FilesWin }
@@ -82,6 +103,7 @@ pub fn files_join(dir: [u16], name: str) -> Vec<u16> {
     let drive = n == 2 && dir[1] == ':'
     if n != 0 && dir[n - 1] != '\\' && dir[n - 1] != '/' && !drive { out.push('\\') }
     for u in std.utf16.utf8_to_utf16(name) { out.push(u) }
+    if std.os.target_os() != 2u8 { for i in 0..out.len() { if out[i] == '\\' { out[i] = '/' } } }
     out
 }
 
@@ -115,6 +137,7 @@ pub fn files_at(path: u64) -> Vec<u16> needs { std.Unsafe } {
 }
 
 pub fn files_is_dir(path: [u16]) -> bool needs { FilesSys } {
+    if std.os.target_os() != 2u8 { return linux_file_is_dir(path) }
     let a = FilesWin.attributes(files_z(path))
     a != 0xffff_ffff && a & 0x10 != 0
 }
@@ -122,13 +145,14 @@ pub fn files_is_dir(path: [u16]) -> bool needs { FilesSys } {
 /// Makes a folder and those above it. False if it is not there afterwards.
 pub fn files_make_dirs(path: [u16]) -> bool needs { FilesSys } {
     if path.len() == 0 { return false }
-    if FilesWin.make_dir(files_z(path), 0) != 0 || files_is_dir(path) { return true }
-    if guest.Kernel.last_error() != 3 { return false }
+    if (if std.os.target_os() == 2u8 { FilesWin.make_dir(files_z(path), 0) != 0 } else { linux_file_mkdir(path) }) || files_is_dir(path) { return true }
+    let error = guest.Kernel.last_error()
+    if error != 2 && error != 3 { return false }
     let n = path.len()
     while n != 0 && (path[n - 1] == '\\' || path[n - 1] == '/') { n -= 1 }
     while n != 0 && path[n - 1] != '\\' && path[n - 1] != '/' { n -= 1 }
     if n < 2 || !files_make_dirs(path[0..n - 1]) { return false }
-    FilesWin.make_dir(files_z(path), 0) != 0 || files_is_dir(path)
+    (if std.os.target_os() == 2u8 { FilesWin.make_dir(files_z(path), 0) != 0 } else { linux_file_mkdir(path) }) || files_is_dir(path)
 }
 
 /// Writes all `n` bytes.
@@ -137,7 +161,8 @@ pub fn files_write(file: u64, at: u64, n: u64) -> bool needs { FilesSys } {
     let left = n
     while left != 0 {
         let done: u32 = 0
-        if FilesWin.write(file, from, std.num.min(left, 0x4000_0000).to_u32(), mut done, 0) == 0 || done == 0 { return false }
+        if !(if std.os.target_os() == 2u8 { FilesWin.write(file, from, std.num.min(left, 0x4000_0000).to_u32(), mut done, 0) != 0 }
+            else { linux_file_write(file, from, std.num.min(left, 0x4000_0000).to_u32(), mut done) }) || done == 0 { return false }
         from += done.to_u64()
         left -= done.to_u64()
     }
@@ -149,7 +174,8 @@ pub fn files_read(file: u64, at: u64, n: u64) -> Option<u64> needs { FilesSys } 
     let to: u64 = 0
     while to < n {
         let done: u32 = 0
-        if FilesWin.read(file, at + to, std.num.min(n - to, 0x4000_0000).to_u32(), mut done, 0) == 0 { return .None }
+        if !(if std.os.target_os() == 2u8 { FilesWin.read(file, at + to, std.num.min(n - to, 0x4000_0000).to_u32(), mut done, 0) != 0 }
+            else { linux_file_read(file, at + to, std.num.min(n - to, 0x4000_0000).to_u32(), mut done) }) { return .None }
         if done == 0 { break }
         to += done.to_u64()
     }
@@ -158,6 +184,7 @@ pub fn files_read(file: u64, at: u64, n: u64) -> Option<u64> needs { FilesSys } 
 
 /// The C library's text for an error of Windows, as the original's log has it.
 pub fn files_error(e: u32) -> str needs { FilesSys } {
+    if std.os.target_os() != 2u8 { return linux_file_error() }
     let c: i32 = match e {
         2 | 3 | 15 | 53 | 67 | 123 | 161 | 206 => 2
         4 => 24
@@ -169,6 +196,13 @@ pub fn files_error(e: u32) -> str needs { FilesSys } {
         _ => 22
     }
     guest.text(FilesWin.error_text(c))
+}
+
+pub fn files_number(text: [u8], end: u64, base: i32) -> i32 needs { FilesSys } {
+    if std.os.target_os() == 2u8 { FilesWin.number(text, end, base) } else { FilesWin.number(text, end, base) }
+}
+pub fn files_float(text: [u8]) -> f64 needs { FilesSys } {
+    if std.os.target_os() == 2u8 { FilesWin.float(text) } else { FilesWin.float(text) }
 }
 
 // The user's folders.
@@ -188,20 +222,25 @@ pub fn files_open() needs { FilesSys } {
     guest.w32(FILES_SLEEPER, guest.Kernel.tls_new() + 1)
     let root = files_env("BB_GPU_USER_DIR") ?? []
     if root.len() == 0 {
-        let here: Vec<u16> = [0u16 for _ in 0..32_768]
-        let n = FilesWin.current_dir(32_768, mut here).to_u64()
-        root = files_join(here[0..n], "user")
+        let here = if std.os.target_os() == 2u8 {
+            let out: Vec<u16> = [0u16 for _ in 0..32_768]
+            let n = FilesWin.current_dir(32_768, mut out).to_u64()
+            out.truncate(n)
+            out
+        } else { linux_file_cwd() }
+        root = files_join(here, "user")
     }
     if !files_is_dir(root) { let _ = files_make_dirs(root) }
     for i in 0..FILES_FOLDERS.len() {
         let path = if i == 0 { files_join(root, "") } else { files_join(root, FILES_FOLDERS[i]) }
         if i == 0 { path.truncate(root.len()) }
-        if FilesWin.make_dir(files_z(path), 0) == 0 && !files_is_dir(path) {
+        if !(if std.os.target_os() == 2u8 { FilesWin.make_dir(files_z(path), 0) != 0 } else { linux_file_mkdir(path) }) && !files_is_dir(path) {
             guest.halt("cannot make the folder ${guest.narrow(path)}: ${files_error(guest.Kernel.last_error())}")
         }
         guest.w64(FILES_USER + i * 8, files_keep(path))
     }
-    let file = FilesWin.create(files_z(files_join(files_at(files_user(FILES_TROPHY)), "Notice.txt")), 0x4000_0000, 3, 0, 2, 0x80, 0)
+    let file = if std.os.target_os() == 2u8 { FilesWin.create(files_z(files_join(files_at(files_user(FILES_TROPHY)), "Notice.txt")), 0x4000_0000, 3, 0, 2, 0x80, 0) }
+        else { linux_file_create(files_join(files_at(files_user(FILES_TROPHY)), "Notice.txt"), 0x4000_0000, 2) }
     if file != std.u64.MAX {
         let text = std.bytes.of_str(FILES_NOTICE)
         let done: u32 = 0
@@ -282,7 +321,21 @@ pub fn clock_ns() -> u64 needs { guest.Sys } {
 }
 
 /// The name debuggers show.
-pub fn thread_name(name: str) needs { FilesSys } { let _ = FilesWin.name_thread(FilesWin.this_thread(), guest.wide(name)) }
+pub fn thread_name(name: str) needs { FilesSys } {
+    if std.os.target_os() != 2u8 { linux_thread_name(name); return }
+    let _ = FilesWin.name_thread(FilesWin.this_thread(), guest.wide(name))
+}
+
+pub fn files_thread(start: std.ffi.CFn<u64>, name: str) -> u64 needs { FilesSys } {
+    if std.os.target_os() != 2u8 { return linux_thread(start.raw(), 0, name, true) }
+    FilesWin.thread(0, 0, start, 0, 0, 0)
+}
+
+pub fn files_thread_join(thread: u64) needs { FilesSys } {
+    if std.os.target_os() != 2u8 { linux_thread_join(thread); return }
+    let _ = guest.Kernel.wait(thread, 0xffff_ffff)
+    let _ = guest.Kernel.close(thread)
+}
 
 @target(os: "windows")
 @c_fn("bb_gpu_thread_name")
@@ -297,13 +350,31 @@ pub fn thread_priority_c(priority: u32) {
     } }
 }
 
-/// Sleeps `ns`, as Windows' ordinary timer does it.
+/// Sleeps `ns`, using the platform's monotonic clock and sleep services.
 pub fn sleep_ns(ns: i64) needs { FilesSys } {
+    if std.os.target_os() == 2u8 { windows_sleep_ns(ns) } else { linux_sleep_ns(ns) }
+}
+
+/// Windows' ordinary waitable timer.
+priv fn windows_sleep_ns(ns: i64) needs { FilesSys } {
     let timer = FilesWin.timer(0, 1, 0)
     // Units of 100 ns; a time from now on is negative.
     let _ = FilesWin.timer_set(timer, [0 - ns / 100], 0, 0, 0, 0)
     let _ = guest.Kernel.wait(timer, 0xffff_ffff)
     let _ = guest.Kernel.close(timer)
+}
+
+/// Native Linux uses the same monotonic clock as the renderer, a coarse sleep, then a short spin.
+/// No timer handle or Windows thread-local sleeper is needed.
+priv fn linux_sleep_ns(ns: i64) needs { guest.Sys } {
+    if ns <= 0 { return }
+    linux_sleep_until(clock_ns().to_i64() + ns)
+}
+
+priv fn linux_sleep_until(deadline: i64) needs { guest.Sys } {
+    let left = deadline - clock_ns().to_i64()
+    if left > 2_000_000 { guest.Kernel.sleep(((left - 1_000_000) / 1_000_000).to_u32()) }
+    while clock_ns().to_i64() < deadline { guest.pause() }
 }
 
 // A thread's part of `sleep_until`: how late its timer woke at worst lately, in microseconds, and the timer.
@@ -325,6 +396,10 @@ priv fn sleeper() -> u64 needs { FilesSys } {
 /// follows how late the timer wakes on this PC: the slowest recent time, fading by 0.5% a wait, plus 100 us, between
 /// 300 us and 1 ms. More than 2 ms late is a thread that did not get a processor, which spinning does not help.
 pub fn sleep_until(deadline: i64) needs { FilesSys } {
+    if std.os.target_os() == 2u8 { windows_sleep_until(deadline) } else { linux_sleep_until(deadline) }
+}
+
+priv fn windows_sleep_until(deadline: i64) needs { FilesSys } {
     let mine = sleeper()
     let late = std.ffi.MutPtr.from_raw<f64>(mine + SLEEPER_LATE)
     let slowest = late.read()

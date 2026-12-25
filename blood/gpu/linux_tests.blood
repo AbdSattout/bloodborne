@@ -1,0 +1,68 @@
+/// Native Linux renderer regression tests for the issues found during integration review.
+namespace gpu
+
+test "Linux renderer paths use native separators" {
+    let path = files_join(std.utf16.utf8_to_utf16("out\\native-user"), "shader\\cache")
+    let text = guest.narrow(path)
+    assert text == "out/native-user/shader/cache"
+    for b in std.bytes.of_str(text) { assert b != '\\' }
+}
+
+test "Linux nested directories and length-prefixed reads work" {
+    provide { std.Unsafe } { provide { guest.Os, FilesWin } {
+        let nested = files_join(std.utf16.utf8_to_utf16("out/linux-nested-parent"), "child/grandchild")
+        assert files_make_dirs(nested)
+        assert linux_file_is_dir(nested)
+
+        let path = files_join(nested, "settings.bin")
+        let file = linux_file_create(path, 0xc000_0000, 2)
+        assert file != std.u64.MAX
+        defer guest.Kernel.close(file)
+        let expected = std.bytes.of_str("renderer")
+        let input = guest.Kernel.calloc(expected.len(), 1)
+        guest.put_bytes(input, expected)
+        defer guest.Kernel.free(input)
+        assert files_write(file, input, expected.len())
+        assert FilesWin.seek_fd(file.to_i32(), 0, 0) == 0
+        assert linux_file_length(file) == .Some(expected.len())
+        let at = guest.Kernel.calloc(expected.len(), 1)
+        defer guest.Kernel.free(at)
+        assert (files_read(file, at, expected.len()) ?? 0) == expected.len()
+        assert guest.bytes(at, expected.len()) == expected
+        let _ = linux_file_delete(path)
+    } }
+}
+
+test "Linux protected shader reads never fault" {
+    provide { std.Unsafe } { provide { guest.Os, LinuxProcess } {
+        let source = guest.Kernel.alloc(0, 4096, 0x3000, 4)
+        let destination = guest.Kernel.calloc(1, 4096)
+        assert source != 0 && destination != 0
+        guest.w32(source, 0x1234_5678)
+        assert linux_shader_read_process(0xffff_ffff_ffff_ffff, source, destination, 4, 0) == 1
+        assert guest.r32(destination) == 0x1234_5678
+        assert LinuxProcess.protect(source, 4096, 0) == 0
+        // Both a protected read and an ordinary failure must return without executing a raw load.
+        let result = linux_shader_read_process(0xffff_ffff_ffff_ffff, source, destination, 4, 0)
+        assert result == 0 || result == 1
+        if result == 1 { assert guest.r32(destination) == 0x1234_5678 }
+        assert linux_shader_read_process(0xffff_ffff_ffff_ffff, 0x20, destination, 4, 0) == 0
+        let _ = LinuxProcess.protect(source, 4096, 3)
+        let _ = guest.Kernel.release(source, 4096, 0x3000)
+        guest.Kernel.free(destination)
+    } }
+}
+
+test "Linux native imports and graphics callbacks are complete" {
+    provide { std.Unsafe } { provide { guest.Os, runtime.NativeOwn, StartOwn, MenuFns } {
+        assert guest.Kernel.alloc(guest.VARS, guest.VARS_BYTES, 0x3000, 4) == guest.VARS
+        let all = runtime.native_imports()
+        for wanted in ["sceAjmInitialize", "sceAudioOutInit", "scePadInit"] {
+            let found = false
+            for i in all { if i.name == wanted { found = true } }
+            assert found
+        }
+        gpu.serve_runtime()
+        for i in 0u64..14 { assert guest.r64(runtime.GRAPHICS + i * 8) != 0 }
+    } }
+}

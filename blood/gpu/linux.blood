@@ -3,6 +3,73 @@
 /// Xlib is loaded at run time, so headless build machines need neither SDL3 nor X11 development files.
 namespace gpu
 
+/// A pthread as a renderer thread handle. Joinable threads must be joined, not passed to guest.Kernel.wait.
+pub fn linux_thread(start: u64, argument: u64, name: str, joinable: bool) -> u64 needs { guest.Sys, FilesWin } {
+    let thread: u64 = 0
+    if FilesWin.pthread(mut thread, 0, start, argument) != 0 { return 0 }
+    if name != "" {
+        let text = std.bytes.of_str(name)
+        text.push(0)
+        let _ = FilesWin.name_thread_native(thread, text)
+    }
+    if !joinable { let _ = FilesWin.detach_thread(thread) }
+    thread
+}
+
+pub fn linux_thread_join(thread: u64) needs { FilesWin } {
+    if thread != 0 { let _ = FilesWin.join_thread(thread, 0) }
+}
+
+pub fn linux_thread_name(name: str) needs { FilesWin } {
+    let text = std.bytes.of_str(name)
+    text.push(0)
+    let _ = FilesWin.name_thread_native(FilesWin.self_thread(), text)
+}
+
+pub fn linux_cpus() -> u64 needs { FilesWin } {
+    let n = FilesWin.sysconf(84) // _SC_NPROCESSORS_ONLN
+    if n < 1 { 1 } else { n.to_u64() }
+}
+
+@target(os: "linux")
+pub shareable extern service LinuxXxHash {
+    @indirect fn hash(fp: u64, at: u64, bytes: u64, seed: u64) -> u64;
+    fn hash128(out: u64, at: u64, bytes: u64) -> i32 = "bb_gpu_xxh3_128";
+}
+
+/// Recursive native mutexes for renderer objects whose Windows critical sections may be re-entered.
+@target(os: "linux")
+pub shareable extern service LinuxSync {
+    fn mutex_init(mutex: u64, attr: u64) -> i32 = "pthread_mutex_init";
+    fn mutex_lock(mutex: u64) -> i32 = "pthread_mutex_lock";
+    fn mutex_unlock(mutex: u64) -> i32 = "pthread_mutex_unlock";
+    fn attr_init(attr: u64) -> i32 = "pthread_mutexattr_init";
+    fn attr_type(attr: u64, kind: i32) -> i32 = "pthread_mutexattr_settype";
+    fn attr_destroy(attr: u64) -> i32 = "pthread_mutexattr_destroy";
+}
+
+pub fn linux_section(section: u64) needs { guest.Sys, LinuxSync } {
+    if guest.r64(section) != 0 { return }
+    let attr = guest.Kernel.calloc(1, 16)
+    let mutex = guest.Kernel.calloc(1, 64)
+    if attr == 0 || mutex == 0 { guest.halt("cannot allocate a renderer mutex") }
+    if LinuxSync.attr_init(attr) != 0 || LinuxSync.attr_type(attr, 1) != 0 || LinuxSync.mutex_init(mutex, attr) != 0 {
+        guest.halt("cannot initialize a recursive renderer mutex")
+    }
+    let _ = LinuxSync.attr_destroy(attr)
+    guest.Kernel.free(attr)
+    guest.w64(section, mutex)
+}
+
+pub fn linux_enter(section: u64) needs { guest.Sys, LinuxSync } {
+    linux_section(section)
+    if LinuxSync.mutex_lock(guest.r64(section)) != 0 { guest.halt("cannot lock a renderer mutex") }
+}
+
+pub fn linux_leave(section: u64) needs { guest.Sys, LinuxSync } {
+    if LinuxSync.mutex_unlock(guest.r64(section)) != 0 { guest.halt("cannot unlock a renderer mutex") }
+}
+
 @target(os: "linux")
 pub shareable extern service X11 {
     @indirect fn open_display(fp: u64, name: u64) -> u64;
@@ -51,6 +118,8 @@ pub struct LinuxWindow {
 }
 
 pub bundle LinuxWindowSys = { guest.Sys, vk.LinuxLibrary, X11 }
+
+pub fn LinuxWindow.empty() -> LinuxWindow { LinuxWindow { api: X11Api {}, width: 0, height: 0, status: 0 } }
 
 priv fn linux_x11() -> X11Api needs { vk.LinuxLibrary } {
     let module = vk.LinuxLibrary.load(b"libX11.so.6\0", 2) // RTLD_NOW

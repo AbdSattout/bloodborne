@@ -1,80 +1,102 @@
 # Native Linux in Blood — status
 
-This is a work-in-progress port of the Windows-only Blood rewrite to native Linux. It uses the
-official `deadinside28/bloodborne_pc` Linux runtime as the behavioral reference. The original C/C++
-sources remain in this repository for comparison and attribution; new platform code in this port is
-written in Blood, not a Win32-to-C compatibility shim.
+This is a work-in-progress native Linux port of the Windows-only Blood rewrite. It uses the
+official `deadinside28/bloodborne_pc` Linux runtime as the behavioral reference. Original C/C++
+sources remain for comparison and attribution; the new platform implementation is written in Blood,
+with small native libraries only where the existing architecture requires them (VMA, formatting,
+XXH3, and similar third-party interfaces).
 
-**The Blood Linux port does not boot the game yet. Do not install it expecting a playable build.**
-No game files are included or downloaded by the build.
+**The port has not booted Bloodborne and is not a playable release.** No game files are included or
+downloaded by the build. Real game input, audio decoding, rendering, saves, and a complete playthrough
+still need testing with a legally obtained game dump on x86-64 Linux.
 
-## Implemented and tested
+## Implemented
 
-- Blood 0.0.21 dependency pins and the small source migration required by that compiler.
-- Native Linux `mmap`, fixed/low mappings, protection, unmapping, and guarded reads.
-- x86-64 System V guest/host adapters and a Linux ABI probe. Native x86-64 CI verifies fixed and
-  variadic guest calls, guarded writes, Blood signal recovery, and 200,000 guest round trips.
-- Native Linux preparation (`bb-prep`): filesystem paths, mod views, links, saves, permissions,
-  environment, child processes, process locking, and CPU topology.
-- Native Linux guest-kernel operations: C memory and strings, mapping ownership, zero-on-decommit,
-  clocks and calendar conversion, environment and stdio, pthread rwlocks, futex conditions/waits,
-  and pthread-key TLS/FLS with destructors.
-- Windows implementations remain in the tree, but have not been run on Windows during this port.
+- Blood 0.0.21 dependency pins and source migration.
+- Native Linux preparation (`bb-prep`): files, mod views, links, saves, permissions, environment,
+  child processes, process locking, and CPU topology.
+- Native memory, fixed/low mappings, guarded reads, memfd aliases, zero-on-release, and direct /
+  flexible guest memory.
+- x86-64 System V guest/host adapters, raw atomics, non-unwinding thread exit, GS-based guest TLS,
+  pthreads, futex synchronization, and Linux fault recovery.
+- Native `bb-blood` loader with boot mapping, relocations, patches, module initialization, and guest
+  entry. CPU-only startup remains headless.
+- Non-GPU runtime services: clocks, kernel calls, mounted files, SaveData, AppContent, RTC, and
+  selected offline user/system/NetCtl/NP/PlayGo services.
+- Dynamic SDL3 audio/gamepad/keyboard and LibAtrac9 loading, with native AJM/audio/pad guest imports
+  and graphics callbacks.
+- Native X11 window ownership, Vulkan instance/device/surface/swapchain, and renderer startup through
+  `gpu.start`/`world_open`, including scheduler, rasterizer, texture cache, presenter, VideoOut, and
+  native GNM/VideoOut imports.
+- Native Vulkan Memory Allocator and a minimal Linux `libbbhost.so`.
 
-Current local verification on aarch64 Linux:
+## Verification
 
-- `blood check --all-errors`
-- `blood test bridge`: 5 tests
-- `blood test guest`: 3 native integration tests, also run in release, ASan, and TSan modes
-- `blood test prep`: 17 tests
-- Native `bb-prep` and ABI-probe builds
-- x86-64 ABI-probe and guest-payload cross-builds
+[Linux CI](https://github.com/AbdSattout/bloodborne/actions/workflows/linux.yml) runs on x86-64 and
+requires all of these to pass:
 
-Native x86-64 verification also runs in [Linux CI](https://github.com/AbdSattout/bloodborne/actions/workflows/linux.yml):
-all package tests and the complete main-thread ABI probe pass. Foreign-thread stress is still skipped.
+- Workspace check and bridge, guest, prep, runtime, loader, Vulkan, and renderer regression tests.
+- Direct and variadic guest calls, guarded writes, signal recovery, and 200,000 guest round trips.
+- Memory aliases, synchronization, low stacks, GS/TLS, guest thread exit, file/FIFO/save safety, and
+  native import/lifecycle coverage.
+- A real Vulkan compute dispatch with 65,536 verified results using VMA.
+- Three real GPU-cleared frames presented through an X11 swapchain under Xvfb/lavapipe.
+- Full `gpu.start`/`world_open` renderer initialization under Xvfb/lavapipe.
+- A synthetic boot image that reaches and executes x86-64 guest entry through `bb-blood`.
+
+aarch64 Linux can run architecture-independent tests and native Vulkan smoke tests. It cannot execute
+the PS4's x86-64 machine code. Physical SDL devices and successful ATRAC9 decoding have not been
+exercised by CI.
 
 ## Build the current milestones
 
-Requirements: Linux, Blood 0.0.21, Clang 16+ with LLD, and the native toolchain required by Blood.
-The game itself ultimately requires **x86-64 Linux** because the original PS4 machine code executes
-natively. ARM64 can build and test the architecture-independent pieces only.
+Requirements: Blood 0.0.21, Clang 16+ with LLD, CMake, Vulkan headers, VMA headers, and a native
+Linux toolchain. Debian/Ubuntu packages for the Vulkan tests include `libvulkan-dev`,
+`libvulkan-memory-allocator-dev`, `mesa-vulkan-drivers`, `xvfb`, `xauth`, and `libx11-6`.
 
 From `blood/`:
 
 ```sh
 blood pkg fetch
+bash host/build-linux.sh
 blood check --all-errors
 blood test bridge
 blood test guest
 blood test prep
+blood test runtime
+blood test loader --engine vm
+blood test vk
 blood build prep.main -o out/bin/bb-prep --release
 blood build abi_probe.main -o out/bin/abi-probe --release
+blood build loader.main -o out/bin/bb-blood --release
+blood build vk_smoke.main -o out/bin/vk-smoke --release
+blood build vk_smoke.present -o out/bin/vk-present --release
+blood build gpu.linux_start_smoke -o out/bin/gpu-start-smoke --release
 ```
 
-On x86-64, also build and run the guest payload:
+On x86-64, the ABI guest payload is built with:
 
 ```sh
 bash abi_probe/guest/build.sh
-out/bin/abi-probe out/guest.bin
+LD_LIBRARY_PATH="$PWD/out/bin" out/bin/abi-probe out/guest.bin
 ```
 
 The full workspace still contains pre-existing lint findings under Blood 0.0.21; `blood lint` is
 not currently a clean gate.
 
-## Remaining work before the game can run
+## Remaining work before a playable release
 
-1. Finish the Linux runtime host backends, beginning with direct/flexible memory, threads, GS-based
-   guest TLS, and synchronization. Preserve the shared PS4 semantics already written in Blood.
-2. Complete SysV non-unwinding entry/exit, guarded calls, and foreign-thread probe coverage.
-3. Add the Linux loader: low main stack, `memfd` aliases, `sigaction`/`ucontext_t` fault recovery,
-   and a core-only startup path that does not require GPU/network initialization.
-4. Port the remaining POSIX file, audio, input, networking, and service backends and run their
-   differential tests.
-5. Build and validate the Vulkan renderer with the Blood runtime on x86-64 Linux.
-6. Provide a native Linux launcher and packaging. The current Blood launcher is Windows-only.
-
-The official native C Linux runtime and launcher are retained as references. Their presence does
-not mean the new Blood Linux binaries are complete.
+1. Boot a real, legally obtained Bloodborne dump on x86-64 Linux and resolve the remaining imports,
+   startup faults, and rendering issues found along that path.
+2. Exercise actual game input, audio output and ATRAC9 decoding, saves, and gameplay—not only
+   lifecycle and synthetic tests.
+3. Complete guarded GPU page-fault recovery and shader-file cache enumeration. The Vulkan driver
+   cache remains active.
+4. Reintegrate optional FSR3/FSR4, DLSS, ML frame generation, and the ImGui overlay/telemetry. They
+   are currently disabled; Blood TAA is used instead.
+5. Add Wayland window ownership and native Linux launcher packaging. The current Blood launcher is
+   Windows-only, and refresh fallback is 60 Hz.
+6. Port the remaining online, Rebirth, Discord, local-chalice, and platform menu integrations.
 
 ## License and game data
 

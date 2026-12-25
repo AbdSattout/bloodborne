@@ -105,7 +105,6 @@ const PACES_FRAMES: u64 = 1
 const PACING_KNOWN: u64 = 2
 const LIMITS_VBLANKS: u64 = 4
 
-@target(os: "windows")
 pub shareable extern service VoOs {
     @indirect fn call(fp: u64, a: u64, b: u64, c: u64) -> u64;
     @indirect fn write_log(fp: u64, level: u64, @ptr file: [u8], line: u64, @ptr function: [u8], @ptr text: [u8]) -> u64;
@@ -205,6 +204,11 @@ priv fn vo_signal_label() needs { guest.Kernel } {
 
 // ---- the game's calls
 
+priv fn vo_thread(start: std.ffi.CFn<u64>, name: str) -> u64 needs { Vo } {
+    if std.os.target_os() != 2u8 { return linux_thread(start.raw(), 0, name, true) }
+    VoOs.create(0, 0, start, 0, 0, 0)
+}
+
 /// `table` is the made-up world of gpu_tests, 0 in the game; `counters` are C++'s.
 pub fn vo_open(table: u64, threads: bool) needs { Vo } {
     let ticks: u64 = 0
@@ -224,14 +228,14 @@ pub fn vo_open(table: u64, threads: bool) needs { Vo } {
     guest.w64(SHOW_APART, if (guest.env("BB_PRESENT_THREAD") ?? "").starts_with("0") { 0 } else { 1 })
     stats_open()
     if !threads { return }
-    if guest.r64(SHOW_APART) != 0 { guest.w64(VO_SHOW_THREAD, VoOs.create(0, 0, VoOwn.show_thread(), 0, 0, 0)) }
-    let thread = VoOs.create(0, 0, VoOwn.present_thread(), 0, 0, 0)
+    if guest.r64(SHOW_APART) != 0 { guest.w64(VO_SHOW_THREAD, vo_thread(VoOwn.show_thread(), "bb:VideoOutShow")) }
+    let thread = vo_thread(VoOwn.present_thread(), "bb:VideoOutPresent")
     if thread == 0 { guest.halt("cannot start video out's thread: error ${guest.Kernel.last_error()}") }
     guest.w64(VO_PRESENT_THREAD, thread)
 }
 
 /// The program ends, and what the threads use with it.
-pub fn vo_stop() needs { guest.Sys } {
+pub fn vo_stop() needs { guest.Sys, FilesWin } {
     guest.store64(VO_STOP, 1)
     // The lock: the thread may be between its look at VO_STOP and its sleep.
     guest.Kernel.lock(SHOW_LOCK)
@@ -239,7 +243,9 @@ pub fn vo_stop() needs { guest.Sys } {
     guest.Kernel.wake_all(SHOW_ARRIVED)
     for at in [VO_PRESENT_THREAD, VO_SHOW_THREAD] {
         let thread = guest.load64(at)
-        if thread != 0 { let _ = guest.Kernel.wait(thread, 0xffff_ffff) }
+        if thread != 0 {
+            if std.os.target_os() == 2u8 { let _ = guest.Kernel.wait(thread, 0xffff_ffff) } else { linux_thread_join(thread) }
+        }
     }
 }
 
@@ -556,7 +562,7 @@ priv fn vo_show(frame: u64, hdr: u64) needs { Vo } {
 }
 
 priv fn vo_show_loop() needs { Vo } {
-    let _ = VoOs.describe(VO_THIS_THREAD, guest.wide("bb:Present"))
+    if std.os.target_os() == 2u8 { let _ = VoOs.describe(VO_THIS_THREAD, guest.wide("bb:Present")) } else { linux_thread_name("bb:Present") }
     while true {
         guest.Kernel.lock(SHOW_LOCK)
         guest.w64(SHOW_BUSY, 0)
@@ -737,7 +743,6 @@ priv fn vo_present_loop() needs { Vo } {
     t / f * 1_000_000_000 + t % f * 1_000_000_000 / f
 }
 
-@target(os: "windows")
 @c_fn("bb_gpu_vo_now")
 pub fn vo_now_c() -> u64 { provide { std.Unsafe } { provide { guest.Os } { vo_now() } } }
 
@@ -746,7 +751,6 @@ priv fn vo_sleep(until: u64) needs { guest.Sys } {
     let now = vo_now()
     if until > now { guest.Kernel.sleep(((until - now + 999_999) / 1_000_000).to_u32()) }
 }
-@target(os: "windows")
 @c_fn("bb_gpu_vo_sleep")
 pub fn vo_sleep_c(until: u64) { provide { std.Unsafe } { provide { guest.Os } { vo_sleep(until) } } }
 
@@ -758,69 +762,59 @@ priv fn vo_wait(condition: u64, lock: u64, until: u64) -> u64 needs { guest.Sys 
     let _ = guest.Kernel.sleep_on(condition, lock, ((until - now) / 1_000_000).to_u32(), 0)
     if vo_now() < until { 0 } else { 1 }
 }
-@target(os: "windows")
 @c_fn("bb_gpu_vo_wait")
 pub fn vo_wait_c(condition: u64, lock: u64, until: u64) -> u64 { provide { std.Unsafe } { provide { guest.Os } { vo_wait(condition, lock, until) } } }
 
-@target(os: "windows")
 @c_fn("bb_gpu_vo_give_way")
 pub fn vo_give_way_c() { provide { guest.Os } { let _ = guest.Kernel.yield() } }
 
 // ---- for the tests' C++ and Windows
 
-@target(os: "windows")
 @c_fn("bb_gpu_vo_present_thread")
 pub fn vo_present_thread(first: u64) -> u32 {
     provide { std.Unsafe } { provide { VoAll } {
         // The tests run it on their own thread.
         if first == 0 {
-            let _ = VoOs.describe(VO_THIS_THREAD, guest.wide("shadPS4:PresentThread"))
-            // It times the flips and sleeps nearly always; at normal priority it woke up to 4.7 ms late.
-            // 15: time critical.
-            if vo_flag("BB_PRESENT_PRIORITY", true) { let _ = VoOs.set_priority(VO_THIS_THREAD, 15) }
+            if std.os.target_os() == 2u8 {
+                let _ = VoOs.describe(VO_THIS_THREAD, guest.wide("shadPS4:PresentThread"))
+                // It times the flips and sleeps nearly always; at normal priority it woke up to 4.7 ms late.
+                // 15: time critical.
+                if vo_flag("BB_PRESENT_PRIORITY", true) { let _ = VoOs.set_priority(VO_THIS_THREAD, 15) }
+            } else { linux_thread_name("shadPS4:PresentThread") }
         }
         vo_present_loop()
         0
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_gpu_vo_show_thread")
 pub fn vo_show_thread(_none: u64) -> u32 { provide { std.Unsafe } { provide { VoAll } { vo_show_loop(); 0 } } }
 
-@target(os: "windows")
 @c_fn("bb_gpu_vo_open")
 pub fn vo_open_c(table: u64, threads: u32) { provide { std.Unsafe } { provide { VoAll } { vo_open(table, threads != 0) } } }
 
-@target(os: "windows")
 @c_fn("bb_gpu_vo_stop")
-pub fn vo_stop_c() { provide { std.Unsafe } { provide { guest.Os } { vo_stop() } } }
+pub fn vo_stop_c() { provide { std.Unsafe } { provide { guest.Os, FilesWin } { vo_stop() } } }
 
-@target(os: "windows")
 @c_fn("bb_gpu_vo_submit_now")
 pub fn vo_submit_now_c(_port: u64, index: u32, arg: u64, eop: u32) { provide { std.Unsafe } { provide { VoAll } { vo_submit_now(index, arg, eop != 0) } } }
 
-@target(os: "windows")
 @c_fn("bb_gpu_vo_irq")
 pub fn vo_irq_c(_port: u64, buffer: u32, arg: u64) { provide { std.Unsafe } { provide { VoAll } { vo_irq(buffer, arg) } } }
 
-@target(os: "windows")
 @c_fn("bb_gpu_vo_attribute")
 pub fn vo_attribute_c(at: u64, format: u32, tiling: u32, aspect: u32, width: u32, height: u32, pitch: u32) {
     provide { std.Unsafe } { provide { VoAll } { vo_attribute(at, format, tiling, aspect, width, height, pitch) } }
 }
 
-@target(os: "windows")
 @c_fn("bb_gpu_vo_add_flip_event")
 pub fn vo_add_flip_event_c(queue: u64, handle: i32, udata: u64) -> u32 { provide { std.Unsafe } { provide { VoAll } { vo_add_flip_event(queue, handle, udata) } } }
 
-@target(os: "windows")
 @c_fn("bb_gpu_vo_register")
 pub fn vo_register_c(handle: i32, first: i32, addresses: u64, count: i32, attribute: u64) -> u32 {
     provide { std.Unsafe } { provide { VoAll } { vo_register(handle, first, addresses, count, attribute) } }
 }
 
-@target(os: "windows")
 @c_fn("bb_gpu_vo_flip_rate")
 pub fn vo_flip_rate_c(handle: i32, rate: u32) -> u32 {
     provide { std.Unsafe } { provide { VoAll } {
@@ -831,28 +825,22 @@ pub fn vo_flip_rate_c(handle: i32, rate: u32) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_gpu_vo_submit")
 pub fn vo_submit_c(handle: i32, index: i32, mode: i32, arg: u64) -> u32 { provide { std.Unsafe } { provide { VoAll } { vo_submit(handle, index, mode, arg) } } }
 
-@target(os: "windows")
 @c_fn("bb_gpu_vo_status")
 pub fn vo_status_c(handle: i32, out: u64) -> u32 { provide { std.Unsafe } { provide { VoAll } { vo_status(handle, out) } } }
 
-@target(os: "windows")
 @c_fn("bb_gpu_vo_open_port")
 pub fn vo_open_port_c(bus: i32, index: i32) -> u32 { provide { std.Unsafe } { provide { VoAll } { vo_open_port(bus, index) } } }
 
 /// As the game calls it: the user and the options do not matter.
-@target(os: "windows")
 @c_fn("bb_gpu_vo_open_game")
 pub fn vo_open_game_c(_user: i32, bus: i32, index: i32, _options: u64) -> u32 { provide { std.Unsafe } { provide { VoAll } { vo_open_port(bus, index) } } }
 
-@target(os: "windows")
 @c_fn("bb_gpu_vo_close")
 pub fn vo_close_c(_handle: i32) -> u32 { provide { std.Unsafe } { provide { VoAll } { vo_close(); 0 } } }
 
-@target(os: "windows")
 @c_fn("bb_gpu_vo_labels")
 pub fn vo_labels_c(handle: i32, out: u64) -> u32 {
     provide { std.Unsafe } {
@@ -863,11 +851,9 @@ pub fn vo_labels_c(handle: i32, out: u64) -> u32 {
     }
 }
 
-@target(os: "windows")
 @c_fn("bb_gpu_vo_submit_eop")
 pub fn vo_submit_eop_c(handle: i32, buffer: u32, arg: u64) -> u32 { provide { std.Unsafe } { provide { VoAll } { vo_submit_eop(handle, buffer, arg) } } }
 
-@target(os: "windows")
 pub shareable extern service VoOwn {
     @c_symbol("bb_gpu_vo_now") fn now() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_vo_sleep") fn sleep() -> std.ffi.CFn<u64>;

@@ -91,9 +91,15 @@ priv fn driver_cache_open() needs { PcacheSys } {
     let data: u64 = 0
     let kept = guest.r64(CACHE_OPENED) != 0
     if kept {
-        let file = FilesWin.create_at(guest.r64(CACHE_DRIVER), 0x8000_0000, 1, 0, 3, 0x80, 0)
+        let file = if std.os.target_os() == 2u8 { FilesWin.create_at(guest.r64(CACHE_DRIVER), 0x8000_0000, 1, 0, 3, 0x80, 0) }
+            else { linux_file_create(files_at(guest.r64(CACHE_DRIVER)), 0x8000_0000, 3) }
         if file != std.u64.MAX {
-            if FilesWin.length(file, mut bytes) == 0 || bytes > 0x4000_0000 { bytes = 0 }
+            if std.os.target_os() == 2u8 {
+                if FilesWin.length(file, mut bytes) == 0 || bytes > 0x4000_0000 { bytes = 0 }
+            } else {
+                bytes = linux_file_length(file) ?? 0
+                if bytes > 0x4000_0000 { bytes = 0 }
+            }
             data = guest.Kernel.malloc(bytes + 1)
             if data == 0 || (files_read(file, data, bytes) ?? 0) != bytes { bytes = 0 }
             let _ = guest.Kernel.close(file)
@@ -123,7 +129,8 @@ priv fn driver_cache_open() needs { PcacheSys } {
     guest.Kernel.free(data)
     if !kept { return }
     guest.say("Driver pipeline cache: ${if bytes == 0 { "new" } else { "loaded" }} (${bytes >> 10} KiB)")
-    guest.w64(PLD_SAVER, FilesWin.thread(0, 0, PcacheFns.saver_thread(), 0, 0, 0))
+    guest.w64(PLD_SAVER, if std.os.target_os() == 2u8 { files_thread(PcacheFns.saver_thread(), "bb:driver-cache") }
+        else { linux_thread(PcacheFns.saver_thread().raw(), 0, "bbport:DriverPipelineCache", true) })
 }
 // In `VkPhysicalDeviceProperties`: the vendor's and the device's number, and the driver's UUID.
 const CARD_VENDOR: u64 = 8
@@ -136,8 +143,7 @@ priv fn driver_cache_close() needs { PcacheSys } {
     guest.w64(PLD_STOP, 1)
     guest.Kernel.unlock(PLD_STOP_LOCK)
     guest.Kernel.wake_all(PLD_STOP_SAID)
-    let _ = guest.Kernel.wait(thread, 0xffff_ffff)
-    let _ = guest.Kernel.close(thread)
+    files_thread_join(thread)
     if guest.load32(PLC_CHANGES) != 0 { driver_cache_save() }
 }
 /// Every 20 seconds, when pipelines were made since.
@@ -195,20 +201,21 @@ priv fn driver_cache_write(data: u64, bytes: u64) needs { PcacheSys } {
     let temp = files_at(guest.r64(CACHE_DRIVER))
     for c in std.bytes.of_str(".new") { temp.push(c.to_u16()) }
     let path = files_z(temp)
-    let file = FilesWin.create(path, 0x4000_0000, 3, 0, 2, 0x80, 0)
+    let file = if std.os.target_os() == 2u8 { FilesWin.create(path, 0x4000_0000, 3, 0, 2, 0x80, 0) }
+        else { linux_file_create(temp, 0x4000_0000, 2) }
     let whole = file != std.u64.MAX && files_write(file, data, bytes)
     if file != std.u64.MAX { let _ = guest.Kernel.close(file) }
     if !whole { log_warning("Render.Vulkan", "vk_pipeline_cache.cpp:572 SaveDriverCache", "Could not write ${guest.narrow(temp)}"); return }
     let at = files_keep(temp)
     // MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED
-    if FilesWin.move_at(at, guest.r64(CACHE_DRIVER), 3) == 0 {
+    if !(if std.os.target_os() == 2u8 { FilesWin.move_at(at, guest.r64(CACHE_DRIVER), 3) != 0 }
+        else { linux_file_move(temp, files_at(guest.r64(CACHE_DRIVER))) }) {
         log_warning("Render.Vulkan", "vk_pipeline_cache.cpp:580 SaveDriverCache", "Could not save the driver pipeline cache: ${files_error(guest.Kernel.last_error())}")
-        let _ = FilesWin.delete(path)
+        if std.os.target_os() == 2u8 { let _ = FilesWin.delete(path) } else { let _ = linux_file_delete(temp) }
     } else if log_on(LOG_INFO) { log(LOG_INFO, "Render.Vulkan", "vk_pipeline_cache.cpp:585 SaveDriverCache", "Driver pipeline cache saved (${bytes >> 10} KiB)") }
     guest.Kernel.free(at)
 }
 
-@target(os: "windows")
 @c_fn("bb_gpu_pcache_saver_thread")
 pub fn pcache_saver_thread(_arg: u64) -> u32 {
     provide { std.Unsafe } { provide { AllOs } { driver_cache_saver() } }

@@ -37,7 +37,7 @@ pub shareable extern service LinuxOwn {
     @indirect fn enter(fp: u64, guest: u64, @ptr mut regs: [u64]) -> u64;
 }
 
-pub bundle LinuxOs = { bridge.Linux, LinuxHost, LinuxCalls, LinuxOwn, guest.Os, runtime.NativeOwn }
+pub bundle LinuxOs = { bridge.Linux, LinuxHost, LinuxCalls, LinuxOwn, guest.Os, runtime.NativeOwn, runtime.At9Linux, runtime.CoreOwn, gpu.AllOs }
 
 fn linux_main() -> u8 needs { LinuxOs, std.Unsafe, std.sys.Host } {
         if std.os.args().len() == 0 {
@@ -83,12 +83,13 @@ pub fn linux_main_thread(_arg: u64) -> u64 {
 
 struct LinuxOptions {
     boot: str
+    cpu_only: bool = false
     strict: bool = false
     content: str = ""
     app0: str = ""
     user: str = "user"
     patches: str = ""
-    timeout: u32 = 10
+    timeout: u32 = 0
 }
 
 fn linux_options() -> LinuxOptions needs { LinuxOs, std.sys.Host } {
@@ -97,7 +98,7 @@ fn linux_options() -> LinuxOptions needs { LinuxOs, std.sys.Host } {
     let i: u64 = 1
     while i < args.len() {
         let a = args[i].clone()
-        if a == "--cpu-only" { i += 1; continue }
+        if a == "--cpu-only" { o.cpu_only = true; i += 1; continue }
         if a == "--strict-imports" { o.strict = true; i += 1; continue }
         if i + 1 >= args.len() { linux_stop("$a needs a value") }
         let value = args[i + 1].clone()
@@ -161,10 +162,10 @@ fn linux_set_state(slot: u64, value: u64) needs { bridge.Linux } {
 }
 
 fn linux_run() needs { LinuxOs, std.sys.Host, std.Unsafe } {
-    say("Loader: written in Blood; native Linux non-GPU CPU runtime")
     let o = linux_options()
+    say("Loader: written in Blood; native Linux ${if o.cpu_only { "CPU-only runtime" } else { "renderer startup" }}")
     linux_install_faults()
-    let _ = LinuxHost.alarm(o.timeout)
+    if o.timeout != 0 { let _ = LinuxHost.alarm(o.timeout) }
     linux_configure(o)
     let file = linux_read_file(o.boot, "boot file; run prepare.py first")
     let boot = parse(file, o.strict) catch { BadBoot { why } => { linux_stop(why); return } }
@@ -188,6 +189,10 @@ fn linux_run() needs { LinuxOs, std.sys.Host, std.Unsafe } {
         linux_set_state(S_MODULES + 2 + i * 2, boot.modules[i].size)
     }
 
+    if !gpu.open() { linux_stop("cannot place the graphics' variables") }
+    gpu.serve_runtime()
+    if !o.cpu_only { linux_start_gpu(o, boot, image) }
+
     // All executable adapters are emitted by Blood into low memory. The SysV host/guest adapters are the
     // reviewed implementations in bridge/thunk.blood, not a second detached launcher or a C shim.
     let code = LinuxCalls.memory_low(0x1_0000, 3)
@@ -198,7 +203,7 @@ fn linux_run() needs { LinuxOs, std.sys.Host, std.Unsafe } {
     linux_set_state(S_TRY_READ, reader)
     let guest_exit = bridge.put_linux(mut at, bridge.guest_to_host("", LinuxOwn.guest_exit().raw()))
     let unresolved = bridge.put_linux(mut at, bridge.guest_to_host_variadic(LinuxOwn.unresolved().raw()))
-    let linked = linux_link(boot, image, unresolved)
+    let linked = linux_link(boot, image, unresolved, !o.cpu_only)
     linux_protect(code, 0x1_0000, 5)
 
     if o.patches != "" {
@@ -239,6 +244,20 @@ fn linux_run() needs { LinuxOs, std.sys.Host, std.Unsafe } {
     regs[1] = guest_exit
     let _ = LinuxOwn.enter(enter, image + boot.entry, mut regs[0..11])
     linux_stop("entry unexpectedly returned")
+}
+
+/// Starts the real renderer before guest import adapters are generated. CPU-only startup never calls this.
+fn linux_start_gpu(o: LinuxOptions, boot: Boot, image: u64) needs { LinuxOs, std.sys.Host, std.Unsafe } {
+    let user = guest.cstr(o.user)
+    if o.user != "" { let _ = gpu.LinuxStart.put_env(b"BB_GPU_USER_DIR\0", user, 1) }
+    gpu.prepare()
+    let sfo: Vec<u8> = if o.app0 == "" { [] } else { std.sys.Fs.read("${o.app0}/sce_sys/param.sfo") catch { std.sys.IoError { .. } => [] } }
+    let title = guest.cstr(sfo_text(sfo, "TITLE", "Bloodborne"))
+    let serial = guest.cstr(sfo_text(sfo, "TITLE_ID", "UNKNOWN"))
+    let version = if boot.procparam == 0 { 0u32 } else { guest.ri32(image + boot.procparam + 16).to_u32() }
+    linux_set_state(S_GPU, 1)
+    gpu.start(title, serial, user, version, 1920, 1080)
+    say("GPU: native window and renderer world ready; SDK 0x${hex(version.to_u64())}")
 }
 
 /// Segment flags (1 execute, 2 write, 4 read) as POSIX page protection.
@@ -296,7 +315,7 @@ fn LinuxTable.find(table: LinuxTable, at: u64) -> u64 needs { guest.Sys } {
 
 fn LinuxTable.find_data(table: LinuxTable, at: u64) -> u64 needs { guest.Sys } { table.data.get(guest.text(at)) ?? 0 }
 
-fn linux_link(boot: Boot, image: u64, unresolved: u64) -> u64 needs { LinuxOs, std.sys.Host, std.Unsafe } {
+fn linux_link(boot: Boot, image: u64, unresolved: u64, gpu_started: bool) -> u64 needs { LinuxOs, std.sys.Host, std.Unsafe } {
     let n = boot.bindings.len()
     let traps = LinuxCalls.memory_low(round_page((n + 1) * 32), 3)
     let data_traps = LinuxCalls.memory_low((n + 1) * PAGE, 3)
@@ -317,6 +336,10 @@ fn linux_link(boot: Boot, image: u64, unresolved: u64) -> u64 needs { LinuxOs, s
     let _ = bridge.Linux.copy_in(traps, stubs, stubs.len())
     let table = LinuxTable.new()
     table.add(runtime.native_imports())
+    if gpu_started {
+        table.add(gpu.gnm_imports())
+        table.add(gpu.video_out_imports())
+    }
     table.close()
     let found: Vec<u64> = [0u64 for _ in 0..n * 2]
     let asked: Vec<bool> = [false for _ in 0..n * 2]

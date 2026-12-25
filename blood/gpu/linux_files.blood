@@ -1,0 +1,99 @@
+/// POSIX implementations of the renderer's required file services. Paths remain UTF-16 at the shared
+/// renderer boundary and become UTF-8 only for the native libc call. File handles are native fds.
+namespace gpu
+
+pub bundle FilesWinSys = { guest.Sys, FilesWin }
+
+priv fn linux_path(path: [u16]) -> u64 needs { guest.Sys } { guest.cstr(guest.narrow(path)) }
+
+pub fn linux_file_create(path: [u16], access: u32, how: u32) -> u64 needs { FilesWinSys } {
+    let flags = if access & 0xc000_0000 == 0xc000_0000 { 2 } else if access & 0x4000_0000 != 0 { 1 } else { 0 }
+    let creation = match how {
+        1 => 0x40 | 0x80,       // CREATE_NEW: O_CREAT | O_EXCL
+        2 => 0x40 | 0x200,      // CREATE_ALWAYS: O_CREAT | O_TRUNC
+        3 => 0,                 // OPEN_EXISTING
+        4 => 0x40,              // OPEN_ALWAYS
+        5 => 0x200,             // TRUNCATE_EXISTING
+        _ => 0,
+    }
+    let fd = FilesWin.open_fd(linux_path(path), flags | creation, 0o666)
+    if fd < 0 { std.u64.MAX } else { fd.to_u64() }
+}
+
+pub fn linux_file_mkdir(path: [u16]) -> bool needs { FilesWinSys } { FilesWin.mkdir_posix(linux_path(path), 0o777) == 0 }
+
+pub fn linux_file_is_dir(path: [u16]) -> bool needs { FilesWinSys } {
+    let dir = FilesWin.open_dir(linux_path(path))
+    if dir == 0 { return false }
+    let _ = FilesWin.close_dir(dir)
+    true
+}
+
+/// Windows-compatible attributes: MAX for missing, directory bit 0x10, ordinary file 0x80.
+pub fn linux_file_attributes(path: [u16]) -> u32 needs { FilesWinSys } {
+    if linux_file_is_dir(path) { return 0x10 }
+    let fd = linux_file_create(path, 0x8000_0000, 3)
+    if fd == std.u64.MAX { return 0xffff_ffff }
+    let _ = FilesWin.close_fd(fd.to_i32())
+    0x80
+}
+
+/// FILE_BASIC_INFO's attributes and 64-bit end-of-file at byte 28, as the shared callers expect.
+pub fn linux_file_attributes_ex(path: [u16], out: u64) -> bool needs { FilesWinSys } {
+    let attributes = linux_file_attributes(path)
+    if attributes == 0xffff_ffff { return false }
+    let _ = guest.Kernel.fill(out, 0, 36)
+    guest.w32(out, attributes)
+    if attributes & 0x10 == 0 {
+        let fd = linux_file_create(path, 0x8000_0000, 3)
+        if fd != std.u64.MAX {
+            let bytes = FilesWin.seek_fd(fd.to_i32(), 0, 2)
+            if bytes >= 0 { guest.w64(out + 28, bytes.to_u64()) }
+            let _ = FilesWin.close_fd(fd.to_i32())
+        }
+    }
+    true
+}
+
+pub fn linux_file_delete(path: [u16]) -> bool needs { FilesWinSys } { FilesWin.unlink_posix(linux_path(path)) == 0 }
+pub fn linux_file_move(from: [u16], to: [u16]) -> bool needs { FilesWinSys } { FilesWin.rename_posix(linux_path(from), linux_path(to)) == 0 }
+
+pub fn linux_file_read(file: u64, at: u64, n: u32, mut done: u32) -> bool needs { FilesWin } {
+    let got = FilesWin.read_fd(file.to_i32(), at, n.to_u64())
+    if got < 0 { return false }
+    done = got.to_u32()
+    true
+}
+
+pub fn linux_file_write(file: u64, at: u64, n: u32, mut done: u32) -> bool needs { FilesWin } {
+    let wrote = FilesWin.write_fd(file.to_i32(), at, n.to_u64())
+    if wrote < 0 { return false }
+    done = wrote.to_u32()
+    true
+}
+
+pub fn linux_file_length(file: u64) -> Option<u64> needs { FilesWin } {
+    let current = FilesWin.seek_fd(file.to_i32(), 0, 1)
+    if current < 0 { return .None }
+    let bytes = FilesWin.seek_fd(file.to_i32(), 0, 2)
+    let _ = FilesWin.seek_fd(file.to_i32(), current, 0)
+    if bytes < 0 { .None } else { .Some(bytes.to_u64()) }
+}
+
+pub fn linux_file_end_here(file: u64) -> bool needs { FilesWin } {
+    let at = FilesWin.seek_fd(file.to_i32(), 0, 1)
+    at >= 0 && FilesWin.truncate_fd(file.to_i32(), at) == 0
+}
+
+pub fn linux_file_cwd() -> Vec<u16> needs { FilesWinSys } {
+    let at = guest.Kernel.calloc(1, 32_768)
+    if at == 0 { return [] }
+    defer guest.Kernel.free(at)
+    if FilesWin.cwd_posix(at, 32_768) == 0 { return [] }
+    std.utf16.utf8_to_utf16(guest.text(at))
+}
+
+pub fn linux_file_error() -> str needs { guest.Sys, FilesWin } { guest.text(FilesWin.error_text_posix(guest.ri32(FilesWin.errno_posix()))) }
+
+pub fn linux_file_number(text: [u8]) -> i32 needs { FilesWin } { FilesWin.number(text, 0, 10) }
+pub fn linux_file_float(text: [u8]) -> f64 needs { FilesWin } { FilesWin.float(text) }

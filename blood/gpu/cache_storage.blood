@@ -65,6 +65,7 @@ priv fn cache_path(kind: u32, name: str) -> Vec<u16> needs { std.Unsafe } {
 
 /// Starts looking at the files of the folder. 0 when it cannot be read.
 priv fn cache_each(kind: u32) -> u64 needs { FilesSys } {
+    if std.os.target_os() != 2u8 { return 0 }
     let at = guest.Kernel.calloc(1, EACH_FOUND + FIND_BYTES)
     // Names only without the short ones, and many at a time.
     let find = FilesWin.find_first(files_z(files_join(cache_dir(), "*")), 1, at + EACH_FOUND, 0, 0, 2)
@@ -77,6 +78,7 @@ priv fn cache_each(kind: u32) -> u64 needs { FilesSys } {
 
 /// The name of the next file, and where it lies in `at`; nothing after the last.
 priv fn cache_next_name(at: u64) -> Option<Vec<u16>> needs { FilesSys } {
+    if std.os.target_os() != 2u8 { return .None }
     let found = at + EACH_FOUND
     loop {
         if guest.r64(at + EACH_MORE) == 0 { return .None }
@@ -91,7 +93,7 @@ priv fn cache_next_name(at: u64) -> Option<Vec<u16>> needs { FilesSys } {
 
 priv fn cache_each_end(at: u64) needs { FilesSys } {
     if at == 0 { return }
-    let _ = FilesWin.find_close(guest.r64(at + EACH_FIND))
+    if std.os.target_os() == 2u8 { let _ = FilesWin.find_close(guest.r64(at + EACH_FIND)) }
     guest.Kernel.free(at)
 }
 
@@ -111,7 +113,7 @@ struct CacheFile { written: u64, bytes: u64, name: Vec<u16> }
 priv fn cache_prune() needs { FilesSys } {
     let mb: i64 = 2048
     if files_env_text("BB_CACHE_MAX_MB") is .Some(v) {
-        if v != "" { mb = FilesWin.number(std.bytes.of_str("$v\0"), 0, 10).to_i64() }
+        if v != "" { mb = files_number(std.bytes.of_str("$v\0"), 0, 10).to_i64() }
     }
     if mb <= 0 { return }
     let limit = mb.to_u64() << 20
@@ -146,6 +148,7 @@ priv fn cache_prune() needs { FilesSys } {
 /// Opens the cache of a game: a folder with its serial below BB_CACHE_DIR, which several installations may share, or
 /// the user's cache folder.
 pub fn cache_open(serial: str) needs { FilesSys, CacheFns } {
+    if std.os.target_os() != 2u8 { return }
     if guest.r64(CACHE_OPENED) != 0 { return }
     let root = files_env("BB_CACHE_DIR") ?? []
     if root.len() == 0 { root = files_at(files_user(USER_CACHE)) }
@@ -158,7 +161,7 @@ pub fn cache_open(serial: str) needs { FilesSys, CacheFns } {
     guest.w64(CACHE_STOP, 0)
     guest.w64(CACHE_STALE, 0)
     cache_prune()
-    guest.w64(CACHE_THREAD, FilesWin.thread(0, 0, CacheFns.writer(), 0, 0, 0))
+    guest.w64(CACHE_THREAD, files_thread(CacheFns.writer(), "bb:cache"))
     guest.w64(CACHE_OPENED, 1)
 }
 
@@ -169,8 +172,7 @@ pub fn cache_close() needs { FilesSys } {
     guest.w64(CACHE_STOP, 1)
     guest.Kernel.unlock(CACHE_LOCK)
     guest.Kernel.wake_all(CACHE_WORK)
-    let _ = guest.Kernel.wait(guest.r64(CACHE_THREAD), 0xffff_ffff)
-    let _ = guest.Kernel.close(guest.r64(CACHE_THREAD))
+    files_thread_join(guest.r64(CACHE_THREAD))
     guest.w64(CACHE_OPENED, 0)
     if !log_on(LOG_INFO) { return }
     if (files_env_text("BB_CACHE_STATS") ?? "").starts_with("1") {
@@ -213,7 +215,8 @@ pub fn cache_save(kind: u32, name: str, data: u64, bytes: u64) -> bool needs { F
 priv fn cache_write(w: u64) needs { FilesSys } {
     let temp = guest.r64(w + W_TEMP)
     // Others may read it but not write, as the C library's "wb" with _SH_DENYWR.
-    let file = FilesWin.create_at(temp, 0x4000_0000, 1, 0, 2, 0x80, 0)
+    let file = if std.os.target_os() == 2u8 { FilesWin.create_at(temp, 0x4000_0000, 1, 0, 2, 0x80, 0) }
+        else { linux_file_create(files_at(temp), 0x4000_0000, 2) }
     if file == std.u64.MAX {
         files_log_open(files_at(temp), files_error(guest.Kernel.last_error()))
         return
@@ -223,16 +226,16 @@ priv fn cache_write(w: u64) needs { FilesSys } {
     let why = guest.Kernel.last_error()
     let _ = guest.Kernel.close(file)
     // Replaces, copies to another volume, returns when it is done.
-    if whole && FilesWin.move_at(temp, guest.r64(w + W_PATH), 11) != 0 {
+    if whole && (if std.os.target_os() == 2u8 { FilesWin.move_at(temp, guest.r64(w + W_PATH), 11) != 0 }
+        else { linux_file_move(files_at(temp), files_at(guest.r64(w + W_PATH))) }) {
         let _ = guest.add64(CACHE_WRITTEN, bytes)
         return
     }
-    let _ = FilesWin.delete_at(temp)
+    if std.os.target_os() == 2u8 { let _ = FilesWin.delete_at(temp) } else { let _ = linux_file_delete(files_at(temp)) }
     if !whole { log(LOG_ERROR, "Render", "io_file.h:187 WriteSpan", "Failed to write to file, error = ${files_error(why)}") }
 }
 
 /// The thread that writes.
-@target(os: "windows")
 @c_fn("bb_gpu_cache_writer")
 pub fn cache_writer(_arg: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os, FilesWin } {
@@ -255,13 +258,19 @@ pub fn cache_writer(_arg: u64) -> u32 {
 
 /// Opens a file of the cache. `bytes` gets its size.
 priv fn cache_open_file(path: [u16], mut bytes: u64) -> u64 needs { FilesSys } {
-    let file = FilesWin.create(files_z(path), 0x8000_0000, 1, 0, 3, 0x800_0080, 0)
+    let file = if std.os.target_os() == 2u8 { FilesWin.create(files_z(path), 0x8000_0000, 1, 0, 3, 0x800_0080, 0) }
+        else { linux_file_create(path, 0x8000_0000, 3) }
     if file == std.u64.MAX {
         let e = guest.Kernel.last_error()
         if e != 2 && e != 3 { files_log_open(path, files_error(e)) }
         return 0
     }
-    if FilesWin.length(file, mut bytes) == 0 || bytes > 0x4000_0000 { let _ = guest.Kernel.close(file); return 0 }
+    if std.os.target_os() == 2u8 {
+        if FilesWin.length(file, mut bytes) == 0 || bytes > 0x4000_0000 { let _ = guest.Kernel.close(file); return 0 }
+    } else {
+        bytes = linux_file_length(file) ?? 0
+        if bytes > 0x4000_0000 { let _ = guest.Kernel.close(file); return 0 }
+    }
     file
 }
 
@@ -277,7 +286,8 @@ pub fn cache_find(kind: u32, name: str, mut bytes: u64) -> u64 needs { FilesSys 
     if mark {
         // Nobody knows who wrote the other files, if there are any. But when another program has the file open, it is
         // still right: the next start reads it, so it is not replaced now.
-        if file != 0 || FilesWin.attributes(files_z(path)) == 0xffff_ffff && guest.Kernel.last_error() == 2 { cache_clear(true) }
+        if file != 0 || (if std.os.target_os() == 2u8 { FilesWin.attributes(files_z(path)) == 0xffff_ffff }
+            else { linux_file_attributes(path) == 0xffff_ffff }) { cache_clear(true) }
         else { guest.w64(CACHE_STALE, 1) }
     }
     0
@@ -306,6 +316,7 @@ pub fn cache_take(kind: u32, file: u64, at: u64, bytes: u64) -> bool needs { Fil
 /// Removes everything but the driver's cache, which belongs to the GPU and not to a build. The marks go last: until
 /// then they are wrong, and the next start clears again. `quiet` when there is probably nothing.
 pub fn cache_clear(quiet: bool) needs { FilesSys } {
+    if std.os.target_os() != 2u8 { return }
     if guest.r64(CACHE_OPENED) == 0 { return }
     let each = cache_each(0)
     let dir = cache_dir()
@@ -343,23 +354,18 @@ pub fn cache_next(each: u64, mut bytes: u64) -> u64 needs { FilesSys } {
 
 priv fn cache_name(at: u64, n: u64) -> str needs { guest.Sys } { std.text.from_utf8_lossy(guest.bytes(at, n)) }
 
-@target(os: "windows")
 @c_fn("bb_gpu_cache_open")
 pub fn cache_open_c(serial: u64, n: u64) {
     provide { std.Unsafe } { provide { guest.Os, FilesWin, CacheFns } { cache_open(if serial == 0 { start_serial() } else { cache_name(serial, n) }) } }
 }
-@target(os: "windows")
 @c_fn("bb_gpu_cache_close")
 pub fn cache_close_c() { provide { std.Unsafe } { provide { guest.Os, FilesWin } { cache_close() } } }
-@target(os: "windows")
 @c_fn("bb_gpu_cache_clear")
 pub fn cache_clear_c() { provide { std.Unsafe } { provide { guest.Os, FilesWin } { cache_clear(false) } } }
-@target(os: "windows")
 @c_fn("bb_gpu_cache_save")
 pub fn cache_save_c(kind: u32, name: u64, n: u64, data: u64, bytes: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os, FilesWin } { if cache_save(kind, cache_name(name, n), data, bytes) { 1 } else { 0 } } }
 }
-@target(os: "windows")
 @c_fn("bb_gpu_cache_find")
 pub fn cache_find_c(kind: u32, name: u64, n: u64, bytes: u64) -> u64 {
     provide { std.Unsafe } { provide { guest.Os, FilesWin } {
@@ -369,16 +375,13 @@ pub fn cache_find_c(kind: u32, name: u64, n: u64, bytes: u64) -> u64 {
         file
     } }
 }
-@target(os: "windows")
 @c_fn("bb_gpu_cache_take")
 pub fn cache_take_c(kind: u32, file: u64, at: u64, bytes: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os, FilesWin } { if cache_take(kind, file, at, bytes) { 1 } else { 0 } } }
 }
 /// All blobs of a kind: `each`, `next` until it gives 0, `each_end`. What `next` gives is for `cache_take`.
-@target(os: "windows")
 @c_fn("bb_gpu_cache_each")
 pub fn cache_each_c(kind: u32) -> u64 { provide { std.Unsafe } { provide { guest.Os, FilesWin } { if kind > BLOB_PROFILE { 0 } else { cache_each(kind) } } } }
-@target(os: "windows")
 @c_fn("bb_gpu_cache_next")
 pub fn cache_next_c(each: u64, bytes: u64) -> u64 {
     provide { std.Unsafe } { provide { guest.Os, FilesWin } {
@@ -388,14 +391,11 @@ pub fn cache_next_c(each: u64, bytes: u64) -> u64 {
         file
     } }
 }
-@target(os: "windows")
 @c_fn("bb_gpu_cache_each_end")
 pub fn cache_each_end_c(each: u64) { provide { std.Unsafe } { provide { guest.Os, FilesWin } { cache_each_end(each) } } }
-@target(os: "windows")
 @c_fn("bb_gpu_cache_driver")
 pub fn cache_driver_c() -> u64 { provide { std.Unsafe } { guest.r64(CACHE_DRIVER) } }
 
-@target(os: "windows")
 pub shareable extern service CacheFns {
     @c_symbol("bb_gpu_cache_writer") fn writer() -> std.ffi.CFn<u64>;
     @c_symbol("bb_gpu_cache_open") fn open() -> std.ffi.CFn<u64>;

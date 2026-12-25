@@ -110,6 +110,88 @@ pub shareable extern service At9 {
     fn decode(decoder: u64, input: u64, pcm: u64, mut used: i32) -> i32 = "Atrac9Decode";
 }
 
+/// LibAtrac9 is resolved dynamically on Linux. No import is reported as decoded without the real host
+/// library: failure to load it leaves instances not initialized, which jobs report through the AJM sideband.
+@target(os: "linux")
+pub shareable extern service At9Linux {
+    fn library_open(@ptr path: [u8], flags: i32) -> u64 = "dlopen";
+    fn library_symbol(module: u64, @ptr name: [u8]) -> u64 = "dlsym";
+    @indirect fn open(fp: u64) -> u64;
+    @indirect fn release(fp: u64, decoder: u64);
+    @indirect fn init(fp: u64, decoder: u64, config: u64) -> i32;
+    @indirect fn info(fp: u64, decoder: u64, out: u64) -> i32;
+    @indirect fn decode(fp: u64, decoder: u64, input: u64, pcm: u64, mut used: i32) -> i32;
+}
+priv bundle AjmHost = { At9, At9Linux }
+priv bundle AjmSys = { guest.Sys, AjmHost }
+
+const AJM_AT9_LIBRARY: u64 = AJM + 40
+const AJM_AT9_ATTEMPTED: u64 = AJM + 48
+const AJM_AT9_FUNCTIONS: u64 = AJM + 0x100
+const AT9_OPEN: u64 = 0
+const AT9_RELEASE: u64 = 1
+const AT9_INIT: u64 = 2
+const AT9_INFO: u64 = 3
+const AT9_DECODE: u64 = 4
+
+priv fn at9_library() -> u64 needs { AjmSys } {
+    if guest.r64(AJM_AT9_ATTEMPTED) != 0 { return guest.r64(AJM_AT9_LIBRARY) }
+    guest.w64(AJM_AT9_ATTEMPTED, 1)
+    let module: u64 = 0
+    if guest.env("BB_ATRAC9_LIBRARY") is .Some(path) && path.len() > 0 {
+        let name = std.bytes.of_str(path)
+        name.push(0)
+        module = At9Linux.library_open(name, 2) // RTLD_NOW
+    } else {
+        module = At9Linux.library_open(b"libatrac9.so.1\0", 2)
+        if module == 0 { module = At9Linux.library_open(b"libatrac9.so.0\0", 2) }
+        if module == 0 { module = At9Linux.library_open(b"libatrac9.so\0", 2) }
+    }
+    guest.w64(AJM_AT9_LIBRARY, module)
+    module
+}
+
+priv fn at9_symbol(which: u64, name: [u8]) -> u64 needs { AjmSys } {
+    let slot = AJM_AT9_FUNCTIONS + which * 8
+    if guest.r64(slot) == 0 {
+        let module = at9_library()
+        guest.w64(slot, if module == 0 { 1 } else { At9Linux.library_symbol(module, name) })
+    }
+    let symbol = guest.r64(slot)
+    if symbol == 1 { 0 } else { symbol }
+}
+
+priv fn at9_open() -> u64 needs { AjmSys } {
+    if std.os.target() is .Linux {
+        let f = at9_symbol(AT9_OPEN, b"Atrac9GetHandle\0")
+        if f == 0 { 0 } else { At9Linux.open(f) }
+    } else { At9.open() }
+}
+priv fn at9_release(decoder: u64) needs { AjmSys } {
+    if std.os.target() is .Linux {
+        let f = at9_symbol(AT9_RELEASE, b"Atrac9ReleaseHandle\0")
+        if f != 0 { At9Linux.release(f, decoder) }
+    } else { At9.release(decoder) }
+}
+priv fn at9_init(decoder: u64, config: u64) -> i32 needs { AjmSys } {
+    if std.os.target() is .Linux {
+        let f = at9_symbol(AT9_INIT, b"Atrac9InitDecoder\0")
+        if f == 0 { -1 } else { At9Linux.init(f, decoder, config) }
+    } else { At9.init(decoder, config) }
+}
+priv fn at9_info(decoder: u64, out: u64) -> i32 needs { AjmSys } {
+    if std.os.target() is .Linux {
+        let f = at9_symbol(AT9_INFO, b"Atrac9GetCodecInfo\0")
+        if f == 0 { -1 } else { At9Linux.info(f, decoder, out) }
+    } else { At9.info(decoder, out) }
+}
+priv fn at9_host_decode(decoder: u64, input: u64, pcm: u64, mut used: i32) -> i32 needs { AjmSys } {
+    if std.os.target() is .Linux {
+        let f = at9_symbol(AT9_DECODE, b"Atrac9Decode\0")
+        if f == 0 { -1 } else { At9Linux.decode(f, decoder, input, pcm, mut used) }
+    } else { At9.decode(decoder, input, pcm, mut used) }
+}
+
 /// `BB_AUDIO_TRACE=1` prints the first 400 decoder configurations and jobs with a non-zero result.
 priv fn ajm_trace() -> bool needs { guest.Sys } {
     if guest.r64(AJM_TRACE) == 0 {
@@ -148,7 +230,6 @@ priv fn finish_job(start: u64, end: u64, instance: u32) -> u64 needs { std.Unsaf
     end
 }
 
-@target(os: "windows")
 @c_fn("bb_ajm_job_control")
 pub fn ajm_job_control(buffer: u64, instance: u32, flags: u64, input: u64, input_size: u64, out: u64, out_size: u64, return_address: u64) -> u64 {
     provide { std.Unsafe } {
@@ -163,7 +244,6 @@ pub fn ajm_job_control(buffer: u64, instance: u32, flags: u64, input: u64, input
 
 const RUN_FLAGS: u64 = 0xE000_0000_1FFF
 
-@target(os: "windows")
 @c_fn("bb_ajm_job_run")
 pub fn ajm_job_run(buffer: u64, instance: u32, flags: u64, input: u64, input_size: u64, out: u64, out_size: u64, sideband: u64, sideband_size: u64, return_address: u64) -> u64 {
     provide { std.Unsafe } {
@@ -177,7 +257,6 @@ pub fn ajm_job_run(buffer: u64, instance: u32, flags: u64, input: u64, input_siz
 }
 
 /// `inputs` and `outs` are arrays of an address and a size.
-@target(os: "windows")
 @c_fn("bb_ajm_job_run_split")
 pub fn ajm_job_run_split(buffer: u64, instance: u32, flags: u64, inputs: u64, input_count: u64, outs: u64, out_count: u64, sideband: u64, sideband_size: u64, return_address: u64) -> u64 {
     provide { std.Unsafe } {
@@ -190,7 +269,6 @@ pub fn ajm_job_run_split(buffer: u64, instance: u32, flags: u64, inputs: u64, in
     }
 }
 
-@target(os: "windows")
 @c_fn("bb_ajm_job_inline")
 pub fn ajm_job_inline(buffer: u64, data: u64, size: u64, address: u64) -> u64 {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -281,13 +359,22 @@ priv fn Job.write(mut j: Job, data: u64, size: u64) needs { guest.Kernel } {
     }
 }
 
-priv fn at9_reset(n: u64) needs { guest.Sys, At9 } {
-    if guest.r64(n + I_DECODER) != 0 { At9.release(guest.r64(n + I_DECODER)) }
-    let d = At9.open()
+priv fn at9_reset(n: u64) needs { AjmSys } {
+    if guest.r64(n + I_DECODER) != 0 { at9_release(guest.r64(n + I_DECODER)) }
+    guest.w64(n + I_DECODER, 0)
+    guest.w32(n + I_READY, 0)
+    let d = at9_open()
+    if d == 0 {
+        let _ = guest.Kernel.fill(n + I_INFO, 0, 32)
+        guest.w32(n + I_FRAMES, 0)
+        guest.w32(n + I_REMAIN, 0)
+        if ajm_trace() { guest.say("Audio trace: LibAtrac9 host library is unavailable") }
+        return
+    }
     guest.w64(n + I_DECODER, d)
-    let ready = At9.init(d, n + I_CONFIG) == 0
+    let ready = at9_init(d, n + I_CONFIG) == 0
     guest.w32(n + I_READY, if ready { 1 } else { 0 })
-    if ready { let _ = At9.info(d, n + I_INFO) }
+    if ready { let _ = at9_info(d, n + I_INFO) }
     guest.w32(n + I_FRAMES, 0)
     guest.w32(n + I_REMAIN, guest.r32(n + I_SUPERFRAME_BYTES))
     if ajm_trace() {
@@ -322,9 +409,9 @@ priv fn all_channels(n: u64) -> u64 needs { std.Unsafe } {
 
 /// Decodes the frame at `input` into AJM_PCM and moves past it. Returns the decoder's error.
 @overflow(wrap)
-priv fn at9_decode(n: u64, mut input: Span) -> i32 needs { std.Unsafe, At9 } {
+priv fn at9_decode(n: u64, mut input: Span) -> i32 needs { AjmSys } {
     let used: i32 = 0
-    let e = At9.decode(guest.r64(n + I_DECODER), input.at, AJM_PCM, mut used)
+    let e = at9_host_decode(guest.r64(n + I_DECODER), input.at, AJM_PCM, mut used)
     if e != 0 { return e }
     input.at += used.to_u64()
     input.size -= used.to_u64()
@@ -366,7 +453,7 @@ priv struct Decoded { flags: u32 = 0, samples: u32 = 0, internal: i32 = 0 }
 
 /// Decodes one frame to the job's output.
 @overflow(wrap)
-priv fn at9_frame(n: u64, mut input: Span, mut j: Job) -> Decoded needs { guest.Sys, At9 } {
+priv fn at9_frame(n: u64, mut input: Span, mut j: Job) -> Decoded needs { AjmSys } {
     let channels = guest.r32(n + I_CHANNELS)
     let frame = guest.r32(n + I_FRAME_SAMPLES)
     if frame * channels > AJM_PCM_SAMPLES { return Decoded { flags: JOB_CODEC_ERROR | JOB_FATAL } }
@@ -402,7 +489,7 @@ priv fn at9_frame(n: u64, mut input: Span, mut j: Job) -> Decoded needs { guest.
 }
 
 /// Reads the header of a .at9 file and leaves `input` at its data, or at its end when the header lies.
-priv fn parse_riff(n: u64, mut input: Span) needs { guest.Sys, At9 } {
+priv fn parse_riff(n: u64, mut input: Span) needs { AjmSys } {
     let end = input.at + input.size
     let p = input.at + 12
     while p + 8 <= end {
@@ -453,7 +540,7 @@ priv fn channel_mask(channels: u32) -> u32 {
     match channels { 1 => 4, 2 => 3, 4 => 0x33, 6 => 0x60f, 8 => 0x63f, _ => 0 }
 }
 
-priv fn run_job(context: u64, id: u32, mut j: Job) needs { guest.Sys, At9 } {
+priv fn run_job(context: u64, id: u32, mut j: Job) needs { AjmSys } {
     guest.w64(AJM_JOBS, guest.r64(AJM_JOBS) + 1)
     let side = j.output_control
     let result = side.take(8)
@@ -578,7 +665,6 @@ priv fn ajm_context(id: u32) -> u64 needs { std.Unsafe } {
     if id != 0 && id <= AJM_MAX_CONTEXTS { guest.r64(AJM_CONTEXTS + id.to_u64() * 8) } else { 0 }
 }
 
-@target(os: "windows")
 @c_fn("bb_ajm_initialize")
 pub fn ajm_initialize(reserved: i64, out: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -597,17 +683,16 @@ pub fn ajm_initialize(reserved: i64, out: u64) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_ajm_finalize")
 pub fn ajm_finalize(id: u32) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os, At9 } {
+    provide { std.Unsafe } { provide { guest.Os, At9, At9Linux } {
         guest.Kernel.lock(AJM_LOCK)
         defer guest.Kernel.unlock(AJM_LOCK)
         let c = ajm_context(id)
         if c == 0 { return AJM_INVALID_CONTEXT }
         for i in 1..=AJM_MAX_INSTANCES {
             let d = guest.r64(c + C_INSTANCES + i.to_u64() * I_BYTES + I_DECODER)
-            if d != 0 { At9.release(d) }
+            if d != 0 { at9_release(d) }
         }
         guest.Kernel.free(c)
         guest.w64(AJM_CONTEXTS + id.to_u64() * 8, 0)
@@ -615,7 +700,6 @@ pub fn ajm_finalize(id: u32) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_ajm_module_register")
 pub fn ajm_module_register(id: u32, codec: u32, reserved: i64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -630,7 +714,6 @@ pub fn ajm_module_register(id: u32, codec: u32, reserved: i64) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_ajm_module_unregister")
 pub fn ajm_module_unregister(id: u32, codec: u32) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -645,7 +728,6 @@ pub fn ajm_module_unregister(id: u32, codec: u32) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_ajm_instance_create")
 pub fn ajm_instance_create(id: u32, codec: u32, flags: u64, out: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -674,10 +756,9 @@ pub fn ajm_instance_create(id: u32, codec: u32, flags: u64, out: u64) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_ajm_instance_destroy")
 pub fn ajm_instance_destroy(id: u32, instance: u32) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os, At9 } {
+    provide { std.Unsafe } { provide { guest.Os, At9, At9Linux } {
         guest.Kernel.lock(AJM_LOCK)
         defer guest.Kernel.unlock(AJM_LOCK)
         let c = ajm_context(id)
@@ -685,20 +766,18 @@ pub fn ajm_instance_destroy(id: u32, instance: u32) -> u32 {
         let i = instance & AJM_MAX_INSTANCES
         let n = c + C_INSTANCES + i.to_u64() * I_BYTES
         if i == 0 || guest.r32(n + I_USED) == 0 { return AJM_INVALID_INSTANCE }
-        if guest.r64(n + I_DECODER) != 0 { At9.release(guest.r64(n + I_DECODER)) }
+        if guest.r64(n + I_DECODER) != 0 { at9_release(guest.r64(n + I_DECODER)) }
         let _ = guest.Kernel.fill(n, 0, I_BYTES)
         0
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_ajm_instance_codec")
 pub fn ajm_instance_codec(instance: u32) -> u32 { (instance >> 14) & 0x1f }
 
-@target(os: "windows")
 @c_fn("bb_ajm_batch_start")
 pub fn ajm_batch_start(id: u32, buffer: u64, size: u32, _priority: i32, error: u64, out: u64) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os, At9 } {
+    provide { std.Unsafe } { provide { guest.Os, At9, At9Linux } {
         if (size & 7) != 0 { return AJM_MALFORMED_BATCH }
         guest.Kernel.lock(AJM_LOCK)
         defer guest.Kernel.unlock(AJM_LOCK)
@@ -741,7 +820,6 @@ priv fn batch_error(id: u32, batch: u32) -> u32 needs { std.Unsafe } {
     0
 }
 
-@target(os: "windows")
 @c_fn("bb_ajm_batch_wait")
 pub fn ajm_batch_wait(id: u32, batch: u32, _timeout: u32, _error: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -754,7 +832,6 @@ pub fn ajm_batch_wait(id: u32, batch: u32, _timeout: u32, _error: u64) -> u32 {
 }
 
 /// The batch ran when it was submitted, so there is nothing to cancel.
-@target(os: "windows")
 @c_fn("bb_ajm_batch_cancel")
 pub fn ajm_batch_cancel(id: u32, batch: u32) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -764,17 +841,14 @@ pub fn ajm_batch_cancel(id: u32, batch: u32) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_ajm_error_dump")
 pub fn ajm_error_dump() -> u32 { 0 }
 
-@target(os: "windows")
 @c_fn("bb_ajm_memory_register")
 pub fn ajm_memory_register(id: u32, _at: u64, _pages: u64) -> u32 {
     provide { std.Unsafe } { if ajm_context(id) != 0 { 0 } else { AJM_INVALID_CONTEXT } }
 }
 
-@target(os: "windows")
 @c_fn("bb_ajm_report")
 pub fn ajm_report() {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -782,7 +856,6 @@ pub fn ajm_report() {
     } }
 }
 
-@target(os: "windows")
 pub shareable extern service AjmOwn {
     @c_symbol("bb_ajm_initialize") fn initialize() -> std.ffi.CFn<u64>;
     @c_symbol("bb_ajm_finalize") fn finalize() -> std.ffi.CFn<u64>;

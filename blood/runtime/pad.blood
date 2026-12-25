@@ -64,6 +64,7 @@ const PAD_FILE_WIDE: u64 = PAD + 328
 const PAD_FILE_CHECKED: u64 = PAD + 336
 const PAD_FILE_TIME: u64 = PAD + 344
 const PAD_FILE_SIZE: u64 = PAD + 352
+const PAD_FILE_NSEC: u64 = PAD + 376
 const PAD_FILE_BUTTONS: u64 = PAD + 360
 const PAD_FILE_SIDE: u64 = PAD + 364
 const PAD_FILE_STICKS: u64 = PAD + 368
@@ -169,7 +170,200 @@ pub shareable extern service PadOs {
     fn fmod(x: f64, y: f64) -> f64 = "fmod";
     fn lround(x: f64) -> i32 = "lround";
 }
-pub bundle PadSys = { InputSys, PadOs }
+/// Native Linux SDL3 gamepad/keyboard access, loaded without a link-time SDL3 dependency. Calls go to the
+/// same SDL entry points as the Windows implementation once libSDL3 is present; no device is emulated here.
+@target(os: "linux")
+pub shareable extern service PadLinux {
+    fn library_open(@ptr path: [u8], flags: i32) -> u64 = "dlopen";
+    fn library_symbol(module: u64, @ptr name: [u8]) -> u64 = "dlsym";
+    @indirect fn was_init(fp: u64, what: u32) -> u32;
+    @indirect fn init(fp: u64, what: u32) -> u8;
+    @indirect fn update(fp: u64);
+    @indirect fn list(fp: u64, mut count: i32) -> u64;
+    @indirect fn free(fp: u64, at: u64);
+    @indirect fn open(fp: u64, id: u32) -> u64;
+    @indirect fn close(fp: u64, pad: u64);
+    @indirect fn connected(fp: u64, pad: u64) -> u8;
+    @indirect fn name(fp: u64, pad: u64) -> u64;
+    @indirect fn button(fp: u64, pad: u64, button: i32) -> u8;
+    @indirect fn axis(fp: u64, pad: u64, axis: i32) -> i16;
+    @indirect fn touchpads(fp: u64, pad: u64) -> i32;
+    @indirect fn fingers(fp: u64, pad: u64, touchpad: i32) -> i32;
+    @indirect fn finger(fp: u64, pad: u64, touchpad: i32, finger: i32, mut down: u8, mut x: f32, mut y: f32, pressure: u64) -> u8;
+    @indirect fn rumble(fp: u64, pad: u64, low: u16, high: u16, ms: u32) -> u8;
+    @indirect fn keys(fp: u64, count: u64) -> u64;
+    fn attributes(@ptr path: [u8], @ptr mut out: [u64]) -> i32 = "stat";
+    fn errno() -> u64 = "__errno_location";
+    fn strerror(errno: i32) -> u64 = "strerror";
+    fn exp(x: f64) -> f64 = "exp";
+    fn sin(x: f64) -> f64 = "sin";
+    fn cos(x: f64) -> f64 = "cos";
+    fn atan2(y: f64, x: f64) -> f64 = "atan2";
+    fn fmod(x: f64, y: f64) -> f64 = "fmod";
+    fn lround(x: f64) -> i64 = "lround";
+}
+
+/// Native graphics/window callbacks do not depend on which platform supplies SDL.
+pub shareable extern service PadGraphics {
+    @indirect fn note_read(fp: u64);
+    @indirect fn menu_open(fp: u64) -> i32;
+    @indirect fn mouse(fp: u64, out: u64);
+    @indirect fn reload_wanted(fp: u64) -> i32;
+    @indirect fn configure(fp: u64, mouse: i32, toggle: i32, reload: i32);
+    @indirect fn camera(fp: u64, direct: i32, sensitivity: f32, scale_x: f32, scale_y: f32, sync: i32);
+    @indirect fn prompts(fp: u64, texts: u64, count: i32);
+}
+pub bundle PadSys = { InputSys, PadOs, PadLinux, PadGraphics }
+
+const PAD_SDL_LIBRARY: u64 = PAD + 0x8e0
+const PAD_SDL_ATTEMPTED: u64 = PAD + 0x8e8
+const PAD_SDL_FUNCTIONS: u64 = PAD + 0x900
+const PAD_HOST_WAS_INIT: u64 = 0
+const PAD_HOST_INIT: u64 = 1
+const PAD_HOST_UPDATE: u64 = 2
+const PAD_HOST_LIST: u64 = 3
+const PAD_HOST_FREE: u64 = 4
+const PAD_HOST_OPEN: u64 = 5
+const PAD_HOST_CLOSE: u64 = 6
+const PAD_HOST_CONNECTED: u64 = 7
+const PAD_HOST_NAME: u64 = 8
+const PAD_HOST_BUTTON: u64 = 9
+const PAD_HOST_AXIS: u64 = 10
+const PAD_HOST_TOUCHPADS: u64 = 11
+const PAD_HOST_FINGERS: u64 = 12
+const PAD_HOST_FINGER: u64 = 13
+const PAD_HOST_RUMBLE: u64 = 14
+const PAD_HOST_KEYS: u64 = 15
+
+priv fn pad_sdl_library() -> u64 needs { PadSys } {
+    if guest.r64(PAD_SDL_ATTEMPTED) != 0 { return guest.r64(PAD_SDL_LIBRARY) }
+    guest.w64(PAD_SDL_ATTEMPTED, 1)
+    let module: u64 = 0
+    if guest.env("BB_SDL3_LIBRARY") is .Some(path) && path.len() > 0 {
+        let name = std.bytes.of_str(path)
+        name.push(0)
+        module = PadLinux.library_open(name, 2) // RTLD_NOW
+    } else {
+        module = PadLinux.library_open(b"libSDL3.so.0\0", 2)
+        if module == 0 { module = PadLinux.library_open(b"libSDL3.so\0", 2) }
+    }
+    guest.w64(PAD_SDL_LIBRARY, module)
+    module
+}
+priv fn pad_sdl_symbol(which: u64, name: [u8]) -> u64 needs { PadSys } {
+    let slot = PAD_SDL_FUNCTIONS + which * 8
+    if guest.r64(slot) == 0 {
+        let module = pad_sdl_library()
+        guest.w64(slot, if module == 0 { 1 } else { PadLinux.library_symbol(module, name) })
+    }
+    let symbol = guest.r64(slot)
+    if symbol == 1 { 0 } else { symbol }
+}
+
+priv fn pad_was_init(what: u32) -> u32 needs { PadSys } {
+    if std.os.target() is .Linux {
+        let f = pad_sdl_symbol(PAD_HOST_WAS_INIT, b"SDL_WasInit\0")
+        if f == 0 { 0 } else { PadLinux.was_init(f, what) }
+    } else { PadOs.was_init(what) }
+}
+priv fn pad_start(what: u32) -> u8 needs { PadSys } {
+    if std.os.target() is .Linux {
+        let f = pad_sdl_symbol(PAD_HOST_INIT, b"SDL_InitSubSystem\0")
+        if f == 0 { 0 } else { PadLinux.init(f, what) }
+    } else { PadOs.init(what) }
+}
+priv fn pad_update() needs { PadSys } {
+    if std.os.target() is .Linux {
+        let f = pad_sdl_symbol(PAD_HOST_UPDATE, b"SDL_UpdateGamepads\0")
+        if f != 0 { PadLinux.update(f) }
+    } else { PadOs.update() }
+}
+priv fn pad_list(mut count: i32) -> u64 needs { PadSys } {
+    if std.os.target() is .Linux {
+        let f = pad_sdl_symbol(PAD_HOST_LIST, b"SDL_GetGamepads\0")
+        if f == 0 { 0 } else { PadLinux.list(f, mut count) }
+    } else { PadOs.list(mut count) }
+}
+priv fn pad_free(at: u64) needs { PadSys } {
+    if std.os.target() is .Linux {
+        let f = pad_sdl_symbol(PAD_HOST_FREE, b"SDL_free\0")
+        if f != 0 { PadLinux.free(f, at) }
+    } else { PadOs.free(at) }
+}
+priv fn pad_open_host(id: u32) -> u64 needs { PadSys } {
+    if std.os.target() is .Linux {
+        let f = pad_sdl_symbol(PAD_HOST_OPEN, b"SDL_OpenGamepad\0")
+        if f == 0 { 0 } else { PadLinux.open(f, id) }
+    } else { PadOs.open(id) }
+}
+priv fn pad_close_host(pad: u64) needs { PadSys } {
+    if std.os.target() is .Linux {
+        let f = pad_sdl_symbol(PAD_HOST_CLOSE, b"SDL_CloseGamepad\0")
+        if f != 0 { PadLinux.close(f, pad) }
+    } else { PadOs.close(pad) }
+}
+priv fn pad_connected(pad: u64) -> u8 needs { PadSys } {
+    if std.os.target() is .Linux {
+        let f = pad_sdl_symbol(PAD_HOST_CONNECTED, b"SDL_GamepadConnected\0")
+        if f == 0 { 0 } else { PadLinux.connected(f, pad) }
+    } else { PadOs.connected(pad) }
+}
+priv fn pad_host_name(pad: u64) -> u64 needs { PadSys } {
+    if std.os.target() is .Linux {
+        let f = pad_sdl_symbol(PAD_HOST_NAME, b"SDL_GetGamepadName\0")
+        if f == 0 { 0 } else { PadLinux.name(f, pad) }
+    } else { PadOs.name(pad) }
+}
+priv fn pad_button(pad: u64, button: i32) -> u8 needs { PadSys } {
+    if std.os.target() is .Linux {
+        let f = pad_sdl_symbol(PAD_HOST_BUTTON, b"SDL_GetGamepadButton\0")
+        if f == 0 { 0 } else { PadLinux.button(f, pad, button) }
+    } else { PadOs.button(pad, button) }
+}
+priv fn pad_axis(pad: u64, axis: i32) -> i16 needs { PadSys } {
+    if std.os.target() is .Linux {
+        let f = pad_sdl_symbol(PAD_HOST_AXIS, b"SDL_GetGamepadAxis\0")
+        if f == 0 { 0 } else { PadLinux.axis(f, pad, axis) }
+    } else { PadOs.axis(pad, axis) }
+}
+priv fn pad_touchpads(pad: u64) -> i32 needs { PadSys } {
+    if std.os.target() is .Linux {
+        let f = pad_sdl_symbol(PAD_HOST_TOUCHPADS, b"SDL_GetNumGamepadTouchpads\0")
+        if f == 0 { 0 } else { PadLinux.touchpads(f, pad) }
+    } else { PadOs.touchpads(pad) }
+}
+priv fn pad_fingers(pad: u64, touchpad: i32) -> i32 needs { PadSys } {
+    if std.os.target() is .Linux {
+        let f = pad_sdl_symbol(PAD_HOST_FINGERS, b"SDL_GetNumGamepadTouchpadFingers\0")
+        if f == 0 { 0 } else { PadLinux.fingers(f, pad, touchpad) }
+    } else { PadOs.fingers(pad, touchpad) }
+}
+priv fn pad_finger(pad: u64, touchpad: i32, finger: i32, mut down: u8, mut x: f32, mut y: f32, pressure: u64) -> u8 needs { PadSys } {
+    if std.os.target() is .Linux {
+        let f = pad_sdl_symbol(PAD_HOST_FINGER, b"SDL_GetGamepadTouchpadFinger\0")
+        if f == 0 { 0 } else { PadLinux.finger(f, pad, touchpad, finger, mut down, mut x, mut y, pressure) }
+    } else { PadOs.finger(pad, touchpad, finger, mut down, mut x, mut y, pressure) }
+}
+priv fn pad_rumble(pad: u64, low: u16, high: u16, ms: u32) -> u8 needs { PadSys } {
+    if std.os.target() is .Linux {
+        let f = pad_sdl_symbol(PAD_HOST_RUMBLE, b"SDL_RumbleGamepad\0")
+        if f == 0 { 0 } else { PadLinux.rumble(f, pad, low, high, ms) }
+    } else { PadOs.rumble(pad, low, high, ms) }
+}
+priv fn pad_keys(count: u64) -> u64 needs { PadSys } {
+    if std.os.target() is .Linux {
+        let f = pad_sdl_symbol(PAD_HOST_KEYS, b"SDL_GetKeyboardState\0")
+        if f == 0 { 0 } else { PadLinux.keys(f, count) }
+    } else { PadOs.keys(count) }
+}
+priv fn pad_errno() -> u64 needs { PadSys } { if std.os.target() is .Linux { PadLinux.errno() } else { PadOs.errno() } }
+priv fn pad_strerror(errno: i32) -> u64 needs { PadSys } { if std.os.target() is .Linux { PadLinux.strerror(errno) } else { PadOs.strerror(errno) } }
+priv fn pad_exp(x: f64) -> f64 needs { PadSys } { if std.os.target() is .Linux { PadLinux.exp(x) } else { PadOs.exp(x) } }
+priv fn pad_sin(x: f64) -> f64 needs { PadSys } { if std.os.target() is .Linux { PadLinux.sin(x) } else { PadOs.sin(x) } }
+priv fn pad_cos(x: f64) -> f64 needs { PadSys } { if std.os.target() is .Linux { PadLinux.cos(x) } else { PadOs.cos(x) } }
+priv fn pad_atan2(y: f64, x: f64) -> f64 needs { PadSys } { if std.os.target() is .Linux { PadLinux.atan2(y, x) } else { PadOs.atan2(y, x) } }
+priv fn pad_fmod(x: f64, y: f64) -> f64 needs { PadSys } { if std.os.target() is .Linux { PadLinux.fmod(x, y) } else { PadOs.fmod(x, y) } }
+priv fn pad_lround(x: f64) -> i32 needs { PadSys } { if std.os.target() is .Linux { PadLinux.lround(x).to_i32() } else { PadOs.lround(x) } }
 
 @inline priv fn rf64(at: u64) -> f64 needs { std.Unsafe } { std.f64.from_bits(guest.r64(at)) }
 @inline priv fn wf64(at: u64, v: f64) needs { std.Unsafe } { guest.w64(at, v.to_bits()) }
@@ -217,9 +411,9 @@ const SLOT_BYTES: u64 = 24
 priv fn pad_state(pad: u64, was_pushed: u32) -> (u64, u32) needs { PadSys } {
     let held: u64 = 0
     let pushed: u32 = 0
-    for b in 0..SDL_BUTTONS { if PadOs.button(pad, b) != 0 { held |= 1u64 << b.to_u64() } }
+    for b in 0..SDL_BUTTONS { if pad_button(pad, b) != 0 { held |= 1u64 << b.to_u64() } }
     for a in 0..SDL_AXES {
-        let v = PadOs.axis(pad, a).to_i32()
+        let v = pad_axis(pad, a).to_i32()
         if v < 0 { v = -v }
         let bit = 1u32 << a.to_u32()
         if v > 20000 || v > 8000 && was_pushed & bit != 0 { pushed |= bit }
@@ -233,9 +427,9 @@ priv fn pad_scan() needs { PadSys } {
     let i: u64 = 0
     while i < count {
         let pad = guest.r64(slot(i) + SLOT_PAD)
-        if PadOs.connected(pad) != 0 { i += 1; continue }
+        if pad_connected(pad) != 0 { i += 1; continue }
         if pad == guest.r64(PAD_CURRENT) { guest.w64(PAD_CURRENT, 0) }
-        PadOs.close(pad)
+        pad_close_host(pad)
         count -= 1
         if i != count { let _ = guest.Kernel.copy(slot(i), slot(count), SLOT_BYTES) }
     }
@@ -243,7 +437,7 @@ priv fn pad_scan() needs { PadSys } {
     let follow = guest.r32(PAD_FOLLOW) == 1
     if !follow && count > 0 { return }
     let listed: i32 = 0
-    let ids = PadOs.list(mut listed)
+    let ids = pad_list(mut listed)
     if ids == 0 { return }
     for k in 0..listed {
         if count >= PAD_SLOT_MAX { break }
@@ -251,7 +445,7 @@ priv fn pad_scan() needs { PadSys } {
         let known = false
         for j in 0..count { if guest.r32(slot(j) + SLOT_ID) == id { known = true } }
         if known { continue }
-        let pad = PadOs.open(id)
+        let pad = pad_open_host(id)
         if pad == 0 { continue }
         // What is held when it is connected is not a press.
         let now = pad_state(pad, 0)
@@ -263,18 +457,18 @@ priv fn pad_scan() needs { PadSys } {
         if !follow { break }
     }
     guest.w64(PAD_SLOT_COUNT, count)
-    PadOs.free(ids)
+    pad_free(ids)
 }
 
 priv fn pad_name(pad: u64) -> str needs { PadSys } {
-    let name = PadOs.name(pad)
+    let name = pad_host_name(pad)
     if name == 0 { "(null)" } else { guest.text(name) }
 }
 
 /// The gamepad the game reads, or 0.
 priv fn current_gamepad() -> u64 needs { PadSys } {
     if guest.r32(PAD_SDL) == 0 {
-        guest.w32(PAD_SDL, if PadOs.was_init(SDL_GAMEPAD) != 0 || PadOs.init(SDL_GAMEPAD) != 0 { 1 } else { 2 })
+        guest.w32(PAD_SDL, if pad_was_init(SDL_GAMEPAD) != 0 || pad_start(SDL_GAMEPAD) != 0 { 1 } else { 2 })
     }
     if guest.r32(PAD_SDL) == 2 { return 0 }
     if guest.r32(PAD_FOLLOW) == 0 {
@@ -284,7 +478,7 @@ priv fn current_gamepad() -> u64 needs { PadSys } {
     let follow = guest.r32(PAD_FOLLOW) == 1
     let now = pad_now()
     let pad = guest.r64(PAD_CURRENT)
-    if pad == 0 || PadOs.connected(pad) == 0 || follow && now - guest.r64(PAD_SCANNED) > 500_000 {
+    if pad == 0 || pad_connected(pad) == 0 || follow && now - guest.r64(PAD_SCANNED) > 500_000 {
         guest.w64(PAD_SCANNED, now)
         pad_scan()
         pad = guest.r64(PAD_CURRENT)
@@ -341,14 +535,14 @@ struct Held {
 priv fn pad_button_held(h: Held, button: i32) -> bool needs { PadSys } {
     if h.pad == 0 { return false }
     if h.back_combo && (button == SDL_BACK || h.back && (button == SDL_DPAD_LEFT || button == SDL_DPAD_RIGHT)) { return false }
-    PadOs.button(h.pad, button) != 0
+    pad_button(h.pad, button) != 0
 }
 
 /// Controllers without a touchpad have only Back for it, and the game needs both halves: left for gestures,
 /// right for key items and some prompts. While Back is bound to nothing but touchpad_left, Back with the
 /// d-pad's left or right clicks that half, and Back alone the left one when it is released.
 priv fn back_combo_wanted(pad: u64, cfg: u64) -> bool needs { PadSys } {
-    if pad == 0 || PadOs.touchpads(pad) > 0 { return false }
+    if pad == 0 || pad_touchpads(pad) > 0 { return false }
     for out in 0..OUT_COUNT {
         if out == OUT_TOUCHPAD_LEFT { continue }
         for i in 0..binding_count(cfg, out) {
@@ -364,8 +558,8 @@ priv fn touchpad_combo(h: Held, d: u64) needs { PadSys } {
     let x: u16 = 0
     if h.back {
         if guest.r32(PAD_BACK_WAS_DOWN) == 0 { guest.w32(PAD_BACK_USED, 0) }
-        if PadOs.button(h.pad, SDL_DPAD_RIGHT) != 0 { x = TOUCH_RIGHT }
-        else if PadOs.button(h.pad, SDL_DPAD_LEFT) != 0 { x = TOUCH_LEFT }
+        if pad_button(h.pad, SDL_DPAD_RIGHT) != 0 { x = TOUCH_RIGHT }
+        else if pad_button(h.pad, SDL_DPAD_LEFT) != 0 { x = TOUCH_LEFT }
         if x != 0 { guest.w32(PAD_BACK_USED, 1) }
     } else if guest.r32(PAD_BACK_WAS_DOWN) != 0 && guest.r32(PAD_BACK_USED) == 0 {
         guest.w64(PAD_BACK_UNTIL, now + 150_000)
@@ -382,7 +576,7 @@ priv fn input_held(h: Held, kind: i32, value: i32, half_sign: i8) -> bool needs 
     if kind == IN_MOUSE_WHEEL { return h.wheel & (1u32 << value.to_u32()) != 0 }
     if kind == IN_CBUTTON { return pad_button_held(h, value) }
     if kind == IN_NONE || h.pad == 0 { return false }
-    let raw = PadOs.axis(h.pad, value)
+    let raw = pad_axis(h.pad, value)
     if kind == IN_AXIS && (value == AXIS_LEFT_TRIGGER || value == AXIS_RIGHT_TRIGGER) { return trigger(raw) > 30 }
     let v = raw.to_i32() >> 8
     v > 64 && (kind == IN_AXIS || half_sign > 0) || v < -64 && (kind == IN_AXIS || half_sign < 0)
@@ -441,7 +635,7 @@ priv fn axis_output(h: Held, cfg: u64, out: u64, side: i32) -> i32 needs { PadSy
         let b = binding_read(binding_at(cfg, out, i))
         if is_digital(b.kind) { if binding_held(h, b) { sum += 127 * side } }
         else if h.pad != 0 && b.kind != IN_NONE {
-            let v = PadOs.axis(h.pad, b.value).to_i32() >> 8
+            let v = pad_axis(h.pad, b.value).to_i32() >> 8
             sum += if b.kind == IN_AXIS { v } else if b.half_sign > 0 { std.num.max(v, 0) } else { std.num.max(-v, 0) }
         }
     }
@@ -489,31 +683,31 @@ const PI: f64 = 3.14159265358979323846
 /// more between two reads. So the stick turns by at most 30 degrees a read and stays on the square, unless
 /// `circular` puts it on the round gate. A half turn goes through forward, or through the right when both
 /// ways are sideways.
-fn shape_stick(x: i32, y: i32, circular: bool, turn_rate: i32, now: u64) -> (i32, i32) needs { std.Unsafe, PadOs } {
+fn shape_stick(x: i32, y: i32, circular: bool, turn_rate: i32, now: u64) -> (i32, i32) needs { PadSys } {
     if x == 0 && y == 0 || !is_full(x) || !is_full(y) { guest.w32(PAD_TURN_ACTIVE, 0); return (x, y) }
-    let target = PadOs.atan2(y.to_f64(), x.to_f64())
+    let target = pad_atan2(y.to_f64(), x.to_f64())
     let angle = target
     if turn_rate > 0 && guest.r32(PAD_TURN_ACTIVE) != 0 {
         let was = rf64(PAD_TURN_ANGLE)
-        let diff = PadOs.fmod(target - was + 3.0 * PI, 2.0 * PI) - PI
+        let diff = pad_fmod(target - was + 3.0 * PI, 2.0 * PI) - PI
         let step = std.f64.min(turn_rate.to_f64() * PI / 180.0 * (now - guest.r64(PAD_TURN_AT)).to_f64() / 1e6, 30.0 * PI / 180.0)
         let way: f64 = if diff > 0.0 { 1.0 } else { -1.0 }
         if std.f64.abs(diff) > 170.0 * PI / 180.0 {
             // Half way round, counter-clockwise. Forward is y < 0.
-            let half_y = PadOs.sin(was + PI / 2.0)
-            let half_x = PadOs.cos(was + PI / 2.0)
+            let half_y = pad_sin(was + PI / 2.0)
+            let half_x = pad_cos(was + PI / 2.0)
             way = if half_y < -1e-9 { 1.0 } else if half_y > 1e-9 { -1.0 } else if half_x > 0.0 { 1.0 } else { -1.0 }
         }
-        if std.f64.abs(diff) > step { angle = PadOs.atan2(PadOs.sin(was + way * step), PadOs.cos(was + way * step)) }
+        if std.f64.abs(diff) > step { angle = pad_atan2(pad_sin(was + way * step), pad_cos(was + way * step)) }
     }
     wf64(PAD_TURN_ANGLE, angle)
     guest.w32(PAD_TURN_ACTIVE, 1)
     guest.w64(PAD_TURN_AT, now)
     if !circular && turn_rate <= 0 { return (x, y) }
-    let c = PadOs.cos(angle)
-    let s = PadOs.sin(angle)
+    let c = pad_cos(angle)
+    let s = pad_sin(angle)
     let k = if circular { 127.0 } else { 127.0 / std.f64.max(std.f64.abs(c), std.f64.abs(s)) }
-    (clamp127(PadOs.lround(c * k)), clamp127(PadOs.lround(s * k)))
+    (clamp127(pad_lround(c * k)), clamp127(pad_lround(s * k)))
 }
 
 /// Nothing up to `inner`, everything from `outer` on, and a straight line between.
@@ -529,7 +723,7 @@ priv fn trigger_output(h: Held, cfg: u64, out: u64, zone: u64) -> i32 needs { Pa
     let v: i32 = 0
     for i in 0..binding_count(cfg, out) {
         let b = binding_read(binding_at(cfg, out, i))
-        if b.kind == IN_AXIS { if h.pad != 0 { v += trigger(PadOs.axis(h.pad, b.value)) } }
+        if b.kind == IN_AXIS { if h.pad != 0 { v += trigger(pad_axis(h.pad, b.value)) } }
         else if binding_held(h, b) { v += 255 }
     }
     v = std.num.min(v, 255)
@@ -546,8 +740,8 @@ priv fn trigger_output(h: Held, cfg: u64, out: u64, zone: u64) -> i32 needs { Pa
 /// `speed_offset`. The motion itself is not smoothed, as that would stall when the mouse turns back and make
 /// its own noise larger; the stick follows the result with a time constant of 25 ms instead. The offset fades
 /// in over the first pixel, so that single counts do not make the stick jump.
-fn mouse_to_axis(dx: f32, dy: f32, ms: f64, cfg: u64) -> (i32, i32) needs { std.Unsafe, PadOs } {
-    let follow = 1.0 - PadOs.exp(-ms / 25.0)
+fn mouse_to_axis(dx: f32, dy: f32, ms: f64, cfg: u64) -> (i32, i32) needs { PadSys } {
+    let follow = 1.0 - pad_exp(-ms / 25.0)
     let x = dx.to_f64() * (33.0 / ms)
     let y = dy.to_f64() * (33.0 / ms)
     let size = std.f64.sqrt(x * x + y * y)
@@ -557,9 +751,9 @@ fn mouse_to_axis(dx: f32, dy: f32, ms: f64, cfg: u64) -> (i32, i32) needs { std.
         let fade = if size < 1.0 { size } else { 1.0 }
         let speed = size * guest.rf32(cfg + CFG_MOUSE_SPEED).to_f64() + guest.rf32(cfg + CFG_MOUSE_OFFSET).to_f64() * 128.0 * fade
         if speed > 128.0 { speed = 128.0 }
-        let angle = PadOs.atan2(y, x)
-        to_x = PadOs.cos(angle) * speed
-        to_y = PadOs.sin(angle) * speed
+        let angle = pad_atan2(y, x)
+        to_x = pad_cos(angle) * speed
+        to_y = pad_sin(angle) * speed
     }
     let now_x = rf64(PAD_MOUSE_X)
     let now_y = rf64(PAD_MOUSE_Y)
@@ -567,7 +761,7 @@ fn mouse_to_axis(dx: f32, dy: f32, ms: f64, cfg: u64) -> (i32, i32) needs { std.
     now_y += (to_y - now_y) * follow
     wf64(PAD_MOUSE_X, now_x)
     wf64(PAD_MOUSE_Y, now_y)
-    (clamp127(PadOs.lround(now_x)), clamp127(PadOs.lround(now_y)))
+    (clamp127(pad_lround(now_x)), clamp127(pad_lround(now_y)))
 }
 
 priv fn forget_flick() needs { std.Unsafe } { wf64(PAD_FLICK_X, 0.0); wf64(PAD_FLICK_Y, 0.0) }
@@ -578,7 +772,7 @@ priv fn forget_flick() needs { std.Unsafe } { wf64(PAD_FLICK_X, 0.0); wf64(PAD_F
 /// flick is being sent.
 fn lock_flick(dx: f32, dy: f32, ms: f64, threshold: i32) -> Option<(i32, i32)> needs { PadSys } {
     let now = pad_now()
-    let fade = PadOs.exp(-ms / 150.0)
+    let fade = pad_exp(-ms / 150.0)
     let x = rf64(PAD_FLICK_X) * fade + dx.to_f64()
     let y = rf64(PAD_FLICK_Y) * fade + dy.to_f64()
     wf64(PAD_FLICK_X, x)
@@ -648,7 +842,7 @@ priv fn configure_prompts(cfg: u64) needs { PadSys } {
         }
         guest.w64(PROMPT_LIST + icon * 8, text)
     }
-    PadOs.prompts(graphics(ASK_PROMPTS), PROMPT_LIST, PROMPT_ICONS.to_i32())
+    PadGraphics.prompts(graphics(ASK_PROMPTS), PROMPT_LIST, PROMPT_ICONS.to_i32())
     for icon in 0..PROMPT_ICONS {
         let text = PROMPT_PAD + icon * 32
         guest.w8(text, 0)
@@ -662,7 +856,7 @@ priv fn configure_prompts(cfg: u64) needs { PadSys } {
             break
         }
     }
-    PadOs.prompts(graphics(ASK_PROMPTS_PAD), PROMPT_LIST, PROMPT_ICONS.to_i32())
+    PadGraphics.prompts(graphics(ASK_PROMPTS_PAD), PROMPT_LIST, PROMPT_ICONS.to_i32())
 }
 
 /// The mouse motion's factors: -1 for an axis turned round, and the vertical one's own sensitivity.
@@ -689,10 +883,10 @@ priv fn load_config() needs { PadSys } {
         guest.say("Input config: using built-in defaults")
     } else { return }
     guest.w64(PAD_CONFIG, cfg)
-    PadOs.configure(graphics(ASK_INPUT), flag(guest.ri32(cfg + CFG_MOUSE_STICK) != 0).to_i32(), guest.ri32(cfg + CFG_TOGGLE), guest.ri32(cfg + CFG_RELOAD))
+    PadGraphics.configure(graphics(ASK_INPUT), flag(guest.ri32(cfg + CFG_MOUSE_STICK) != 0).to_i32(), guest.ri32(cfg + CFG_TOGGLE), guest.ri32(cfg + CFG_RELOAD))
     configure_prompts(cfg)
     let scale = mouse_scale(cfg)
-    PadOs.camera(graphics(ASK_CAMERA), guest.ri32(cfg + CFG_CAMERA_DIRECT), guest.rf32(cfg + CFG_CAMERA_SENSITIVITY), scale.0, scale.1, guest.ri32(cfg + CFG_CAMERA_SYNC))
+    PadGraphics.camera(graphics(ASK_CAMERA), guest.ri32(cfg + CFG_CAMERA_DIRECT), guest.rf32(cfg + CFG_CAMERA_SENSITIVITY), scale.0, scale.1, guest.ri32(cfg + CFG_CAMERA_SYNC))
 }
 
 /// What the mouse does to the sticks `v`, after their dead zones: its own smoothing already keeps small
@@ -742,15 +936,15 @@ priv fn sample_devices(d: u64) needs { PadSys } {
     guest.w64(d + D_TIMESTAMP, pad_now())
     let pad = current_gamepad()
     // As it is now, not as the window's thread last took its events. SDL locks its joysticks for this.
-    if pad != 0 { PadOs.update() }
-    if PadOs.menu_open(graphics(ASK_MENU_OPEN)) != 0 { return }
+    if pad != 0 { pad_update() }
+    if PadGraphics.menu_open(graphics(ASK_MENU_OPEN)) != 0 { return }
     if guest.r64(PAD_CONFIG) == 0 { load_config() }
     let cfg = guest.r64(PAD_CONFIG)
     let m = PAD_MOUSE_INPUT
-    PadOs.mouse(graphics(ASK_MOUSE), m)
+    PadGraphics.mouse(graphics(ASK_MOUSE), m)
     let captured = guest.r32(m + 16) != 0
     let h = Held {
-        keys: if PadOs.was_init(SDL_VIDEO) != 0 { PadOs.keys(0) } else { 0 }
+        keys: if pad_was_init(SDL_VIDEO) != 0 { pad_keys(0) } else { 0 }
         pad: pad
         buttons: if captured { guest.r32(m + 8) } else { 0 }
         wheel: if captured { guest.r32(m + 12) } else { 0 }
@@ -758,7 +952,7 @@ priv fn sample_devices(d: u64) needs { PadSys } {
         back: false
         combos: 0
     }
-    h.back = h.back_combo && PadOs.button(pad, SDL_BACK) != 0
+    h.back = h.back_combo && pad_button(pad, SDL_BACK) != 0
     h.combos = find_combos(h, cfg)
 
     let buttons: u32 = 0
@@ -800,14 +994,14 @@ priv fn sample_devices(d: u64) needs { PadSys } {
 
     // The controller's own touchpad is not bound to anything else.
     if pad != 0 {
-        if !h.back_combo && PadOs.button(pad, SDL_BACK) != 0 || PadOs.button(pad, SDL_TOUCHPAD) != 0 { buttons |= BTN_TOUCHPAD }
-        if PadOs.touchpads(pad) > 0 {
+        if !h.back_combo && pad_button(pad, SDL_BACK) != 0 || pad_button(pad, SDL_TOUCHPAD) != 0 { buttons |= BTN_TOUCHPAD }
+        if pad_touchpads(pad) > 0 {
             let count: u64 = 0
-            for i in 0..PadOs.fingers(pad, 0) {
+            for i in 0..pad_fingers(pad, 0) {
                 let down: u8 = 0
                 let x: f32 = 0.0
                 let y: f32 = 0.0
-                if count >= 2 || PadOs.finger(pad, 0, i, mut down, mut x, mut y, 0) == 0 || down == 0 { continue }
+                if count >= 2 || pad_finger(pad, 0, i, mut down, mut x, mut y, 0) == 0 || down == 0 { continue }
                 let t = d + D_TOUCHES + count * 8
                 guest.w16(t, touch_axis(x, 1919))
                 guest.w16(t + 2, touch_axis(y, 942))
@@ -873,19 +1067,33 @@ priv fn read_pad_file() needs { PadSys } {
     let now = pad_now()
     if now - guest.r64(PAD_FILE_CHECKED) < 20_000 { return }
     guest.w64(PAD_FILE_CHECKED, now)
-    if guest.r64(PAD_FILE_WIDE) == 0 {
-        let wide = guest.wide(guest.text(path))
-        let at = guest.Kernel.calloc(wide.len(), 2)
-        for i in 0..wide.len() { guest.w16(at + i * 2, wide[i]) }
-        guest.w64(PAD_FILE_WIDE, at)
+    let time: u64 = 0
+    let nsec: u64 = 0
+    let size: u64 = 0
+    if std.os.target() is .Linux {
+        let host = std.bytes.of_str(guest.text(path))
+        host.push(0)
+        let info: [u64; 18] = [0u64; 18]
+        if PadLinux.attributes(host, mut info[0..18]) != 0 { return }
+        size = info[6]
+        time = info[11]
+        nsec = info[12]
+    } else {
+        if guest.r64(PAD_FILE_WIDE) == 0 {
+            let wide = guest.wide(guest.text(path))
+            let at = guest.Kernel.calloc(wide.len(), 2)
+            for i in 0..wide.len() { guest.w16(at + i * 2, wide[i]) }
+            guest.w64(PAD_FILE_WIDE, at)
+        }
+        let info: [u32; 9] = [0u32; 9]
+        if PadOs.attributes(guest.r64(PAD_FILE_WIDE), 0, mut info[0..9]) == 0 { return }
+        // Whole seconds and the size, as C's `stat` has them on Windows.
+        time = (info[6].to_u64() << 32 | info[5].to_u64()) / 10_000_000
+        size = info[8].to_u64()
     }
-    let info: [u32; 9] = [0u32; 9]
-    if PadOs.attributes(guest.r64(PAD_FILE_WIDE), 0, mut info[0..9]) == 0 { return }
-    // Whole seconds and the size, as C's `stat` has them.
-    let time = (info[6].to_u64() << 32 | info[5].to_u64()) / 10_000_000
-    let size = info[8].to_u64()
-    if time == guest.r64(PAD_FILE_TIME) && size == guest.r64(PAD_FILE_SIZE) { return }
+    if time == guest.r64(PAD_FILE_TIME) && nsec == guest.r64(PAD_FILE_NSEC) && size == guest.r64(PAD_FILE_SIZE) { return }
     guest.w64(PAD_FILE_TIME, time)
+    guest.w64(PAD_FILE_NSEC, nsec)
     guest.w64(PAD_FILE_SIZE, size)
     let .Some(text) = read_whole(guest.text(path), "r") else { return }
     let buttons: u32 = 0
@@ -911,7 +1119,7 @@ priv fn read_pad_file() needs { PadSys } {
             if !word.starts_with(PAD_FILE_STICK_NAMES[i]) { continue }
             let _ = put_word(text[from + 3..at])
             let end: u64 = 0
-            sticks[i] = std.num.clamp(InputOs.strtol(INPUT_WORD, mut end, 10), 0, 255)
+            sticks[i] = std.num.clamp(input_strtol(INPUT_WORD, mut end, 10), 0, 255)
         }
     }
     guest.w32(PAD_FILE_BUTTONS, buttons)
@@ -924,22 +1132,22 @@ priv fn read_pad_file() needs { PadSys } {
 priv fn record_sample(d: u64) needs { PadSys } {
     let path = env_path(PAD_RECORD, "BB_PAD_RECORD")
     if path == 0 || guest.r32(PAD_SDL) == 0 { return }
-    let keys = PadOs.keys(0)
+    let keys = pad_keys(0)
     let pressed = keys != 0 && guest.r8(keys + SCANCODE_F9.to_u64()) != 0
     let file = guest.r64(PAD_RECORD_FILE)
     if pressed && guest.r32(PAD_RECORD_KEY) == 0 {
         let name = guest.text(path)
         if file != 0 {
-            let _ = InputOs.close(file)
+            let _ = input_close(file)
             file = 0
             guest.say("Runtime: pad recording stopped ($name)")
         } else {
-            file = InputOs.open(guest.wide(name), guest.wide("w"))
+            file = input_open(name, "w")
             if file != 0 {
                 guest.w64(PAD_RECORD_START, pad_now())
                 let _ = guest.Kernel.fill(PAD_RECORD_LAST, 255, 16)
                 guest.say("Runtime: pad recording started ($name, F9 stops)")
-            } else { guest.say("Runtime: pad recording cannot write $name: ${guest.text(PadOs.strerror(guest.ri32(PadOs.errno())))}") }
+            } else { guest.say("Runtime: pad recording cannot write $name: ${guest.text(pad_strerror(guest.ri32(pad_errno())))}") }
         }
         guest.w64(PAD_RECORD_FILE, file)
     }
@@ -951,8 +1159,8 @@ priv fn record_sample(d: u64) needs { PadSys } {
     let line = "$ms ${guest.r32(d + D_BUTTONS)}"
     for i in 0..6u64 { line.push(" ${guest.r8(d + D_STICKS + i)}") }
     line.push("\n")
-    let _ = InputOs.write(std.bytes.of_str(line), 1, line.len(), file)
-    let _ = InputOs.flush(file)
+    let _ = input_write(std.bytes.of_str(line), 1, line.len(), file)
+    let _ = input_flush(file)
 }
 
 // A sample of a recording: ms, buttons, then sticks and triggers.
@@ -1026,12 +1234,12 @@ priv fn touch_ids(d: u64) needs { std.Unsafe } {
 }
 
 priv fn pad_sample(d: u64) needs { PadSys } {
-    PadOs.note_read(graphics(ASK_NOTE_READ))
-    if PadOs.reload_wanted(graphics(ASK_RELOAD)) != 0 { load_config() }
+    PadGraphics.note_read(graphics(ASK_NOTE_READ))
+    if PadGraphics.reload_wanted(graphics(ASK_RELOAD)) != 0 { load_config() }
     sample_devices(d)
     // Buttons still held when the menu or the text box closes stay hidden until they are released: the
     // game would take the Cross that accepted a name as a new press.
-    if PadOs.menu_open(graphics(ASK_MENU_OPEN)) != 0 { guest.w32(PAD_HOLD, 1); return }
+    if PadGraphics.menu_open(graphics(ASK_MENU_OPEN)) != 0 { guest.w32(PAD_HOLD, 1); return }
     record_sample(d)
     read_pad_file()
     replay_sample(d)
@@ -1054,7 +1262,6 @@ priv fn pad_sample(d: u64) needs { PadSys } {
 
 priv fn pad_is_open(handle: u32) -> bool needs { std.Unsafe } { handle == PAD_HANDLE && guest.r32(PAD_OPENED) != 0 }
 
-@target(os: "windows")
 @c_fn("bb_pad_init")
 pub fn pad_init() -> u32 {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -1066,7 +1273,6 @@ pub fn pad_init() -> u32 {
 }
 
 /// `kind`: 0 for a controller, 2 for a special one.
-@target(os: "windows")
 @c_fn("bb_pad_open")
 pub fn pad_open(user: u32, kind: u32, index: u32, options: u64) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -1082,7 +1288,6 @@ pub fn pad_open(user: u32, kind: u32, index: u32, options: u64) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_pad_close")
 pub fn pad_close(handle: u32) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } {
@@ -1099,10 +1304,9 @@ priv fn read_locked(data: u64) needs { PadSys } {
     guest.w64(PAD_READS, guest.r64(PAD_READS) + 1)
 }
 
-@target(os: "windows")
 @c_fn("bb_pad_read_state")
 pub fn pad_read_state(handle: u32, data: u64) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os, InputOs, PadOs } {
+    provide { std.Unsafe } { provide { guest.Os, InputOs, PadOs, PadLinux, PadGraphics } {
         if !pad_is_open(handle) { return ERR_PAD_HANDLE }
         if data == 0 { return ERR_PAD_ARG }
         read_locked(data)
@@ -1111,10 +1315,9 @@ pub fn pad_read_state(handle: u32, data: u64) -> u32 {
 }
 
 /// The states since the last call; here always one, as it is now.
-@target(os: "windows")
 @c_fn("bb_pad_read")
 pub fn pad_read(handle: u32, data: u64, count: i32) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os, InputOs, PadOs } {
+    provide { std.Unsafe } { provide { guest.Os, InputOs, PadOs, PadLinux, PadGraphics } {
         if !pad_is_open(handle) { return ERR_PAD_HANDLE }
         if data == 0 || count < 1 || count > 64 { return ERR_PAD_ARG }
         read_locked(data)
@@ -1122,10 +1325,9 @@ pub fn pad_read(handle: u32, data: u64, count: i32) -> u32 {
     } }
 }
 
-@target(os: "windows")
 @c_fn("bb_pad_info")
 pub fn pad_info(handle: u32, info: u64) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os, InputOs, PadOs } {
+    provide { std.Unsafe } { provide { guest.Os, InputOs, PadOs, PadLinux, PadGraphics } {
         if !pad_is_open(handle) { return ERR_PAD_HANDLE }
         if info == 0 { return ERR_PAD_ARG }
         let _ = guest.Kernel.fill(info, 0, 28)
@@ -1145,37 +1347,33 @@ pub fn pad_info(handle: u32, info: u64) -> u32 {
 }
 
 /// `strength`: a byte for the large motor and one for the small.
-@target(os: "windows")
 @c_fn("bb_pad_vibration")
 pub fn pad_vibration(handle: u32, strength: u64) -> u32 {
-    provide { std.Unsafe } { provide { guest.Os, InputOs, PadOs } {
+    provide { std.Unsafe } { provide { guest.Os, InputOs, PadOs, PadLinux, PadGraphics } {
         if !pad_is_open(handle) { return ERR_PAD_HANDLE }
         if strength == 0 { return ERR_PAD_ARG }
         guest.Kernel.lock(PAD_LOCK)
         defer guest.Kernel.unlock(PAD_LOCK)
         let pad = current_gamepad()
-        if pad != 0 { let _ = PadOs.rumble(pad, guest.r8(strength).to_u16() * 257, guest.r8(strength + 1).to_u16() * 257, 1000) }
+        if pad != 0 { let _ = pad_rumble(pad, guest.r8(strength).to_u16() * 257, guest.r8(strength + 1).to_u16() * 257, 1000) }
         0
     } }
 }
 
 /// What needs a motion sensor: accepted, and nothing happens.
-@target(os: "windows")
 @c_fn("bb_pad_accept")
 pub fn pad_accept(handle: u32) -> u32 {
     provide { std.Unsafe } { provide { guest.Os } { if pad_is_open(handle) { 0 } else { ERR_PAD_HANDLE } } }
 }
 
-@target(os: "windows")
 @c_fn("bb_pad_report")
 pub fn pad_report() {
-    provide { std.Unsafe } { provide { guest.Os, InputOs, PadOs } {
+    provide { std.Unsafe } { provide { guest.Os, InputOs, PadOs, PadLinux, PadGraphics } {
         let pad = guest.r64(PAD_CURRENT)
         guest.say("Runtime: pad reads=${guest.r64(PAD_READS)}, gamepad=${if pad != 0 { pad_name(pad) } else { "none" }}")
     } }
 }
 
-@target(os: "windows")
 pub shareable extern service PadOwn {
     @c_symbol("bb_pad_init") fn init() -> std.ffi.CFn<u64>;
     @c_symbol("bb_pad_open") fn open() -> std.ffi.CFn<u64>;

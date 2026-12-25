@@ -115,8 +115,8 @@ priv fn settings_choose(at: u64, names: [str], value: str) needs { std.Unsafe } 
 priv fn settings_set(key: str, value: str) needs { SettingsSys } {
     if settings_find(READOUTS, key) is .Some(r) { put_b(READOUTS_AT[r], value != "0"); return }
     let text = std.bytes.of_str("$value\0")
-    let i = SettingsWin.integer(text)
-    let f = FilesWin.float(text).to_f32()
+    let i = if std.os.target_os() == 2u8 { SettingsWin.integer(text) } else { FilesWin.number(text, 0, 10) }
+    let f = files_float(text).to_f32()
     match key {
         "upscaler" => settings_choose(SETTINGS_UPSCALER, UPSCALERS, value),
         "frame_gen" => settings_choose(SETTINGS_FRAME_GEN, FRAME_GENS, value),
@@ -159,10 +159,13 @@ priv fn settings_path() -> Vec<u16> needs { guest.Sys } {
 
 /// The file's bytes, or nothing when it cannot be opened.
 priv fn settings_file(path: [u16]) -> Option<Vec<u8>> needs { FilesSys } {
-    let file = FilesWin.create(files_z(path), 0x8000_0000, 3, 0, 3, 0x80, 0)
+    let file = if std.os.target_os() == 2u8 { FilesWin.create(files_z(path), 0x8000_0000, 3, 0, 3, 0x80, 0) }
+        else { linux_file_create(path, 0x8000_0000, 3) }
     if file == std.u64.MAX { return .None }
-    let size: u64 = 0
-    if FilesWin.length(file, mut size) == 0 || size > 0x100_0000 { size = 0 }
+    let size = if std.os.target_os() == 2u8 {
+        let bytes: u64 = 0
+        if FilesWin.length(file, mut bytes) == 0 || bytes > 0x100_0000 { 0 } else { bytes }
+    } else { std.num.min(linux_file_length(file) ?? 0, 0x100_0000) }
     let at = guest.Kernel.malloc(size + 1)
     let bytes = guest.bytes(at, files_read(file, at, size) ?? 0)
     guest.Kernel.free(at)
@@ -229,6 +232,10 @@ pub fn settings_load() needs { SettingsSys } {
         if files_env_text("BB_OBJECT_MOTION_CACHE") is .Some(v) { settings_set("object_motion_cache", v) }
     }
     let upscaler = set_i(SETTINGS_UPSCALER)
+    if std.os.target_os() != 2u8 && upscaler == UPSCALER_FSR3 {
+        put_i(SETTINGS_UPSCALER, UPSCALER_TAA)
+        guest.say("Upscaler: native FSR 3 backend is not linked yet; using Blood TAA")
+    }
     if upscaler == UPSCALER_FSR411 || upscaler == UPSCALER_FSR412 { put_i(SETTINGS_FSR41_VERSION, upscaler) }
     put_i(SETTINGS_ACTIVE_FSR411_BACKEND, set_i(SETTINGS_FSR411_BACKEND))
     // What the game was started with.
@@ -306,11 +313,14 @@ priv fn settings_text() -> str needs { SettingsSys } {
 /// Writes the file, over the old one and at once: a game that ends here does not leave it empty.
 pub fn settings_save() needs { SettingsSys } {
     let path = settings_path()
-    let file = FilesWin.create(files_z(path), 0x4000_0000, 3, 0, 4, 0x80, 0)
+    let file = if std.os.target_os() == 2u8 { FilesWin.create(files_z(path), 0x4000_0000, 3, 0, 4, 0x80, 0) }
+        else { linux_file_create(path, 0x4000_0000, 4) }
     if file == std.u64.MAX { guest.say("Settings: cannot write ${guest.narrow(path)}"); return }
     let text = std.bytes.of_str(settings_text())
     let done: u32 = 0
-    if guest.Kernel.write_file(file, text, text.len().to_u32(), mut done, 0) != 0 { let _ = FilesWin.end_here(file) }
+    if guest.Kernel.write_file(file, text, text.len().to_u32(), mut done, 0) != 0 {
+        if std.os.target_os() == 2u8 { let _ = FilesWin.end_here(file) } else { let _ = linux_file_end_here(file) }
+    }
     let _ = guest.Kernel.close(file)
 }
 
@@ -418,16 +428,19 @@ pub fn dlss_support(available: bool, problem: u64) needs { guest.Sys } {
 // What the settings mean now. Asked in every frame: nothing here allocates.
 
 /// The start's patches have fixed the scene's size (BB_RENDER_RES).
-pub fn fixed_render_session() -> bool needs { SettingsWin } { SettingsWin.env_size(SETTINGS_RENDER_RES, 0, 0) > 1 }
+pub fn fixed_render_session() -> bool needs { SettingsWin, guest.Sys } {
+    if std.os.target_os() != 2u8 { return guest.env("BB_RENDER_RES") is .Some(v) && v.len() > 1 }
+    SettingsWin.env_size(SETTINGS_RENDER_RES, 0, 0) > 1
+}
 
-pub fn render_preset() -> i32 needs { SettingsWin, std.Unsafe } {
+pub fn render_preset() -> i32 needs { SettingsWin, guest.Sys } {
     if fixed_render_session() { set_i(SETTINGS_STARTUP_PRESET) } else if set_i(SETTINGS_UPSCALER) == UPSCALER_TAA { 0 } else { set_i(SETTINGS_PRESET) }
 }
 
 /// Wider than 16:9: the camera and the HUD are patched at the start.
 priv fn settings_ultrawide(output: i32) -> bool { let o = set_clamp(output, 0, 9).to_u64(); OUTPUT_WIDTHS[o] * 9 > OUTPUT_HEIGHTS[o] * 16 }
 
-pub fn resolution_needs_restart() -> bool needs { SettingsWin, std.Unsafe } {
+pub fn resolution_needs_restart() -> bool needs { SettingsWin, guest.Sys } {
     let output = set_i(SETTINGS_OUTPUT_RES)
     let wide = settings_ultrawide(output)
     if wide != settings_ultrawide(set_i(SETTINGS_STARTUP_OUTPUT_RES)) { return true }
